@@ -7,12 +7,17 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from app.services.historical_download_service import HistoricalDownloadService
 from data import historical_download_engine as engine_module
+
+
+def _emit(line: str) -> None:
+    """Call the engine's captured print hook without static attribute assumptions."""
+    cast(Any, engine_module).print(line)
 
 
 class _Manager:
@@ -31,6 +36,9 @@ class _Manager:
 
     def is_connected(self, broker_id: str) -> bool:
         return self.connected and broker_id == self.broker_id
+
+    def state(self, _broker_id: str) -> dict:
+        return {"status": "CONNECTED" if self.connected else "DISCONNECTED"}
 
     def get_session_snapshot(self, _broker_id: str) -> dict:
         return {
@@ -71,7 +79,15 @@ def test_snapshot_matches_the_rust_download_contract(service: HistoricalDownload
     assert snap["interval_items"] == ["1m", "5m", "15m", "30m", "1h"]
     assert snap["universe"] == ["KAYNES", "KEC", "ZEEL"]
     assert snap["selected"] == []
-    assert set(snap["plan"]) == {"stocks", "interval", "range", "days", "rows", "error"}
+    assert set(snap["plan"]) == {
+        "stocks",
+        "interval",
+        "range",
+        "days",
+        "rows",
+        "universe",
+        "error",
+    }
     for key in ("mode", "progress_pct", "error_line"):
         assert key in snap["status"]
 
@@ -129,9 +145,12 @@ def test_start_runs_preserved_engine_with_ui_selection(
     release = threading.Event()
 
     class FakeEngine:
+        _abort = False
+
         def run(self) -> None:
             built.append("run")
             release.wait(timeout=2.0)
+            _emit("[HistDL] All symbols DOWNLOAD_COMPLETE.")
 
     monkeypatch.setattr(engine_module, "HistoricalDownloadEngine", FakeEngine)
     try:
@@ -159,72 +178,192 @@ def test_start_runs_preserved_engine_with_ui_selection(
     assert built == ["run"]
 
 
-def _seed_watchlist(data_dir: Path, symbols: list[str]) -> None:
-    """Create real per-symbol SQLite files exactly like the MARKET store."""
-    for symbol in symbols:
-        connection = sqlite3.connect(data_dir / f"{symbol}.db")
-        connection.execute(
-            "CREATE TABLE ohlcv(candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
-            "low REAL, close REAL, volume INTEGER)"
-        )
-        connection.commit()
-        connection.close()
+def _catalog_payload(symbols: list[str]) -> str:
+    """A valid provider-shaped CSV with enough rows to pass catalog sanity."""
+    header = (
+        "instrument_token,exchange_token,tradingsymbol,name,last_price,expiry,strike,"
+        "tick_size,lot_size,instrument_type,segment,exchange\n"
+    )
+    rows = [
+        f"{i},{i},{symbol},TEST {symbol},10,,0,0.05,1,EQ,NSE,NSE"
+        for i, symbol in enumerate(symbols, start=1)
+    ]
+    return header + "\n".join(rows) + "\n"
 
 
-def test_universe_equals_market_watchlist_without_a_22_stock_cap(tmp_path: Path) -> None:
-    """Every eligible MARKET watchlist symbol is selectable in download."""
-    from app.services.market_data_service import MarketDataService
+def _catalog_service(tmp_path: Path, symbols: list[str]) -> Any:
+    from app.services.download_universe_service import DownloadUniverseService
 
-    symbols = [f"STOCK{i:03d}" for i in range(30)]
-    _seed_watchlist(tmp_path, symbols)
+    payload = _catalog_payload(symbols)
+    return DownloadUniverseService(tmp_path, fetch=lambda: payload, refresh_interval_s=0.0)
 
-    service = HistoricalDownloadService(str(tmp_path), _Manager())
-    service.refresh_universe_from_store()
 
-    expected = MarketDataService(tmp_path).list_symbols()
-    assert len(expected) == 30  # more than the old hardcoded 22
-    assert service.snapshot()["universe"] == expected
-    assert service.snapshot()["selected"] == []  # availability never auto-selects
-    assert service.snapshot()["plan"]["stocks"] == "0"
+def _seed_candle_db(data_dir: Path, filename: str) -> None:
+    connection = sqlite3.connect(data_dir / f"{filename}.db")
+    connection.execute("CREATE TABLE ohlcv(candle_time TEXT PRIMARY KEY, close REAL)")
+    connection.commit()
+    connection.close()
+
+
+def test_universe_is_the_nse_catalog_not_the_candle_inventory(tmp_path: Path) -> None:
+    """Symbols without any candle DB remain fully available to download."""
+    catalog = [f"STOCK{i:04d}" for i in range(1100)]
+    for filename in ("STOCK0001", "NSESTOCK0002", "NOTINCATALOG"):
+        _seed_candle_db(tmp_path, filename)
+    universe_service = _catalog_service(tmp_path, catalog)
+    service = HistoricalDownloadService(
+        str(tmp_path), _Manager(), universe_service=universe_service
+    )
+    service.refresh_universe_from_catalog()
+
+    snap = service.snapshot()
+    assert snap["universe"] == catalog  # all 1100, independent of 3 DB files
+    assert snap["with_candles"] == ["STOCK0001", "STOCK0002"]  # NSE-prefix deduped
+    assert "NOTINCATALOG" not in snap["universe"]
+    assert len(snap["missing_candles"]) == 1098
+    assert snap["plan"]["universe"] == "1100 available · 2 with candles · 1098 need download"
+    assert snap["selected"] == []  # availability never auto-selects
+    assert snap["plan"]["stocks"] == "0"
+    assert snap["universe_source"] == "kite-instruments-nse"
 
     service.handle_wire("dl:select-all")
-    assert len(service.snapshot()["selected"]) == 30
+    assert len(service.snapshot()["selected"]) == 1100
     service.handle_wire("dl:clear-all")
     assert service.snapshot()["selected"] == []
 
 
-def test_universe_follows_watchlist_changes_and_prunes_stale_selection(tmp_path: Path) -> None:
-    service = HistoricalDownloadService(str(tmp_path), _Manager())
-    _seed_watchlist(tmp_path, ["AAA", "BBB", "CCC"])
-    service.refresh_universe_from_store()
-    service.handle_wire("dl:select:BBB")
-    assert service.snapshot()["selected"] == ["BBB"]
+def test_universe_follows_catalog_changes_and_prunes_only_stale_choices(tmp_path: Path) -> None:
+    import json
 
-    # A new watchlist symbol appears (new candle DB discovered).
-    _seed_watchlist(tmp_path, ["DDD"])
-    service.refresh_universe_from_store()
-    assert service.snapshot()["universe"] == ["AAA", "BBB", "CCC", "DDD"]
-    assert service.snapshot()["selected"] == ["BBB"]  # choice kept, still not auto-expanded
+    from app.services.download_universe_service import DownloadUniverseService
+    from strategy.instrument_master import catalog_path
 
-    # A watchlist symbol disappears; its selection must not survive.
-    (tmp_path / "BBB.db").unlink()
-    service.refresh_universe_from_store()
-    assert service.snapshot()["universe"] == ["AAA", "CCC", "DDD"]
+    def age_cache() -> None:
+        cache = catalog_path(tmp_path)
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        data["fetched_at"] = "2000-01-01T00:00:00+00:00"
+        cache.write_text(json.dumps(data), encoding="utf-8")
+
+    catalog = [f"STOCK{i:04d}" for i in range(1000)]
+    state = {"symbols": catalog}
+    universe_service = DownloadUniverseService(
+        tmp_path, fetch=lambda: _catalog_payload(state["symbols"]), refresh_interval_s=0.0
+    )
+    service = HistoricalDownloadService(
+        str(tmp_path), _Manager(), universe_service=universe_service
+    )
+    service.refresh_universe_from_catalog()
+    service.handle_wire("dl:select:STOCK0002")
+    assert service.snapshot()["selected"] == ["STOCK0002"]
+
+    state["symbols"] = [f"STOCK{i:04d}" for i in range(1001)]
+    age_cache()
+    service.refresh_universe_from_catalog()
+    assert service.snapshot()["universe"] == state["symbols"]
+    assert service.snapshot()["selected"] == ["STOCK0002"]  # kept, never auto-expanded
+
+    state["symbols"] = [s for s in state["symbols"] if s != "STOCK0002"]
+    age_cache()
+    service.refresh_universe_from_catalog()
+    assert "STOCK0002" not in service.snapshot()["universe"]
     assert service.snapshot()["selected"] == []
 
 
-def test_headless_download_snapshot_syncs_from_market_store(
+def test_headless_download_snapshot_refreshes_from_catalog(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The snapshot producer refreshes the universe on every read."""
+    """The snapshot producer refreshes the authoritative universe on every read."""
     import app.headless as headless
 
-    _seed_watchlist(tmp_path, ["ONE", "TWO", "THREE"])
-    service = HistoricalDownloadService(str(tmp_path), _Manager())
+    catalog = [f"STOCK{i:04d}" for i in range(1000)]
+    universe_service = _catalog_service(tmp_path, catalog)
+    service = HistoricalDownloadService(
+        str(tmp_path), _Manager(), universe_service=universe_service
+    )
     monkeypatch.setattr(headless, "_ensure_download_service", lambda: service)
     snapshot = headless._download_snapshot()
-    assert snapshot["universe"] == ["ONE", "THREE", "TWO"]
+    assert snapshot["universe"] == catalog
     assert snapshot["selected"] == []
+
+
+def test_failed_catalog_refresh_keeps_last_good_universe_and_selection(tmp_path: Path) -> None:
+    import json
+
+    from app.services.download_universe_service import DownloadUniverseService
+    from strategy.instrument_master import catalog_path
+
+    catalog = [f"STOCK{i:04d}" for i in range(1000)]
+    state: dict[Any, str] = {"payload": _catalog_payload(catalog)}
+    universe_service = DownloadUniverseService(
+        tmp_path,
+        fetch=lambda: state["payload"],
+        refresh_interval_s=0.0,
+    )
+    service = HistoricalDownloadService(
+        str(tmp_path), _Manager(), universe_service=universe_service
+    )
+    service.refresh_universe_from_catalog()
+    service.handle_wire("dl:select:STOCK0003")
+
+    state["payload"] = "not a catalog"
+    cache = catalog_path(tmp_path)
+    data = json.loads(cache.read_text(encoding="utf-8"))
+    data["fetched_at"] = "2000-01-01T00:00:00+00:00"
+    cache.write_text(json.dumps(data), encoding="utf-8")
+    service.refresh_universe_from_catalog()  # refresh fails; cache keeps last good
+    assert service.snapshot()["universe"] == catalog
+    assert service.snapshot()["selected"] == ["STOCK0003"]
+    assert service.snapshot()["universe_error"]
+
+
+def test_large_selection_coverage_is_bounded_and_labelled(tmp_path: Path) -> None:
+    """A big Select All must not open hundreds of DBs on the UI snapshot path."""
+    catalog = [f"STOCK{i:04d}" for i in range(1000)]
+    for index, symbol in enumerate(catalog[:20]):
+        with sqlite3.connect(tmp_path / f"{symbol}.db") as conn:
+            conn.execute("CREATE TABLE ohlcv (candle_time TEXT)")
+            conn.executemany(
+                "INSERT INTO ohlcv VALUES (?)",
+                [(f"2025-01-{(1 + index % 28):02d} 09:15:00",)],
+            )
+    universe_service = _catalog_service(tmp_path, catalog)
+    service = HistoricalDownloadService(
+        str(tmp_path), _Manager(), universe_service=universe_service
+    )
+    service.refresh_universe_from_catalog()
+    service.handle_wire("dl:select-all")
+
+    started = time.monotonic()
+    snap = service.snapshot()
+    first_ms = (time.monotonic() - started) * 1000.0
+    assert len(snap["selected"]) == 1000
+    assert "sample: first 8 of 20 selected DBs" in snap["plan"]["range"]
+    assert "engine derives full coverage" in snap["plan"]["range"]
+    assert first_ms < 2000.0, f"large selection snapshot took {first_ms:.0f}ms"
+
+    # Repeats reuse the per-file cache and never exceed the first cold read.
+    started = time.monotonic()
+    service.snapshot()
+    repeat_ms = (time.monotonic() - started) * 1000.0
+    assert repeat_ms <= first_ms + 50.0 and repeat_ms < 1000.0
+
+
+def test_refresh_never_starts_a_download(tmp_path: Path) -> None:
+    """Universe refresh is read-only — no engine construction, no bulk run."""
+    from data import historical_download_engine as engine
+
+    universe_service = _catalog_service(tmp_path, [f"STOCK{i:04d}" for i in range(1000)])
+    service = HistoricalDownloadService(
+        str(tmp_path), _Manager(), universe_service=universe_service
+    )
+    original_engine = engine.HistoricalDownloadEngine
+    engine.HistoricalDownloadEngine = lambda: pytest.fail("refresh started the engine")  # type: ignore[assignment]
+    try:
+        service.refresh_universe_from_catalog()
+        service.snapshot()
+        assert service.snapshot()["busy"] is False
+    finally:
+        engine.HistoricalDownloadEngine = original_engine  # type: ignore[assignment]
 
 
 @pytest.mark.parametrize("broker_id", ["fyers", "zerodha"])
@@ -367,3 +506,94 @@ def test_engine_derived_coverage_is_real_and_dates_are_display_only(tmp_path: Pa
     assert "2019-01-02" in rng and "2025-03-04" in rng
     assert "missing head" in rng and "missing tail" in rng
     assert "display-only" in rng
+
+
+def test_engine_own_abort_is_reported_as_failure_not_success(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class AbortingEngine:
+        _abort = True
+
+        def run(self) -> None:
+            _emit("  [Fetch] Token expired chunk=1: invalid broker token / authentication failed")
+            return None
+
+    monkeypatch.setattr(engine_module, "HistoricalDownloadEngine", AbortingEngine)
+    service = HistoricalDownloadService(str(tmp_path), _Manager())
+    service.refresh_universe(["AAA"])
+    service.handle_wire("dl:select:AAA")
+    progress: list[dict] = []
+    service.set_progress_emitter(progress.append)
+    assert service.start()["ok"] is True
+    for _ in range(100):
+        if progress and progress[-1].get("kind") == "done":
+            break
+        time.sleep(0.02)
+    assert progress[-1]["kind"] == "done"
+    assert progress[-1]["mode"] == "failed"
+    assert "Token expired" in progress[-1]["note"]
+    assert service.snapshot()["status"]["error_line"]
+
+
+def test_engine_print_progress_is_actually_parsed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snapshots: list[dict] = []
+
+    class ProgressEngine:
+        _abort = False
+
+        def run(self) -> None:
+            _emit("  [AAA] chunk 1: 2016-01-01 to 2016-07-19 +12 rows")
+            _emit("  01/02 - 2016-01-01 to 2016-07-19 +12 rows DB=12 50.0%")
+            snapshots.append(service.snapshot())
+            _emit("[HistDL] All symbols DOWNLOAD_COMPLETE.")
+
+    monkeypatch.setattr(engine_module, "HistoricalDownloadEngine", ProgressEngine)
+    service = HistoricalDownloadService(str(tmp_path), _Manager())
+    service.refresh_universe(["AAA"])
+    service.handle_wire("dl:select:AAA")
+    progress: list[dict] = []
+    service.set_progress_emitter(progress.append)
+    assert service.start()["ok"] is True
+    for _ in range(100):
+        if progress and progress[-1].get("kind") == "done":
+            break
+        time.sleep(0.02)
+    assert progress[-1]["mode"] == "complete"
+    during = snapshots[0]["status"]
+    assert during["progress_pct"] == 50.0
+    assert during["run_symbol"] == "AAA"
+    assert during["run_chunk"] == "01/02"
+    assert during["run_rows"] == "12"
+
+
+def test_transient_broker_snapshot_does_not_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class FakeStop:
+        calls = 0
+
+        def wait(self, _seconds: float) -> bool:
+            self.calls += 1
+            return self.calls > 3  # two unhealthy samples, then healthy, then stop
+
+    manager = _Manager()
+    checks = {"n": 0}
+
+    def connected(_broker_id: str) -> bool:
+        checks["n"] += 1
+        return checks["n"] > 2  # first two checks are transient failures
+
+    def state(_broker_id: str) -> dict:
+        return {"status": "CONNECTED" if checks["n"] > 2 else "CHECKING"}
+
+    monkeypatch.setattr(manager, "is_connected", connected)
+
+    monkeypatch.setattr(manager, "state", state)
+    service = HistoricalDownloadService(str(tmp_path), manager)
+    cast(Any, service)._monitor_stop = FakeStop()
+    service._engine = type("E", (), {"_abort": False})()
+    service._watch_broker("fyers")
+    assert service._broker_aborted is False
+    assert service._engine._abort is False

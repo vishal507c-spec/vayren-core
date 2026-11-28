@@ -1,0 +1,50 @@
+"""FYERS history errors are classified without mislabelling 422 as auth expiry."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+import pytest
+
+from data.download_broker_adapter import SelectedBrokerKite
+
+
+class _RaisingAdapter:
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        self.message = message
+        self.status = status
+
+    def fetch_candles(self, *_args: Any) -> list[dict[str, Any]]:
+        raise RuntimeError(self.message)
+
+
+def _shim(message: str, *, status: int | None = None) -> SelectedBrokerKite:
+    return SelectedBrokerKite(
+        "fyers",
+        "unused.csv",
+        fyers=_RaisingAdapter(message, status=status),
+    )
+
+
+def test_http_422_invalid_input_is_no_data_for_that_window() -> None:
+    shim = _shim("Invalid input (HTTP 422)")
+    shim._rows = [{"tradingsymbol": "AAA", "instrument_token": 1, "exchange": "NSE"}]
+    shim._by_token = {1: "AAA"}
+    assert shim.historical_data(1, datetime(2016, 1, 1), datetime(2016, 2, 1), "15minute") == []
+
+
+def test_auth_expiry_is_still_an_auth_error() -> None:
+    shim = _shim("Invalid access token (HTTP 401)")
+    shim._rows = [{"tradingsymbol": "AAA", "instrument_token": 1, "exchange": "NSE"}]
+    shim._by_token = {1: "AAA"}
+    with pytest.raises(RuntimeError, match="authentication failed"):
+        shim.historical_data(1, datetime(2026, 1, 1), datetime(2026, 2, 1), "15minute")
+
+
+def test_rate_limit_is_preserved() -> None:
+    shim = _shim("HTTP 429 rate limit exceeded")
+    shim._rows = [{"tradingsymbol": "AAA", "instrument_token": 1, "exchange": "NSE"}]
+    shim._by_token = {1: "AAA"}
+    with pytest.raises(RuntimeError, match="rate limited"):
+        shim.historical_data(1, datetime(2026, 1, 1), datetime(2026, 2, 1), "15minute")

@@ -468,13 +468,18 @@ pub fn narrow_multiplier(defined: bool, raw: f64) -> f64 {
     }
 }
 
-/// Default order quantity: what the account can afford at `price`, capped by
-/// the policy's per-order ceiling. A non-positive price buys nothing.
-pub fn default_quantity(available_capital: f64, price: f64, max_order_qty: f64) -> f64 {
-    if price <= 0.0 {
+/// Default order quantity: what the account can afford at `price`, optionally
+/// capped by the policy's per-order ceiling (`None` = uncapped). A non-positive
+/// or non-finite price/capital buys nothing.
+pub fn default_quantity(available_capital: f64, price: f64, max_order_qty: Option<f64>) -> f64 {
+    if !available_capital.is_finite() || !price.is_finite() || price <= 0.0 {
         return 0.0;
     }
-    (available_capital / price).min(max_order_qty).max(0.0)
+    let affordable = (available_capital / price).max(0.0);
+    match max_order_qty {
+        Some(cap) => affordable.min(cap).max(0.0),
+        None => affordable,
+    }
 }
 
 impl Default for ExecutionPreferences {
@@ -934,6 +939,8 @@ pub const PRESENT_DAILY_LOSS_LIMIT: u32 = 1 << 2;
 pub const PRESENT_STRATEGY_LOSS_LIMIT: u32 = 1 << 3;
 pub const PRESENT_MAX_ORDERS_PER_DAY: u32 = 1 << 4;
 pub const PRESENT_REQUIRE_FRESH_DATA_SECONDS: u32 = 1 << 5;
+pub const PRESENT_MAX_POSITION_QTY: u32 = 1 << 6;
+pub const PRESENT_MAX_ORDER_QTY: u32 = 1 << 7;
 
 /// Every policy check failed (fail-closed value for panics/wrong shapes).
 pub const RISK_CONFIG_ALL_BITS: u32 = 0x3FF;
@@ -963,13 +970,15 @@ pub fn risk_configuration_mask(
     require_fresh_data_seconds: f64,
 ) -> u32 {
     let mut bits = 0u32;
-    if max_position_qty <= 0.0 {
+    let pos_present = present & PRESENT_MAX_POSITION_QTY != 0;
+    let order_present = present & PRESENT_MAX_ORDER_QTY != 0;
+    if pos_present && max_position_qty <= 0.0 {
         bits |= 1 << 0;
     }
-    if max_order_qty <= 0.0 {
+    if order_present && max_order_qty <= 0.0 {
         bits |= 1 << 1;
     }
-    if max_order_qty > max_position_qty {
+    if pos_present && order_present && max_order_qty > max_position_qty {
         bits |= 1 << 2;
     }
     if present & PRESENT_MAX_NOTIONAL != 0 && max_notional <= 0.0 {
@@ -1838,7 +1847,9 @@ mod tests {
         | PRESENT_DAILY_LOSS_LIMIT
         | PRESENT_STRATEGY_LOSS_LIMIT
         | PRESENT_MAX_ORDERS_PER_DAY
-        | PRESENT_REQUIRE_FRESH_DATA_SECONDS;
+        | PRESENT_REQUIRE_FRESH_DATA_SECONDS
+        | PRESENT_MAX_POSITION_QTY
+        | PRESENT_MAX_ORDER_QTY;
 
     /// Kernel call with the five optional `f64` slots filled explicitly.
     fn mask(present: u32, slots: [f64; 5], max_orders_per_day: i64) -> u32 {
@@ -1896,26 +1907,32 @@ mod tests {
 
     #[test]
     fn quantity_cooldown_and_daily_order_rules() {
+        let qty_caps = PRESENT_MAX_POSITION_QTY | PRESENT_MAX_ORDER_QTY;
+        // Uncapped share-count policy (None/None) is valid even if slot values are 0.0.
         assert_eq!(
-            risk_configuration_mask(0, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
+            risk_configuration_mask(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
+            0
+        );
+        assert_eq!(
+            risk_configuration_mask(qty_caps, 0.0, 500.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
             one_bit(0) | one_bit(2),
             "a zero position ceiling is exceeded by any order ceiling"
         );
         assert_eq!(
-            risk_configuration_mask(0, 1000.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
+            risk_configuration_mask(qty_caps, 1000.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
             one_bit(1)
         );
         assert_eq!(
-            risk_configuration_mask(0, 10.0, 9999.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
+            risk_configuration_mask(qty_caps, 10.0, 9999.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
             one_bit(2)
         );
         // An equal order/position ceiling is legal (`>`, not `>=`).
         assert_eq!(
-            risk_configuration_mask(0, 500.0, 500.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
+            risk_configuration_mask(qty_caps, 500.0, 500.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0),
             0
         );
         assert_eq!(
-            risk_configuration_mask(0, 1000.0, 500.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0, 0.0),
+            risk_configuration_mask(qty_caps, 1000.0, 500.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0, 0.0),
             one_bit(7)
         );
         assert_eq!(mask(PRESENT_MAX_ORDERS_PER_DAY, [0.0; 5], 0), one_bit(8));

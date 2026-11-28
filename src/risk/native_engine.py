@@ -23,8 +23,8 @@ from core.native.loader import NativeBridgeError, load_vayren_core
 class RiskPolicy:
     """Risk policy value object (bridge-local; kernel owns the rules)."""
 
-    max_position_qty: float = 0.0
-    max_order_qty: float = 0.0
+    max_position_qty: float | None = None
+    max_order_qty: float | None = None
     cooldown_seconds: float = 0.0
     max_notional: float | None = None
     max_exposure_pct: float | None = None
@@ -107,7 +107,9 @@ _TEXT = [ctypes.c_char_p, ctypes.c_int64]
 
 _lib.vy_risk_engine_new.restype = ctypes.c_int64
 _lib.vy_risk_engine_new.argtypes = [
+    _DEFINED,
     ctypes.c_double,
+    _DEFINED,
     ctypes.c_double,
     ctypes.c_double,
     _DEFINED,
@@ -204,8 +206,8 @@ class NativeRiskEngine:
     def __init__(self, policy: RiskPolicy) -> None:
         handle = int(
             _lib.vy_risk_engine_new(
-                float(policy.max_position_qty),
-                float(policy.max_order_qty),
+                *_optional(policy.max_position_qty),
+                *_optional(policy.max_order_qty),
                 float(policy.cooldown_seconds),
                 *_optional(policy.max_notional),
                 *_optional(policy.max_exposure_pct),

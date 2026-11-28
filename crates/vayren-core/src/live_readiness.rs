@@ -40,8 +40,8 @@ const REASON_JOIN: &str = "; ";
 /// itself is `execution_engine::risk_configuration_mask`; naming the failures
 /// belongs with the gates that publish them.
 const RISK_CONFIG_MESSAGES: &[&str] = &[
-    "max_position_qty must be positive",
-    "max_order_qty must be positive",
+    "max_position_qty must be positive when set",
+    "max_order_qty must be positive when set",
     "max_order_qty exceeds max_position_qty",
     "max_notional must be positive when set",
     "max_exposure_pct must be positive when set",
@@ -574,9 +574,13 @@ mod tests {
 
     #[test]
     fn risk_reasons_name_every_set_bit_in_check_order() {
-        // Defaults: max_position_qty/max_order_qty positive, cooldown sane.
+        use crate::execution_engine::{PRESENT_MAX_ORDER_QTY, PRESENT_MAX_POSITION_QTY};
+        let qty_caps = PRESENT_MAX_POSITION_QTY | PRESENT_MAX_ORDER_QTY;
+        // Uncapped share-count policy (None/None) is clean.
+        assert!(risk_reasons(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0).is_empty());
+        // Defaults: max_position_qty/max_order_qty positive when set, cooldown sane.
         let clean = risk_reasons(
-            presence_mask(false, false, false, false, false, false),
+            qty_caps | presence_mask(false, false, false, false, false, false),
             1.0,
             1.0,
             0.0,
@@ -589,9 +593,9 @@ mod tests {
         );
         assert!(clean.is_empty(), "{clean:?}");
         assert_eq!(
-            risk_reasons(0, 0.0, 9_999.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0, 0.0),
+            risk_reasons(qty_caps, 0.0, 9_999.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0, 0.0),
             refs(&[
-                "max_position_qty must be positive",
+                "max_position_qty must be positive when set",
                 "max_order_qty exceeds max_position_qty",
                 "cooldown_seconds must not be negative",
             ])

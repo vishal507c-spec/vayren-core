@@ -196,3 +196,15 @@ def test_checkpoint_roundtrip_preserves_both_sessions_and_restore_state() -> Non
     historical = _current_session_order(fresh, "NSE:IFCI", "2026-11-18")
     assert current is not None and current.client_order_id == "current:o1"
     assert historical is not None and historical.state == OrderState.REJECTED
+
+
+def test_multi_symbol_siblings_never_collide_on_intent_or_broker_tag() -> None:
+    from broker.order_tag import to_broker_tag
+
+    cids = {
+        sym: f"{make_session_intent_id('obr-c1c4', '1', '2026-11-26', 5, 1, sym)}:o1"
+        for sym in ("NSE:IFCI", "NSE:SAGILITY", "NSE:VIKRAN")
+    }
+    assert len(set(cids.values())) == 3
+    tags = {to_broker_tag(cid) for cid in cids.values()}
+    assert len(tags) == 3

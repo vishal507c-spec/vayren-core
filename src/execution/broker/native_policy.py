@@ -547,8 +547,8 @@ def native_account_reasons(
 
 def native_risk_reasons(
     *,
-    max_position_qty: float,
-    max_order_qty: float,
+    max_position_qty: float | None,
+    max_order_qty: float | None,
     max_notional: float | None,
     max_exposure_pct: float | None,
     daily_loss_limit: float | None,
@@ -560,7 +560,8 @@ def native_risk_reasons(
     """Reasons the active risk policy is unusable (empty = every limit sane).
 
     Presence travels separately from value because ``0.0`` is an invalid
-    limit, not the ``None`` sentinel; the wording itself is kernel-owned.
+    limit, not the ``None`` sentinel; ``None`` on ``max_position_qty`` or
+    ``max_order_qty`` explicitly disables per-order / per-position share caps.
     """
     optional: tuple[float | int | None, ...] = (
         max_notional,
@@ -569,6 +570,8 @@ def native_risk_reasons(
         strategy_loss_limit,
         max_orders_per_day,
         require_fresh_data_seconds,
+        max_position_qty,
+        max_order_qty,
     )
     present = sum(1 << bit for bit, value in enumerate(optional) if value is not None)
     slots = [0.0 if value is None else float(value) for value in optional]
@@ -576,8 +579,8 @@ def native_risk_reasons(
         lambda buf, cap: int(
             _lib.vy_cer_risk(
                 present,
-                float(max_position_qty),
-                float(max_order_qty),
+                slots[6],
+                slots[7],
                 slots[0],
                 slots[1],
                 slots[2],

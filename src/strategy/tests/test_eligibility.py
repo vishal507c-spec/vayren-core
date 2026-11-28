@@ -652,23 +652,22 @@ def test_39_phase5_suite_passes() -> None:
 
 
 def test_40_execution_risk_suites_pass() -> None:
+    import importlib.util
     import subprocess
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "src/execution/tests",
-            "src/risk/tests",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "src/execution/tests",
+        "src/risk/tests",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    ]
+    if importlib.util.find_spec("xdist") is not None:
+        cmd.extend(["-n", "auto", "--dist", "loadfile"])
+    result = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     assert result.returncode == 0, result.stdout[-2000:]
 
 

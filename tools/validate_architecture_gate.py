@@ -235,15 +235,17 @@ def _git_changed_all(ref: str) -> list[str]:
 
 def _working_tree(*, python_only: bool) -> list[str]:
     """Repo-relative paths in the working tree (degraded, git-less mode)."""
+    import os
+
     wanted = {".py"} if python_only else set()
     found: list[str] = []
-    for path in sorted(ROOT.rglob("*")):
-        if not path.is_file() or SCAN_SKIP_DIRS & set(path.parts):
-            continue
-        if wanted and path.suffix not in wanted:
-            continue
-        found.append(path.relative_to(ROOT).as_posix())
-    return found
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in SCAN_SKIP_DIRS]
+        for fname in filenames:
+            if wanted and not fname.endswith(".py"):
+                continue
+            found.append((Path(dirpath) / fname).relative_to(ROOT).as_posix())
+    return sorted(found)
 
 
 def _declared_distributions() -> set[str]:

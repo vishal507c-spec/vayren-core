@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -339,24 +341,24 @@ def is_test_file(relpath: str) -> bool:
 
 def dotted_name(relpath: str) -> str:
     """Deterministic dotted base for a file (chapter/src prefix dropped)."""
-    parts = Path(relpath).parts
+    parts = relpath.split("/")
     if parts and (CHAPTER_RE.match(parts[0]) or parts[0] == "src"):
         parts = parts[1:]
-    stem = Path(parts[-1]).stem
+    stem = parts[-1].rsplit(".", 1)[0]
     if stem == "__init__":
         return ".".join(parts[:-1])
     return ".".join([*parts[:-1], stem])
 
 
-def parse_python_symbols(
+def _parse_python_analysis(
     relpath: str, source: str, unresolved: list[dict] | UnresolvedNotes
-) -> tuple[list[dict], dict[str, str], dict[str, dict]]:
-    """Top-level classes/functions + intra-file alias map + raw call refs."""
+) -> tuple[list[dict], dict[str, str], dict[str, dict], list[str]]:
+    """Top-level classes/functions + intra-file alias map + raw call refs + imported modules."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         unresolved.append({"kind": "parse-failed", "ref": relpath, "reason": "SyntaxError"})
-        return [], {}, {"aliases": {}, "raw": {}}
+        return [], {}, {"aliases": {}, "raw": {}}, []
     base = dotted_name(relpath)
     dunder_all: set[str] | None = None
     for node in tree.body:
@@ -372,6 +374,7 @@ def parse_python_symbols(
             }
     symbols: list[dict] = []
     local: dict[str, str] = {}
+    raw_calls: dict[str, set[str]] = {}
     for node in tree.body:
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             kind = "class" if isinstance(node, ast.ClassDef) else "function"
@@ -391,25 +394,43 @@ def parse_python_symbols(
                 }
             )
             local[node.name] = qualified
+            raw_calls[qualified] = set()
+
     aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            for alias in node.names:
-                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    imported_modules: list[str] = []
+    # Single BFS walk (matching ast.walk order) collects aliases, imports, and per-def refs once.
+    queue: deque[tuple[ast.AST, str | None]] = deque()
+    for stmt in tree.body:
+        stmt_caller: str | None = None
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            stmt_caller = local.get(stmt.name)
+        queue.append((stmt, stmt_caller))
+    while queue:
+        node, caller = queue.popleft()
+        if isinstance(node, ast.ImportFrom):
+            if node.module:
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+                if not node.level:
+                    imported_modules.append(node.module)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 aliases[(alias.asname or alias.name).split(".")[0]] = alias.name
-    raw_calls: dict[str, set[str]] = {}
-    for node in tree.body:
-        if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        caller = local[node.name]
-        refs: set[str] = set()
-        for child in ast.walk(node):
-            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
-                refs.add(child.id)
-        raw_calls[caller] = refs
-    return symbols, local, {"aliases": aliases, "raw": raw_calls}
+                imported_modules.append(alias.name)
+        elif caller is not None and isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            raw_calls[caller].add(node.id)
+        for child in ast.iter_child_nodes(node):
+            queue.append((child, caller))
+
+    return symbols, local, {"aliases": aliases, "raw": raw_calls}, imported_modules
+
+
+def parse_python_symbols(
+    relpath: str, source: str, unresolved: list[dict] | UnresolvedNotes
+) -> tuple[list[dict], dict[str, str], dict[str, dict]]:
+    """Top-level classes/functions + intra-file alias map + raw call refs."""
+    symbols, local, alias_data, _ = _parse_python_analysis(relpath, source, unresolved)
+    return symbols, local, alias_data
 
 
 def parse_rust_symbols(relpath: str, lines: list[str]) -> list[dict]:
@@ -456,23 +477,37 @@ def parse_slint_symbols(relpath: str, lines: list[str]) -> list[dict]:
     return symbols
 
 
+@functools.lru_cache(maxsize=256)
 def module_dotted_base(module_id: str) -> str:
-    parts = Path(module_id).parts
+    parts = [p for p in module_id.split("/") if p]
     if parts and (CHAPTER_RE.match(parts[0]) or parts[0] == "src"):
         parts = parts[1:]
     return ".".join(parts)
 
 
+@functools.lru_cache(maxsize=32)
+def _module_base_pairs(modules_key: tuple[str, ...]) -> tuple[tuple[str, str, int], ...]:
+    pairs: list[tuple[str, str, int]] = []
+    for mid in modules_key:
+        base = module_dotted_base(mid)
+        pairs.append((mid, base, len(base)))
+    return tuple(pairs)
+
+
+@functools.lru_cache(maxsize=8192)
+def _actual_module_cached(dotted: str, modules_key: tuple[str, ...]) -> str | None:
+    best: str | None = None
+    best_len = -1
+    for mid, base, blen in _module_base_pairs(modules_key):
+        if (dotted == base or dotted.startswith(base + ".")) and blen > best_len:
+            best = mid
+            best_len = blen
+    return best
+
+
 def actual_module_for_dotted(dotted: str, modules: list[str]) -> str | None:
     """Longest module dotted-base prefix of an imported dotted path."""
-    best: str | None = None
-    for mid in modules:
-        base = module_dotted_base(mid)
-        if (dotted == base or dotted.startswith(base + ".")) and (
-            best is None or len(base) > len(module_dotted_base(best))
-        ):
-            best = mid
-    return best
+    return _actual_module_cached(dotted, tuple(modules))
 
 
 def record_actual_edge(
@@ -742,15 +777,19 @@ def build_graph() -> tuple[dict, list[dict]]:
         root = ROOT / mid
         if not root.is_dir():  # file-level rule prefixes never become modules
             continue
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.suffix not in INDEX_EXTENSIONS:
-                continue
-            if _is_excluded(path):
-                continue
-            relpath = _rel_posix(path)
-            if owning_module(relpath, modules) != mid:
-                continue  # belongs to a nested submodule
-            files.append({"path": relpath, "module": mid})
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in EXCLUDED_DIRS and not d.startswith(".venv")
+            )
+            for fname in sorted(filenames):
+                ext_dot = fname.rfind(".")
+                if ext_dot < 0 or fname[ext_dot:] not in INDEX_EXTENSIONS:
+                    continue
+                relpath = _rel_posix(Path(dirpath) / fname)
+                if owning_module(relpath, modules) != mid:
+                    continue  # belongs to a nested submodule
+                files.append({"path": relpath, "module": mid})
+    files.sort(key=lambda f: f["path"])
     known_files = {f["path"] for f in files}
 
     for record in files:
@@ -790,7 +829,9 @@ def build_graph() -> tuple[dict, list[dict]]:
     symbols: list[dict] = []
     py_alias_data: dict[str, dict] = {}
     py_local_data: dict[str, dict[str, str]] = {}
-    for record in sorted(files, key=lambda f: f["path"]):
+    py_imported_data: dict[str, list[str]] = {}
+    rs_texts: dict[str, str] = {}
+    for record in files:
         relpath = record["path"]
         try:
             text = (ROOT / relpath).read_text(encoding="utf-8")
@@ -798,11 +839,15 @@ def build_graph() -> tuple[dict, list[dict]]:
             note("file-unreadable", relpath, "cannot read file")
             continue
         if relpath.endswith(".py"):
-            found, local, alias_data = parse_python_symbols(relpath, text, unresolved)
+            found, local, alias_data, imported = _parse_python_analysis(relpath, text, unresolved)
             py_local_data[relpath] = local
             py_alias_data[relpath] = alias_data
+            if not record["is_test"]:
+                py_imported_data[relpath] = imported
         elif relpath.endswith(".rs"):
             found = parse_rust_symbols(relpath, text.splitlines())
+            if not record["is_test"]:
+                rs_texts[relpath] = text
         else:
             found = parse_slint_symbols(relpath, text.splitlines())
         for symbol in found:
@@ -888,43 +933,24 @@ def build_graph() -> tuple[dict, list[dict]]:
     # Actual dependencies from imports, with per-file evidence.
     actual: dict[str, set[str]] = {mid: set() for mid in modules}
     actual_evidence: dict[tuple[str, str], set[str]] = {}
+    modules_key = tuple(modules)
     for record in files:
         if record["is_test"]:
             continue
         relpath = record["path"]
-        try:
-            text = (ROOT / relpath).read_text(encoding="utf-8")
-        except OSError:
-            continue
         source_module = record["module"]
 
         if relpath.endswith(".py"):
-            try:
-                tree = ast.parse(text)
-            except SyntaxError:
-                continue
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    if node.level:
-                        continue
-                    if node.module:
-                        record_actual_edge(
-                            actual,
-                            actual_evidence,
-                            source_module,
-                            actual_module_for_dotted(node.module, modules),
-                            relpath,
-                        )
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        record_actual_edge(
-                            actual,
-                            actual_evidence,
-                            source_module,
-                            actual_module_for_dotted(alias.name, modules),
-                            relpath,
-                        )
+            for mod_name in py_imported_data.get(relpath, ()):
+                record_actual_edge(
+                    actual,
+                    actual_evidence,
+                    source_module,
+                    _actual_module_cached(mod_name, modules_key),
+                    relpath,
+                )
         elif relpath.endswith(".rs"):
+            text = rs_texts.get(relpath, "")
             for line in text.splitlines():
                 match = RS_USE_RE.match(line)
                 if match:

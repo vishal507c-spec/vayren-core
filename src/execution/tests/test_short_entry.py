@@ -15,7 +15,6 @@ Verifies:
 from __future__ import annotations
 
 import datetime
-import time
 from typing import Any
 
 from execution.events import CandleEvent
@@ -37,8 +36,23 @@ LONG_STOP = 790.0  # below entry for long: SELL stop rests until touched
 ORDER_QTY = 10.0
 
 
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
+
+
+def _session_bar_iso(seq: int = 1) -> str:
+    """Deterministic in-session IST candle stamp so tests never fail pre-09:15 IST."""
+    day = datetime.date.fromisoformat(ist_session_date())
+    base = datetime.datetime.combine(day, datetime.time(9, 45), tzinfo=IST)
+    return (base + datetime.timedelta(minutes=max(0, seq - 1))).isoformat()
+
+
+def _session_bar_epoch(seq: int = 1) -> float:
+    """In-session epoch aligned with ``_candle(seq)`` (zero risk clock skew)."""
+    return datetime.datetime.fromisoformat(_session_bar_iso(seq)).timestamp()
 
 
 class _MockVenue:
@@ -186,7 +200,7 @@ class _CandleProvider:
 def _candle(seq: int = 1, close: float = ENTRY_PRICE) -> CandleEvent:
     return CandleEvent(
         symbol=SYMBOL,
-        timestamp=_now_iso(),
+        timestamp=_session_bar_iso(seq),
         seq=seq,
         source="test",
         open=close,
@@ -254,7 +268,7 @@ def test_sell_first_short_entry_when_flat() -> None:
     session = _setup_session(venue, provider, logic)
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     assert "RISK_VALIDATED" in _kinds(session)
@@ -278,7 +292,7 @@ def test_buy_signal_existing_behavior_unchanged() -> None:
     session = _setup_session(venue, provider, logic)
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     assert "RISK_VALIDATED" in _kinds(session)
@@ -335,7 +349,7 @@ def test_sell_signal_with_existing_long_exits_long() -> None:
     assert session.ledger.position(SYMBOL).quantity == 15.0
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     assert "ORDER_SUBMITTED" in _kinds(session)
@@ -357,11 +371,11 @@ def test_short_position_lifecycle_protective_stop_and_exit() -> None:
     session = _setup_session(venue, provider, logic)
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     entry_plan = venue.placed[0]
     entry_qty = entry_plan.quantity
-    entry_cid = f"{make_session_intent_id('obr-c1c4', '1', ist_session_date(), 1, 1)}:o1"
+    entry_cid = f"{make_session_intent_id('obr-c1c4', '1', ist_session_date(), 1, 1, SYMBOL)}:o1"
 
     # Fill the short entry order: sell entry_qty shares
     venue.emit_fill(entry_cid, "SELL", entry_qty, ENTRY_PRICE)
@@ -441,7 +455,7 @@ def test_buy_signal_with_existing_short_covers_short() -> None:
     assert session.ledger.position(SYMBOL).quantity == -12.0
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     assert "ORDER_SUBMITTED" in _kinds(session)
@@ -478,7 +492,7 @@ def test_sell_signal_skips_reentry_when_already_short() -> None:
     assert session.ledger.position(SYMBOL).quantity == -10.0
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     # No new order placed: single-position model skips re-entry
@@ -493,7 +507,7 @@ def test_short_entry_rejected_when_capital_zero() -> None:
     session = _setup_session(venue, provider, logic)
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     assert "RISK_DENIED" in _kinds(session)
@@ -507,7 +521,7 @@ def test_short_entry_blocked_when_unarmed() -> None:
     session = _setup_session(venue, provider, logic, armed=LiveArm.DISARMED)
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     assert "ORDER_BLOCKED_UNARMED" in _kinds(session)
@@ -522,7 +536,7 @@ def test_backtest_mode_short_entry_handles_sizing() -> None:
     session = _setup_session(venue, provider, logic, mode=ExecutionMode.BACKTEST)
 
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     # In non-live mode, sizing uses default quantity and stop level is resolved

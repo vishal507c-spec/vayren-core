@@ -61,11 +61,24 @@ def is_pre_session_candle(timestamp: object, session_start: str = DEFAULT_SESSIO
     strategy shifts C1/reference/C4 indices and silently disables MetaLabel.
     The rule is shared by live bucketing, replay, catchup, recovery and the
     strategy driver so no path can reintroduce the shifted sequence.
-    Unparseable stamps return False — upstream validation rejects them.
+    Timezone-aware ISO timestamps (e.g. ``+00:00`` / ``Z``) are normalized to
+    venue IST before comparing against ``session_start``; naive stamps are
+    treated as venue wall-clock IST. Unparseable stamps return False.
     """
-    text = str(timestamp).strip().replace("T", " ")
-    if len(text) < 16 or text[13] != ":":
+    raw = str(timestamp).strip()
+    if len(raw) < 16 or raw[13] != ":":
         return False
+    parsed: datetime | None = None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(IST)
+        clock = parsed.hour * 3600 + parsed.minute * 60 + parsed.second
+        return clock < _clock_seconds(session_start, field_name="session_start")
+    text = raw.replace("T", " ")
     try:
         clock = _clock_seconds(f"{text[11:13]}:{text[14:16]}", field_name="candle time")
     except ValueError:

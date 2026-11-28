@@ -2140,8 +2140,8 @@ mod tests {
 
     fn permissive_policy() -> RiskPolicy {
         RiskPolicy {
-            max_position_qty: 1_000_000.0,
-            max_order_qty: 1_000_000.0,
+            max_position_qty: None,
+            max_order_qty: None,
             cooldown_seconds: 0.0,
             allowed_symbols: vec!["A".to_string()],
             ..Default::default()

@@ -1,0 +1,11 @@
+# /etc/systemd/system/apt-daily-upgrade.timer.d/99-vayren.conf
+# PREP ONLY — apply with explicit authorization.
+# NSE live window is 09:15–15:30 IST = 03:45–10:00 UTC (Mon–Fri). The stock
+# timer fired 2026-11-28T06:48:16Z and is next due 2026-11-29T06:09:59Z, i.e.
+# inside that window. Move upgrades to 12:30 UTC (18:00 IST), safely after the
+# closing bell, with a bounded jitter so a fleet cannot stampede the mirrors.
+[Timer]
+OnCalendar=
+OnCalendar=*-*-* 12:30:00
+RandomizedDelaySec=900
+Persistent=true

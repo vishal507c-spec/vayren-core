@@ -86,6 +86,12 @@
       "migration_target": "crates/vayren-core/src/download.rs",
       "migration_condition": "When the DATA_PROCESSING/STORAGE slice is migrated, move the SQLite write into the Rust kernel (would require a SQLite dependency for the std-only vayren-core crate); until then this remains the terminal IO layer beneath the Rust kernel."
     },
+    "src/data/tests/test_fyers_history_seam.py": {
+      "state": "TEMPORARILY_RETAINED",
+      "reason": "Deterministic fake-response tests for the FYERS history seam: HTTP 422 no-data, auth expiry and HTTP 429 classification. No broker calls, no credentials.",
+      "migration_target": "crates/vayren-core/src/download.rs",
+      "migration_condition": "When the DATA_PROCESSING/DOWNLOAD slice is migrated, port these fake-provider contract tests to the Rust provider seam."
+    },
     "src/data/download_schema_compat.py": {
       "state": "TEMPORARILY_RETAINED",
       "reason": "Non-destructive pre-flight repair for legacy history_boundaries schemas in candle DBs (adds boundary_date/verified/verified_at after a one-time backup). Kept outside the preserved engine so its verified core bytes stay unchanged; no download rules or dates are invented.",

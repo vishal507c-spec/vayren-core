@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -120,11 +121,13 @@ def _existing_paths() -> set[str]:
         "build",
         "htmlcov",
     }
-    return {
-        p.relative_to(ROOT).as_posix()
-        for p in ROOT.rglob("*")
-        if p.is_file() and not (set(p.parts) & skip)
-    }
+    paths: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        rel_dir = Path(dirpath).relative_to(ROOT)
+        for name in filenames:
+            paths.add((rel_dir / name).as_posix() if rel_dir.parts else name)
+    return paths
 
 
 def validate(routes: list[dict], existing: set[str]) -> list[str]:

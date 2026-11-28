@@ -258,6 +258,7 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
             .map(|s| DlStock {
                 symbol: s.symbol.clone().into(),
                 selected: s.selected,
+                has_candles: s.has_candles,
             })
             .collect(),
     ));
@@ -273,6 +274,7 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
     ui.set_dl_to_display(d.to_display.clone().into());
     ui.set_dl_plan(DlPlan {
         stocks: d.plan.stocks.clone().into(),
+        universe: d.plan.universe.clone().into(),
         interval: d.plan.interval.clone().into(),
         range: d.plan.range.clone().into(),
         days: d.plan.days.clone().into(),

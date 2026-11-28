@@ -505,6 +505,7 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
             .map(|s| DlStock {
                 symbol: s.symbol.clone().into(),
                 selected: s.selected,
+                has_candles: s.has_candles,
             })
             .collect(),
     ));
@@ -520,6 +521,7 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_dl_to_display(dl.to_display.clone().into());
     ui.set_market_dl_plan(DlPlan {
         stocks: dl.plan.stocks.clone().into(),
+        universe: dl.plan.universe.clone().into(),
         interval: dl.plan.interval.clone().into(),
         range: dl.plan.range.clone().into(),
         days: dl.plan.days.clone().into(),

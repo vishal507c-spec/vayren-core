@@ -24,11 +24,13 @@ pub struct RiskKernelInputs {
     pub policy_max_orders_per_day: i64,
     pub request_quantity: f64,
     pub request_price: f64,
+    pub policy_max_order_qty_present: bool,
     pub policy_max_order_qty: f64,
     pub policy_max_notional_present: bool,
     pub policy_max_notional: f64,
     pub request_position_qty: f64,
     pub side_is_buy: bool,
+    pub policy_max_position_qty_present: bool,
     pub policy_max_position_qty: f64,
     pub policy_max_exposure_pct_present: bool,
     pub request_equity: f64,
@@ -90,11 +92,13 @@ pub fn evaluate_risk_kernel(inputs: &RiskKernelInputs) -> u32 {
     let policy_max_orders_per_day: i64 = inputs.policy_max_orders_per_day;
     let request_quantity: f64 = inputs.request_quantity;
     let request_price: f64 = inputs.request_price;
+    let policy_max_order_qty_present: bool = inputs.policy_max_order_qty_present;
     let policy_max_order_qty: f64 = inputs.policy_max_order_qty;
     let policy_max_notional_present: bool = inputs.policy_max_notional_present;
     let policy_max_notional: f64 = inputs.policy_max_notional;
     let request_position_qty: f64 = inputs.request_position_qty;
     let side_is_buy: bool = inputs.side_is_buy;
+    let policy_max_position_qty_present: bool = inputs.policy_max_position_qty_present;
     let policy_max_position_qty: f64 = inputs.policy_max_position_qty;
     let policy_max_exposure_pct_present: bool = inputs.policy_max_exposure_pct_present;
     let request_equity: f64 = inputs.request_equity;
@@ -129,18 +133,24 @@ pub fn evaluate_risk_kernel(inputs: &RiskKernelInputs) -> u32 {
     if (!policy_max_orders_per_day_present) || (request_orders_today < policy_max_orders_per_day) {
         mask |= BIT_ORDER_RATE;
     }
-    if !((request_quantity <= 0.0) || (request_price <= 0.0)) {
+    if request_quantity.is_finite()
+        && request_price.is_finite()
+        && request_quantity > 0.0
+        && request_price > 0.0
+    {
         mask |= BIT_SANITY;
     }
-    if request_quantity <= policy_max_order_qty {
+    if (!policy_max_order_qty_present) || (request_quantity <= policy_max_order_qty) {
         mask |= BIT_ORDER_QTY;
     }
     if (!policy_max_notional_present) || ((request_quantity * request_price) <= policy_max_notional)
     {
         mask |= BIT_NOTIONAL;
     }
-    if ((request_position_qty + ((if side_is_buy { 1.0 } else { -1.0 }) * request_quantity)).abs())
-        <= policy_max_position_qty
+    if (!policy_max_position_qty_present)
+        || (((request_position_qty + ((if side_is_buy { 1.0 } else { -1.0 }) * request_quantity))
+            .abs())
+            <= policy_max_position_qty)
     {
         mask |= BIT_POSITION;
     }

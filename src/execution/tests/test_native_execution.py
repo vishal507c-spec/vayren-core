@@ -40,3 +40,10 @@ def test_intent_id_format() -> None:
         intent_seq=1,
     )
     assert intent == "strat-1:1.0.0:10:1"
+
+
+def test_native_default_quantity_supports_uncapped_and_optional_ceiling() -> None:
+    assert ne.native_default_quantity(100_000.0, 50.0, None) == 2_000.0
+    assert ne.native_default_quantity(100_000.0, 250.0, 200.0) == 200.0
+    assert ne.native_default_quantity(1_000.0, 250.0, None) == 4.0
+    assert ne.native_default_quantity(1_000.0, 0.0, None) == 0.0

@@ -44,17 +44,25 @@ def make_session_intent_id(
     session_date: str,
     event_seq: int,
     intent_seq: int,
+    symbol: str = "",
 ) -> str:
-    """Session-qualified idempotency key for a strategy intent.
+    """Session- and symbol-qualified idempotency key for a strategy intent.
 
-    The session tag is a SUFFIX so the first ``:``-segment remains the
-    strategy id (``strategy_of_intent`` in Python and Rust both read it).
-    An empty ``session_date`` returns the legacy id, keeping restored orders
-    and older checkpoints valid.
+    The session date (and optional instrument symbol) are appended as suffixes
+    so the first ``:``-segment remains the strategy id (``strategy_of_intent``
+    in Python and Rust both read it), while multi-symbol sibling sessions
+    sharing one broker adapter never collide on identical order tags.
+    Empty ``session_date`` and empty ``symbol`` returns the legacy id.
     """
     base = make_intent_id(strategy_id, strategy_version, event_seq, intent_seq)
     stamp = str(session_date or "").replace("-", "").strip()
-    return f"{base}:{stamp}" if stamp else base
+    clean_sym = str(symbol or "").strip().upper()
+    parts = [base]
+    if stamp:
+        parts.append(stamp)
+    if clean_sym:
+        parts.append(clean_sym)
+    return ":".join(parts)
 
 
 @dataclass(frozen=True)

@@ -268,7 +268,8 @@ jobs:
           python -m pytest tools/tests/test_authority.py
           tools/tests/test_build_rust.py tools/tests/test_context.py
           tools/tests/test_context_packet.py tools/tests/test_execute_surface.py
-          tools/tests/test_gate_coverage.py tools/tests/test_language_governance.py
+          tools/tests/test_gate_coverage.py tools/tests/test_gate_workflow.py
+          tools/tests/test_language_governance.py
           tools/tests/test_patch_surface.py tools/tests/test_repo_graph.py
           tools/tests/test_repo_index.py tools/tests/test_router.py
           tools/tests/test_run_tests.py

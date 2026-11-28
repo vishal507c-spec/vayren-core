@@ -14,8 +14,8 @@ class RiskPolicy:
     kill switch) and therefore always on.
     """
 
-    max_position_qty: float = 1000.0
-    max_order_qty: float = 500.0
+    max_position_qty: float | None = None
+    max_order_qty: float | None = None
     max_notional: float | None = None
     max_exposure_pct: float | None = None
     daily_loss_limit: float | None = None

@@ -1,4 +1,4 @@
-.PHONY: setup dev fast check-fast test test-coverage bench lint format typecheck check validate-structure validate-imports validate-language validate-architecture validate-routes validate-authority validate-repo-graph validate-scope context-check rust release exe clean
+.PHONY: setup dev fast check-fast module gate-status test test-coverage bench lint format typecheck check validate-structure validate-imports validate-language validate-architecture validate-routes validate-authority validate-repo-graph validate-scope context-check rust release exe clean
 
 # ═══════════════════════════════════════════════════════════════
 # VAYREN — MAKEFILE
@@ -21,7 +21,7 @@ dev:
 	python tools/launch_native.py
 
 fast:
-	python tools/benchmark.py impact --run
+	python tools/benchmark.py impact --run --fail-fast
 
 check-fast:
 	ruff check .
@@ -93,6 +93,16 @@ rust:
 	python tools/build_rust.py --lean-test
 	cargo fmt --manifest-path Cargo.toml --all -- --check
 
+# ── Module Check (Level 2: affected modules, <120s) ───────────
+# Between `make fast` (Level 1, <5s) and `make check` (Level 3, full gate).
+# Runs affected modules' full suites + validators with optimizations.
+
+module:
+	python tools/module_check.py --fail-fast
+
+gate-status:
+	python tools/gate_guard.py --verify --target merge --require-clean
+
 # ── Full Check ─────────────────────────────────────────────────
 # Every gate command lives here exactly once: the CI `validators`
 # job mirrors this list, and `make check` is the local superset.
@@ -104,6 +114,7 @@ rust:
 # canonical inputs and was reporting "stale" purely because it was hashed while
 # a probe was in flight. Static checks see the clean tree; the suites run last.
 check: rust lint typecheck validate-structure validate-imports validate-language validate-architecture validate-authority validate-routes validate-repo-graph validate-scope context-check test
+	python tools/gate_guard.py --record
 
 # ── Release (mechanics only; run `make check` first, CI validates on push) ─
 
@@ -133,7 +144,8 @@ clean:
 #   make dev         → Launch the charting application
 #   make fast        → Fast inner loop: test & lint only changed files (<2s)
 #   make check-fast  → Fast lint, cargo check & governance without full gate
-#   make check       → Before commit: verify everything
+#   make module      → Before commit: affected modules + validators (<120s)
+#   make check       → Before merge: verify everything (full gate)
 #   make bench       → Perf benchmarks only (frame budgets, large datasets)
 #   make format      → Auto-fix formatting issues
 #   make test        → Run the test suite

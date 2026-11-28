@@ -74,6 +74,18 @@ def _report_of(records: list[tuple[str, str, str, str]], checked_at: str) -> Rec
     )
 
 
+def _broker_position_qty(payload: dict[str, Any]) -> Any:
+    """Extract signed position quantity across broker schemas (quantity / FYERS netQty)."""
+    qty = payload.get("quantity")
+    if qty is not None:
+        return qty
+    for key in ("netQty", "qty", "netqty", "netQuantity"):
+        val = payload.get(key)
+        if val is not None:
+            return val
+    return ""
+
+
 def reconcile_positions(
     local: tuple[Position, ...],
     broker_positions: list[dict],
@@ -84,7 +96,7 @@ def reconcile_positions(
     records = native_reconcile_positions(
         [(position.symbol, position.quantity) for position in local],
         [
-            (str(payload.get("symbol", "")), payload.get("quantity", ""))
+            (str(payload.get("symbol", "")), _broker_position_qty(payload))
             for payload in broker_positions
         ],
         tolerance,

@@ -50,3 +50,22 @@ def test_native_backoff_delay() -> None:
 def test_native_exhausted() -> None:
     assert np.native_exhausted(attempts_made=3, max_attempts=3) is True
     assert np.native_exhausted(attempts_made=1, max_attempts=3) is False
+
+
+def test_uncapped_risk_configuration_valid_and_explicit_cap_validation() -> None:
+    from execution.broker.gates import risk_configuration_valid
+    from risk.models import RiskPolicy
+
+    ok_uncapped, reasons_uncapped = risk_configuration_valid(RiskPolicy())
+    assert ok_uncapped is True
+    assert reasons_uncapped == ()
+
+    bad_zero, reasons_zero = risk_configuration_valid(RiskPolicy(max_order_qty=0.0))
+    assert bad_zero is False
+    assert any("max_order_qty must be positive" in r for r in reasons_zero)
+
+    bad_order_gt_pos, reasons_rel = risk_configuration_valid(
+        RiskPolicy(max_order_qty=50.0, max_position_qty=10.0)
+    )
+    assert bad_order_gt_pos is False
+    assert "max_order_qty exceeds max_position_qty" in reasons_rel

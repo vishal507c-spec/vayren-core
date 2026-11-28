@@ -301,6 +301,15 @@ class SlProtectionTracker:
         self._records[intent_id] = updated
         return updated
 
+    def mark_missing_stop_attention(self, intent_id: str, reason: str) -> SlProtectionRecord | None:
+        """Escalate a live open position that lacks any known protective stop."""
+        record = self._records.get(intent_id)
+        if record is None:
+            return None
+        updated = record.with_status(SlProtectionStatus.SL_ATTENTION, reason=reason)
+        self._records[intent_id] = updated
+        return updated
+
     def mark_protection_failed(self, intent_id: str, reason: str) -> SlProtectionRecord | None:
         """Mark as PROTECTION_FAILED when SL placement definitively failed."""
         record = self._records.get(intent_id)

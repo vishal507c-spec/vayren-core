@@ -1,0 +1,19 @@
+# /etc/needrestart/conf.d/99-vayren.conf  (PREP ONLY — apply with authorization)
+# Keep needrestart in list/manual mode: it reports pending restarts but NEVER
+# restarts a trading process on its own. The commented upstream default stays
+# commented; this drop-in makes the operator-only intent explicit.
+#$nrconf{restart} = 'l';
+
+# Never even suggest restarting the live transport/strategies. A needed restart
+# is a separate, sha-verified, operator-authorized deployment step.
+$nrconf{blacklist} = [
+    qr/^vayren-remote\b/,
+    qr/^vayren\b/,
+    qr/^python3?\b.*vayren/,
+];
+$nrconf{blacklist_mappings} = [
+    { qr/^vayren-remote\b/ => 1 },
+];
+
+# Containers/processes we do not own are left to their own maintenance policy.
+$nrconf{skip_interpreters} = 0;

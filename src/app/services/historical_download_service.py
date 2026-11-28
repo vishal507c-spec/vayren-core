@@ -16,10 +16,12 @@ import sqlite3
 import threading
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from app.services.download_universe_service import DownloadUniverseService
 from data import download_schema_compat as schema_compat
 from data import historical_download_engine as engine_module
 
@@ -35,6 +37,12 @@ _DISPLAY_TO_KITE = {
 
 _QUICK_DAYS = {"1M": 30, "3M": 90, "6M": 180, "1Y": 365, "MAX": 3650}
 
+# Display-only coverage reads one SQLite file per symbol. Opening hundreds of
+# 8 MB DBs on every snapshot took ~55 s for a 3,143-symbol Select All, so the
+# panel samples a bounded, clearly-labelled set; the preserved engine still
+# derives FULL coverage itself before downloading anything.
+_COVERAGE_SAMPLE_LIMIT = 8
+
 
 class _LogCapture(logging.Handler):
     """Forward the engine's own log lines; no engine logging is rewritten."""
@@ -48,16 +56,24 @@ class _LogCapture(logging.Handler):
 
 
 class HistoricalDownloadService:
-    def __init__(self, data_dir: str, broker_manager: Any) -> None:
+    def __init__(
+        self,
+        data_dir: str,
+        broker_manager: Any,
+        *,
+        universe_service: DownloadUniverseService | None = None,
+    ) -> None:
         self._data_dir = str(data_dir)
         self._broker_manager = broker_manager
         self._lock = threading.RLock()
-        # The MARKET watchlist's canonical store is the ONLY symbol source.
-        # It starts empty and is refreshed from the store on every snapshot.
+        # The authoritative NSE instrument master is the ONLY symbol source.
+        # Candle DBs are a separate coverage fact, never the download universe.
+        self._universe_service = universe_service or DownloadUniverseService(data_dir)
         self._universe: list[str] = []
         self._selected: list[str] = []
-        self._market_store: Any = None
-        self._store_file_count = -1
+        self._universe_source = ""
+        self._universe_error = ""
+        self._coverage_cache: dict[str, tuple[int, int, tuple[str, str] | None]] = {}
         self._interval_items: list[str] = list(_DISPLAY_TO_KITE)
         self._interval = "15m"
         self._from_display = ""
@@ -70,6 +86,10 @@ class HistoricalDownloadService:
         self._broker_id = ""
         self._broker_block = ""
         self._broker_aborted = False
+        self._last_error = ""
+        self._all_complete = False
+        self._engine_print_original: Any = None
+        self._engine_print_had_attr = False
         self._monitor_stop = threading.Event()
         self._cancel = threading.Event()
         self._engine: Any = None
@@ -83,40 +103,59 @@ class HistoricalDownloadService:
         self._progress = emitter
 
     def refresh_universe(self, symbols: list[str]) -> list[str]:
-        """Adopt the MARKET watchlist's full universe, pruning stale choices.
+        """Adopt the authoritative NSE universe, pruning only stale choices.
 
         Availability never implies selection: existing selections are kept only
-        when they are still in the watchlist, and nothing is auto-selected.
+        when they are still an eligible NSE equity, and nothing is auto-selected.
         """
         universe = sorted({str(item).strip().upper() for item in symbols if str(item).strip()})
         with self._lock:
-            self._universe = universe
-            self._selected = [symbol for symbol in self._selected if symbol in set(universe)]
+            if universe != self._universe:
+                allowed = set(universe)
+                self._universe = universe
+                self._selected = [symbol for symbol in self._selected if symbol in allowed]
         return universe
 
-    def refresh_universe_from_store(self) -> list[str]:
-        """Re-read the same per-symbol candle store the MARKET watchlist uses.
+    def refresh_universe_from_catalog(self) -> list[str]:
+        """Re-read the NSE instrument master (never the candle DB inventory).
 
-        The store's discovery is cached in a single ``MarketDataService`` and
-        rebuilt only when the set of ``*.db`` files changes, so a watchlist
-        change is reflected without re-probing every DB on every snapshot.
+        A failed refresh with no usable catalog is reported but never wipes a
+        previously authoritative universe or its selections.
         """
-        try:
-            count = sum(1 for _ in Path(self._data_dir).glob("*.db"))
-        except OSError:
-            count = -1
-        if self._market_store is None or count != self._store_file_count:
-            try:
-                from app.services.market_data_service import MarketDataService
+        snap = self._universe_service.snapshot()
+        with self._lock:
+            self._universe_source = snap.source
+            self._universe_error = snap.error
+            if not snap.symbols:
+                return list(self._universe)
+        return self.refresh_universe(list(snap.symbols))
 
-                self._market_store = MarketDataService(self._data_dir)
-                self._store_file_count = count
-            except Exception:  # noqa: BLE001
-                return []
+    def _candle_symbols(self) -> set[str]:
+        """Which eligible symbols already have a candle DB (coverage only).
+
+        Legacy EC2 DBs exist as both ``SYM.db`` and ``NSESYM.db``; both map to
+        the same authoritative symbol so duplicates can never inflate counts.
+        """
+        allowed = set(self._universe)
+        found: set[str] = set()
         try:
-            return self.refresh_universe(self._market_store.list_symbols())
-        except Exception:  # noqa: BLE001
-            return []
+            paths = list(Path(self._data_dir).glob("*.db"))
+        except OSError:
+            return found
+        for path in paths:
+            name = path.stem.upper()
+            candidates = [name]
+            if name.startswith("NSE:"):
+                candidates.append(name[4:])
+            elif name.startswith("NSE") and len(name) > 3:
+                candidates.append(name[3:])
+            if name.endswith("-EQ"):
+                candidates.append(name[:-3])
+            for candidate in candidates:
+                if candidate in allowed:
+                    found.add(candidate)
+                    break
+        return found
 
     def _connected_broker(self) -> str:
         """Resolve the authoritative SYSTEM broker; never fall back/switch."""
@@ -166,20 +205,40 @@ class HistoricalDownloadService:
         return broker_id
 
     def _watch_broker(self, broker_id: str) -> None:
-        """Abort safely if the SYSTEM broker changes or disconnects mid-run."""
+        """Abort ONLY on a sustained, authoritative SYSTEM broker loss.
+
+        A desktop reconnect or an unrelated SYSTEM snapshot refresh must not
+        cancel a healthy download. This watcher uses the manager's read-only
+        state (no session-refresh side effects) and requires three consecutive
+        unhealthy checks before touching the engine's own abort flag.
+        """
+        misses = 0
         while not self._monitor_stop.wait(1.0):
+            healthy = False
             try:
-                current = self._connected_broker()
-            except RuntimeError:
-                current = ""
-            if current != broker_id:
-                with self._lock:
-                    self._broker_aborted = True
-                    self._broker_block = "SYSTEM broker changed or disconnected — download stopped"
-                    if self._engine is not None:
-                        self._engine._abort = True
-                self._note("SYSTEM broker changed or disconnected — download stopping safely.")
-                return
+                manager = self._broker_manager
+                if manager is not None and manager.is_connected(broker_id):
+                    state = manager.state(broker_id) or {}
+                    status = state.get("status")
+                    text = getattr(status, "value", str(status or ""))
+                    healthy = text in (
+                        "CONNECTED",
+                        "LIVE_READY",
+                        "MARKET_DATA_NOT_READY",
+                        "EXECUTION_NOT_READY",
+                    )
+            except Exception:  # noqa: BLE001 - fail closed, but only after repeats
+                healthy = False
+            misses = 0 if healthy else misses + 1
+            if misses < 3:
+                continue
+            with self._lock:
+                self._broker_aborted = True
+                self._broker_block = "SYSTEM broker changed or disconnected - download stopped"
+                if self._engine is not None:
+                    self._engine._abort = True
+            self._note("SYSTEM broker changed or disconnected - download stopping safely.")
+            return
 
     # ── engine driver ────────────────────────────────────────────────────────
 
@@ -240,6 +299,8 @@ class HistoricalDownloadService:
 
             self._cancel.clear()
             self._chunks = 0
+            self._last_error = ""
+            self._all_complete = False
             self._busy = True
             self._log.clear()
             self._status = self._empty_status()
@@ -259,6 +320,17 @@ class HistoricalDownloadService:
             self._monitor_stop.clear()
             self._capture = _LogCapture(self._on_engine_log)
             engine_module.log.addHandler(self._capture)
+            # The preserved engine reports real progress/chunk/row counters
+            # through print(). Capture those lines at the module boundary only
+            # (never by replacing global stdout, which is the backend's IPC).
+            engine_mod: Any = engine_module
+            self._engine_print_had_attr = hasattr(engine_mod, "print")
+            self._engine_print_original = getattr(engine_mod, "print", None)
+
+            def _engine_print(*args: Any, **_kwargs: Any) -> None:
+                self._on_engine_log(" ".join(str(part) for part in args))
+
+            engine_mod.print = _engine_print
 
             def _run() -> None:
                 monitor = threading.Thread(
@@ -272,25 +344,77 @@ class HistoricalDownloadService:
                     engine.run()
                     if self._broker_aborted:
                         self._finish("failed", self._broker_block)
-                    else:
+                    elif getattr(engine, "_abort", False):
+                        # The engine's OWN safety rules aborted it (token,
+                        # rate limit, no-data boundary). Never claim success.
+                        reason = self._last_error or "Engine aborted before completion"
+                        self._finish("failed", reason)
+                    elif self._all_complete:
                         self._finish("complete", "Download complete")
+                    else:
+                        reason = self._last_error or "Engine finished without completion proof"
+                        self._finish("failed", reason)
                 except Exception as exc:  # engine already logs its own failure
                     self._finish("failed", str(exc))
                 finally:
                     self._monitor_stop.set()
+                    engine_mod: Any = engine_module
+                    if self._engine_print_had_attr:
+                        engine_mod.print = self._engine_print_original
+                    elif hasattr(engine_mod, "print"):
+                        delattr(engine_mod, "print")
 
             self._thread = threading.Thread(target=_run, name="historical-download", daemon=True)
             self._thread.start()
             return {"ok": True, "broker": broker_id}
 
     def _on_engine_log(self, line: str) -> None:
+        """Parse the preserved engine's OWN log/print lines into status facts.
+
+        No percentage is invented: the engine prints ``n/total`` and its own
+        percentage after each chunk, and logs real row counts. Errors and
+        completion proof are read from the same stream.
+        """
+        lowered = line.lower()
         with self._lock:
             self._log.append(line)
-            if "chunk" in line.lower():
+            self._status["progress_note"] = line
+            if any(
+                marker in lowered
+                for marker in ("token expired", "[fetch]", "rate limit", "rejected", "error")
+            ):
+                self._last_error = line.strip()
+            if (
+                "All symbols DOWNLOAD_COMPLETE" in line
+                or "No download jobs - all historical ranges covered" in line
+            ):
+                self._all_complete = True
+
+            pair = re.search(r"(\d+)\s*/\s*(\d+)", line)
+            rows = re.search(r"\+\s*([\d,]+)\s*rows", line)
+            db_total = re.search(r"DB=([\d,]+)", line)
+            pct = re.search(r"([\d]+\.[\d]+)\s*%", line)
+            symbol = re.search(r"\[([A-Z0-9][A-Z0-9._-]*)\]", line)
+            if symbol:
+                self._status["run_symbol"] = symbol.group(1)
+            if pair:
+                self._chunks = int(pair.group(2))
+                self._status["run_chunk"] = f"{pair.group(1)}/{pair.group(2)}"
+            elif "chunk" in lowered and rows:
                 self._chunks += 1
-                expected = max(1, len(self._selected) * 20)
-                self._status["progress_pct"] = min(99.0, self._chunks * 100.0 / expected)
-                self._status["progress_note"] = line
+                self._status["run_chunk"] = str(self._chunks)
+            if pct:
+                self._status["progress_pct"] = min(99.0, float(pct.group(1)))
+            elif pair:
+                done, total = int(pair.group(1)), max(1, int(pair.group(2)))
+                self._status["progress_pct"] = min(99.0, done * 100.0 / total)
+            if db_total:
+                self._status["run_rows"] = db_total.group(1)
+            elif rows:
+                self._status["run_rows"] = rows.group(1)
+            dates = re.findall(r"\d{4}-\d{2}-\d{2}", line)
+            if len(dates) >= 2:
+                self._status["run_coverage"] = f"{dates[0]} to {dates[1]}"
         if self._progress is not None:
             self._progress({"kind": "log", "line": line})
 
@@ -369,45 +493,67 @@ class HistoricalDownloadService:
                 self._note("Coverage is derived from candle DBs on every engine start.")
         return {"ok": True}
 
+    def _coverage_of(self, symbol: str, path: str) -> tuple[str, str] | None:
+        """Cached MIN/MAX for one DB; re-read only when the file actually changes."""
+        try:
+            stat = os.stat(path)
+            fingerprint = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return None
+        cached = self._coverage_cache.get(symbol)
+        if cached is not None and cached[:2] == fingerprint:
+            return cached[2]
+        row: tuple[str, str] | None = None
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            raw = conn.execute("SELECT MIN(candle_time), MAX(candle_time) FROM ohlcv").fetchone()
+            if raw and all(isinstance(value, str) and value for value in raw):
+                row = (str(raw[0])[:10], str(raw[1])[:10])
+        except sqlite3.Error:
+            row = None
+        finally:
+            if conn is not None:
+                conn.close()
+        self._coverage_cache[symbol] = (fingerprint[0], fingerprint[1], row)
+        return row
+
     def _coverage_text(self) -> str:
-        """Read-only projection of the range the PRESERVED engine will use.
+        """Read-only, bounded projection of the range the engine will use.
 
         The engine derives its target from ``MAX_HISTORY_YEARS`` and fills
         head/tail gaps from the per-symbol candle DBs. Nothing here changes
-        that logic; this only reports the facts from those DBs so the UI's
-        display-only FROM/TO controls cannot mislead the operator.
+        that logic; the panel only reports a SMALL, clearly-labelled sample of
+        existing candles so a 3,143-symbol Select All cannot freeze the UI.
         """
         if not self._selected:
             return "Select stocks to see engine-derived coverage."
         target_from = engine_module.target_start_dt().date().isoformat()
         target_to = datetime.now().date().isoformat()
-        earliest: str | None = None
-        latest: str | None = None
+        paths: list[tuple[str, str]] = []
         for symbol in self._selected:
-            safe = re.sub(r"[^A-Za-z0-9_]", "", symbol)
+            safe = re.sub(r"[^A-Za-z0-9_-]", "", symbol)
             path = os.path.join(self._data_dir, f"{safe}.db")
-            if not os.path.isfile(path):
-                continue
-            conn = None
-            try:
-                conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-                row = conn.execute(
-                    "SELECT MIN(candle_time), MAX(candle_time) FROM ohlcv"
-                ).fetchone()
-            except sqlite3.Error:
-                continue
-            finally:
-                if conn is not None:
-                    conn.close()
-            if not row:
-                continue
-            for value in row:
-                if not isinstance(value, str) or not value:
-                    continue
-                day = value[:10]
-                earliest = day if earliest is None else min(earliest, day)
-                latest = day if latest is None else max(latest, day)
-        prefix = f"Engine-derived from candle DBs: target {target_from} to {target_to}"
+            if os.path.isfile(path):
+                paths.append((symbol, path))
+        total = len(paths)
+        sampled = total > _COVERAGE_SAMPLE_LIMIT
+        if sampled:
+            paths = paths[:_COVERAGE_SAMPLE_LIMIT]
+        rows: list[tuple[str, str]] = []
+        if paths:
+            with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
+                for row in pool.map(lambda item: self._coverage_of(*item), paths):
+                    if row is not None:
+                        rows.append(row)
+        earliest = min((row[0] for row in rows), default=None)
+        latest = max((row[1] for row in rows), default=None)
+        scope = (
+            f" (sample: first {len(paths)} of {total} selected DBs; engine derives full coverage)"
+            if sampled
+            else ""
+        )
+        prefix = f"Engine-derived from candle DBs{scope}: target {target_from} to {target_to}"
         if earliest is None or latest is None:
             return f"{prefix}; no candles yet. FROM/TO controls are display-only."
         head = f"; missing head {target_from}..{earliest}" if target_from < earliest else ""
@@ -453,21 +599,41 @@ class HistoricalDownloadService:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             status = dict(self._status)
-            error = self._broker_block or ("" if self._selected else "Select at least one stock.")
+            universe = list(self._universe)
+            selected = list(self._selected)
+            with_candles = sorted(self._candle_symbols())
+            missing = [symbol for symbol in universe if symbol not in set(with_candles)]
+            source = self._universe_source
+            catalog_error = self._universe_error
+            if not universe:
+                error = catalog_error or "NSE instrument master unavailable"
+            else:
+                error = self._broker_block or ("" if selected else "Select at least one stock.")
+            universe_text = (
+                f"{len(universe)} available · {len(with_candles)} with candles · "
+                f"{len(missing)} need download"
+            )
+            if universe and catalog_error:
+                universe_text += f" — {catalog_error}"
             plan = {
-                "stocks": str(len(self._selected)),
+                "stocks": str(len(selected)),
                 "interval": self._interval,
                 "range": self._coverage_text(),
                 "days": "",
                 "rows": "",
+                "universe": universe_text,
                 "error": error,
             }
             return {
                 "busy": self._busy,
                 "interval_items": list(self._interval_items),
                 "interval_index": max(0, self._interval_items.index(self._interval)),
-                "universe": list(self._universe),
-                "selected": list(self._selected),
+                "universe": universe,
+                "selected": selected,
+                "with_candles": with_candles,
+                "missing_candles": missing,
+                "universe_source": source,
+                "universe_error": catalog_error,
                 "from_display": self._from_display,
                 "to_display": self._to_display,
                 "plan": plan,

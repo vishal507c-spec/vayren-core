@@ -20,10 +20,15 @@ import argparse
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+from gate_guard import verify_gate  # noqa: E402
+
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 # Scratch evidence that must never ride along in a release commit.
@@ -95,6 +100,10 @@ def main() -> int:
     if not dirty and current == args.version:
         raise SystemExit("nothing to release (clean tree, version unchanged)")
 
+    gate_target = "deploy" if not args.no_push else "release"
+    gate_status = verify_gate(target=gate_target, require_clean=False)
+    print(f"gate guard: {gate_status.reason}")
+
     if args.dry_run:
         print(
             f"DRY RUN: would bump {current} -> {args.version}, stage {len(dirty)} "
@@ -102,6 +111,8 @@ def main() -> int:
             + ("skip push" if args.no_push else "push branch+tag")
         )
         return 0
+    if not gate_status.ok:
+        raise SystemExit(gate_status.reason)
 
     t0 = time.perf_counter()
     pyproject = ROOT / "pyproject.toml"

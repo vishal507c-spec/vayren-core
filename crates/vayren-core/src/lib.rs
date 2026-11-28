@@ -348,7 +348,7 @@ pub unsafe extern "C" fn vy_risk_kernel(
     i64_len: usize,
 ) -> u32 {
     let result = std::panic::catch_unwind(|| {
-        if f64_len != 20 || i64_len != 14 {
+        if f64_len != 20 || i64_len != 16 {
             return 0u32;
         }
         let f64_values = slice(f64_values, f64_len);
@@ -388,6 +388,8 @@ pub unsafe extern "C" fn vy_risk_kernel(
         let policy_max_exposure_pct_present = i64_values.get(11).copied().unwrap_or(0) != 0;
         let policy_daily_loss_limit_present = i64_values.get(12).copied().unwrap_or(0) != 0;
         let policy_strategy_loss_limit_present = i64_values.get(13).copied().unwrap_or(0) != 0;
+        let policy_max_order_qty_present = i64_values.get(14).copied().unwrap_or(0) != 0;
+        let policy_max_position_qty_present = i64_values.get(15).copied().unwrap_or(0) != 0;
         let inputs = risk::RiskKernelInputs {
             request_broker_healthy,
             policy_require_fresh_data_seconds_present,
@@ -407,11 +409,13 @@ pub unsafe extern "C" fn vy_risk_kernel(
             policy_max_orders_per_day,
             request_quantity,
             request_price,
+            policy_max_order_qty_present,
             policy_max_order_qty,
             policy_max_notional_present,
             policy_max_notional,
             request_position_qty,
             side_is_buy,
+            policy_max_position_qty_present,
             policy_max_position_qty,
             policy_max_exposure_pct_present,
             request_equity,
@@ -1961,7 +1965,9 @@ fn rs_opt(defined: i32, value: f64) -> Option<f64> {
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vy_risk_engine_new(
+    max_position_qty_defined: i32,
     max_position_qty: f64,
+    max_order_qty_defined: i32,
     max_order_qty: f64,
     cooldown_seconds: f64,
     max_notional_defined: i32,
@@ -1992,8 +1998,8 @@ pub unsafe extern "C" fn vy_risk_engine_new(
         Err(_) => return 0,
     };
     let policy = risk_engine::RiskPolicy {
-        max_position_qty,
-        max_order_qty,
+        max_position_qty: rs_opt(max_position_qty_defined, max_position_qty),
+        max_order_qty: rs_opt(max_order_qty_defined, max_order_qty),
         max_notional: rs_opt(max_notional_defined, max_notional),
         max_exposure_pct: rs_opt(max_exposure_pct_defined, max_exposure_pct),
         daily_loss_limit: rs_opt(daily_loss_limit_defined, daily_loss_limit),
@@ -2302,14 +2308,19 @@ pub unsafe extern "C" fn vy_norm_gap_reason(buf: *mut u8, cap: usize) -> i32 {
     ks_write(normalizer::STALE_GAP_REASON, buf, cap)
 }
 
-/// Default order quantity: affordable at `price`, capped by the policy ceiling.
+/// Default order quantity: affordable at `price`, optionally capped by the policy ceiling.
 #[no_mangle]
 pub extern "C" fn vy_exec_default_quantity(
     available_capital: f64,
     price: f64,
+    max_order_qty_defined: i32,
     max_order_qty: f64,
 ) -> f64 {
-    execution_engine::default_quantity(available_capital, price, max_order_qty)
+    execution_engine::default_quantity(
+        available_capital,
+        price,
+        rs_opt(max_order_qty_defined, max_order_qty),
+    )
 }
 
 /// Advisory multiplier as the planner can use it (`1.0` = no shrink).
@@ -2518,9 +2529,10 @@ mod ffi_rule_tests {
         assert_eq!(vy_norm_gap_stale(900.0, 600.0, 300.0), 0);
         assert_eq!(vy_norm_watermark(4, 2), 5);
         assert_eq!(vy_norm_watermark(4, 40), 40);
-        assert_eq!(vy_exec_default_quantity(100_000.0, 250.0, 200.0), 200.0);
-        assert_eq!(vy_exec_default_quantity(1_000.0, 250.0, 200.0), 4.0);
-        assert_eq!(vy_exec_default_quantity(1_000.0, 0.0, 200.0), 0.0);
+        assert_eq!(vy_exec_default_quantity(100_000.0, 250.0, 1, 200.0), 200.0);
+        assert_eq!(vy_exec_default_quantity(100_000.0, 50.0, 0, 0.0), 2_000.0);
+        assert_eq!(vy_exec_default_quantity(1_000.0, 250.0, 1, 200.0), 4.0);
+        assert_eq!(vy_exec_default_quantity(1_000.0, 0.0, 1, 200.0), 0.0);
         assert_eq!(vy_exec_narrow_multiplier(0, 0.4), 1.0);
         assert_eq!(vy_exec_narrow_multiplier(1, 1.4), 1.0);
         assert_eq!(vy_exec_narrow_multiplier(1, 0.4), 0.4);
@@ -5116,16 +5128,20 @@ mod live_readiness_ffi_tests {
                 "funds currency missing"
             ]
         );
+        let qty_caps = (execution_engine::PRESENT_MAX_POSITION_QTY
+            | execution_engine::PRESENT_MAX_ORDER_QTY) as i64;
         assert!(read(|buf, cap| unsafe {
-            vy_cer_risk(0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, buf, cap)
+            vy_cer_risk(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, buf, cap)
         })
         .is_empty());
         assert_eq!(
             read(|buf, cap| unsafe {
-                vy_cer_risk(0, 0.0, 9_999.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0, 0.0, buf, cap)
+                vy_cer_risk(
+                    qty_caps, 0.0, 9_999.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0, 0.0, buf, cap,
+                )
             }),
             vec![
-                "max_position_qty must be positive",
+                "max_position_qty must be positive when set",
                 "max_order_qty exceeds max_position_qty",
                 "cooldown_seconds must not be negative",
             ]

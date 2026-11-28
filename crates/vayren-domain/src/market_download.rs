@@ -7,10 +7,14 @@
 //! absence — never invented. Download logic, validation and progress math
 //! stay in the preserved Python engine.
 
+use std::collections::HashSet;
+
 /// Download-plan estimate rows (verbatim from `DownloadPanel._update_plan`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PlanView {
     pub stocks: String,
+    /// Availability / candle coverage counts, kept separate from selection.
+    pub universe: String,
     pub interval: String,
     pub range: String,
     pub days: String,
@@ -68,6 +72,8 @@ pub struct DownloadState {
     pub interval_items: Vec<String>, // display labels (INTERVAL_LABEL order)
     pub symbols: Vec<String>,
     pub selected: Vec<String>,
+    /// Symbols that already have candle DBs — a coverage fact, NOT the universe.
+    pub with_candles: HashSet<String>,
     pub filter: String,
     pub from_display: String,
     pub to_display: String,
@@ -98,6 +104,7 @@ impl Default for DownloadState {
             interval_items: Vec::new(),
             symbols: Vec::new(),
             selected: Vec::new(),
+            with_candles: HashSet::new(),
             filter: String::new(),
             from_display: String::new(),
             to_display: String::new(),
@@ -323,6 +330,7 @@ pub struct DownloadView {
 pub struct DlStock {
     pub symbol: String,
     pub selected: bool,
+    pub has_candles: bool,
 }
 
 const WEEKDAYS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
@@ -358,13 +366,17 @@ fn first_weekday_offset(year: i32, month: i32) -> i32 {
 
 pub fn project_download(state: &DownloadState) -> DownloadView {
     let needle = state.filter.trim().to_uppercase();
+    // A Set lookup keeps a 3,000-symbol universe responsive even with Select
+    // All (the old per-row linear scan was O(universe x selected)).
+    let selected: HashSet<&str> = state.selected.iter().map(String::as_str).collect();
     let stock_rows: Vec<DlStock> = state
         .symbols
         .iter()
         .filter(|s| needle.is_empty() || s.to_uppercase().contains(&needle))
         .map(|s| DlStock {
             symbol: s.clone(),
-            selected: state.selected.iter().any(|x| x == s),
+            selected: selected.contains(s.as_str()),
+            has_candles: state.with_candles.contains(s.as_str()),
         })
         .collect();
     let selected_sorted = state.selected.clone();
@@ -388,6 +400,19 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
     // counter used to render "0" while three checkboxes were visibly checked.
     let mut plan = state.plan.clone();
     plan.stocks = state.selected.len().to_string();
+    if plan.universe.is_empty() {
+        let with_candles = state
+            .symbols
+            .iter()
+            .filter(|s| state.with_candles.contains(s.as_str()))
+            .count();
+        plan.universe = format!(
+            "{} available · {} with candles · {} need download",
+            state.symbols.len(),
+            with_candles,
+            state.symbols.len().saturating_sub(with_candles)
+        );
+    }
 
     // Calendar grid (6 rows x 7 cols).
     let mut cal_days: Vec<CalDay> = Vec::new();
@@ -504,6 +529,7 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
         state.interval_index = i as usize;
     }
     state.symbols = dl_list(value, "universe");
+    state.with_candles = dl_list(value, "with_candles").into_iter().collect();
     // Backend selection wins over optimistic ONLY when it differs (the host
     // round-trip); otherwise keep optimistic so the checkbox feels instant.
     if let Some(sel) = value.get("selected").and_then(|x| x.as_array()) {
@@ -537,6 +563,7 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
     if let Some(plan) = value.get("plan") {
         state.plan = PlanView {
             stocks: dl_str(plan, "stocks"),
+            universe: dl_str(plan, "universe"),
             interval: dl_str(plan, "interval"),
             range: dl_str(plan, "range"),
             days: dl_str(plan, "days"),
@@ -725,13 +752,37 @@ mod tests {
     }
 
     #[test]
+    fn large_authoritative_universe_stays_exact_and_responsive() {
+        let mut st = DownloadState::default();
+        st.symbols = (0..3143).map(|i| format!("EQ{i:04}")).collect();
+        st.with_candles = (0..22).map(|i| format!("EQ{i:04}")).collect();
+        st.selected = st.symbols.clone(); // Select All
+        let view = project_download(&st);
+        assert_eq!(view.stock_rows.len(), 3143);
+        assert!(view.stock_rows.iter().all(|row| row.selected));
+        assert!(view.stock_rows[0].has_candles);
+        assert!(!view.stock_rows[22].has_candles);
+        assert_eq!(view.plan.stocks, "3143");
+        assert_eq!(
+            view.plan.universe,
+            "3143 available · 22 with candles · 3121 need download"
+        );
+
+        // Search runs over the full universe, not just the rendered slice.
+        st.filter = "EQ3142".into();
+        let filtered = project_download(&st);
+        assert_eq!(filtered.stock_rows.len(), 1);
+        assert_eq!(filtered.stock_rows[0].symbol, "EQ3142");
+    }
+
+    #[test]
     fn snapshot_merges_backend_and_keeps_local() {
         let mut st = DownloadState::default();
         st.open = true; // user opened via rail
         let value: serde_json::Value = serde_json::from_str(
             r#"{"busy":false,"interval_items":["1m","5m","15m","30m","1h"],"interval_index":2,
-               "universe":["A","B"],"selected":["A"],"from_display":"01 Jan 2017",
-               "to_display":"15 Sep 2026","plan":{"stocks":"1","interval":"15m","range":"x",
+               "universe":["A","B"],"selected":["A"],"with_candles":["A"],"from_display":"01 Jan 2017",
+               "to_display":"15 Sep 2026","plan":{"stocks":"0","interval":"15m","range":"x",
                "days":"2400","rows":"~576K","error":""},
                "log":["→ ready"]}"#,
         )
@@ -745,5 +796,12 @@ mod tests {
         assert_eq!(view.interval_label, "15m");
         assert_eq!(view.chips, vec!["A".to_string()]);
         assert_eq!(view.selected_count, 1);
+        assert_eq!(view.plan.stocks, "1"); // stale backend counter must not win
+        assert!(view.stock_rows[0].has_candles);
+        assert!(!view.stock_rows[1].has_candles);
+        assert_eq!(
+            view.plan.universe,
+            "2 available · 1 with candles · 1 need download"
+        );
     }
 }

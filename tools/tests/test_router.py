@@ -14,7 +14,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from route import context_package, load_routes, match_route, unknown_package  # noqa: E402
-from validate_routes import validate  # noqa: E402
+from validate_routes import _existing_paths, validate  # noqa: E402
 
 ROOT = SCRIPTS_DIR.parent
 
@@ -82,12 +82,7 @@ def test_context_package_is_compact() -> None:
 def test_live_index_validates_clean() -> None:
     routes = load_routes()
     assert len(routes) >= 16
-    existing = {
-        p.relative_to(ROOT).as_posix()
-        for p in list(ROOT.rglob("*"))
-        if p.is_file() and ".git/" not in p.parts
-    }
-    assert validate(routes, existing) == []
+    assert validate(routes, _existing_paths()) == []
 
 
 def test_no_duplicate_keys_or_aliases_in_live_index() -> None:

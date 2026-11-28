@@ -60,6 +60,7 @@ class ConsumerState:
     symbols: set[str] = field(default_factory=set)
     cursor: int = 0
     delivered: int = 0
+    delivered_by_symbol: dict[str, int] = field(default_factory=dict)
     dropped: int = 0
     last_delivery_epoch: float | None = None
     paused: bool = False
@@ -99,6 +100,14 @@ class MarketDataFanout:
         self._connect_lock = threading.Lock()
         self._last_reconnect_epoch = 0.0
         self._reconnect_lock = threading.Lock()
+        # Bounded, symbol-scoped recovery. A global reconnect re-subscribes all
+        # 22 names and cannot repair a single silent symbol; a stale symbol is
+        # re-requested at most `_max_resubscribe_per_symbol` times with a
+        # cooldown, so a venue fault can never produce a retry storm.
+        self._resubscribe_epoch: dict[str, float] = {}
+        self._resubscribe_attempts: dict[str, int] = {}
+        self._resubscribe_cooldown_s = 60.0
+        self._max_resubscribe_per_symbol = 3
         self._pump_thread: threading.Thread | None = None
 
     def start_background_pump(self, interval_s: float = 0.1) -> None:
@@ -378,6 +387,7 @@ class MarketDataFanout:
                 if any(_symbol_matches(wanted, symbol) for wanted in state.symbols):
                     quotes.append(quote)
                     state.delivered += 1
+                    state.delivered_by_symbol[symbol] = state.delivered_by_symbol.get(symbol, 0) + 1
                     state.last_delivery_epoch = received_at
                 state.cursor = seq
             if self._history:
@@ -429,6 +439,75 @@ class MarketDataFanout:
             return max(0, int(getattr(self._upstream, "overflow_dropped", 0) or 0))
         except (TypeError, ValueError):
             return 0
+
+    def per_symbol_stats(self) -> dict[str, dict[str, Any]]:
+        """Delivered-tick evidence keyed by the configured symbol.
+
+        Aggregated across consumers: a symbol with a consumer but zero
+        deliveries is the exact condition that produced 0 candles on 27-Nov.
+        """
+        with self._state_lock:
+            rows: dict[str, dict[str, Any]] = {}
+            for state in self._consumers.values():
+                for wanted in state.symbols:
+                    key = str(wanted)
+                    row = rows.setdefault(
+                        key,
+                        {"delivered": 0, "consumers": 0, "last_delivery_epoch": None},
+                    )
+                    row["consumers"] += 1
+                    for received_symbol, count in state.delivered_by_symbol.items():
+                        if _symbol_matches(key, received_symbol):
+                            row["delivered"] += int(count)
+                    epoch = state.last_delivery_epoch
+                    if epoch is not None and (
+                        row["last_delivery_epoch"] is None or epoch > row["last_delivery_epoch"]
+                    ):
+                        row["last_delivery_epoch"] = epoch
+            return rows
+
+    def upstream_diagnostics(self) -> dict[str, Any]:
+        """Vendor raw/decoded counters when the upstream exposes them."""
+        fn = getattr(self._upstream, "diagnostics", None)
+        if not callable(fn):
+            return {}
+        try:
+            result = fn()
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never break a snapshot
+            return {"error": f"{type(exc).__name__}: {exc}"}
+        return result if isinstance(result, dict) else {}
+
+    def resubscribe_stale(
+        self, symbols: tuple[str, ...], now_epoch: float | None = None
+    ) -> list[str]:
+        """Re-request ONLY stale symbols, bounded by cooldown + attempt cap.
+
+        Returns the symbols actually re-requested. It never replays history or
+        synthesizes ticks, so no duplicate candle or retroactive signal can be
+        produced by a recovery.
+        """
+        now = now_epoch if now_epoch is not None else self._clock()
+        due: list[str] = []
+        with self._state_lock:
+            for sym in symbols:
+                key = str(sym)
+                attempts = int(self._resubscribe_attempts.get(key, 0))
+                if attempts >= self._max_resubscribe_per_symbol:
+                    continue
+                last = self._resubscribe_epoch.get(key, 0.0)
+                if now - last < self._resubscribe_cooldown_s:
+                    continue
+                self._resubscribe_epoch[key] = now
+                self._resubscribe_attempts[key] = attempts + 1
+                due.append(key)
+        if due:
+            logger.warning(
+                "MARKET_STALE_RESUBSCRIBE symbols=%s attempts=%s",
+                due,
+                [self._resubscribe_attempts[s] for s in due],
+            )
+            self._call_upstream("subscribe", tuple(due))
+        return due
 
     def stats(self) -> dict[str, Any]:
         """Machine-readable delivery/lag counters for the live snapshot."""

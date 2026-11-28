@@ -116,36 +116,47 @@ def _collect_py_files() -> list[Path]:
     return py_files
 
 
+_ALL_FORBIDDEN_IMPORTS = frozenset(SDK_DENYLIST | NETWORK_DENYLIST | set(DOMAIN_DEPS))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate import rules across the repository")
     parser.add_argument("--json", action="store_true", help="print a JSON summary instead of text")
     args = parser.parse_args()
     errors: list[str] = []
     for pyfile in _collect_py_files():
+        is_test = "test" in pyfile.name or pyfile.parent.name == "tests"
+        if is_test:
+            continue
         domain = check_file_domain(pyfile)
         try:
             rel = pyfile.relative_to(ROOT).as_posix()
         except ValueError:
             continue
-        is_test = "test" in pyfile.name or pyfile.parent.name == "tests"
         try:
             source = pyfile.read_text(encoding="utf-8")
         except OSError:
             continue
         if "import" not in source:
             continue
+        need_domain_parse = domain is not None
+        has_candidate = (not source.isascii()) or any(
+            tok in source for tok in _ALL_FORBIDDEN_IMPORTS
+        )
+        if not need_domain_parse and not has_candidate:
+            continue
         try:
             tree = ast.parse(source)
         except SyntaxError:
-            if domain is not None and not is_test:
+            if domain is not None:
                 errors.append(f"Syntax error: {pyfile}")
             continue
+        if not has_candidate:
+            continue
 
-        check_sdk = not is_test and not rel.startswith(SDK_ALLOWLIST_PREFIXES)
-        check_net = (
-            not is_test
-            and not rel.startswith(NETWORK_ALLOWLIST_PREFIXES)
-            and not rel.startswith(NETWORK_EXCLUDED_PREFIXES)
+        check_sdk = not rel.startswith(SDK_ALLOWLIST_PREFIXES)
+        check_net = not rel.startswith(NETWORK_ALLOWLIST_PREFIXES) and not rel.startswith(
+            NETWORK_EXCLUDED_PREFIXES
         )
 
         if check_sdk or check_net:
@@ -172,8 +183,6 @@ def main() -> int:
                                 f"adapter/transport boundary (Core → UBL → Adapter → Network)"
                             )
         if domain is None:
-            continue
-        if is_test:
             continue
         lines = source.splitlines()
         allowed_imports = DOMAIN_DEPS.get(domain, set())

@@ -30,7 +30,7 @@ from execution.models.order import Fill, OrderPlan, OrderState  # noqa: E402
 from execution.models.position import Position  # noqa: E402
 from execution.modes import ExecutionMode, LiveArm  # noqa: E402
 from execution.runtime.lifecycle import LifecycleState  # noqa: E402
-from execution.runtime.session import LiveSession, SessionConfig  # noqa: E402
+from execution.runtime.session import LiveSession, SessionConfig, ist_session_date  # noqa: E402
 from execution.runtime.strategy_runtime import StrategyContext  # noqa: E402
 from risk import RiskPolicy  # noqa: E402
 from strategy import StrategyParameters  # noqa: E402
@@ -47,6 +47,13 @@ TS_BEFORE = datetime.datetime(2026, 11, 23, 15, 7, tzinfo=IST)
 
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
+
+
+def _session_bar_iso(seq: int = 1) -> str:
+    """Deterministic in-session IST candle stamp so tests never fail pre-09:15 IST."""
+    day = datetime.date.fromisoformat(ist_session_date())
+    base = datetime.datetime.combine(day, datetime.time(9, 45), tzinfo=IST)
+    return (base + datetime.timedelta(minutes=max(0, seq - 1))).isoformat()
 
 
 class _Venue:
@@ -239,7 +246,7 @@ def _session(venue: _Venue, provider: _Provider) -> LiveSession:
 def _candle(seq: int, close: float = ENTRY) -> CandleEvent:
     return CandleEvent(
         symbol=SYMBOL,
-        timestamp=_now_iso(),
+        timestamp=_session_bar_iso(seq),
         seq=seq,
         source="test",
         open=close,

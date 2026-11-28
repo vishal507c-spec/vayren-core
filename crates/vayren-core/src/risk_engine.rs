@@ -35,8 +35,8 @@ use crate::risk::{
 /// guards, except structural checks (duplicate, kill switch) always on.
 #[derive(Debug, Clone)]
 pub struct RiskPolicy {
-    pub max_position_qty: f64,
-    pub max_order_qty: f64,
+    pub max_position_qty: Option<f64>,
+    pub max_order_qty: Option<f64>,
     pub max_notional: Option<f64>,
     pub max_exposure_pct: Option<f64>,
     pub daily_loss_limit: Option<f64>,
@@ -53,8 +53,8 @@ pub struct RiskPolicy {
 impl Default for RiskPolicy {
     fn default() -> Self {
         Self {
-            max_position_qty: 1000.0,
-            max_order_qty: 500.0,
+            max_position_qty: None,
+            max_order_qty: None,
             max_notional: None,
             max_exposure_pct: None,
             daily_loss_limit: None,
@@ -339,12 +339,14 @@ impl RiskEngine {
             policy_max_orders_per_day: policy.max_orders_per_day.unwrap_or(0),
             request_quantity: request.quantity,
             request_price: request.price,
-            policy_max_order_qty: policy.max_order_qty,
+            policy_max_order_qty_present: policy.max_order_qty.is_some(),
+            policy_max_order_qty: policy.max_order_qty.unwrap_or(0.0),
             policy_max_notional_present: policy.max_notional.is_some(),
             policy_max_notional: policy.max_notional.unwrap_or(0.0),
             request_position_qty: request.position_qty,
             side_is_buy: request.side == "BUY",
-            policy_max_position_qty: policy.max_position_qty,
+            policy_max_position_qty_present: policy.max_position_qty.is_some(),
+            policy_max_position_qty: policy.max_position_qty.unwrap_or(0.0),
             policy_max_exposure_pct_present: policy.max_exposure_pct.is_some(),
             request_equity: request.equity,
             policy_max_exposure_pct: policy.max_exposure_pct.unwrap_or(0.0),
@@ -533,16 +535,25 @@ impl RiskEngine {
                 "non-positive quantity or price".to_string()
             },
         );
-        push(
-            &mut checks,
-            "order_qty",
-            bit(BIT_ORDER_QTY),
-            if request.quantity <= policy.max_order_qty {
-                String::new()
-            } else {
-                "order quantity exceeds max".to_string()
-            },
-        );
+        if policy.max_order_qty.is_some() {
+            push(
+                &mut checks,
+                "order_qty",
+                bit(BIT_ORDER_QTY),
+                if bit(BIT_ORDER_QTY) {
+                    String::new()
+                } else {
+                    "order quantity exceeds max".to_string()
+                },
+            );
+        } else {
+            push(
+                &mut checks,
+                "order_qty",
+                true,
+                "order qty cap disabled".to_string(),
+            );
+        }
 
         let notional = request.quantity * request.price;
         if policy.max_notional.is_some() {
@@ -561,16 +572,25 @@ impl RiskEngine {
         }
         let direction = if request.side == "BUY" { 1.0 } else { -1.0 };
         let new_position = request.position_qty + direction * request.quantity;
-        push(
-            &mut checks,
-            "position",
-            bit(BIT_POSITION),
-            if new_position.abs() <= policy.max_position_qty {
-                String::new()
-            } else {
-                "position limit exceeded".to_string()
-            },
-        );
+        if policy.max_position_qty.is_some() {
+            push(
+                &mut checks,
+                "position",
+                bit(BIT_POSITION),
+                if bit(BIT_POSITION) {
+                    String::new()
+                } else {
+                    "position limit exceeded".to_string()
+                },
+            );
+        } else {
+            push(
+                &mut checks,
+                "position",
+                true,
+                "position qty cap disabled".to_string(),
+            );
+        }
         if policy.max_exposure_pct.is_some() && request.equity > 0.0 {
             push(
                 &mut checks,
@@ -830,18 +850,24 @@ mod tests {
                 false,
                 vec!["non-positive quantity or price"],
             ),
-            // NaN denies via qty+position, NOT sanity/engine-error (IEEE, like Python).
+            // Non-finite quantities must fail closed at sanity even when uncapped.
             (
                 RiskPolicy::default(),
                 Box::new(|r| r.quantity = f64::NAN),
                 false,
-                vec!["order quantity exceeds max", "position limit exceeded"],
+                vec!["non-positive quantity or price"],
+            ),
+            (
+                RiskPolicy::default(),
+                Box::new(|r| r.quantity = f64::INFINITY),
+                false,
+                vec!["non-positive quantity or price"],
             ),
             (
                 RiskPolicy {
-                    max_order_qty: 50.0,
+                    max_order_qty: Some(50.0),
                     max_notional: Some(10_000.0),
-                    max_position_qty: 100.0,
+                    max_position_qty: Some(100.0),
                     ..RiskPolicy::default()
                 },
                 Box::new(|r| {
@@ -853,9 +879,9 @@ mod tests {
             ),
             (
                 RiskPolicy {
-                    max_order_qty: 50.0,
+                    max_order_qty: Some(50.0),
                     max_notional: Some(10_000.0),
-                    max_position_qty: 100.0,
+                    max_position_qty: Some(100.0),
                     ..RiskPolicy::default()
                 },
                 Box::new(|r| {
@@ -1072,5 +1098,46 @@ mod tests {
         assert_eq!(py_float(f64::NAN), "nan");
         assert_eq!(py_float(f64::INFINITY), "inf");
         assert_eq!(py_opt(None), "None");
+    }
+
+    #[test]
+    fn uncapped_policy_allows_dynamic_quantities_while_preserving_financial_gates() {
+        let mut engine = RiskEngine::new(RiskPolicy::default());
+        assert_eq!(engine.policy().max_order_qty, None);
+        assert_eq!(engine.policy().max_position_qty, None);
+
+        for (i, qty) in [1.0, 2.0, 10.0, 100.0, 1000.0, 5_000.0]
+            .into_iter()
+            .enumerate()
+        {
+            let mut req = base_request();
+            req.intent_id = format!("dyn-{i}");
+            req.side = "SELL".to_string();
+            req.quantity = qty;
+            req.price = 50.0;
+            let decision = engine.evaluate(&req, false);
+            assert!(
+                decision.approved,
+                "qty={qty} should pass uncapped policy, got {:?}",
+                decision.reasons
+            );
+        }
+
+        // Financial limits (notional, exposure, daily loss, capital) remain active.
+        let notional_denied = decide(
+            RiskPolicy {
+                max_notional: Some(10_000.0),
+                ..RiskPolicy::default()
+            },
+            |r| {
+                r.quantity = 1_000.0;
+                r.price = 25.0;
+            },
+        );
+        assert!(!notional_denied.approved);
+        assert_eq!(
+            notional_denied.reasons,
+            vec!["notional exceeds max".to_string()]
+        );
     }
 }

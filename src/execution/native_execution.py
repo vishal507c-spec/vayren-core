@@ -38,6 +38,7 @@ _lib.vy_exec_intent_id.restype = ctypes.c_int32
 _lib.vy_exec_default_quantity.argtypes = [
     ctypes.c_double,
     ctypes.c_double,
+    ctypes.c_int32,
     ctypes.c_double,
 ]
 _lib.vy_exec_default_quantity.restype = ctypes.c_double
@@ -760,10 +761,14 @@ def native_intent_id(
     )
 
 
-def native_default_quantity(available_capital: float, price: float, max_order_qty: float) -> float:
-    """Default order size: affordable at `price`, capped by the policy ceiling."""
+def native_default_quantity(
+    available_capital: float, price: float, max_order_qty: float | None
+) -> float:
+    """Default order size: affordable at `price`, optionally capped by policy."""
+    defined = 0 if max_order_qty is None else 1
+    cap = 0.0 if max_order_qty is None else float(max_order_qty)
     return float(
-        _lib.vy_exec_default_quantity(float(available_capital), float(price), float(max_order_qty))
+        _lib.vy_exec_default_quantity(float(available_capital), float(price), defined, cap)
     )
 
 

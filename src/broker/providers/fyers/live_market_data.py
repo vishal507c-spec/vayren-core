@@ -305,6 +305,19 @@ class FyersLiveMarketData:
         # silent stream can never be reported as streaming.
         self._messages_received = 0
         self._last_message_at: float | None = None
+        # Per-symbol data-flow evidence. A connected socket and a single global
+        # tick counter cannot prove that EACH configured symbol is streaming:
+        # the 27-Nov incident had all 22 subscribed yet six never produced a
+        # candle, and no raw/decoded/fanout counters survived the stop. These
+        # bounded maps are persisted through health()/diagnostics() and logged
+        # periodically so an upstream break can be localized next session.
+        self._raw_counts: dict[str, int] = {}
+        self._decoded_counts: dict[str, int] = {}
+        self._rejected_counts: dict[str, int] = {}
+        self._last_raw_epoch: dict[str, float] = {}
+        self._last_decoded_epoch: dict[str, float] = {}
+        self._subscribe_results: dict[str, str] = {}
+        self._last_diag_epoch: float = 0.0
 
     @property
     def capabilities(self) -> CapabilitySet:
@@ -424,9 +437,12 @@ class FyersLiveMarketData:
         if self._state == STATE_CONNECTED and self._ws_client is not None:
             try:
                 if hasattr(self._ws_client, "subscribe"):
-                    self._ws_client.subscribe(symbols=to_add, data_type="SymbolUpdate")
+                    result = self._ws_client.subscribe(symbols=to_add, data_type="SymbolUpdate")
+                    self._record_subscribe_result(result, list(symbols))
                     logger.info("MARKET_WS_SUBSCRIBED broker=FYERS symbols=%s", to_add)
             except Exception as exc:
+                for sym in to_add:
+                    self._subscribe_results[sym] = f"EXCEPTION: {type(exc).__name__}"
                 logger.error("MARKET_WS_SUBSCRIBE_FAILED broker=FYERS reason=%s", exc)
 
     def unsubscribe(self, symbols: tuple[str, ...]) -> None:
@@ -536,6 +552,78 @@ class FyersLiveMarketData:
                 }
                 for cid, cursor in self._consumer_cursors.items()
             }
+
+    def _record_subscribe_result(self, result: Any, symbols: list[str]) -> None:
+        """Persist the vendor subscribe verdict per symbol (never a bare 'sent')."""
+        if isinstance(result, dict):
+            status = str(result.get("s", "") or "")
+            code = result.get("code")
+            message = str(result.get("message", "") or result.get("msg", "") or "")
+            text = f"{status or 'UNKNOWN'}/{code}: {message[:120]}".strip()
+        elif result is None:
+            text = "NO_RESULT"
+        else:
+            text = str(result)[:160]
+        for sym in symbols:
+            self._subscribe_results[sym] = text
+            self._subscribe_results[self._normalize_symbol(sym)] = text
+        if text.upper().startswith(("ERROR", "NO_RESULT")) or "invalid" in text.lower():
+            self._last_error_reason = f"subscribe: {text}"
+            logger.warning(
+                "MARKET_WS_SUBSCRIBE_RESULT broker=FYERS result=%s symbols=%s", text, symbols
+            )
+
+    def diagnostics(self, now_epoch: float | None = None) -> dict[str, Any]:
+        """Per-symbol raw/decoded/delivery evidence for the live snapshot.
+
+        Ordered by the configured universe (capped for wire safety). Counts are
+        monotonic for the process lifetime; a zero raw count with a working
+        socket proves a venue/ACK problem, while raw>0 and decoded==0 proves a
+        decoder/alias rejection. Neither was observable on 27-Nov.
+        """
+        now = now_epoch if now_epoch is not None else time.monotonic()
+        rows: dict[str, dict[str, Any]] = {}
+        for requested in sorted(self._venue_to_requested.values())[:64]:
+            venue = self._normalize_symbol(requested)
+            raw = self._raw_counts.get(venue, 0)
+            decoded = self._decoded_counts.get(requested, 0)
+            last_raw = self._last_raw_epoch.get(venue)
+            last_dec = self._last_decoded_epoch.get(requested)
+            rows[requested] = {
+                "venue_symbol": venue,
+                "raw_ticks": raw,
+                "decoded_ticks": decoded,
+                "rejected_ticks": self._rejected_counts.get(venue, 0),
+                "subscribe_result": self._subscribe_results.get(requested, "UNKNOWN"),
+                "last_raw_age_s": round(max(0.0, now - last_raw), 3) if last_raw else None,
+                "last_decoded_age_s": round(max(0.0, now - last_dec), 3) if last_dec else None,
+            }
+        return {
+            "symbols": rows,
+            "messages_received": self._messages_received,
+            "last_message_at": self._last_message_at,
+            "overflow_dropped": self._overflow_dropped,
+            "last_error": self._last_error_reason,
+        }
+
+    def _maybe_log_diag(self) -> None:
+        now = time.monotonic()
+        if now - self._last_diag_epoch < 60.0:
+            return
+        self._last_diag_epoch = now
+        diag = self.diagnostics(now)
+        for sym, row in diag["symbols"].items():
+            logger.info(
+                "MARKET_FEED_DIAG broker=FYERS symbol=%s raw=%d decoded=%d rejected=%d "
+                "subscribe=%s last_raw_age_s=%s last_decoded_age_s=%s",
+                sym,
+                row["raw_ticks"],
+                row["decoded_ticks"],
+                row["rejected_ticks"],
+                row["subscribe_result"],
+                row["last_raw_age_s"],
+                row["last_decoded_age_s"],
+            )
 
     def health(self) -> tuple[bool, str]:
         """(healthy, reason) — transport health AND genuine data flow.
@@ -825,9 +913,26 @@ class FyersLiveMarketData:
         if not isinstance(message, dict):
             return
 
+        raw_symbol = str(message.get("symbol") or "").strip()
+        if raw_symbol:
+            now = time.monotonic()
+            self._raw_counts[raw_symbol] = self._raw_counts.get(raw_symbol, 0) + 1
+            self._last_raw_epoch[raw_symbol] = now
+
         normalized_events = self.normalize_tick(message)
         if not normalized_events:
+            if raw_symbol:
+                self._rejected_counts[raw_symbol] = self._rejected_counts.get(raw_symbol, 0) + 1
+            self._maybe_log_diag()
             return
+        for ev in normalized_events:
+            decoded_symbol = str(ev.get("symbol") or "").strip()
+            if decoded_symbol:
+                self._decoded_counts[decoded_symbol] = (
+                    self._decoded_counts.get(decoded_symbol, 0) + 1
+                )
+                self._last_decoded_epoch[decoded_symbol] = time.monotonic()
+        self._maybe_log_diag()
         # Delivery evidence: count what actually reached us, so health can
         # distinguish "streaming" from "socket open but silent".
         self._messages_received += len(normalized_events)

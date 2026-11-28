@@ -309,7 +309,10 @@ def test_graph_has_no_canonical_prose() -> None:
     # budget below still guards against non-entity growth.
     # 2026-11-25: +~15 KB for EC2 gateway single-flight snapshot wedge fix,
     # live UI polish projections, and desktop state/repro test suites.
-    assert size < 4_400_000, f"graph artifact grew past the cap: {size} B"
+    # 2026-11-27: +~80 KB across 7,085 entities / 17,315 relationships for the
+    # 3,143-stock download universe service, 26-Nov SL incident & replay suites,
+    # and the 3-level gate workflow modules (~621 B/entity, budget < 700 B).
+    assert size < 4_550_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0

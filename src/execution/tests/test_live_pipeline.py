@@ -45,13 +45,28 @@ PLANNED = 598.50
 ORDER_QTY = 21.0
 
 
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
+def _session_bar_iso(seq: int = 1) -> str:
+    """Deterministic in-session IST candle stamp so tests never fail pre-09:15 IST."""
+    day = datetime.date.fromisoformat(ist_session_date())
+    base = datetime.datetime.combine(day, datetime.time(9, 45), tzinfo=IST)
+    return (base + datetime.timedelta(minutes=max(0, seq - 1))).isoformat()
+
+
+def _session_bar_epoch(seq: int = 1) -> float:
+    """In-session epoch aligned with ``_candle(seq)`` (zero risk clock skew)."""
+    return datetime.datetime.fromisoformat(_session_bar_iso(seq)).timestamp()
+
+
 def _cid() -> str:
     """Current-session client id for the stub OBR C1C4 signal (seq 1/1)."""
-    return f"{make_session_intent_id('OBR C1C4', '1', ist_session_date(), 1, 1)}:o1"
+    return f"{make_session_intent_id('OBR C1C4', '1', ist_session_date(), 1, 1, SYMBOL)}:o1"
 
 
 class _Venue:
@@ -208,7 +223,7 @@ class _Logic:
 def _candle(seq: int, close: float = ENTRY) -> CandleEvent:
     return CandleEvent(
         symbol=SYMBOL,
-        timestamp=_now_iso(),
+        timestamp=_session_bar_iso(seq),
         seq=seq,
         source="test",
         open=close,
@@ -267,7 +282,7 @@ def test_full_entry_path_tick_to_working_order() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "SIGNAL_GENERATED" in _kinds(session)
     assert "RISK_VALIDATED" in _kinds(session)
@@ -277,7 +292,7 @@ def test_full_entry_path_tick_to_working_order() -> None:
     assert (plan.symbol, plan.side, plan.quantity) == (SYMBOL, "BUY", ORDER_QTY)
 
     # Venue ack drains on the next step: SENT → ACKNOWLEDGED (WORKING).
-    session.step(time.time())
+    session.step(_session_bar_epoch(1) + 1.0)
     tracked = session.engine.get(_cid())
     assert tracked is not None
     assert tracked.state == OrderState.ACKNOWLEDGED
@@ -288,7 +303,7 @@ def test_risk_fail_blocks_before_adapter() -> None:
     venue, provider = _Venue(funds_available=0.0), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "RISK_DENIED" in _kinds(session)
     assert venue.placed == []
@@ -302,7 +317,7 @@ def test_partial_then_full_fill_positions_filled_qty_only() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     cid = _cid()
 
     venue.emit_fill(cid, 10.0, ENTRY, partial=True)
@@ -325,10 +340,10 @@ def test_no_position_before_fill() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     # Signal + submitted order exist, but nothing filled yet.
     assert session.ledger.position(SYMBOL).flat
-    session.step(time.time())  # ack drains; still no fill
+    session.step(_session_bar_epoch(1) + 1.0)  # ack drains; still no fill
     assert session.ledger.position(SYMBOL).flat
 
 
@@ -339,7 +354,7 @@ def test_rejection_creates_no_position() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     cid = _cid()
     venue._events.clear()  # drop the queued ack; venue rejects instead
     venue.emit_reject(cid, "insufficient margin")
@@ -358,9 +373,9 @@ def test_duplicate_signal_creates_no_duplicate_order() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider, logic=_Logic(emit_once=False))
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     provider.feed(_candle(2))
-    session.step(time.time())
+    session.step(_session_bar_epoch(2))
     # Second signal: already long → skipped; exactly one order exists.
     assert len(venue.placed) == 1
 
@@ -369,7 +384,7 @@ def test_duplicate_fill_event_folds_once() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     cid = _cid()
     fill_kwargs = {"client_order_id": cid, "qty": 11.0, "price": ENTRY, "partial": True}
     venue.emit_fill(**fill_kwargs)  # noqa: ARG002
@@ -387,7 +402,7 @@ def test_transport_timeout_marks_unknown_not_rejected() -> None:
     provider = _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
 
     assert "ORDER_UNKNOWN" in _kinds(session)
     tracked = session.engine.get(_cid())
@@ -405,7 +420,7 @@ def test_deterministic_refusal_stays_rejected() -> None:
     provider = _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     tracked = session.engine.get(_cid())
     assert tracked is not None and tracked.state == OrderState.REJECTED
 
@@ -417,7 +432,7 @@ def test_sl_armed_on_filled_qty_and_rests_until_touched() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     cid = _cid()
 
     venue.emit_fill(cid, 6.0, ENTRY, partial=True)
@@ -439,7 +454,7 @@ def test_sl_trigger_closes_position_and_marks_safe() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     cid = _cid()
     venue.emit_fill(cid, ORDER_QTY, ENTRY, partial=False)
     session._process_broker_stream()
@@ -474,7 +489,7 @@ def test_sl_reject_marks_failed_and_attention() -> None:
     venue, provider = _Venue(reject_stops=True), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     cid = _cid()
     venue.emit_fill(cid, ORDER_QTY, ENTRY, partial=False)
     session._process_broker_stream()
@@ -494,7 +509,7 @@ def test_broker_down_blocks_live_order() -> None:
     venue, provider = _Venue(healthy=False), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     assert venue.placed == []
     # Either the adaptive HALT or the unhealthy-venue gate blocks — both are
     # fail-closed answers from the existing architecture, never an order.
@@ -505,7 +520,7 @@ def test_order_stream_down_blocks_live_order() -> None:
     venue, provider = _Venue(stream_healthy=False), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     assert venue.placed == []
     assert "ORDER_BLOCKED" in _kinds(session)
 
@@ -517,7 +532,7 @@ def test_restart_blocks_until_reconciled() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
+    session.step(_session_bar_epoch(1))
     checkpoint = session.checkpoint()
 
     venue2, provider2 = _Venue(), _Provider()
@@ -555,8 +570,8 @@ def test_journal_covers_lifecycle_and_state_exposes_pipeline() -> None:
     venue, provider = _Venue(), _Provider()
     session = _session(venue, provider)
     provider.feed(_candle(1))
-    session.step(time.time())
-    session.step(time.time())  # ack
+    session.step(_session_bar_epoch(1))
+    session.step(_session_bar_epoch(1) + 1.0)  # ack
     kinds = set(_kinds(session))
     for expected in ("SIGNAL_GENERATED", "RISK_VALIDATED", "ORDER_SUBMITTED", "ORDER_ACK"):
         assert expected in kinds, kinds

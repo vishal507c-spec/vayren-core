@@ -140,6 +140,7 @@ export struct MarketTradeContext {
 // â”€â”€ Historical-Download console bindings (mirrors Rust DownloadView) â”€â”€
 export struct DlPlan {
     stocks: string,
+    universe: string,
     interval: string,
     range: string,
     days: string,
@@ -187,6 +188,7 @@ export struct DlCalDay {
 export struct DlStock {
     symbol: string,
     selected: bool,
+    has-candles: bool,
 }
 
 component RailButton inherits Rectangle {
@@ -1116,6 +1118,7 @@ component DlCheckRow inherits Rectangle {
     in property <string> label;
     in property <bool> checked: false;
     in property <bool> enabled: true;
+    in property <bool> has-candles: true;
     callback picked();
     height: 26px;
     background: ta.has-hover && root.enabled ? VayrenPalette.hover : transparent;
@@ -1148,6 +1151,12 @@ component DlCheckRow inherits Rectangle {
             font-size: VayrenDesign.fs-small;
             vertical-alignment: center;
             overflow: elide;
+        }
+        Text {
+            text: root.has-candles ? "" : "↓";
+            color: VayrenPalette.accent;
+            font-size: VayrenDesign.fs-small;
+            vertical-alignment: center;
         }
     }
 }
@@ -1405,6 +1414,7 @@ component DownloadDock inherits Rectangle {
                                 for s in root.stock-rows: DlCheckRow {
                                     label: s.symbol;
                                     checked: s.selected;
+                                    has-candles: s.has-candles;
                                     enabled: !root.busy;
                                     picked() => { root.toggle-symbol(s.symbol); }
                                 }
@@ -1450,6 +1460,7 @@ component DownloadDock inherits Rectangle {
 
                 DlSection { label: "Download Plan"; }
                 DlKVRow { caption: "Stocks"; value: root.plan.stocks; }
+                DlKVRow { caption: "Universe"; value: root.plan.universe; wrap: true; }
                 DlKVRow { caption: "Interval"; value: root.plan.interval; }
                 // Engine-derived coverage can be long; give it its own
                 // multi-line block so it cannot overlap the rows below.

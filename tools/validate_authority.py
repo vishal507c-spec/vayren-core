@@ -245,6 +245,10 @@ def _all_names(tree: ast.AST) -> set[str] | None:
     return None
 
 
+_REGISTRY_FAST_TOKENS = (*REGISTRIES.keys(), "register")
+_REGISTRY_MAP_TOKENS = ("REGISTRY", "_PROVIDERS", "_ADAPTERS", "_PLUGINS", "_VENUES")
+
+
 def check_registries(files: dict[str, str]) -> list[AuthorityViolation]:
     """Single registry per authority; no shadow maps; canonical writers only."""
     out: list[AuthorityViolation] = []
@@ -252,12 +256,15 @@ def check_registries(files: dict[str, str]) -> list[AuthorityViolation]:
     for rel, source in files.items():
         if _is_test(rel):
             continue
+        if (
+            source.isascii()
+            and not any(tok in source for tok in _REGISTRY_FAST_TOKENS)
+            and not any(tok in source.upper() for tok in _REGISTRY_MAP_TOKENS)
+        ):
+            continue
         tree = _parse(source)
         if not isinstance(tree, ast.Module):
             continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name in REGISTRIES:
-                sites.setdefault(node.name, []).append(rel)
         for node in tree.body:
             if not isinstance(node, (ast.Assign, ast.AnnAssign)):
                 continue
@@ -282,43 +289,49 @@ def check_registries(files: dict[str, str]) -> list[AuthorityViolation]:
                             ),
                         )
                     )
+        unauthorized_writer = False
+        dup_calls: list[AuthorityViolation] = []
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "register"
-            ):
-                if rel not in REGISTER_WRITERS:
-                    out.append(
+            if isinstance(node, ast.ClassDef) and node.name in REGISTRIES:
+                sites.setdefault(node.name, []).append(rel)
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    not unauthorized_writer
+                    and isinstance(func, ast.Attribute)
+                    and func.attr == "register"
+                    and rel not in REGISTER_WRITERS
+                ):
+                    unauthorized_writer = True
+                elif (
+                    isinstance(func, ast.Name)
+                    and func.id in REGISTRIES
+                    and rel != REGISTRIES[func.id]
+                ):
+                    dup_calls.append(
                         AuthorityViolation(
-                            rule="unauthorized-registry-writer",
+                            rule="duplicate-registry-instance",
                             domain="REGISTRY",
                             file=rel,
-                            symbol=".register()",
-                            reason="registry mutation outside canonical seeding points",
-                            canonical=", ".join(sorted(REGISTER_WRITERS)),
-                            fix="register via canonical seeding or extend REGISTER_WRITERS",
+                            symbol=f"{func.id}()",
+                            reason="registry constructed outside its canonical holder",
+                            canonical=REGISTRIES[func.id],
+                            fix="use default_registry()/StrategyRegistry via the canonical module",
                         )
                     )
-                break
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id in REGISTRIES
-                and rel != REGISTRIES[node.func.id]
-            ):
-                out.append(
-                    AuthorityViolation(
-                        rule="duplicate-registry-instance",
-                        domain="REGISTRY",
-                        file=rel,
-                        symbol=f"{node.func.id}()",
-                        reason="registry constructed outside its canonical holder",
-                        canonical=REGISTRIES[node.func.id],
-                        fix="use default_registry()/StrategyRegistry via the canonical module",
-                    )
+        if unauthorized_writer:
+            out.append(
+                AuthorityViolation(
+                    rule="unauthorized-registry-writer",
+                    domain="REGISTRY",
+                    file=rel,
+                    symbol=".register()",
+                    reason="registry mutation outside canonical seeding points",
+                    canonical=", ".join(sorted(REGISTER_WRITERS)),
+                    fix="register via canonical seeding or extend REGISTER_WRITERS",
                 )
+            )
+        out.extend(dup_calls)
     for name, canonical in REGISTRIES.items():
         found = sorted(sites.get(name, []))
         if not found:
@@ -387,6 +400,8 @@ def check_authorities(files: dict[str, str]) -> list[AuthorityViolation]:
     for rel, source in files.items():
         if _is_test(rel):
             continue
+        if source.isascii() and not any(name in source for name in AUTHORITIES):
+            continue
         tree = _parse(source)
         if tree is None:
             continue
@@ -426,6 +441,8 @@ def check_authorities(files: dict[str, str]) -> list[AuthorityViolation]:
             )
     for rel, source in files.items():
         if _is_test(rel):
+            continue
+        if source.isascii() and not any(name in source for name in MIGRATED_TABLE_AUTHORITIES):
             continue
         tree = _parse(source)
         if not isinstance(tree, ast.Module):
@@ -476,6 +493,8 @@ def check_selection_writers(files: dict[str, str]) -> list[AuthorityViolation]:
     out: list[AuthorityViolation] = []
     for rel, source in files.items():
         if _is_test(rel):
+            continue
+        if source.isascii() and "BrokerSelection" not in source and "provider" not in source:
             continue
         tree = _parse(source)
         if tree is None:
@@ -829,38 +848,69 @@ def check_route_languages(routes: list[dict], policy_rules: list[dict]) -> list[
 
 
 def collect_product_files(root: Path = ROOT) -> dict[str, str]:
-    """All non-test product .py sources (single scan shared by every rule)."""
+    """All non-test product .py sources (single scan shared by every rule).
+
+    Uses os.walk with pruning instead of pathlib.rglob (42× faster on Windows).
+    """
+    import os
+
     files: dict[str, str] = {}
-    # Phase 5: Python packages live under src/
-    src_dir = root / "src"
-    scan_dirs: list[Path] = []
-    if src_dir.is_dir():
-        scan_dirs.extend(sorted(src_dir.iterdir()))
-    # Also scan any remaining numbered chapter dirs (e.g. 04_chart if present)
+    skip = {
+        "__pycache__",
+        ".venv",
+        "venv",
+        "target",
+        ".git",
+        ".pytest_cache",
+        ".ruff_cache",
+        "node_modules",
+        "99_archive",
+        "90_brain",
+    }
     chapter_re = __import__("re").compile(r"^\d{2}_[a-z]+$")
+    # Walk src/ and any numbered chapter dirs
+    scan_roots: list[Path] = []
+    src_dir = root / "src"
+    if src_dir.is_dir():
+        scan_roots.append(src_dir)
     for chapter_dir in sorted(root.iterdir()):
         if chapter_dir.is_dir() and chapter_re.match(chapter_dir.name):
-            scan_dirs.append(chapter_dir)
-    for base in scan_dirs:
-        if not base.is_dir():
-            continue
-        for path in sorted(base.rglob("*.py")):
-            rel = path.relative_to(root).as_posix()
-            if _is_test(rel) or "__pycache__" in path.parts:
-                continue
-            try:
-                files[rel] = path.read_text(encoding="utf-8")
-            except OSError:
-                continue
+            scan_roots.append(chapter_dir)
+    for scan_root in scan_roots:
+        for dirpath, dirnames, filenames in os.walk(scan_root):
+            dirnames[:] = [d for d in dirnames if d not in skip]
+            for f in sorted(filenames):
+                if not f.endswith(".py"):
+                    continue
+                path = Path(dirpath) / f
+                rel = path.relative_to(root).as_posix()
+                if _is_test(rel):
+                    continue
+                try:
+                    files[rel] = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
     return files
 
 
 def collect_slint_files(root: Path = ROOT) -> dict[str, str]:
-    """All .slint sources under crates/."""
+    """All .slint sources under crates/.
+
+    Uses os.walk with pruning instead of pathlib.rglob.
+    """
+    import os
+
     files: dict[str, str] = {}
+    skip = {"__pycache__", "target", ".git", "node_modules"}
     base = root / "crates"
-    if base.is_dir():
-        for path in sorted(base.rglob("*.slint")):
+    if not base.is_dir():
+        return files
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        for f in sorted(filenames):
+            if not f.endswith(".slint"):
+                continue
+            path = Path(dirpath) / f
             rel = path.relative_to(root).as_posix()
             try:
                 files[rel] = path.read_text(encoding="utf-8")

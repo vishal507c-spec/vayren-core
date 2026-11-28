@@ -406,6 +406,10 @@ class LiveTradingService:
         self._live_venue_id = ""
         self._validate_key: tuple | None = None
         self._validate_cache: tuple[str, ...] | None = None
+        self._avail_strat_key: tuple | None = None
+        self._avail_strat_files: tuple[str, ...] | None = None
+        self._avail_strat_dir: Path | None = None
+        self._avail_strat_dir_base: tuple[str, str] | None = None
         self._chart_cache_key: tuple | None = None
         self._chart_cache: tuple[Bar, ...] | None = None
         self._quotes_reader: Any | None = None
@@ -737,13 +741,35 @@ class LiveTradingService:
             if (not target_dir or not Path(target_dir).is_dir()) and legacy_dir.is_dir():
                 target_dir = legacy_dir
 
-            file_names = [str(n) for n in (list_strategies(target_dir) or [])]
-            if (
-                "OBR" not in file_names
-                and legacy_dir.is_dir()
-                and (legacy_dir / "OBR.py").is_file()
-            ):
-                file_names.append("OBR")
+            # Resolving the strategy root walks/creates directories on every
+            # call; cache the PATH (not the listing) per data-dir/env while the
+            # directory mtime below still detects real library changes.
+            dir_base = (str(target_dir or ""), os.environ.get("VAYREN_STRATEGIES", ""))
+            if self._avail_strat_dir is not None and self._avail_strat_dir_base == dir_base:
+                resolved_dir = self._avail_strat_dir
+            else:
+                resolved_dir = resolve_strategy_dir(target_dir)
+                self._avail_strat_dir = resolved_dir
+                self._avail_strat_dir_base = dir_base
+            dir_mtime_ns: int | None = None
+            with contextlib.suppress(OSError):
+                dir_mtime_ns = resolved_dir.stat().st_mtime_ns
+            legacy_has_obr = False
+            cache_key = (str(resolved_dir), dir_mtime_ns, os.environ.get("VAYREN_STRATEGIES", ""))
+            if cache_key == self._avail_strat_key and self._avail_strat_files is not None:
+                file_names = list(self._avail_strat_files)
+            else:
+                file_names = [str(n) for n in (list_strategies(target_dir) or [])]
+                if (
+                    "OBR" not in file_names
+                    and legacy_dir.is_dir()
+                    and (legacy_dir / "OBR.py").is_file()
+                ):
+                    file_names.append("OBR")
+                    legacy_has_obr = True
+                _ = legacy_has_obr
+                self._avail_strat_key = cache_key
+                self._avail_strat_files = tuple(file_names)
 
             for name in file_names:
                 name_clean = str(name).strip()
@@ -1034,8 +1060,50 @@ class LiveTradingService:
         from app.services.eligibility import build_eligibility_engine, canonical_id_for
 
         try:
+            cached_strategies = self.available_strategies()
+            cached_validate = self.validate()
+            cached_live_blockers: tuple[str, ...] | None = None
+            cached_account_ok: bool | None = None
+            cached_symbols: dict[str, tuple[str, ...]] = {}
+
+            class _SnapshotEligibilityProxy:
+                """Per-snapshot memoized facade eliminating O(N^2) stat/glob calls."""
+
+                def __init__(self, target: Any) -> None:
+                    self._target = target
+
+                def available_strategies(self) -> tuple[str, ...]:
+                    return cached_strategies
+
+                def validate(self) -> tuple[str, ...]:
+                    return cached_validate
+
+                def available_symbols(self, strategy_id: str | None = None) -> tuple[str, ...]:
+                    key = str(strategy_id or "")
+                    if key not in cached_symbols:
+                        cached_symbols[key] = tuple(self._target.available_symbols(strategy_id))
+                    return cached_symbols[key]
+
+                def is_account_confirmed(self) -> bool:
+                    nonlocal cached_account_ok
+                    if cached_account_ok is None:
+                        cached_account_ok = bool(self._target.is_account_confirmed())
+                    return cached_account_ok
+
+                def _live_blockers(self) -> list[str]:
+                    nonlocal cached_live_blockers
+                    if cached_live_blockers is None:
+                        cached_live_blockers = tuple(self._target._live_blockers())
+                    return list(cached_live_blockers)
+
+                def __getattr__(self, item: str) -> Any:
+                    return getattr(self._target, item)
+
             engine = build_eligibility_engine(
-                self, quotes=quotes, recon_blocks=recon_blocks, recon_reason=recon_reason
+                _SnapshotEligibilityProxy(self),
+                quotes=quotes,
+                recon_blocks=recon_blocks,
+                recon_reason=recon_reason,
             )
             strategy = self._config.strategy_name
             mode = str(self._config.mode or "BACKTEST").strip().upper() or "BACKTEST"
@@ -1584,14 +1652,15 @@ class LiveTradingService:
             runtime_env.setdefault("BROKER_LIVE_ENABLED", "true")
         if self.is_account_confirmed():
             runtime_env.setdefault("ACCOUNT_CONFIRMED", "true")
-        if self._config.quantity > 0:
+        from execution.broker.gates import risk_configuration_valid
+        from execution.modes import gates_from_env  # pyright: ignore[reportMissingImports]
+
+        if risk_configuration_valid(RiskPolicy())[0]:
             runtime_env.setdefault("RISK_LIMITS_VALID", "true")
         if not self.is_halted():
             runtime_env.setdefault("KILL_SWITCH_OFF", "true")
 
         try:
-            from execution.modes import gates_from_env  # pyright: ignore[reportMissingImports]
-
             missing = gates_from_env(runtime_env).missing()
         except Exception:
             missing = ("LIVE_GATES_UNREADABLE",)
@@ -2020,10 +2089,16 @@ class LiveTradingService:
             "ok" if not missing and not nodata else "error",
             "MARKET DATA",
         )
+        risk_summary = (
+            f"risk initialized — dynamic {self._risk_engine.per_trade_risk_pct * 100:.2f}% "
+            "risk/trade (uncapped shares)"
+            if self._config.mode == "LIVE"
+            else "risk initialized — capital-based sizing (uncapped shares)"
+        )
         self._record_activity(
             name,
             "",
-            f"risk initialized — max {self._config.quantity:g} per order",
+            risk_summary,
             "ok",
             "RISK",
         )
@@ -2165,6 +2240,43 @@ class LiveTradingService:
                 # state; never leave RUNNING while a session is not stepping.
                 self._degrade("session step failed — " + "; ".join(failures[:3]))
                 return
+            # Bounded, SYMBOL-SCOPED recovery. A global reconnect re-subscribes
+            # all 22 names and cannot repair one silent symbol; re-request only
+            # the names its own session marked stale, with a cooldown and an
+            # attempt cap inside the fanout. This never replays history or
+            # creates a signal: it only asks the venue for live data again.
+            try:
+                from broker.providers.fyers.live_market_data import is_nse_market_open
+
+                if self._market_fanouts and is_nse_market_open():
+                    stale_symbols: set[str] = set()
+                    for _symbol, session in current:
+                        health_fn = getattr(session, "market_data_health", None)
+                        if not callable(health_fn):
+                            continue
+                        with contextlib.suppress(Exception):
+                            health = health_fn()
+                            if isinstance(health, dict):
+                                stale_symbols.update(
+                                    str(s) for s in (health.get("stale_symbols") or ())
+                                )
+                    if stale_symbols:
+                        requested: list[str] = []
+                        for fanout in self._market_fanouts:
+                            with contextlib.suppress(Exception):
+                                requested.extend(
+                                    fanout.resubscribe_stale(tuple(sorted(stale_symbols)), now)
+                                )
+                        if requested:
+                            self._record_activity(
+                                "MARKET_DATA_RESUBSCRIBE",
+                                "",
+                                "symbol-scoped re-subscribe: " + ", ".join(sorted(requested)[:8]),
+                                "warn",
+                                "MARKET DATA",
+                            )
+            except Exception as exc:  # noqa: BLE001 - recovery must never break the tick
+                failures.append(f"stale recovery: {exc}")
             self._tick_count += 1
             if self._tick_count % 2 == 0:
                 self._drain_activity()
@@ -2237,6 +2349,9 @@ class LiveTradingService:
         fill_count = 0
         recon_status = "NOT CONFIGURED"
         recon_blocks = False
+        recon_mismatches: list[str] = []
+        sl_attention: list[str] = []
+        sl_protection: dict[str, Any] = {}
         kill_halted = bool(self.is_halted())
         lifecycle = "STOPPED"
         strategy_state: dict[str, Any] | None = None
@@ -2354,8 +2469,27 @@ class LiveTradingService:
                         )
                 with contextlib.suppress(Exception):
                     verdict = session.reconciliation.verdict()
-                    recon_status = verdict.status.value
-                    recon_blocks = bool(session.reconciliation.blocks_live)
+                    verdict_status = verdict.status.value
+                    verdict_blocks = bool(session.reconciliation.blocks_live)
+                    if (
+                        recon_status == "NOT CONFIGURED"
+                        or verdict_blocks
+                        or (not recon_blocks and verdict_status != "SYNCED")
+                    ):
+                        recon_status = verdict_status
+                    recon_blocks = recon_blocks or verdict_blocks
+                    for mismatch in getattr(verdict, "mismatches", ()) or ():
+                        recon_mismatches.append(f"{symbol}: {mismatch}")
+                with contextlib.suppress(Exception):
+                    for attn_sym in getattr(session, "_sl_attention", ()) or ():
+                        attn_text = str(attn_sym)
+                        if attn_text and attn_text not in sl_attention:
+                            sl_attention.append(attn_text)
+                    prot_map = getattr(session, "_stop_protection", None)
+                    if isinstance(prot_map, dict):
+                        for prot_sym, prot_info in prot_map.items():
+                            if isinstance(prot_info, dict):
+                                sl_protection[str(prot_sym)] = dict(prot_info)
             strategy_state = {
                 "id": self._config.strategy_name,
                 "version": self._strategy_version,
@@ -2620,11 +2754,17 @@ class LiveTradingService:
                 with contextlib.suppress(Exception):
                     md_session_health[symbol] = health_fn()
         md_delivery: list[dict[str, Any]] = []
+        md_upstream_diag: dict[str, Any] = {}
+        md_per_symbol: dict[str, Any] = {}
         for fanout in self._market_fanouts:
             stats = fanout.stats()
             healthy, reason = fanout.health()
             stats["transport"] = {"healthy": bool(healthy), "reason": str(reason)}
             md_delivery.append(stats)
+            with contextlib.suppress(Exception):
+                md_upstream_diag.update(fanout.upstream_diagnostics())
+            with contextlib.suppress(Exception):
+                md_per_symbol.update(fanout.per_symbol_stats())
 
         snap = {
             "mode": self._config.mode,
@@ -2662,6 +2802,12 @@ class LiveTradingService:
                 "price_source": market_price_source,
                 "health": md_session_health,
                 "delivery": md_delivery,
+                # Per-symbol provenance: persisted in the remote snapshot so a
+                # silent symbol is distinguishable from a silent socket.
+                "diagnostics": {
+                    "upstream": md_upstream_diag,
+                    "fanout": md_per_symbol,
+                },
                 "market_session": str(market_session.get("session", "CLOSED")),
                 "session_desc": str(market_session.get("description", "")),
             },
@@ -2708,7 +2854,16 @@ class LiveTradingService:
             },
             "risk": {
                 "status": risk_status,
-                "limits": [("max_order_qty", self._config.quantity, "ok")],
+                "limits": [
+                    (
+                        "per_trade_risk",
+                        f"{self._risk_engine.per_trade_risk_pct * 100:.2f}% "
+                        f"({self._risk_engine.leverage:g}x)",
+                        "ok",
+                    ),
+                    ("max_order_qty", "UNCAPPED (DYNAMIC)", "ok"),
+                    ("max_position_qty", "UNCAPPED (DYNAMIC)", "ok"),
+                ],
                 "decisions": [],
             },
             "reconciliation": {
@@ -2718,12 +2873,18 @@ class LiveTradingService:
                 "positions": len(positions),
                 "orders": open_count,
                 "last_check": "",
-                "mismatches": [],
+                "mismatches": recon_mismatches[:20],
                 "blocks_live": recon_blocks if running else False,
             },
             "kill": {"halted": kill_halted, "level": ""},
             "account": account,
-            "execution": {"ready": execution_ready, "reason": execution_reason},
+            "execution": {
+                "ready": execution_ready,
+                "reason": execution_reason,
+                "sl_attention": sl_attention,
+                "unprotected_positions": len(sl_attention),
+                "sl_protection": sl_protection,
+            },
             "feed": feed,
             "lifecycle": lifecycle,
             "events": list(self._activity)[-100:],
@@ -3039,8 +3200,8 @@ class LiveTradingService:
                 else:
                     provider = SqliteTailProvider(self._data_dir, self._config.timeframe)
                 policy = RiskPolicy(
-                    max_order_qty=self._config.quantity,
-                    max_position_qty=self._config.quantity,
+                    max_order_qty=None,
+                    max_position_qty=None,
                     allowed_symbols=(symbol,),
                 )
                 is_live_venue = mode is ExecutionMode.LIVE
@@ -3051,7 +3212,10 @@ class LiveTradingService:
 
                     env_gates = gates_from_env()
                     confirmed = bool(self._confirmed_live_at) or env_gates.account_confirmed
-                    risk_valid = (self._config.quantity > 0) or env_gates.risk_limits_valid
+                    from execution.broker.gates import risk_configuration_valid
+
+                    policy_valid, _ = risk_configuration_valid(policy)
+                    risk_valid = policy_valid or env_gates.risk_limits_valid
                     kill_off = (not self.is_halted()) or env_gates.kill_switch_off
                     gates = ModeGates(
                         live_trading_enabled=True,
@@ -3071,6 +3235,9 @@ class LiveTradingService:
                         session_start="09:15",
                         session_end="15:30",
                         market_holidays=market_holidays,
+                        shared_account_symbols=tuple(
+                            s for s in self._config.symbols if s != symbol
+                        ),
                     ),
                     provider,
                     policy,
@@ -3356,9 +3523,20 @@ class LiveTradingService:
         kind = str(getattr(entry, "kind", ""))
         payload = getattr(entry, "payload", {}) or {}
         status = "info"
-        if kind in ("ORDER_REJECTED", "RISK_DENIED", "STRATEGY_ERROR", "NOT_LIVE_READY"):
+        if kind in (
+            "RISK_DENIED",
+            "ORDER_REJECTED",
+            "STRATEGY_ERROR",
+            "NOT_LIVE_READY",
+            "SL_FAILED",
+            "SL_SKIPPED",
+            "SL_UNKNOWN",
+            "SL_CANCEL_UNCONFIRMED",
+            "UNPROTECTED_LIVE_POSITION",
+            "RECONCILE_ERROR",
+        ) or (kind == "RECONCILED" and payload.get("matched") is False):
             status = "error"
-        elif kind in ("ORDER_FILL", "LIVE_READY", "RECONCILED"):
+        elif kind in ("ORDER_FILL", "LIVE_READY", "RECONCILED", "SL_SAFE", "SL_WORKING"):
             status = "ok"
         self._activity.append(
             {
@@ -3412,7 +3590,34 @@ class LiveTradingService:
             return f"STRATEGY ERROR · {payload.get('reason', '')}".strip(" ·")
         if kind == "LIVE_READY":
             return "LIVE READY"
+        if kind == "SL_WORKING":
+            stop_px = payload.get("stop_price", "")
+            sl_id = payload.get("sl_order_id", "")
+            return f"STOP LOSS ACTIVE @ {stop_px} · {sl_id}".strip(" ·")
+        if kind == "SL_ARMING":
+            stop_px = payload.get("stop_price", "")
+            sl_qty = _qty(payload.get("qty", ""))
+            return f"STOP LOSS SUBMITTING @ {stop_px} · qty {sl_qty}".strip(" ·")
+        if kind == "SL_FAILED":
+            return f"STOP LOSS FAILED · {payload.get('reason', '')}".strip(" ·")
+        if kind == "SL_SKIPPED":
+            return f"STOP LOSS SKIPPED · {payload.get('reason', '')}".strip(" ·")
+        if kind == "SL_UNKNOWN":
+            return f"STOP LOSS UNCONFIRMED · {payload.get('reason', '')}".strip(" ·")
+        if kind == "SL_CANCEL_UNCONFIRMED":
+            return f"STOP LOSS CANCEL UNCONFIRMED · {payload.get('reason', '')}".strip(" ·")
+        if kind == "UNPROTECTED_LIVE_POSITION":
+            return (
+                f"UNPROTECTED LIVE POSITION · {payload.get('symbol', '')}"
+                f" qty {_qty(payload.get('quantity', ''))} · {payload.get('reason', '')}"
+            ).strip(" ·")
+        if kind == "SL_SAFE":
+            return "STOP LOSS CLOSED CLEANLY"
+        if kind == "RECONCILE_ERROR":
+            return f"RECONCILE ERROR · {payload.get('reason', '')}".strip(" ·")
         if kind == "RECONCILED":
+            if payload.get("matched") is False:
+                return f"RECONCILIATION MISMATCH · {payload.get('mismatches', '')}".strip(" ·")
             return "RECONCILED"
         return kind.replace("_", " ")
 
@@ -4408,7 +4613,10 @@ class LiveTradingService:
                 {
                     "name": "Risk Engine Ready",
                     "status": "READY",
-                    "reason": f"max {self._config.quantity:g} per order",
+                    "reason": (
+                        f"dynamic {self._risk_engine.per_trade_risk_pct * 100:.2f}% "
+                        "risk/trade (uncapped shares)"
+                    ),
                 }
             )
         else:

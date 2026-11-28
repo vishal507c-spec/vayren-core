@@ -19,7 +19,11 @@
 | `validate_routes.py` | Verifies `task_routes.json` against filesystem | In `make check` / CI |
 | `validate_repo_graph.py` | Validates `repo_graph.json` consistency against canonical sources | In `make check` / CI |
 | `validate_scope.py` | Change impact & test scope calculator | In `make check` / CI |
-| `benchmark.py` | Velocity & impact execution harness (`make fast` uses impact mode) | During development loop (`make fast`) |
+| `ast_cache.py` | Shared parse-once AST & pruned file walker for validators | Imported by validator tooling |
+| `run_validators.py` | Parallel failure-first runner across static/governance validators | Used by `module_check.py` / fast validation |
+| `benchmark.py` | Velocity & Level 1 impact runner (`make fast`) with mandatory safety escalation | During active development loop (`make fast`) |
+| `module_check.py` | Level 2 affected-module complete runner (`make module`) | Before commits / after feature slices (`make module`) |
+| `gate_guard.py` | Worktree-isolated Level 3 stamp guard for merge & EC2 deploy (`make gate-status`) | Enforced by `release.py` / merge & deploy preflight |
 | `forensics/__main__.py` | Coding-time forensics measurement & timeline reporting | For developer session instrumentation |
 
 ## 3. Example

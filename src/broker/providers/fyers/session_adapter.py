@@ -308,6 +308,10 @@ class FyersSessionAdapter:
         #: be recognised as risk-reducing. An unknown id stays ambiguous and
         #: is treated as an ordinary (gated) operation.
         self._order_intent: dict[str, str] = {}
+        #: client_order_id -> caller's requested symbol (e.g. "NSE:IFCI") before
+        #: FYERS ``to_venue_symbol`` expansion ("NSE:IFCI-EQ"). Restores the
+        #: caller's canonical symbol on fill events even across -EQ suffixing.
+        self._order_symbols: dict[str, str] = {}
         self._cached_snapshot: tuple[dict[str, Any], ...] = ()
 
         # Short-lived profile cache to avoid duplicate burst requests to /profile
@@ -355,6 +359,7 @@ class FyersSessionAdapter:
         # Serializes socket creation/teardown and bounded START-time proofs so
         # two callers can never create competing reconnect drivers.
         self._order_ws_guard = threading.RLock()
+        self._order_ws_closing_depth = 0
         self._order_ws_verify_lock = threading.Lock()
         self._order_event_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=10_000)
         self._order_events: list[dict[str, Any]] = []
@@ -366,7 +371,8 @@ class FyersSessionAdapter:
         self._seen_fills: set[str] = set()  # Dedup key: f"{order_id}:{trade_no or fill_qty}"
         self._order_cum_filled: dict[
             str, float
-        ] = {}  # Track cum filled per order_id for delta calc
+        ] = {}  # Max cumulative filled qty emitted across OnOrders/OnTrades/REST
+        self._order_trade_cum: dict[str, float] = {}  # Cumulative tradedQty across unique OnTrades
 
     # ── capabilities & environment ─────────────────────────────────────
 
@@ -682,19 +688,28 @@ class FyersSessionAdapter:
     def _stop_order_ws(self) -> None:
         """Disconnect and cleanup FyersOrderSocket (guarded)."""
         with self._order_ws_guard:
-            self._stop_order_ws_locked()
-
-    def _stop_order_ws_locked(self) -> None:
-        """Disconnect and cleanup FyersOrderSocket."""
-        if self._order_ws is not None:
+            ws = self._stop_order_ws_locked()
+            if ws is not None:
+                self._order_ws_closing_depth += 1
+        if ws is not None:
             try:
-                _safe_close_order_ws(self._order_ws)
+                # Close outside _order_ws_guard: close_connection() may invoke
+                # _on_ws_close() -> _clear_dead_order_ws() on a helper thread
+                # acquiring _order_ws_guard, which would deadlock until timeout.
+                _safe_close_order_ws(ws)
             except Exception as exc:
                 logger.warning("ORDER_WS_CLOSE_WARN broker=FYERS reason=%s", exc)
-        self._order_ws = None
+            finally:
+                with self._order_ws_guard:
+                    self._order_ws_closing_depth = max(0, self._order_ws_closing_depth - 1)
+
+    def _stop_order_ws_locked(self) -> Any:
+        """Detach socket and clear state under guard; caller closes returned socket."""
+        ws, self._order_ws = self._order_ws, None
         self._order_ws_state = STATE_DISCONNECTED
         self._order_ws_connected_at = None
         logger.info("ORDER_WS_DISCONNECTED broker=FYERS")
+        return ws
 
     def _clear_dead_order_ws(self) -> None:
         """Drop the dead socket object after a venue-initiated close/error.
@@ -732,9 +747,13 @@ class FyersSessionAdapter:
                 logger.error("ORDER_WS_SUBSCRIBE_FAILED broker=FYERS reason=%s", exc)
 
     def _on_ws_close(self, *args: Any, **_kwargs: Any) -> None:
-        if self._connected:
-            self._order_ws_state = STATE_DISCONNECTED
+        with self._order_ws_guard:
+            closing_intentionally = self._order_ws_closing_depth > 0
+            if self._connected:
+                self._order_ws_state = STATE_DISCONNECTED
         logger.info("ORDER_WS_CLOSED broker=FYERS args=%s", args)
+        if closing_intentionally:
+            return
         self._note_ws_flap()
         self._clear_dead_order_ws()
 
@@ -939,7 +958,9 @@ class FyersSessionAdapter:
                         "fill": SimpleNamespace(
                             client_order_id=tag,
                             broker_order_id=order_id,
-                            symbol=str(order.get("symbol") or ""),
+                            symbol=self._canonical_order_symbol(
+                                tag, str(order.get("symbol") or "")
+                            ),
                             side=side,
                             fill_qty=delta_qty,
                             fill_price=price,
@@ -1016,9 +1037,16 @@ class FyersSessionAdapter:
         if qty <= 0:
             return None
 
-        # Update cum filled
-        prev_cum = self._order_cum_filled.get(order_id, 0.0)
-        self._order_cum_filled[order_id] = prev_cum + qty
+        # Cross-channel deduplication: if OnOrders already emitted this fill
+        # quantity before OnTrades arrived (common on FYERS WS), suppress the
+        # duplicate fill event while advancing trade-channel cumulative state.
+        new_trade_cum = self._order_trade_cum.get(order_id, 0.0) + qty
+        self._order_trade_cum[order_id] = new_trade_cum
+        already_emitted = self._order_cum_filled.get(order_id, 0.0)
+        if new_trade_cum <= already_emitted:
+            return None
+        emit_qty = new_trade_cum - already_emitted
+        self._order_cum_filled[order_id] = new_trade_cum
 
         side_val = trade.get("side") or trade.get("tran_side")
         side = "BUY" if side_val in (1, "BUY") else "SELL"
@@ -1030,9 +1058,9 @@ class FyersSessionAdapter:
             "fill": SimpleNamespace(
                 client_order_id=tag,
                 broker_order_id=order_id,
-                symbol=str(trade.get("symbol") or ""),
+                symbol=self._canonical_order_symbol(tag, str(trade.get("symbol") or "")),
                 side=side,
-                fill_qty=qty,
+                fill_qty=emit_qty,
                 fill_price=price,
                 commission=0.0,
                 timestamp=str(trade.get("orderDateTime") or trade.get("fill_time") or ""),
@@ -1393,7 +1421,18 @@ class FyersSessionAdapter:
     def _read_positions(self) -> list[dict[str, Any]]:
         body = self._get("positions")
         rows = self._required_rows(body, "netPositions", "positions")
-        return [row for row in rows if isinstance(row, dict)]
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = dict(row)
+            if "quantity" not in item:
+                for key in ("netQty", "qty", "netqty", "netQuantity"):
+                    if key in item and item[key] is not None:
+                        item["quantity"] = item[key]
+                        break
+            out.append(item)
+        return out
 
     def _read_orders(self) -> list[dict[str, Any]]:
         """The venue's order book, normalized (client id, broker id, status).
@@ -1678,7 +1717,10 @@ class FyersSessionAdapter:
             return adopted
 
         # Format and validate parameters
+        raw_symbol = str(getattr(plan, "symbol", "") or "").strip()
         symbol = self._venue_symbol(plan)
+        if raw_symbol:
+            self._remember_order_symbol(str(client_order_id), raw_symbol)
         side_val, side_str = self._venue_side(plan)
         qty = self._venue_quantity(plan)
         order_type_val, order_type_str, limit_price, stop_price = self._venue_price_and_type(plan)
@@ -2180,6 +2222,21 @@ class FyersSessionAdapter:
             oldest = next(iter(self._order_intent))
             del self._order_intent[oldest]
 
+    def _remember_order_symbol(self, client_order_id: str, raw_symbol: str) -> None:
+        """Remember the caller's pre-venue symbol for fill canonicalization."""
+        if not client_order_id or not raw_symbol:
+            return
+        self._order_symbols[client_order_id] = raw_symbol
+        while len(self._order_symbols) > _ORDER_INTENT_MEMORY_LIMIT:
+            oldest = next(iter(self._order_symbols))
+            del self._order_symbols[oldest]
+
+    def _canonical_order_symbol(self, client_order_id: str, venue_symbol: str) -> str:
+        """Return caller's requested symbol for a tracked order when known."""
+        if client_order_id and client_order_id in self._order_symbols:
+            return self._order_symbols[client_order_id]
+        return venue_symbol
+
     def _resolve_unknown_tag(
         self, tag: str, cause: Exception, *, bypass_circuit: bool = False
     ) -> str | None:
@@ -2204,13 +2261,17 @@ class FyersSessionAdapter:
             self._last_orders[order["broker_order_id"]] = order
             return events
 
-        prev_filled = float(previous.get("filled_qty", 0) or 0) if previous else 0.0
+        prev_filled = max(
+            float(previous.get("filled_qty", 0) or 0) if previous else 0.0,
+            self._order_cum_filled.get(order["broker_order_id"], 0.0),
+        )
         try:
             filled = float(order.get("filled_qty", 0) or 0)
         except (TypeError, ValueError):
             filled = 0.0
 
         if filled > prev_filled:
+            self._order_cum_filled[order["broker_order_id"]] = filled
             try:
                 price = float(order.get("traded_price", 0.0) or 0.0)
             except (TypeError, ValueError):
@@ -2225,7 +2286,7 @@ class FyersSessionAdapter:
                     "fill": SimpleNamespace(
                         client_order_id=tag,
                         broker_order_id=order["broker_order_id"],
-                        symbol=order["symbol"],
+                        symbol=self._canonical_order_symbol(tag, str(order["symbol"])),
                         side=side,
                         fill_qty=filled - prev_filled,
                         fill_price=price,

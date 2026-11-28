@@ -1453,11 +1453,11 @@ def _ensure_download_service(data_dir: Any = None, broker_manager: Any = None) -
 def _download_snapshot() -> dict:
     """Exact ``download`` section consumed by Rust apply_download_snapshot.
 
-    The selector's universe is re-read from the same per-symbol candle store
-    the MARKET watchlist renders, so the two lists cannot drift.
+    The selector's universe is the authoritative NSE instrument master; candle
+    DBs are reported as a separate coverage fact, never as the stock list.
     """
     service = _ensure_download_service()
-    service.refresh_universe_from_store()
+    service.refresh_universe_from_catalog()
     # SYSTEM is the sole broker authority; re-read it on every snapshot.
     service.refresh_broker_state()
     return service.snapshot()

@@ -313,7 +313,10 @@ def test_pre_session_candle_rule_uses_session_start_not_anchor() -> None:
     """The 08:45 pre-open bucket is never an in-session candle (25-Nov incident)."""
     assert is_pre_session_candle("2026-11-25 08:45:00")
     assert is_pre_session_candle("2026-11-25T08:45:00+05:30")
+    assert is_pre_session_candle("2026-11-25T03:15:00+00:00")  # 08:45 IST
+    assert is_pre_session_candle("2026-11-25T03:44:59Z")  # 09:14:59 IST
     assert is_pre_session_candle("2026-11-25 09:14:59")
+    assert not is_pre_session_candle("2026-11-25T03:45:00+00:00")  # 09:15 IST
     assert not is_pre_session_candle("2026-11-25 09:15:00")
     assert not is_pre_session_candle("2026-11-25 09:45:00")
     assert not is_pre_session_candle("not-a-timestamp")

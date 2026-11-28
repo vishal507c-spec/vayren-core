@@ -56,7 +56,8 @@ def strategy_dir(data_dir: Path | str | None = None) -> Path:
     env_root = os.environ.get("VAYREN_STRATEGIES")
     if env_root:
         d = Path(env_root)
-        d.mkdir(parents=True, exist_ok=True)
+        if not d.is_dir():
+            d.mkdir(parents=True, exist_ok=True)
         return d
 
     if data_dir is not None:
@@ -67,13 +68,15 @@ def strategy_dir(data_dir: Path | str | None = None) -> Path:
                 return p
         # Colocate the library with the data root; never escape to a global path.
         d = p / "strategies"
-        with suppress(Exception):
-            d.mkdir(parents=True, exist_ok=True)
+        if not d.is_dir():
+            with suppress(Exception):
+                d.mkdir(parents=True, exist_ok=True)
         return d
 
     d = _library_root()
-    with suppress(Exception):
-        d.mkdir(parents=True, exist_ok=True)
+    if not d.is_dir():
+        with suppress(Exception):
+            d.mkdir(parents=True, exist_ok=True)
     return d
 
 

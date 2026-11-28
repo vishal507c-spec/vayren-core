@@ -305,3 +305,16 @@ def test_engine_projection_matches_sizing_pipeline() -> None:
     )
     assert engine.effective_capital == verdict.effective_capital
     assert engine.max_allowed_risk == verdict.max_risk_per_stock
+
+
+def test_dynamic_sizing_scales_cleanly_across_1_to_1000_shares() -> None:
+    expected = [
+        (171.60, 57.87, 58.40, 1),
+        (171.60, 46.46, 46.82, 2),
+        (10_000.0, 200.0, 206.0, 10),
+        (100_000.0, 100.0, 106.0, 100),
+        (500_000.0, 10.0, 13.0, 1000),
+    ]
+    for cap, entry, stop, qty in expected:
+        v = _size(cap, entry, stop)
+        assert v.ready and v.quantity == qty, v

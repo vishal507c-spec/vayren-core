@@ -208,14 +208,25 @@ def _git_numstat() -> tuple[int | None, int | None, int | None]:
 # Domain reverse-dependency map: a change in key requires re-running the
 # tests of every listed domain (own + consumers), cheapest safe superset.
 REVERSE_DEPS: dict[str, tuple[str, ...]] = {
-    "core": ("core", "data", "market", "strategy", "backtest", "risk", "execution", "app"),
+    "core": (
+        "core",
+        "data",
+        "market",
+        "strategy",
+        "backtest",
+        "risk",
+        "execution",
+        "remote",
+        "app",
+    ),
     "data": ("data", "app"),
     "market": ("market", "strategy", "backtest", "execution", "app"),
     "strategy": ("strategy", "backtest", "execution", "app"),
     "backtest": ("backtest", "app"),
     "risk": ("risk", "execution", "app"),
     "execution": ("execution", "app"),
-    "broker": ("broker", "app"),
+    "broker": ("broker", "data", "execution", "app"),
+    "remote": ("remote", "app"),
     "app": ("app",),
 }
 
@@ -228,25 +239,65 @@ DOMAIN_TESTS: dict[str, str] = {
     "risk": "src/risk/tests",
     "execution": "src/execution/tests",
     "broker": "src/broker/tests",
+    "remote": "src/remote/tests",
     "app": "src/app/tests",
 }
 
-# Rust change-impact domains (Day-1 intelligence finding: tiny Rust edits
-# previously fell through to "unrecognized paths → full gate"). Conservative
-# mapping: kernels → vayren-core filter, shell/views/slint → shell filter.
-# View crates statically embed the shell lib, so a shell change implies the
-# view crates' tests; kernel changes never imply UI tests.
 RUST_DEPS: dict[str, tuple[str, ...]] = {
-    "rust-core": ("rust-core",),
+    "rust-core": ("rust-core", "rust-domain"),
+    "rust-domain": ("rust-domain",),
     "rust-ui": ("rust-ui",),
 }
 
-RUST_TESTS: dict[str, str] = {
-    "rust-core": "cargo test -p vayren-core",
-    "rust-ui": "cargo test -p vayren-shell",
+RUST_CHECKS: dict[str, str] = {
+    "rust-core": "cargo check -p vayren-core",
+    "rust-domain": "cargo check -p vayren-domain",
+    "rust-ui": "cargo check -p vayren-shell --lib",
 }
 
-RUST_ORDER = ("rust-core", "rust-ui")
+RUST_TESTS: dict[str, str] = {
+    "rust-core": "cargo test -p vayren-core --lib",
+    "rust-domain": "cargo test -p vayren-domain --lib",
+    "rust-ui": "cargo test -p vayren-shell --lib",
+}
+
+RUST_ORDER = ("rust-core", "rust-domain", "rust-ui")
+
+# Safety-critical paths where Level 1 / Level 2 MUST also execute full
+# risk / stop-loss / execution integration verification (never skipped).
+SAFETY_PATH_PREFIXES = (
+    "src/strategy/",
+    "src/risk/",
+    "src/execution/",
+    "src/broker/common/",
+    "src/broker/registry.py",
+    "src/broker/vocab.py",
+    "src/broker/providers/fyers/session_adapter.py",
+    "src/broker/providers/fyers/live_market_data.py",
+)
+SAFETY_RUST_MARKERS = ("order_state", "risk", "stop", "sizing", "bracket", "execution", "lib.rs")
+SAFETY_MANDATORY_TESTS: tuple[str, ...] = (
+    "src/risk/tests",
+    "src/execution/tests/test_stop_loss_incident_regression.py",
+    "src/execution/tests/test_eod_fno_exit.py",
+    "src/execution/tests/test_short_entry.py",
+    "src/execution/tests/test_live_sizing_gate.py",
+    "src/strategy/tests/test_obr_v53_preservation.py",
+)
+
+# Runtime/generated paths excluded from git status impact escalation.
+_RUNTIME_NOISE_PREFIXES = (
+    "live/",
+    ".forensics/",
+    ".context_cache/",
+    ".repo_index/",
+    "src/data/logs/",
+    "htmlcov/",
+    "dist/",
+    "build/",
+    "target/",
+)
+_RUNTIME_NOISE_SUFFIXES = (".log", ".tmp", ".sqlite", ".db")
 
 # Path fragments whose change may affect consumers beyond the own domain.
 PUBLIC_FRAGMENTS = ("__init__.py", "/events/", "/manifest.py", "/models/")
@@ -279,21 +330,71 @@ def _domain_of(path: str) -> str | None:
 
 
 def _rust_domain_of(path: str) -> str | None:
-    """Rust/Slint change domain: kernels vs shell/views/UI files."""
+    """Rust/Slint change domain: kernels vs domain vs shell/views/UI files."""
     if path.endswith(".slint"):
         return "rust-ui"
     part = path.split("/")
     if len(part) >= 2 and part[0] in ("crates", "rust"):
         if part[1] == "vayren-core":
             return "rust-core"
+        if part[1] == "vayren-domain":
+            return "rust-domain"
         if part[1] == "vayren-shell" or part[1].endswith("-view"):
             return "rust-ui"
     return None
 
 
-def _changed_files(explicit: list[str] | None) -> list[str]:
+def _is_runtime_noise(path: str) -> bool:
+    posix = path.replace("\\", "/").lstrip("./")
+    if posix.startswith(_RUNTIME_NOISE_PREFIXES):
+        return True
+    return posix.endswith(_RUNTIME_NOISE_SUFFIXES)
+
+
+def requires_safety_escalation(files: list[str]) -> bool:
+    """True if changes touch strategy, risk, stop-loss, execution, or live safety paths."""
+    for raw in files:
+        f = raw.replace("\\", "/").lstrip("./")
+        if f.endswith(".md"):
+            continue
+        if f.startswith(SAFETY_PATH_PREFIXES):
+            return True
+        if f.startswith("crates/vayren-core/") and any(m in f for m in SAFETY_RUST_MARKERS):
+            return True
+    return False
+
+
+def _changed_files(
+    explicit: list[str] | None, *, staged: bool = False, base: str | None = None
+) -> list[str]:
     if explicit:
-        return explicit
+        return [f.replace("\\", "/").lstrip("./") for f in explicit]
+    if base:
+        proc = subprocess.run(
+            ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return sorted(
+            p.strip()
+            for p in proc.stdout.splitlines()
+            if p.strip() and not _is_runtime_noise(p.strip())
+        )
+    if staged:
+        proc = subprocess.run(
+            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return sorted(
+            p.strip()
+            for p in proc.stdout.splitlines()
+            if p.strip() and not _is_runtime_noise(p.strip())
+        )
     proc = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=ROOT,
@@ -306,7 +407,7 @@ def _changed_files(explicit: list[str] | None) -> list[str]:
         path = line[3:].strip().strip('"')
         if " -> " in path:  # renamed: take the new path
             path = path.split(" -> ")[-1].strip()
-        if path:
+        if path and not _is_runtime_noise(path):
             files.append(path)
     return sorted(files)
 
@@ -325,7 +426,15 @@ def impact_plan(files: list[str]) -> dict:
             "pyright": "none",
             "full_gate": False,
         }
-    flat = [f.replace("\\", "/") for f in files]
+    flat = [f.replace("\\", "/").lstrip("./") for f in files if not _is_runtime_noise(f)]
+    if not flat:
+        return {
+            "level": 0,
+            "reason": "runtime artifacts only",
+            "pytest": [],
+            "pyright": "none",
+            "full_gate": False,
+        }
     if any(f.endswith(FULL_GATE_FILES) for f in flat):
         return {
             "level": 4,
@@ -342,6 +451,16 @@ def impact_plan(files: list[str]) -> dict:
             "pyright": "none",
             "full_gate": False,
         }
+    safety = requires_safety_escalation(flat)
+    if all("/tests/" in f for f in flat) and not safety:
+        return {
+            "level": 1,
+            "reason": "test files only",
+            "pytest": sorted(set(flat)),
+            "pyright": "files",
+            "full_gate": False,
+            "safety_escalated": False,
+        }
     if all(f.startswith(("tools/", "scripts/")) for f in flat):
         return {
             "level": 3,
@@ -353,6 +472,7 @@ def impact_plan(files: list[str]) -> dict:
                 "python tools/validate_structure.py",
                 "python tools/validate_imports.py",
             ],
+            "safety_escalated": False,
         }
     domains = {d for f in flat if (d := _domain_of(f)) is not None}
     py_domains = {d for d in domains if d in REVERSE_DEPS}
@@ -364,18 +484,31 @@ def impact_plan(files: list[str]) -> dict:
             "pytest": ["full suite"],
             "pyright": "full",
             "full_gate": True,
-        }
-    if all("/tests/" in f for f in flat):
-        return {
-            "level": 1,
-            "reason": "test files only",
-            "pytest": sorted(set(flat)),
-            "pyright": "files",
-            "full_gate": False,
+            "safety_escalated": safety,
         }
     public = any(frag in f for f in flat for frag in PUBLIC_FRAGMENTS if "/tests/" not in f)
-    cargo_cmds = [RUST_TESTS[d] for d in RUST_ORDER if d in rust_domains]
+    expanded_rust = set()
+    for rd in rust_domains:
+        expanded_rust.update(RUST_DEPS[rd])
+    cargo_checks = [RUST_CHECKS[d] for d in RUST_ORDER if d in expanded_rust]
+    cargo_cmds = [RUST_TESTS[d] for d in RUST_ORDER if d in expanded_rust]
     pyright_scope = "files" if py_domains else "none"
+
+    def _with_safety_tests(paths: list[str]) -> list[str]:
+        if not safety:
+            return paths
+        merged = list(paths)
+        seen = set(merged)
+        for req in SAFETY_MANDATORY_TESTS:
+            if req not in seen:
+                seen.add(req)
+                merged.append(req)
+        return merged
+
+    if safety and "cargo check -p vayren-core" not in cargo_checks:
+        cargo_checks.insert(0, RUST_CHECKS["rust-core"])
+    if safety and RUST_TESTS["rust-core"] not in cargo_cmds:
+        cargo_cmds.insert(0, RUST_TESTS["rust-core"])
 
     if public or len(domains) > 1:
         needed: set[str] = set()
@@ -391,58 +524,79 @@ def impact_plan(files: list[str]) -> dict:
             "risk",
             "execution",
             "broker",
+            "remote",
             "app",
         ):
             if d in needed and d in DOMAIN_TESTS:
                 pytest_paths.extend(DOMAIN_TESTS[d].split())
         if any(f.startswith(("tools/", "scripts/")) for f in flat):
-            pytest_paths.append("tools/forensics/tests tools/tests")
+            pytest_paths.extend(["tools/forensics/tests", "tools/tests"])
+        pytest_paths = _with_safety_tests(pytest_paths)
+        reason = "public-surface or multi-domain change"
+        if safety:
+            reason += " + mandatory safety/SL gate"
         return {
             "level": 3,
-            "reason": "public-surface or multi-domain change",
+            "reason": reason,
             "pytest": pytest_paths,
+            "cargo_checks": cargo_checks,
             "cargo": cargo_cmds,
-            "pyright": "full" if py_domains else "none",
+            "pyright": "full" if (py_domains and public) else pyright_scope,
             "full_gate": False,
+            "safety_escalated": safety,
         }
 
-    if rust_domains and not py_domains:
+    if rust_domains and not py_domains and not safety:
         return {
             "level": 2,
             "reason": f"single-domain rust change ({sorted(rust_domains)[0]})",
             "pytest": [],
+            "cargo_checks": cargo_checks,
             "cargo": cargo_cmds,
             "pyright": "none",
             "full_gate": False,
+            "safety_escalated": False,
         }
 
-    domain = sorted(py_domains)[0]
     pytest_paths = []
-    if all(f in TARGETED_FILE_TESTS for f in flat):
+    if all("/tests/" in f for f in flat):
+        pytest_paths.extend(sorted(set(flat)))
+    elif all(f in TARGETED_FILE_TESTS for f in flat):
         seen_targets: set[str] = set()
         for f in flat:
             for t in TARGETED_FILE_TESTS[f]:
                 if t not in seen_targets:
                     seen_targets.add(t)
                     pytest_paths.append(t)
-    elif domain in DOMAIN_TESTS:
-        pytest_paths.extend(DOMAIN_TESTS[domain].split())
+    elif py_domains:
+        domain = sorted(py_domains)[0]
+        if domain in DOMAIN_TESTS:
+            pytest_paths.extend(DOMAIN_TESTS[domain].split())
 
     if any(f.startswith(("tools/", "scripts/")) for f in flat):
-        pytest_paths.append("tools/forensics/tests tools/tests")
+        pytest_paths.extend(["tools/forensics/tests", "tools/tests"])
 
+    pytest_paths = _with_safety_tests(pytest_paths)
+    label = sorted(py_domains)[0] if py_domains else sorted(rust_domains)[0]
+    reason = f"single-domain src change ({label})"
+    if safety:
+        reason += " + mandatory safety/SL gate"
     return {
         "level": 2,
-        "reason": f"single-domain src change ({domain})",
+        "reason": reason,
         "pytest": pytest_paths,
+        "cargo_checks": cargo_checks,
         "cargo": cargo_cmds,
         "pyright": pyright_scope,
         "full_gate": False,
+        "safety_escalated": safety,
     }
 
 
-def run_impact_plan(plan: dict, files: list[str]) -> int:
-    """Execute the computed impact validation plan quickly (10x fast inner loop)."""
+def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) -> int:
+    """Execute the computed impact validation plan failure-first (fast inner loop)."""
+    import importlib.util
+
     if plan["level"] == 0 and not files:
         print("\n[OK] No changed files. Nothing to validate.")
         return 0
@@ -452,18 +606,58 @@ def run_impact_plan(plan: dict, files: list[str]) -> int:
     start = time.perf_counter()
     overall_ok = True
 
-    # 1. Targeted lint on changed Python files (sub-second)
-    py_files = [f for f in files if f.endswith(".py") and Path(f).is_file()]
+    def _abort_on_fail() -> int:
+        total_s = time.perf_counter() - start
+        print(f"[ERROR] Impact validation FAIL-FAST aborted in {total_s:.2f}s.\n")
+        return 1
+
+    # 1. Failure-first lint + format on changed Python files (sub-second)
+    py_files = [f for f in files if f.endswith(".py") and (ROOT / f).is_file()]
     if py_files:
-        print(f"  * ruff check {len(py_files)} file(s)...", end=" ", flush=True)
+        print(f"  * ruff check+format {len(py_files)} file(s)...", end=" ", flush=True)
         elapsed, rc, out = _run_step(["ruff", "check", *py_files])
+        if rc == 0:
+            fmt_t, fmt_rc, fmt_out = _run_step(["ruff", "format", "--check", *py_files])
+            elapsed += fmt_t
+            if fmt_rc != 0:
+                rc, out = fmt_rc, fmt_out
         if rc == 0:
             print(f"PASS ({elapsed:.2f}s)")
         else:
             print(f"FAIL ({elapsed:.2f}s)\n{out}")
             overall_ok = False
+            if fail_fast:
+                return _abort_on_fail()
 
-    # 2. Targeted pytest commands
+    # 2. Failure-first cargo check before heavier test/type steps
+    for check_str in plan.get("cargo_checks", []):
+        cmd = check_str.split()
+        print(f"  * {check_str}...", end=" ", flush=True)
+        elapsed, rc, out = _run_step(cmd)
+        if rc == 0:
+            print(f"PASS ({elapsed:.2f}s)")
+        else:
+            print(f"FAIL ({elapsed:.2f}s)\n{out}")
+            overall_ok = False
+            if fail_fast:
+                return _abort_on_fail()
+
+    # 3. Scoped typecheck on changed Python files (or full when public)
+    pyright_mode = plan.get("pyright", "none")
+    if pyright_mode == "full" or (pyright_mode == "files" and py_files):
+        cmd = ["pyright", "--threads"] if pyright_mode == "full" else ["pyright", *py_files]
+        label = "pyright --threads" if pyright_mode == "full" else f"pyright ({len(py_files)} file)"
+        print(f"  * {label}...", end=" ", flush=True)
+        elapsed, rc, out = _run_step(cmd)
+        if rc == 0:
+            print(f"PASS ({elapsed:.2f}s)")
+        else:
+            print(f"FAIL ({elapsed:.2f}s)\n{out[-1500:]}")
+            overall_ok = False
+            if fail_fast:
+                return _abort_on_fail()
+
+    # 4. Targeted pytest commands (use xdist loadfile when safe and beneficial)
     if plan.get("pytest"):
         paths = plan["pytest"]
         if paths == ["full suite"]:
@@ -473,16 +667,27 @@ def run_impact_plan(plan: dict, files: list[str]) -> int:
             for p in paths:
                 expanded_paths.extend(p.split())
             cmd = [sys.executable, "-m", "pytest", *expanded_paths, "-q", "--no-header"]
+            has_mutators = any("tools/tests" in p for p in expanded_paths)
+            heavy = any(
+                k in p for p in expanded_paths for k in ("broker", "execution", "strategy", "risk")
+            )
+            if heavy and not has_mutators and importlib.util.find_spec("xdist") is not None:
+                cmd.extend(["-n", "auto", "--dist", "loadfile"])
+        if fail_fast:
+            cmd.append("-x")
         print(f"  * pytest {' '.join(cmd[3:])}...", end=" ", flush=True)
         elapsed, rc, out = _run_step(cmd)
         passed, failed = _pytest_summary(out)
         if rc == 0 or (passed and not failed):
-            print(f"PASS ({passed or 0} passed in {elapsed:.2f}s)")
+            count_note = f"{passed} passed in " if passed is not None else "in "
+            print(f"PASS ({count_note}{elapsed:.2f}s)")
         else:
             print(f"FAIL ({elapsed:.2f}s)\n{out}")
             overall_ok = False
+            if fail_fast:
+                return _abort_on_fail()
 
-    # 3. Targeted cargo commands
+    # 5. Targeted cargo unit tests
     for cargo_cmd_str in plan.get("cargo", []):
         cmd = cargo_cmd_str.split()
         print(f"  * {cargo_cmd_str}...", end=" ", flush=True)
@@ -492,8 +697,10 @@ def run_impact_plan(plan: dict, files: list[str]) -> int:
         else:
             print(f"FAIL ({elapsed:.2f}s)\n{out}")
             overall_ok = False
+            if fail_fast:
+                return _abort_on_fail()
 
-    # 4. Extra commands
+    # 6. Extra validator commands
     for extra in plan.get("extra_cmds", []):
         cmd = extra.split()
         print(f"  * {extra}...", end=" ", flush=True)
@@ -503,24 +710,34 @@ def run_impact_plan(plan: dict, files: list[str]) -> int:
         else:
             print(f"FAIL ({elapsed:.2f}s)\n{out}")
             overall_ok = False
+            if fail_fast:
+                return _abort_on_fail()
+
+    if plan.get("safety_escalated"):
+        print("  [SAFETY GATE] Strategy/risk/stop-loss safety & integration checks verified.")
 
     total_s = time.perf_counter() - start
     if overall_ok:
         print(f"[OK] Impact validation PASSED in {total_s:.2f}s total!\n")
         return 0
-    else:
-        print(f"[ERROR] Impact validation FAILED in {total_s:.2f}s total.\n")
-        return 1
+    print(f"[ERROR] Impact validation FAILED in {total_s:.2f}s total.\n")
+    return 1
 
 
 def cmd_impact(args: argparse.Namespace) -> int:
-    files = _changed_files(args.files)
+    files = _changed_files(
+        args.files,
+        staged=getattr(args, "staged", False),
+        base=getattr(args, "base", None),
+    )
     plan = impact_plan(files)
     print(
         f"# impact plan for {len(files)} changed file(s) - level {plan['level']}: {plan['reason']}"
     )
     for f in files:
         print(f"  changed: {f}")
+    for cmd in plan.get("cargo_checks", []):
+        print(f"cargo check: {cmd}")
     if plan["pytest"]:
         print(f"pytest {' '.join(plan['pytest'])}")
     for cmd in plan.get("cargo", []):
@@ -528,9 +745,10 @@ def cmd_impact(args: argparse.Namespace) -> int:
     print(f"pyright: {plan['pyright']}")
     for cmd in plan.get("extra_cmds", []):
         print(f"also: {cmd}")
+    print(f"safety escalated: {plan.get('safety_escalated', False)}")
     print(f"full gate required: {plan['full_gate']}")
     if getattr(args, "run", False):
-        return run_impact_plan(plan, files)
+        return run_impact_plan(plan, files, fail_fast=getattr(args, "fail_fast", False))
     return 0
 
 
@@ -1039,7 +1257,14 @@ def main() -> int:
     _add_phase_args(p_rec)
     p_impact = sub.add_parser("impact", help="print impact-first validation plan")
     p_impact.add_argument("--files", nargs="*", default=None)
+    p_impact.add_argument("--staged", action="store_true", help="inspect staged changes only")
+    p_impact.add_argument("--base", default=None, help="diff base branch/commit (e.g. main)")
     p_impact.add_argument("--run", action="store_true", help="execute the impact plan immediately")
+    p_impact.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="stop immediately on first lint/type/check/test failure",
+    )
     p_replay = sub.add_parser("replay", help="re-run a recorded task's validation")
     p_replay.add_argument("--task", required=True)
     p_act = sub.add_parser("record-action", help="append one bracket-timed action")

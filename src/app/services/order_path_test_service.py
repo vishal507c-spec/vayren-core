@@ -271,8 +271,8 @@ def _risk_approves(
         return False, f"sizing allows {sizing.quantity}, request was {quantity}"
 
     policy = RiskPolicy(
-        max_order_qty=quantity,
-        max_position_qty=quantity,
+        max_order_qty=None,
+        max_position_qty=None,
         allowed_symbols=(symbol,),
     )
     import datetime

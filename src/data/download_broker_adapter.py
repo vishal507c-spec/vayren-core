@@ -110,9 +110,20 @@ class SelectedBrokerKite:
         except Exception as exc:
             message = str(exc)
             lowered = message.lower()
+            status = getattr(exc, "http_status", None)
+            # FYERS rejects windows outside the account's history entitlement
+            # (and dates before listing) with HTTP 422 "Invalid input". That is
+            # a genuine NO-DATA answer for this chunk, not an expired token.
+            # Returning [] lets the PRESERVED engine's own head-sweep/boundary
+            # and no-data rules run unchanged.
+            if status == 422 or ("422" in lowered and "invalid" in lowered):
+                return []
             if "429" in lowered or "rate" in lowered:
                 raise RuntimeError(f"rate limited by venue (HTTP 429): {message}") from exc
-            if "auth" in lowered or "token" in lowered or "invalid" in lowered:
+            if any(
+                marker in lowered
+                for marker in ("auth", "token", "unauthorized", "session expired", "401", "403")
+            ):
                 raise RuntimeError(
                     f"invalid broker token / authentication failed: {message}"
                 ) from exc
