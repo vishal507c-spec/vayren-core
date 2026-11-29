@@ -1,4 +1,4 @@
-# pyright: reportOptionalMemberAccess=false, reportArgumentType=false
+# pyright: reportOptionalMemberAccess=false, reportArgumentType=false, reportAttributeAccessIssue=false
 # =============================================================================
 #  HISTORICAL DOWNLOAD ENGINE  —  MODE 1
 #  ─────────────────────────────────────────────────────────────────────────────

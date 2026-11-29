@@ -344,9 +344,14 @@ def run_module_check(
     print("\n-- Stage 1: Lint & Format --")
     stage1_tasks: list[tuple[str, list[str]]] = []
     if plan.lint_targets:
-        stage1_tasks.append(("ruff check", ["ruff", "check", *plan.lint_targets]))
         stage1_tasks.append(
-            ("ruff format --check", ["ruff", "format", "--check", *plan.lint_targets])
+            ("ruff check", ["ruff", "check", "--force-exclude", *plan.lint_targets])
+        )
+        stage1_tasks.append(
+            (
+                "ruff format --check",
+                ["ruff", "format", "--check", "--force-exclude", *plan.lint_targets],
+            )
         )
     if plan.rust_domains:
         stage1_tasks.append(

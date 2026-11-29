@@ -615,9 +615,11 @@ def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) ->
     py_files = [f for f in files if f.endswith(".py") and (ROOT / f).is_file()]
     if py_files:
         print(f"  * ruff check+format {len(py_files)} file(s)...", end=" ", flush=True)
-        elapsed, rc, out = _run_step(["ruff", "check", *py_files])
+        elapsed, rc, out = _run_step(["ruff", "check", "--force-exclude", *py_files])
         if rc == 0:
-            fmt_t, fmt_rc, fmt_out = _run_step(["ruff", "format", "--check", *py_files])
+            fmt_t, fmt_rc, fmt_out = _run_step(
+                ["ruff", "format", "--check", "--force-exclude", *py_files]
+            )
             elapsed += fmt_t
             if fmt_rc != 0:
                 rc, out = fmt_rc, fmt_out
