@@ -1128,6 +1128,7 @@ def forward_sweep(
     chunk_days: Optional[int] = None,
     should_abort: Optional[Callable[[], bool]] = None,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    reverse_chunks: Optional[bool] = None,
 ) -> Tuple[bool, int, bool]:
     """
     Returns (ok, total_new_candles, all_chunks_zero).
@@ -1137,7 +1138,7 @@ def forward_sweep(
     The caller uses this to write the LISTING_START boundary.
     """
     eff_chunk_days = max(1, int(chunk_days or CHUNK_DAYS))
-    # Build contiguous chunk windows; head sweeps run newest-to-oldest so
+    # Build contiguous chunk windows; head/full sweeps run newest-to-oldest so
     # earliest DB candle moves backward without gaps and recent history commits
     # before hitting any older venue plan/listing boundary.
     chunks: List[Tuple[datetime, datetime]] = []
@@ -1146,7 +1147,7 @@ def forward_sweep(
         _e = min(_c + timedelta(days=eff_chunk_days), sweep_end)
         chunks.append((_c, _e))
         _c = _e + timedelta(minutes=1)
-    if is_head_sweep:
+    if is_head_sweep if reverse_chunks is None else reverse_chunks:
         chunks.reverse()
     total_chunks = max(len(chunks), 1)
 
@@ -1809,8 +1810,10 @@ class HistoricalDownloadEngine:
                     "latest": l_cur.strftime("%Y-%m-%d %H:%M") if l_cur else "",
                 })
 
-                # Detect head-gap jobs so we can apply listing-boundary logic
+                # Detect head-gap and full-history jobs so both sweep newest-to-oldest;
+                # only head-gap jobs write LISTING_START when all chunks return 0.
                 is_head = "head" in job.reason.lower()
+                is_full = "full history" in job.reason.lower()
 
                 ok, new_rows, all_chunks_zero = forward_sweep(
                     self._fetcher, cdb, token, symbol, interval,
@@ -1819,6 +1822,7 @@ class HistoricalDownloadEngine:
                     chunk_days=chunk_days,
                     should_abort=lambda: self._abort,
                     on_event=self._emit_event,
+                    reverse_chunks=(is_head or is_full),
                 )
                 total_new += new_rows
                 self._lock.heartbeat()
