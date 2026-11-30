@@ -24,7 +24,9 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import queue
+import secrets
 import socket
 import ssl
 import struct
@@ -572,6 +574,8 @@ class RemoteServer:
         self._request_stats: dict[str, _RequestStats] = {}
         self._circuits: dict[str, _CommandCircuit] = {}
         self._started_at = time.monotonic()
+        self._instance_id = secrets.token_hex(8)
+        self._pid = os.getpid()
         # Decoupled single-flight snapshot publisher + bounded worker pools so
         # slow backend calls or stalled clients can never wedge the gateway.
         self._snapshot_lock = threading.Lock()
@@ -887,6 +891,8 @@ class RemoteServer:
                 "server_time": utcnow_iso(),
                 "schema_version": SCHEMA_VERSION,
                 "endpoint": self._config.path,
+                "gateway_instance_id": self._instance_id,
+                "gateway_pid": self._pid,
             },
         )
         self._send_raw(conn, encode_message(welcome))
@@ -996,6 +1002,9 @@ class RemoteServer:
                 if isinstance(res, dict):
                     res.setdefault("action", "server_op")
                     res.setdefault("op", op_name)
+                    res.setdefault("gateway_instance_id", self._instance_id)
+                    if op_name == "restart":
+                        res["pre_restart_instance_id"] = self._instance_id
                 return res if isinstance(res, dict) else {"action": "server_op", "ok": False}
 
             if self._admit_deferred(conn, action, message.request_id):
@@ -1232,6 +1241,8 @@ class RemoteServer:
                 )
         return {
             "uptime_s": round(now - self._started_at, 1),
+            "gateway_instance_id": self._instance_id,
+            "gateway_pid": self._pid,
             "inflight_commands": inflight,
             "outbox_queued": queued,
             "queue_depth": queued,
@@ -1554,6 +1565,10 @@ class RemoteServer:
         raw_events = live.get("events")
         events: list[Any] = list(raw_events) if isinstance(raw_events, list) else []
         remote = self._with_download_section(build_snapshot(live))
+        if isinstance(remote.get("system"), dict):
+            remote["system"].setdefault("gateway_instance_id", self._instance_id)
+            if not remote["system"].get("gateway_pid"):
+                remote["system"]["gateway_pid"] = self._pid
         hashes = {key: _stable_hash(value) for key, value in remote.items()}
         built_at = time.monotonic()
         build_ms = max(0.0, (built_at - t0) * 1000.0)
@@ -1771,6 +1786,10 @@ class RemoteServer:
         events: list[Any] = list(raw_events) if isinstance(raw_events, list) else []
         try:
             remote = self._with_download_section(build_snapshot(live))
+            if isinstance(remote.get("system"), dict):
+                remote["system"].setdefault("gateway_instance_id", self._instance_id)
+                if not remote["system"].get("gateway_pid"):
+                    remote["system"]["gateway_pid"] = self._pid
         except Exception as exc:  # noqa: BLE001
             logger.warning("remote: snapshot projection failed: %s", exc)
             return

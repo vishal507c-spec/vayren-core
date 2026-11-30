@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tarfile
@@ -28,6 +29,10 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("remote.server_ops")
+
+# Unique identity for the lifetime of this server process; allows clients to
+# verify that a post-restart reconnect landed on a genuinely new instance.
+PROCESS_INSTANCE_ID = secrets.token_hex(8)
 
 SERVICE_NAME = "vayren-remote"
 # Root-owned systemd path unit (installed from deploy/). It grants exactly one
@@ -183,12 +188,27 @@ def _get_service_status(service_name: str = "vayren-remote") -> dict[str, Any]:
         return {"name": service_name, "active": False, "status": f"UNKNOWN: {exc}", "main_pid": 0}
 
 
+def _existing_shared_broker_manager(data_dir: str) -> Any | None:
+    """Return an already-initialized shared BrokerManager without spawning workers."""
+    try:
+        from app.services.broker_manager import _SHARED_LOCK, _SHARED_MANAGERS
+
+        resolved = Path(data_dir).resolve() if Path(data_dir).is_absolute() else Path(data_dir)
+        key = str(resolved)
+        with _SHARED_LOCK:
+            return _SHARED_MANAGERS.get(key)
+    except Exception:
+        return None
+
+
 def _get_worker_runtime_status(data_dir: str, strategy_dir: str) -> dict[str, Any]:
     """Inspect current in-process or persisted trading worker state."""
     try:
         from app.headless import _trading_service_snapshot
 
-        snap = _trading_service_snapshot(data_dir, strategy_dir)
+        snap = _trading_service_snapshot(
+            data_dir, strategy_dir, _existing_shared_broker_manager(data_dir)
+        )
         session_status = str(snap.get("session_status", "STOPPED") or "STOPPED").upper()
         mode = str(snap.get("mode", "BACKTEST") or "BACKTEST").upper()
         strat = snap.get("strategy", {})
@@ -227,10 +247,11 @@ def _get_server_code_summary() -> dict[str, Any]:
     try:
         from remote.server_code_status import get_server_code_status
 
-        return get_server_code_status(force=False)
+        return get_server_code_status(force=False, nonblocking=True)
     except Exception as exc:  # noqa: BLE001
         return {
-            "status": "SERVER CODE: NOT UPDATED",
+            "status": "SERVER CODE: UNKNOWN",
+            "state": "UNKNOWN",
             "updated": False,
             "error": str(exc),
         }
@@ -263,10 +284,12 @@ def op_health_check(data_dir: str, strategy_dir: str) -> dict[str, Any]:
         else "DEGRADED",
         "gateway_status": service_info.get("status", "UNKNOWN"),
         "gateway_pid": service_info.get("main_pid", 0),
+        "process_pid": os.getpid(),
+        "gateway_instance_id": PROCESS_INSTANCE_ID,
         "trading_worker_status": worker_info.get("worker_status", "STOPPED"),
         "trading_worker_running": worker_info.get("running", False),
         "selected_broker": broker_selection,
-        "broker_live_status": worker_info.get("broker_status", "UNKNOWN"),
+        "broker_live_status": worker_info.get("broker_status", "UNKNOWN") or "UNKNOWN",
         "uptime": uptime_str,
         "load_average": load_avg,
         "memory": mem_info,
@@ -545,17 +568,20 @@ def op_check_server_code(
         return {
             "ok": True,
             "status": status_info["status"],
+            "state": status_info.get("state", "UNKNOWN"),
             "updated": status_info["updated"],
             "github_sha": status_info["github_sha"],
             "deployed_sha": status_info["deployed_sha"],
             "running_sha": status_info["running_sha"],
+            "dirty_tracked_count": status_info.get("dirty_tracked_count", 0),
             "detail": status_info["detail"],
             "last_checked": status_info["last_checked"],
         }
     except Exception as exc:  # noqa: BLE001
         return {
             "ok": False,
-            "status": "SERVER CODE: NOT UPDATED",
+            "status": "SERVER CODE: UNKNOWN",
+            "state": "UNKNOWN",
             "updated": False,
             "error": f"Failed to verify server code status: {exc}",
         }
@@ -677,7 +703,11 @@ def op_restart_gateway(
             "error": "RESTART_BLOCKED: live trading session is RUNNING. Stop before restart.",
         }
 
-    return _restart_gateway_service(data_dir, caller)
+    res = _restart_gateway_service(data_dir, caller)
+    if isinstance(res, dict):
+        res.setdefault("pre_restart_pid", os.getpid())
+        res.setdefault("pre_restart_instance_id", PROCESS_INSTANCE_ID)
+    return res
 
 
 def record_audit_log(data_dir: str, op_name: str, caller: str, outcome: dict[str, Any]) -> None:

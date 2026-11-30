@@ -263,6 +263,13 @@ fn schema_rows(row: &serde_json::Value) -> Vec<serde_json::Value> {
 /// gateway), then the matching `brokers[]` row `session`. Returns `None`
 /// when neither exists so callers fall back to the legacy section.
 pub fn authoritative_broker(sections: &serde_json::Value) -> Option<BrokerAuthority> {
+    authoritative_broker_for(sections, None)
+}
+
+pub fn authoritative_broker_for(
+    sections: &serde_json::Value,
+    preferred_id: Option<&str>,
+) -> Option<BrokerAuthority> {
     let empty = serde_json::Value::Null;
     let top = sections.get("broker_session").unwrap_or(&empty);
     let top_obj = top.as_object();
@@ -270,6 +277,7 @@ pub fn authoritative_broker(sections: &serde_json::Value) -> Option<BrokerAuthor
         .and_then(|o| o.get("state"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let top_id = session_text(top, "broker_id").to_lowercase();
     let legacy_name = sections
         .get("broker")
         .and_then(|b| b.get("name"))
@@ -281,13 +289,47 @@ pub fn authoritative_broker(sections: &serde_json::Value) -> Option<BrokerAuthor
         .cloned()
         .unwrap_or_default();
 
-    // Candidate session: top-level first, then the row matching the active
-    // broker name, then a lone row (single-venue snapshots need no match).
     let mut candidate: Option<serde_json::Value> = None;
     let mut candidate_row: Option<serde_json::Value> = None;
-    if top_obj.is_some() && (!top_state.is_empty() || session_text(top, "broker_id") != "") {
+    let wanted = preferred_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    if let Some(sel) = wanted {
+        if let Some(row) = rows.iter().find(|r| {
+            r.get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase()
+                == sel
+        }) {
+            candidate_row = Some(row.clone());
+            if top_obj.is_some() && top_id == sel && (!top_state.is_empty() || !top_id.is_empty()) {
+                candidate = Some(top.clone());
+            } else if let Some(sess) = row.get("session").and_then(|v| v.as_object()) {
+                if !sess.is_empty() {
+                    candidate = Some(serde_json::Value::Object(sess.clone()));
+                }
+            }
+            if candidate.is_none() {
+                let row_status = row
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("DISCONNECTED");
+                let row_reason = row.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                candidate = Some(serde_json::json!({
+                    "broker_id": sel,
+                    "state": row_status,
+                    "reason": row_reason,
+                }));
+            }
+        }
+    }
+
+    // Fallback to active/top-level authority when no override is selected.
+    if candidate.is_none() && top_obj.is_some() && (!top_state.is_empty() || !top_id.is_empty()) {
         candidate = Some(top.clone());
-        let id = session_text(top, "broker_id").to_lowercase();
         candidate_row = rows
             .iter()
             .find(|r| {
@@ -295,7 +337,7 @@ pub fn authoritative_broker(sections: &serde_json::Value) -> Option<BrokerAuthor
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_lowercase()
-                    == id
+                    == top_id
             })
             .cloned();
     }
@@ -528,7 +570,7 @@ pub fn session_verdict(authority: &BrokerAuthority) -> BrokerVerdict {
                 },
             }
         }
-        "LOGIN_REQUIRED" => BrokerVerdict {
+        "LOGIN_REQUIRED" | "AUTH_REQUIRED" => BrokerVerdict {
             connected: false,
             is_degraded: false,
             failed: false,
@@ -544,13 +586,27 @@ pub fn session_verdict(authority: &BrokerAuthority) -> BrokerVerdict {
                 next_action.clone()
             },
         },
+        "SESSION_EXPIRED" => BrokerVerdict {
+            connected: false,
+            is_degraded: false,
+            failed: false,
+            in_progress: false,
+            pill_label: "Session Expired".to_string(),
+            pill_tone: 2,
+            status_message: status_or("Daily broker session expired."),
+            description: if next_action.is_empty() {
+                format!("{venue} session expired — click CONNECT in SYSTEM → BROKERS.")
+            } else {
+                next_action.clone()
+            },
+        },
         "DISCONNECTED" => BrokerVerdict {
             connected: false,
             is_degraded: false,
             failed: false,
             in_progress: false,
             pill_label: "Not Connected".to_string(),
-            pill_tone: 3,
+            pill_tone: 0,
             status_message: status_or("Not connected."),
             description: if next_action.is_empty() {
                 format!("Connect {venue} from SYSTEM → BROKERS.")
@@ -1323,6 +1379,11 @@ pub enum RemoteUiUpdate {
     Role {
         role: String,
     },
+    /// Gateway instance identity from `welcome` / `pong` health metadata.
+    WelcomeMeta {
+        gateway_instance_id: String,
+        gateway_pid: u64,
+    },
     Snapshot {
         sections: serde_json::Value,
         resync: bool,
@@ -1530,7 +1591,13 @@ pub fn spawn_remote_bootstrap(
                     let role = opened.role;
                     let stale = opened.stale;
                     let stale_reason = opened.stale_reason.clone();
+                    let gw_instance_id = opened.client.gateway_instance_id().to_string();
+                    let gw_pid = opened.client.gateway_pid();
                     let _ = tx.send(RemoteUiUpdate::Role { role: role.clone() });
+                    let _ = tx.send(RemoteUiUpdate::WelcomeMeta {
+                        gateway_instance_id: gw_instance_id,
+                        gateway_pid: gw_pid,
+                    });
                     let _ = tx.send(RemoteUiUpdate::Snapshot {
                         sections: opened.sections,
                         resync: false,
@@ -1735,6 +1802,10 @@ pub fn spawn_remote_pump(
                                 reconnects,
                             });
                         }
+                        let _ = tx.send(RemoteUiUpdate::WelcomeMeta {
+                            gateway_instance_id: client.gateway_instance_id().to_string(),
+                            gateway_pid: client.gateway_pid(),
+                        });
                         let _ = tx.send(RemoteUiUpdate::Heartbeat {
                             rtt_ms: rtt,
                             timestamp: current_time_str(),
@@ -1977,6 +2048,10 @@ pub fn spawn_remote_pump(
                             ClientEvent::Welcome { role, .. } => role.clone(),
                             _ => String::new(),
                         },
+                    });
+                    let _ = tx.send(RemoteUiUpdate::WelcomeMeta {
+                        gateway_instance_id: client.gateway_instance_id().to_string(),
+                        gateway_pid: client.gateway_pid(),
                     });
                     let _ = tx.send(RemoteUiUpdate::Link {
                         label: if snap_stale { "STALE" } else { "CONNECTED" }.to_string(),
@@ -3000,5 +3075,51 @@ mod tests {
             .action_note
             .as_deref()
             .is_some_and(|n| n.contains("reconciled [start]")));
+    }
+
+    #[test]
+    fn authoritative_broker_for_allows_inspecting_non_default_venue() {
+        let sec = json!({
+            "broker_session": {
+                "broker_id": "fyers",
+                "state": "CONNECTED",
+                "account_id": "FY1234",
+            },
+            "brokers": [
+                {
+                    "id": "zerodha",
+                    "display_name": "Zerodha",
+                    "configured": true,
+                    "connected": false,
+                    "status": "DISCONNECTED",
+                    "reason": "not logged in",
+                    "credential_schema": [{"key": "api_key", "label": "API Key", "secret": false, "required": true}]
+                },
+                {
+                    "id": "fyers",
+                    "display_name": "Fyers",
+                    "configured": true,
+                    "connected": true,
+                    "status": "CONNECTED",
+                    "credential_schema": [{"key": "app_id", "label": "App ID", "secret": false, "required": true}]
+                }
+            ]
+        });
+        let fyers = authoritative_broker_for(&sec, None).expect("default");
+        assert_eq!(fyers.broker_id, "fyers");
+        assert_eq!(session_verdict(&fyers).pill_tone, 1);
+
+        let zerodha = authoritative_broker_for(&sec, Some("zerodha")).expect("selected zerodha");
+        assert_eq!(zerodha.broker_id, "zerodha");
+        assert_eq!(zerodha.field_keys, vec!["api_key"]);
+        let z_verdict = session_verdict(&zerodha);
+        assert_eq!(z_verdict.pill_label, "Not Connected");
+        assert_eq!(z_verdict.pill_tone, 0);
+
+        let mut expired = zerodha;
+        expired.session["state"] = json!("SESSION_EXPIRED");
+        let exp_verdict = session_verdict(&expired);
+        assert_eq!(exp_verdict.pill_label, "Session Expired");
+        assert_eq!(exp_verdict.pill_tone, 2);
     }
 }

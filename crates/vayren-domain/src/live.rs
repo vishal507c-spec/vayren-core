@@ -757,7 +757,7 @@ pub struct LiveState {
     pub confirm_dialog_open: bool,
     /// Explicit clock override for deterministic tests (if None, reads system time).
     pub test_clock: Option<String>,
-    /// Server code synchronization status ("SERVER CODE: UPDATED" or "SERVER CODE: NOT UPDATED").
+    /// Server code synchronization status ("SERVER CODE: UPDATED" / "NOT UPDATED" / "CHECKING" / "UNKNOWN").
     pub server_code_status: String,
     /// True when snapshot freshness expired or the gateway sent a stale fallback.
     pub snapshot_stale: bool,
@@ -868,7 +868,7 @@ impl Default for LiveState {
             eligibility: EligibilityFacts::default(),
             confirm_dialog_open: false,
             test_clock: None,
-            server_code_status: "SERVER CODE: NOT UPDATED".to_string(),
+            server_code_status: "SERVER CODE: UNKNOWN".to_string(),
             snapshot_stale: false,
             snapshot_stale_reason: String::new(),
             unreconciled_commands: Vec::new(),
@@ -9161,11 +9161,25 @@ mod tests {
     #[test]
     fn test_server_code_status_projection() {
         let mut st = LiveState::default();
-        assert_eq!(st.server_code_status, "SERVER CODE: NOT UPDATED");
+        assert_eq!(st.server_code_status, "SERVER CODE: UNKNOWN");
         let view_default = project(&st);
         assert_eq!(
             view_default.footer.server_code_status,
-            "SERVER CODE: NOT UPDATED"
+            "SERVER CODE: UNKNOWN"
+        );
+
+        // 0. Snapshot with server_code section stating CHECKING
+        st.apply_snapshot(&serde_json::json!({
+            "server_code": {
+                "status": "SERVER CODE: CHECKING",
+                "state": "CHECKING",
+            }
+        }));
+        assert_eq!(st.server_code_status, "SERVER CODE: CHECKING");
+        let view_checking = project(&st);
+        assert_eq!(
+            view_checking.footer.server_code_status,
+            "SERVER CODE: CHECKING"
         );
 
         // 1. Snapshot with server_code section stating UPDATED

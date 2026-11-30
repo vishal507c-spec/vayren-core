@@ -232,6 +232,7 @@ class BrokerManager:
         """Watchdog: transition stuck in-progress auth attempts to ERROR after AUTH_TIMEOUT_S."""
         import time as _time
 
+        timed_out = False
         with self._lock:
             state = self._states.get(broker_id, {})
             status = state.get("status")
@@ -239,16 +240,23 @@ class BrokerManager:
                 started = self._auth_started_at.get(broker_id)
                 if started is not None and (_time.monotonic() - started > self.AUTH_TIMEOUT_S):
                     self._auth_started_at.pop(broker_id, None)
+                    # Bump generation so a late background activation cannot commit CONNECTED.
+                    self._generations[broker_id] = int(self._generations.get(broker_id, 0)) + 1
                     state["status"] = BrokerStatus.ERROR
                     state["reason"] = "authentication timed out after 30s — please retry"
-                    self._touch_error(broker_id, "TIMEOUT", state["reason"])
-                    self._audit.record(
-                        broker_id=broker_id,
-                        action="auth timeout",
-                        result="ERROR",
-                        reason="operation exceeded 30s watchdog",
-                    )
-                    self._bump_version(broker_id)
+                    timed_out = True
+        if timed_out:
+            self._touch_error(
+                broker_id, "TIMEOUT", "authentication timed out after 30s — please retry"
+            )
+            self._audit.record(
+                broker_id=broker_id,
+                action="auth timeout",
+                result="ERROR",
+                reason="operation exceeded 30s watchdog",
+            )
+            self._bump_version(broker_id)
+            self.state_changed.emit(broker_id)
 
     @staticmethod
     def _default_specs() -> dict[str, BrokerSpec]:
@@ -705,6 +713,7 @@ class BrokerManager:
             self._generations[broker_id] = int(self._generations.get(broker_id, 0)) + 1
             generation = int(self._generations[broker_id])
             self._desired[broker_id] = "CONNECTED"
+            self._auth_started_at.pop(broker_id, None)
         self._save_intents()
         self._audit.record(
             request_id=request_id,
@@ -980,7 +989,10 @@ class BrokerManager:
         else:
             status_raw = str(raw_status or "UNKNOWN")
         configured = bool(state.get("configured", False))
+        reason_text = str(state.get("reason", "") or "")
         unified_state = map_broker_status(status_raw, configured)
+        if status_raw == "CONFIGURING" and "verifying" in reason_text.lower():
+            unified_state = "VERIFYING"
         # Partial-leg failures degrade; rate-limit backoff wins over CONNECTED.
         # Simple and explicit: a leg that reports a FAILED state means the
         # unified session cannot be presented as fully CONNECTED.
@@ -1007,7 +1019,6 @@ class BrokerManager:
         ):
             verified_age = max(0.0, time.monotonic() - last_verified_epoch)
             stale = verified_age > self.VERIFICATION_STALE_AFTER_S
-        reason_text = str(state.get("reason", "") or "")
         if stale and unified_state == "CONNECTED":
             # An old "all checks passed" must never be presented as current.
             unified_state = "CHECKING"
@@ -1484,6 +1495,17 @@ class BrokerManager:
         try:
             ok, message = auto_auth(config, self._session_store(spec))
         except Exception as exc:
+            if (
+                generation != self._generation(spec.broker_id)
+                or self._desired_state(spec.broker_id) != "CONNECTED"
+            ):
+                self._audit.record(
+                    broker_id=spec.broker_id,
+                    action="AUTO_AUTH discarded",
+                    result="stale-generation",
+                    reason="superseded or timed out during auth",
+                )
+                return True
             kind, safe = classify_exception(exc)
             if kind == "RATE_LIMITED":
                 delay = self._arm_rate_limit(spec.broker_id, safe)
@@ -1492,6 +1514,8 @@ class BrokerManager:
                     BrokerStatus.ERROR,
                     f"rate limited by venue — retry in {delay:.0f}s: {redact(safe)}",
                 )
+            elif kind in ("NETWORK", "TIMEOUT"):
+                self._set_status(spec.broker_id, BrokerStatus.DISCONNECTED, redact(safe))
             else:
                 self._set_status(
                     spec.broker_id,
@@ -1500,6 +1524,17 @@ class BrokerManager:
                 )
             self._touch_error(spec.broker_id, kind, safe)
             self._bump_version(spec.broker_id)
+            return True
+        if (
+            generation != self._generation(spec.broker_id)
+            or self._desired_state(spec.broker_id) != "CONNECTED"
+        ):
+            self._audit.record(
+                broker_id=spec.broker_id,
+                action="AUTO_AUTH discarded",
+                result="stale-generation",
+                reason="superseded or timed out during auth",
+            )
             return True
         self._note(spec.broker_id, message)
         if not ok:
@@ -2190,9 +2225,48 @@ class BrokerManager:
             state["checks"] = {"connection": "READY", "account": "READY"}
         details = self._empty_details()
         account_id = ""
-        with contextlib.suppress(Exception):
+        account_error: tuple[str, str] | None = None
+        try:
             account_id = self._account_id_of(adapter.account())
             details["account_id"] = account_id
+        except Exception as exc:
+            kind, safe = classify_exception(exc)
+            account_error = (kind, redact(safe))
+        if (
+            generation != self._generation(spec.broker_id)
+            or self._desired_state(spec.broker_id) != "CONNECTED"
+        ):
+            with contextlib.suppress(Exception):
+                if md is not None and hasattr(md, "disconnect"):
+                    md.disconnect()
+            with contextlib.suppress(Exception):
+                if hasattr(adapter, "disconnect"):
+                    adapter.disconnect()
+            self._audit.record(
+                broker_id=spec.broker_id,
+                action="ACTIVATE discarded",
+                result="stale-generation",
+                reason="superseded or timed out during verification",
+            )
+            return
+        if account_error is not None:
+            kind, safe = account_error
+            if kind in ("AUTH_EXPIRED", "AUTH_INVALID"):
+                self._set_status(
+                    spec.broker_id, BrokerStatus.LOGIN_REQUIRED, f"login required — {safe}"
+                )
+            elif kind in ("NETWORK", "TIMEOUT"):
+                self._set_status(spec.broker_id, BrokerStatus.DISCONNECTED, safe)
+            elif kind == "RATE_LIMITED":
+                delay = self._arm_rate_limit(spec.broker_id, safe)
+                self._set_status(
+                    spec.broker_id, BrokerStatus.ERROR, f"rate limited — retry in {delay:.0f}s"
+                )
+            else:
+                self._set_status(spec.broker_id, BrokerStatus.ACCOUNT_NOT_READY, safe)
+            self._touch_error(spec.broker_id, kind, safe)
+            self._bump_version(spec.broker_id)
+            return
         if not account_id:
             self._set_status(
                 spec.broker_id,
@@ -2339,7 +2413,7 @@ class BrokerManager:
             state["status"] = status
             state["reason"] = reason
             if status in (BrokerStatus.AUTHENTICATING, BrokerStatus.CONFIGURING):
-                self._auth_started_at[broker_id] = _time.monotonic()
+                self._auth_started_at.setdefault(broker_id, _time.monotonic())
             else:
                 self._auth_started_at.pop(broker_id, None)
             if status is BrokerStatus.NOT_CONFIGURED:

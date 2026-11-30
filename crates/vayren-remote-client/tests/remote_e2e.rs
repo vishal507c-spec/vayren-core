@@ -93,7 +93,13 @@ fn run_fake(addr_tx: Sender<String>, directives: Receiver<Directive>, seq_start:
         }
         let _ = socket.send(Message::text(envelope(
             "welcome",
-            json!({"connection_id": "c1", "role": "trade", "server_time": "t"}),
+            json!({
+                "connection_id": "c1",
+                "role": "trade",
+                "server_time": "t",
+                "gateway_instance_id": format!("inst-{connections}"),
+                "gateway_pid": 1000 + connections,
+            }),
             None,
             None,
         )));
@@ -660,4 +666,23 @@ fn stale_snapshot_flag_sets_stale_state_and_silent_upgrade_times_out() {
         "expected Timeout, got {err}"
     );
     assert!(t0.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn gateway_instance_id_captured_and_changes_on_restart_reconnect() {
+    let (addr_tx, addr_rx) = mpsc::channel();
+    let (dir_tx, dir_rx) = mpsc::channel();
+    thread::spawn(move || run_fake(addr_tx, dir_rx, 10));
+    let url = format!("ws://{}/vayren/v1", addr_rx.recv().unwrap());
+
+    let (client1, _, _) = RemoteClient::connect(&url, TOKEN, STEP).unwrap();
+    assert_eq!(client1.gateway_instance_id(), "inst-1");
+    assert_eq!(client1.gateway_pid(), 1001);
+    drop(client1);
+
+    let (client2, _, _) = RemoteClient::connect(&url, TOKEN, STEP).unwrap();
+    assert_eq!(client2.gateway_instance_id(), "inst-2");
+    assert_eq!(client2.gateway_pid(), 1002);
+
+    let _ = dir_tx.send(Directive::Stop);
 }

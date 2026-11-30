@@ -308,6 +308,10 @@ pub struct RemoteClient {
     pub role: String,
     /// Latest backend `health` payload received in a `pong` heartbeat.
     pub last_pong_health: Option<serde_json::Value>,
+    /// Unique gateway process instance id reported in `welcome` / `pong`.
+    pub gateway_instance_id: String,
+    /// Gateway OS PID reported in `welcome` / `pong`.
+    pub gateway_pid: u64,
 }
 
 impl RemoteClient {
@@ -317,6 +321,14 @@ impl RemoteClient {
     /// refused).
     pub fn role_allows_commands(&self) -> bool {
         self.role == ROLE_TRADE
+    }
+
+    pub fn gateway_instance_id(&self) -> &str {
+        &self.gateway_instance_id
+    }
+
+    pub fn gateway_pid(&self) -> u64 {
+        self.gateway_pid
     }
 }
 
@@ -350,6 +362,8 @@ impl RemoteClient {
             last_seq: None,
             role: String::new(),
             last_pong_health: None,
+            gateway_instance_id: String::new(),
+            gateway_pid: 0,
         };
         client.state = ConnectionState::Authenticating;
         let rem_hello = deadline
@@ -474,6 +488,18 @@ impl RemoteClient {
             }
             if message.msg_type == "pong" {
                 self.last_pong_health = message.payload.get("health").cloned();
+                if let Some(h) = &self.last_pong_health {
+                    if let Some(inst) = h.get("gateway_instance_id").and_then(|v| v.as_str()) {
+                        if !inst.is_empty() {
+                            self.gateway_instance_id = inst.to_string();
+                        }
+                    }
+                    if let Some(pid) = h.get("gateway_pid").and_then(|v| v.as_u64()) {
+                        if pid > 0 {
+                            self.gateway_pid = pid;
+                        }
+                    }
+                }
             }
             let ev = classify(message);
             match &ev {
@@ -540,6 +566,18 @@ impl RemoteClient {
                 return Err(ClientError::Protocol(ProtocolError::new(code, detail)));
             }
             if message.msg_type == want {
+                if message.msg_type == "welcome" {
+                    if let Some(inst) = message
+                        .payload
+                        .get("gateway_instance_id")
+                        .and_then(|v| v.as_str())
+                    {
+                        self.gateway_instance_id = inst.to_string();
+                    }
+                    if let Some(pid) = message.payload.get("gateway_pid").and_then(|v| v.as_u64()) {
+                        self.gateway_pid = pid;
+                    }
+                }
                 return Ok(classify(message));
             }
         }

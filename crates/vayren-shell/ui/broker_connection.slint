@@ -116,15 +116,17 @@ export component BrokerConnectionWorkspace inherits Rectangle {
     callback set-default-requested(string);
 
     // ── EC2 Server & Trading Worker Runtime (gateway management) ──
-    in property <string> server-status: "CONNECTED";
-    in property <int> server-status-tone: 1;
-    in property <string> worker-status: "STOPPED";
-    in property <int> worker-status-tone: 2;
-    in property <string> server-code-status: "SERVER CODE: NOT UPDATED";
-    in property <string> server-metrics: "RAM: 41% · Disk: 88% · Up: 27d";
+    in property <string> server-status: "DISCONNECTED";
+    in property <int> server-status-tone: 0;
+    in property <string> worker-status: "UNKNOWN";
+    in property <int> worker-status-tone: 0;
+    in property <string> server-code-status: "SERVER CODE: UNKNOWN";
+    in property <string> server-metrics: "RAM: — · Disk: — · Up: —";
+    in property <string> server-host-label: "";
     in property <string> server-op-feedback: "";
     in property <int> server-op-tone: 0;
     in property <bool> server-op-busy: false;
+    in property <bool> server-restart-active: false;
 
     callback server-op-health();
     callback server-op-restart();
@@ -142,6 +144,20 @@ export component BrokerConnectionWorkspace inherits Rectangle {
 
     function is-default-broker() -> bool {
         return root.default-id != "" && root.default-id == root.broker-id;
+    }
+
+    function server-code-tone() -> int {
+        if (root.server-code-status == "SERVER CODE: UPDATED") { return 1; }
+        if (root.server-code-status == "SERVER CODE: CHECKING") { return 2; }
+        if (root.server-code-status == "SERVER CODE: NOT UPDATED") { return 3; }
+        return 0;
+    }
+
+    function server-code-ink() -> color {
+        if (root.server-code-status == "SERVER CODE: UPDATED") { return VayrenPalette.pos; }
+        if (root.server-code-status == "SERVER CODE: CHECKING") { return VayrenPalette.amber; }
+        if (root.server-code-status == "SERVER CODE: NOT UPDATED") { return VayrenPalette.neg; }
+        return VayrenPalette.muted;
     }
 
     function field-text(i: int) -> string {
@@ -317,12 +333,17 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                         }
                         HorizontalLayout {
                             spacing: VayrenDesign.sp-sm;
-                            VStatusDot {
-                                tone: row.status-tone;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                VStatusDot {
+                                    tone: row.status-tone;
+                                }
                             }
                             Text {
                                 text: row.status-label;
                                 color: row.status-tone == 1 ? VayrenPalette.pos
+                                    : row.status-tone == 2 ? VayrenPalette.amber
                                     : row.status-tone == 3 ? VayrenPalette.neg
                                     : VayrenPalette.muted;
                                 font-size: VayrenDesign.fs-label;
@@ -403,23 +424,25 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                             vertical-alignment: center;
                         }
                         Text {
-                            text: "ip-172-31";
+                            text: root.server-host-label != "" ? root.server-host-label : "local";
                             color: VayrenPalette.faint;
                             font-size: VayrenDesign.fs-label;
                             font-weight: 600;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
 
                     // Gateway Status Row
                     HorizontalLayout {
                         spacing: VayrenDesign.sp-sm;
-                        VStatusDot { tone: root.server-status-tone; }
+                        VerticalLayout { alignment: center; horizontal-stretch: 0; VStatusDot { tone: root.server-status-tone; } }
                         Text {
                             text: "Server: " + root.server-status;
                             color: root.server-status-tone == 1 ? VayrenPalette.pos
                                 : root.server-status-tone == 2 ? VayrenPalette.amber
-                                : VayrenPalette.neg;
+                                : root.server-status-tone == 3 ? VayrenPalette.neg
+                                : VayrenPalette.muted;
                             font-size: VayrenDesign.fs-label;
                             font-weight: 700;
                             vertical-alignment: center;
@@ -430,36 +453,40 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                     // Trading Worker Status Row (DISTINCT BADGE!)
                     HorizontalLayout {
                         spacing: VayrenDesign.sp-sm;
-                        VStatusDot { tone: root.worker-status-tone; }
+                        VerticalLayout { alignment: center; horizontal-stretch: 0; VStatusDot { tone: root.worker-status-tone; } }
                         Text {
                             text: "Worker: " + root.worker-status;
                             color: root.worker-status-tone == 1 ? VayrenPalette.pos
                                 : root.worker-status-tone == 2 ? VayrenPalette.amber
-                                : VayrenPalette.neg;
+                                : root.worker-status-tone == 3 ? VayrenPalette.neg
+                                : VayrenPalette.muted;
                             font-size: VayrenDesign.fs-label;
                             font-weight: 700;
                             vertical-alignment: center;
                             overflow: elide;
                         }
                     }
-                    // Server Code Status Row
-                    HorizontalLayout {
-                        spacing: VayrenDesign.sp-sm;
-                        VStatusDot { tone: root.server-code-status == "SERVER CODE: UPDATED" ? 1 : 3; }
-                        Rectangle {
-                            width: code-text.width;
-                            code-text := Text {
+                    // Server Code Status Row (click to re-verify SHAs)
+                    Rectangle {
+                        height: 18px;
+                        border-radius: 3px;
+                        background: code-ta.has-hover ? VayrenPalette.hover : transparent;
+                        HorizontalLayout {
+                            spacing: VayrenDesign.sp-sm;
+                            VerticalLayout { alignment: center; horizontal-stretch: 0; VStatusDot { tone: root.server-code-tone(); } }
+                            Text {
                                 text: root.server-code-status;
-                                color: root.server-code-status == "SERVER CODE: UPDATED" ? VayrenPalette.pos : VayrenPalette.neg;
+                                color: root.server-code-ink();
                                 font-size: VayrenDesign.fs-label;
                                 font-weight: 700;
                                 vertical-alignment: center;
                                 overflow: elide;
+                                horizontal-stretch: 1;
                             }
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.refresh-server-code(); }
-                            }
+                        }
+                        code-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.refresh-server-code(); }
                         }
                     }
 
@@ -471,15 +498,15 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                         border-width: 1px;
                         border-color: VayrenPalette.hairline;
                         HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
+                            padding-left: 6px;
+                            padding-right: 6px;
                             alignment: center;
                             Text {
-                                text: root.server-metrics != "" ? root.server-metrics : "RAM: 41% · Disk: 88%";
+                                text: root.server-metrics != "" ? root.server-metrics : "RAM: — · Disk: — · Up: —";
                                 color: VayrenPalette.muted;
-                                font-size: VayrenDesign.fs-label;
+                                font-size: 10px;
                                 font-weight: 600;
-                                letter-spacing: 0.3px;
+                                letter-spacing: 0.1px;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
@@ -490,6 +517,7 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                         text: root.server-op-feedback;
                         color: root.server-op-tone == 3 ? VayrenPalette.neg
                             : root.server-op-tone == 1 ? VayrenPalette.pos
+                            : root.server-op-tone == 2 ? VayrenPalette.amber
                             : VayrenPalette.accent;
                         font-size: VayrenDesign.fs-label;
                         wrap: word-wrap;
@@ -503,13 +531,13 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                         VButton {
                             label: "HEALTH";
                             variant: 2;
-                            enabled: !root.server-op-busy;
+                            enabled: !root.server-op-busy && !root.server-restart-active;
                             clicked => { root.server-op-health(); }
                         }
                         VButton {
                             label: "BACKUP";
                             variant: 2;
-                            enabled: !root.server-op-busy;
+                            enabled: !root.server-op-busy && !root.server-restart-active;
                             clicked => { root.server-op-backup(); }
                         }
                     }
@@ -520,17 +548,16 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                         VButton {
                             label: "LOGS";
                             variant: 2;
-                            enabled: !root.server-op-busy;
+                            enabled: !root.server-op-busy && !root.server-restart-active;
                             clicked => { root.server-op-logs(); }
                         }
                         VButton {
-                            label: "RESTART";
+                            label: root.server-restart-active ? "RESTARTING…" : "RESTART";
                             variant: 3;
-                            // Server-side op_restart_gateway already refuses while a
-                            // LIVE session is RUNNING. Gating on the *worker* status
-                            // here made the button permanently disabled after any
-                            // health snapshot reported RUNNING.
-                            enabled: !root.server-op-busy;
+                            // Blocked while any server op or active restart verification
+                            // cycle is in progress so double-clicks cannot spawn duplicate
+                            // systemd restarts.
+                            enabled: !root.server-op-busy && !root.server-restart-active;
                             clicked => { root.server-op-restart(); }
                         }
                     }
@@ -638,13 +665,14 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                                     font-weight: 700;
                                     vertical-alignment: center;
                                 }
-                                // Clickable only when it would actually
-                                // change something, and never while a save
-                                // is already in flight (no duplicate submits).
-                                default-ta := TouchArea {
-                                    enabled: !root.is-default-broker() && !root.default-saving && root.broker-id != "";
-                                    clicked => { root.set-default-requested(root.broker-id); }
-                                }
+                            }
+                            // Covers the whole pill cleanly without consuming HorizontalLayout space.
+                            default-ta := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: !root.is-default-broker() && !root.default-saving && root.broker-id != "" ? pointer : default;
+                                enabled: !root.is-default-broker() && !root.default-saving && root.broker-id != "";
+                                clicked => { root.set-default-requested(root.broker-id); }
                             }
                         }
                         // Trailing status cluster (nested so the row has no
@@ -663,8 +691,12 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                                     padding-left: VayrenDesign.sp-md;
                                     padding-right: VayrenDesign.sp-md;
                                     spacing: 6px;
-                                    VStatusDot {
-                                        tone: root.status-pill-tone;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        VStatusDot {
+                                            tone: root.status-pill-tone;
+                                        }
                                     }
                                     Text {
                                         text: root.status-pill-label;
@@ -736,7 +768,7 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                                         vertical-alignment: center;
                                     }
                                     Text {
-                                        text: root.is-degraded ? "Account Connected (Degraded)" : "Account Connected & Verified";
+                                        text: root.is-degraded ? "Account Connected (Degraded)" : "Broker Verified";
                                         color: VayrenPalette.text;
                                         font-size: VayrenDesign.fs-table;
                                         font-weight: 700;
@@ -749,10 +781,12 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                                         vertical-alignment: center;
                                     }
                                     Text {
-                                        text: root.is-degraded ? "Not ready — check degraded legs" : "Live trading ready";
+                                        text: root.is-degraded ? "Check degraded legs" : "See LIVE for readiness";
                                         color: root.is-degraded ? VayrenPalette.amber : VayrenPalette.pos;
                                         font-size: VayrenDesign.fs-small;
                                         vertical-alignment: center;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
                                     }
                                     Rectangle { horizontal-stretch: 1; background: transparent; }
                                     Rectangle {
@@ -1012,23 +1046,30 @@ field-input := TextInput {
                                 }
                             }
 
-                            // Active live authenticating status card
+                            // Active live authenticating / verifying status card
                             if !root.form-enabled && !root.is-connected && !root.is-failed: Rectangle {
                                 height: 42px;
                                 border-radius: VayrenDesign.radius;
-                                background: VayrenPalette.focus-ring;
+                                background: VayrenPalette.warn-dim;
                                 border-width: 1px;
-                                border-color: VayrenPalette.accent-dim;
+                                border-color: VayrenPalette.amber;
                                 HorizontalLayout {
+                                    padding-left: VayrenDesign.sp-md;
+                                    padding-right: VayrenDesign.sp-md;
                                     alignment: center;
                                     spacing: VayrenDesign.sp-md;
-                                    VStatusDot { tone: 2; }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 0;
+                                        VStatusDot { tone: 2; }
+                                    }
                                     Text {
                                         text: root.status-message != "" ? root.status-message : "Authenticating with " + root.broker-display-name + "…";
-                                        color: VayrenPalette.accent;
+                                        color: VayrenPalette.amber;
                                         font-size: VayrenDesign.fs-small;
                                         font-weight: 700;
                                         vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
                             }
@@ -1179,22 +1220,27 @@ field-input := TextInput {
                             // Live connection state feedback card (Clear View)
                             Rectangle {
                                 border-radius: VayrenDesign.radius;
-                                background: root.is-connected ? (root.is-degraded ? VayrenPalette.warn-dim : VayrenPalette.pos-dim) : root.is-failed ? VayrenPalette.neg-dim : !root.form-enabled ? VayrenPalette.focus-ring : VayrenPalette.bg1;
+                                background: root.is-connected ? (root.is-degraded ? VayrenPalette.warn-dim : VayrenPalette.pos-dim) : root.is-failed ? VayrenPalette.neg-dim : !root.form-enabled ? VayrenPalette.warn-dim : VayrenPalette.bg1;
                                 border-width: 1px;
-                                border-color: root.is-connected ? (root.is-degraded ? VayrenPalette.amber : VayrenPalette.pos) : root.is-failed ? VayrenPalette.neg : !root.form-enabled ? VayrenPalette.accent-dim : VayrenPalette.hairline;
+                                border-color: root.is-connected ? (root.is-degraded ? VayrenPalette.amber : VayrenPalette.pos) : root.is-failed ? VayrenPalette.neg : !root.form-enabled ? VayrenPalette.amber : VayrenPalette.hairline;
                                 VerticalLayout {
                                     padding: VayrenDesign.sp-md;
                                     spacing: 4px;
                                     HorizontalLayout {
                                         spacing: VayrenDesign.sp-sm;
                                         alignment: start;
-                                        VStatusDot { tone: root.is-connected ? (root.is-degraded ? 2 : 1) : root.is-failed ? 3 : !root.form-enabled ? 2 : 0; }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            VStatusDot { tone: root.is-connected ? (root.is-degraded ? 2 : 1) : root.is-failed ? 3 : !root.form-enabled ? 2 : 0; }
+                                        }
                                         Text {
-                                            text: root.is-connected ? (root.is-degraded ? "Connected (Degraded)" : "Connected & Verified") : root.is-failed ? "Connection Failed" : !root.form-enabled ? "Authenticating…" : "Ready to Connect";
-                                            color: root.is-connected ? (root.is-degraded ? VayrenPalette.amber : VayrenPalette.pos) : root.is-failed ? VayrenPalette.neg : !root.form-enabled ? VayrenPalette.accent : VayrenPalette.text;
+                                            text: root.is-connected ? (root.is-degraded ? "Connected (Degraded)" : "Connected & Verified") : root.is-failed ? "Connection Failed" : !root.form-enabled ? (root.status-pill-label != "" ? root.status-pill-label : "Connecting…") : "Ready to Connect";
+                                            color: root.is-connected ? (root.is-degraded ? VayrenPalette.amber : VayrenPalette.pos) : root.is-failed ? VayrenPalette.neg : !root.form-enabled ? VayrenPalette.amber : VayrenPalette.text;
                                             font-size: VayrenDesign.fs-small;
                                             font-weight: 700;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                     }
                                     if root.session-origin != "": Text {
@@ -1204,9 +1250,9 @@ field-input := TextInput {
                                         wrap: word-wrap;
                                     }
                                     Text {
-                                        text: root.is-connected ? (root.status-message != "" ? root.status-message : (root.is-degraded ? "Session degraded — check connection legs." : "Session active & verified. Ready to trade."))
+                                        text: root.is-connected ? (root.status-message != "" ? root.status-message : (root.is-degraded ? "Session degraded — check connection legs." : "Broker session active & verified — check LIVE for readiness."))
                                             : root.is-failed ? (root.error-message != "" ? root.error-message : "Authentication failed. Check credentials and retry.")
-                                            : !root.form-enabled ? "Verifying credentials, 2FA and establishing secure session…"
+                                            : !root.form-enabled ? (root.status-message != "" ? root.status-message : "Verifying credentials, 2FA and establishing secure session…")
                                             : "Enter your credentials and click connect.";
                                         color: VayrenPalette.muted;
                                         font-size: VayrenDesign.fs-label;

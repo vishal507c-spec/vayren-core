@@ -29,6 +29,7 @@ SESSION_STATES = (
     "RETRY_WAIT",
     "AUTH_REQUIRED",
     "LOGIN_REQUIRED",
+    "SESSION_EXPIRED",
     "RECONNECTING",
     "ERROR",
     "FAILED",
@@ -41,6 +42,7 @@ LEG_NAMES = ("rest", "market_ws", "order_ws")
 _BROKER_STATUS_MAP = {
     "NOT_CONFIGURED": "DISCONNECTED",
     "LOGIN_REQUIRED": "LOGIN_REQUIRED",
+    "SESSION_EXPIRED": "SESSION_EXPIRED",
     "AUTH_REQUIRED": "LOGIN_REQUIRED",
     "AUTHENTICATING": "CONNECTING",
     "CONFIGURING": "CONNECTING",
@@ -87,6 +89,9 @@ def next_action_for(state: str) -> str:
         "FETCHING_TOKEN": "Wait — acquiring session tokens",
         "LOGIN_REQUIRED": (
             "Daily token expired or login required — click CONNECT in SYSTEM → BROKERS"
+        ),
+        "SESSION_EXPIRED": (
+            "Session expired — click CONNECT in SYSTEM → BROKERS to re-authenticate"
         ),
         "AUTH_REQUIRED": (
             "Daily token expired or login required — click CONNECT in SYSTEM → BROKERS"

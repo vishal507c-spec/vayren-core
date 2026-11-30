@@ -197,6 +197,16 @@ class WsClient:
                 return json.loads(payload.decode("utf-8"))
         return None
 
+    def recv_reply(self, timeout: float = 5.0) -> dict[str, Any] | None:
+        """Next non-broadcast RPC reply (skipping background state_update ticks)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = max(0.1, deadline - time.monotonic())
+            msg = self.recv_obj(timeout=remaining)
+            if msg is None or msg.get("type") != "state_update":
+                return msg
+        return None
+
     def close(self) -> None:
         with contextlib.suppress(OSError):
             self.sock.close()
@@ -249,6 +259,8 @@ def test_hello_gets_welcome_and_snapshot(live_server: Any) -> None:
     client, welcome, snapshot = authed_client(server)
     try:
         assert welcome["payload"]["role"] == "trade"
+        assert welcome["payload"]["gateway_instance_id"]
+        assert int(welcome["payload"]["gateway_pid"]) > 0
         assert welcome["v"] == SCHEMA_VERSION
         sections = snapshot["payload"]["snapshot"]
         for section in (
@@ -507,14 +519,14 @@ def test_unknown_channel_still_rejected(live_server: Any) -> None:
                 "payload": {"channels": ["recovery", "not-a-channel"]},
             }
         )
-        error = client.recv_obj()
+        error = client.recv_reply()
         assert error is not None and error["type"] == "error", error
         assert error["payload"]["code"] == "BAD_MESSAGE"
         assert error["payload"]["detail"] == "unknown channels: ['not-a-channel']"
 
         # The rejected subscription must not poison the connection.
         client.send_obj({"type": "ping", "v": 1, "payload": {}})
-        pong = client.recv_obj()
+        pong = client.recv_reply()
         assert pong is not None and pong["type"] == "pong", pong
     finally:
         client.close()
@@ -649,7 +661,7 @@ def test_start_requires_explicit_confirmation(live_server: Any) -> None:
                 "payload": {"action": "start", "params": {}},
             }
         )
-        error = client.recv_obj()
+        error = client.recv_reply()
         assert error is not None and error["type"] == "error"
         assert error["payload"]["code"] == "COMMAND_REJECTED"
         assert gateway.commands == []
@@ -661,9 +673,9 @@ def test_start_requires_explicit_confirmation(live_server: Any) -> None:
                 "payload": {"action": "start", "params": {"confirmed": True}},
             }
         )
-        accepted = client.recv_obj()
+        accepted = client.recv_reply()
         assert accepted is not None and accepted["type"] == "command_accepted"
-        result = client.recv_obj()
+        result = client.recv_reply()
         assert result is not None and result["type"] == "command_result"
         assert result["payload"]["session_status"] == "RUNNING"
         assert gateway.commands[-1]["confirmed"] is True
@@ -683,7 +695,7 @@ def test_unknown_action_rejected(live_server: Any) -> None:
                 "payload": {"action": "place_fyers_order"},
             }
         )
-        error = client.recv_obj()
+        error = client.recv_reply()
         assert error is not None and error["payload"]["code"] == "UNKNOWN_COMMAND"
         assert gateway.commands == []
     finally:
@@ -697,9 +709,9 @@ def test_gate_blockers_preserved_in_result(live_server: Any) -> None:
         client.send_obj(
             {"type": "command", "v": 1, "request_id": "r-6", "payload": {"action": "stop"}}
         )
-        accepted = client.recv_obj()
+        accepted = client.recv_reply()
         assert accepted is not None and accepted["type"] == "command_accepted"
-        result = client.recv_obj()
+        result = client.recv_reply()
         assert result is not None and result["type"] == "command_result"
         assert result["payload"]["start_blockers"] == ["no strategy selected"]
         assert result["payload"].get("session_status") in (None, "STOPPED")
@@ -712,11 +724,11 @@ def test_malformed_message_does_not_kill_connection(live_server: Any) -> None:
     client, _welcome, _snapshot = authed_client(server)
     try:
         client.send_raw(b"this is not json")
-        error = client.recv_obj()
+        error = client.recv_reply()
         assert error is not None and error["type"] == "error"
         assert error["payload"]["code"] == "BAD_MESSAGE"
         client.send_obj({"type": "ping", "v": 1, "payload": {}})
-        pong = client.recv_obj()
+        pong = client.recv_reply()
         assert pong is not None and pong["type"] == "pong"
     finally:
         client.close()
@@ -727,7 +739,7 @@ def test_unsupported_schema_version_rejected(live_server: Any) -> None:
     client = WsClient(server.port)
     try:
         client.send_obj({"type": "hello", "v": 99, "payload": {"token": TRADE_TOKEN}})
-        error = client.recv_obj()
+        error = client.recv_reply()
         assert error is not None and error["type"] == "error"
         assert error["payload"]["code"] == "UNSUPPORTED_VERSION"
     finally:
@@ -739,7 +751,7 @@ def test_ping_gets_pong(live_server: Any) -> None:
     client, _welcome, _snapshot = authed_client(server)
     try:
         client.send_obj({"type": "ping", "v": 1, "payload": {}})
-        pong = client.recv_obj()
+        pong = client.recv_reply()
         assert pong is not None and pong["type"] == "pong"
     finally:
         client.close()
@@ -816,11 +828,11 @@ def test_no_broker_secrets_on_wire(live_server: Any) -> None:
         client.send_obj(
             {"type": "command", "v": 1, "request_id": "r-7", "payload": {"action": "stop"}}
         )
-        result = client.recv_obj()
+        result = client.recv_reply()
         assert result is not None
         seen.append(result)
         client.send_obj({"type": "ping", "v": 1, "payload": {}})
-        pong = client.recv_obj()
+        pong = client.recv_reply()
         assert pong is not None
         seen.append(pong)
     finally:

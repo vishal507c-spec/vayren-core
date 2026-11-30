@@ -9,8 +9,10 @@ deployed working directory on EC2:
 Status rule:
 - "SERVER CODE: UPDATED" if and only if github_sha == deployed_sha == running_sha
   and all three are non-empty valid git commit hashes.
-- "SERVER CODE: NOT UPDATED" on ANY mismatch, missing/empty SHA, git error,
-  network timeout, or verification failure.
+- "SERVER CODE: NOT UPDATED" ONLY on a proven SHA mismatch among valid hashes.
+- "SERVER CODE: CHECKING" when background verification is currently in progress.
+- "SERVER CODE: UNKNOWN" when GitHub is unreachable/timed out or a SHA cannot
+  be resolved (never falsely report NOT UPDATED when GitHub is unreachable).
 """
 
 from __future__ import annotations
@@ -28,6 +30,13 @@ logger = logging.getLogger("remote.server_code_status")
 
 STATUS_UPDATED = "SERVER CODE: UPDATED"
 STATUS_NOT_UPDATED = "SERVER CODE: NOT UPDATED"
+STATUS_CHECKING = "SERVER CODE: CHECKING"
+STATUS_UNKNOWN = "SERVER CODE: UNKNOWN"
+
+STATE_UPDATED = "UPDATED"
+STATE_NOT_UPDATED = "NOT_UPDATED"
+STATE_CHECKING = "CHECKING"
+STATE_UNKNOWN = "UNKNOWN"
 
 DEFAULT_CACHE_TTL_S = 30.0
 GIT_TIMEOUT_S = 5.0
@@ -134,6 +143,35 @@ def fetch_github_origin_sha(repo_dir: Path) -> str:
     return ""
 
 
+def _state_for_status(status_text: str) -> str:
+    """Normalized machine state for a server_code status string."""
+    if status_text == STATUS_UPDATED:
+        return STATE_UPDATED
+    if status_text == STATUS_NOT_UPDATED:
+        return STATE_NOT_UPDATED
+    if status_text == STATUS_CHECKING:
+        return STATE_CHECKING
+    return STATE_UNKNOWN
+
+
+def _read_tracked_dirty_files(repo_dir: Path) -> list[str]:
+    """Return tracked modified/staged file paths (ignores untracked runtime logs)."""
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return [line.strip() for line in proc.stdout.splitlines() if line.strip()][:20]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to inspect tracked git dirty state in %s: %s", repo_dir, exc)
+    return []
+
+
 def evaluate_code_status(
     github_sha: str, deployed_sha: str, running_sha: str
 ) -> tuple[str, bool, str]:
@@ -141,18 +179,19 @@ def evaluate_code_status(
 
     Returns (status_text, is_updated, detail_reason).
     Only returns STATUS_UPDATED when all three SHAs are non-empty valid hashes
-    and are identical.
+    and are identical. Missing/unreachable SHAs return STATUS_UNKNOWN instead
+    of falsely claiming NOT UPDATED.
     """
     g = (github_sha or "").strip().lower()
     d = (deployed_sha or "").strip().lower()
     r = (running_sha or "").strip().lower()
 
     if not _is_valid_sha(g):
-        return STATUS_NOT_UPDATED, False, "GitHub origin/main SHA unreachable or invalid"
+        return STATUS_UNKNOWN, False, "GitHub origin/main SHA unreachable or invalid"
     if not _is_valid_sha(d):
-        return STATUS_NOT_UPDATED, False, "Deployed working tree SHA unavailable or invalid"
+        return STATUS_UNKNOWN, False, "Deployed working tree SHA unavailable or invalid"
     if not _is_valid_sha(r):
-        return STATUS_NOT_UPDATED, False, "In-memory running service SHA unavailable or invalid"
+        return STATUS_UNKNOWN, False, "In-memory running service SHA unavailable or invalid"
 
     if g != d:
         return STATUS_NOT_UPDATED, False, f"Deployed SHA ({d[:7]}) does not match GitHub ({g[:7]})"
@@ -179,19 +218,24 @@ def _compute_server_code_status(repo_dir: str | Path | None = None) -> dict[str,
     running_sha = get_running_sha(resolved)
     deployed_sha = _read_head_commit_sha(resolved)
     github_sha = fetch_github_origin_sha(resolved)
+    dirty_files = _read_tracked_dirty_files(resolved)
 
     status_text, is_updated, detail = evaluate_code_status(
         github_sha=github_sha,
         deployed_sha=deployed_sha,
         running_sha=running_sha,
     )
+    if is_updated and dirty_files:
+        detail = f"{detail} (warning: {len(dirty_files)} dirty tracked file(s))"
 
     result = {
         "status": status_text,
+        "state": _state_for_status(status_text),
         "updated": is_updated,
         "github_sha": github_sha,
         "deployed_sha": deployed_sha,
         "running_sha": running_sha,
+        "dirty_tracked_count": len(dirty_files),
         "detail": detail,
         "last_checked": datetime.datetime.now(datetime.UTC).isoformat(),
     }
@@ -245,12 +289,14 @@ def get_server_code_status(
         running_sha = get_running_sha(resolved)
         deployed_sha = _read_head_commit_sha(resolved)
         stale_cached = {
-            "status": STATUS_NOT_UPDATED,
+            "status": STATUS_CHECKING,
+            "state": STATE_CHECKING,
             "updated": False,
             "github_sha": "",
             "deployed_sha": deployed_sha,
             "running_sha": running_sha,
-            "detail": "GitHub origin/main SHA refreshing in background",
+            "dirty_tracked_count": 0,
+            "detail": "GitHub origin/main SHA verification in progress",
             "last_checked": datetime.datetime.now(datetime.UTC).isoformat(),
         }
 

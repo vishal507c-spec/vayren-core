@@ -450,3 +450,85 @@ def test_broker_recovery_never_arms_live_or_places_orders() -> None:
     # Connecting the broker must NEVER automatically arm live trading
     assert snap["live_armed"] is False
     assert snap["strategy_running"] is False
+
+
+def test_auth_timeout_bumps_generation_and_blocks_late_activate(tmp_path: Any) -> None:
+    """Timeout watchdog must bump generation so late _activate cannot commit CONNECTED."""
+    store = _MemoryCredentialStore({"vayren:fyers": {"app_id": "APP-100", "secret": "shhh"}})
+    adapter = MagicMock()
+    adapter.connected = True
+    adapter.account.return_value = {"account_id": "XY12345"}
+    adapter.funds.return_value = {"available": 500.0}
+
+    spec = BrokerSpec(
+        broker_id="fyers",
+        display_name="FYERS",
+        config_service="vayren:fyers",
+        session_service="vayren:fyers:session",
+        required_config=("app_id", "secret"),
+        key_field="app_id",
+        build_adapter=lambda _k, _t, **_kw: adapter,
+    )
+    manager = BrokerManager(tmp_path, credential_store=store, specs={"fyers": spec})
+    manager._desired["fyers"] = "CONNECTED"
+    manager._generations["fyers"] = 2
+    manager._set_status("fyers", BrokerStatus.AUTHENTICATING, "authenticating…")
+    first_started = manager._auth_started_at["fyers"]
+    # Transitioning AUTHENTICATING -> CONFIGURING must keep the shared deadline start.
+    manager._set_status("fyers", BrokerStatus.CONFIGURING, "verifying account…")
+    assert manager._auth_started_at["fyers"] == first_started
+
+    manager._auth_started_at["fyers"] = 0.0
+    manager._check_auth_timeout("fyers")
+    assert manager.state("fyers")["status"] == BrokerStatus.ERROR
+    assert manager._generation("fyers") == 3
+
+    # Late worker completion from stale generation 2 must be discarded cleanly.
+    manager._activate(spec, {"app_id": "APP-100", "secret": "shhh"}, "tok-1", "ok", generation=2)
+    assert manager.state("fyers")["status"] == BrokerStatus.ERROR
+    manager.stop_worker()
+
+
+def test_configuring_verifying_account_projects_verifying_state(tmp_path: Any) -> None:
+    """CONFIGURING with verifying reason must project VERIFYING (step 4), not CONNECTING."""
+    store = _MemoryCredentialStore({"vayren:fyers": {"app_id": "APP-100", "secret": "shhh"}})
+    spec = BrokerSpec(
+        broker_id="fyers",
+        display_name="FYERS",
+        config_service="vayren:fyers",
+        session_service="vayren:fyers:session",
+        required_config=("app_id", "secret"),
+        key_field="app_id",
+    )
+    manager = BrokerManager(tmp_path, credential_store=store, specs={"fyers": spec})
+    manager._desired["fyers"] = "CONNECTED"
+    manager._set_status("fyers", BrokerStatus.CONFIGURING, "verifying account…")
+    snap = manager.get_session_snapshot("fyers")
+    assert snap["state"] == "VERIFYING"
+    assert map_broker_status("SESSION_EXPIRED", configured=True) == "SESSION_EXPIRED"
+    assert "re-authenticate" in next_action_for("SESSION_EXPIRED").lower()
+    manager.stop_worker()
+
+
+def test_activate_account_exception_sets_disconnected_on_timeout(tmp_path: Any) -> None:
+    """Timeout during adapter.account() verification must not stay stuck or silent."""
+    store = _MemoryCredentialStore({"vayren:fyers": {"app_id": "APP-100", "secret": "shhh"}})
+    adapter = MagicMock()
+    adapter.account.side_effect = TimeoutError("account fetch timed out")
+
+    spec = BrokerSpec(
+        broker_id="fyers",
+        display_name="FYERS",
+        config_service="vayren:fyers",
+        session_service="vayren:fyers:session",
+        required_config=("app_id", "secret"),
+        key_field="app_id",
+        build_adapter=lambda _k, _t, **_kw: adapter,
+    )
+    manager = BrokerManager(tmp_path, credential_store=store, specs={"fyers": spec})
+    manager._desired["fyers"] = "CONNECTED"
+    manager._generations["fyers"] = 1
+    manager._activate(spec, {"app_id": "APP-100", "secret": "shhh"}, "tok-1", "ok", generation=1)
+    assert manager.state("fyers")["status"] == BrokerStatus.DISCONNECTED
+    assert "timed out" in manager.state("fyers")["reason"].lower()
+    manager.stop_worker()

@@ -112,8 +112,9 @@ pub fn connection_state(status_raw: &str, configured: bool) -> ConnectionState {
         "DEGRADED" => ConnectionState::Connected,
         "AUTHENTICATING" | "CONFIGURING" | "CONNECTING" | "CHECKING" | "CHECKING SESSION"
         | "RECONNECTING" | "RATE LIMITED" | "RATE_LIMITED" => ConnectionState::Authenticating,
-        "VERIFYING" | "VERIFY" => ConnectionState::Verifying,
-        "LOGIN_REQUIRED" | "LOGIN REQUIRED" | "DISCONNECTED" => {
+        "FETCHING_TOKEN" | "GETTING_TOKEN" => ConnectionState::GettingToken,
+        "VERIFYING" | "VERIFYING_CONNECTION" | "VERIFY" => ConnectionState::Verifying,
+        "LOGIN_REQUIRED" | "LOGIN REQUIRED" | "SESSION_EXPIRED" | "DISCONNECTED" => {
             if configured {
                 ConnectionState::Ready
             } else {
@@ -142,10 +143,7 @@ pub fn connection_state(status_raw: &str, configured: bool) -> ConnectionState {
 
 /// True when the backend status string means an authenticated session exists.
 pub fn is_connected_status(status_raw: &str) -> bool {
-    matches!(
-        status_raw,
-        "CONNECTED" | "LIVE_READY" | "DEGRADED" | "VERIFYING" | "VERIFY"
-    )
+    matches!(status_raw, "CONNECTED" | "LIVE_READY" | "DEGRADED")
 }
 
 /// One sidebar row (a venue, never its secrets).

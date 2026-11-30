@@ -160,7 +160,14 @@ fn apply_authoritative_broker_ui(
     );
     ui.set_conn_broker_id(auth.broker_id.clone().into());
     ui.set_conn_display_name(auth.display_name.clone().into());
-    ui.set_conn_default_id(auth.broker_id.clone().into());
+    let authoritative_default = sections
+        .get("broker_session")
+        .and_then(|s| s.get("broker_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_lowercase)
+        .unwrap_or_else(|| auth.broker_id.clone());
+    ui.set_conn_default_id(authoritative_default.into());
     ui.set_conn_mark(
         auth.display_name
             .chars()
@@ -208,6 +215,19 @@ fn apply_authoritative_broker_ui(
     );
     ui.set_conn_saved_sentinel(vayren_shell::shell::SAVED_CREDENTIAL_SENTINEL.into());
     const SAVED_SENTINEL: &str = vayren_shell::shell::SAVED_CREDENTIAL_SENTINEL;
+    let prev_broker_id = form
+        .try_borrow()
+        .map(|f| f.broker_id.clone())
+        .unwrap_or_default();
+    let switched_broker = !prev_broker_id.eq_ignore_ascii_case(&auth.broker_id);
+    let getters: [fn(&vayren_shell::AppWindow) -> slint::SharedString; 6] = [
+        vayren_shell::AppWindow::get_broker_field_v0,
+        vayren_shell::AppWindow::get_broker_field_v1,
+        vayren_shell::AppWindow::get_broker_field_v2,
+        vayren_shell::AppWindow::get_broker_field_v3,
+        vayren_shell::AppWindow::get_broker_field_v4,
+        vayren_shell::AppWindow::get_broker_field_v5,
+    ];
     let setters: [fn(&vayren_shell::AppWindow, slint::SharedString); 6] = [
         vayren_shell::AppWindow::set_broker_field_v0,
         vayren_shell::AppWindow::set_broker_field_v1,
@@ -216,11 +236,18 @@ fn apply_authoritative_broker_ui(
         vayren_shell::AppWindow::set_broker_field_v4,
         vayren_shell::AppWindow::set_broker_field_v5,
     ];
-    for (i, _) in auth.field_keys.iter().enumerate() {
-        if let Some(setter) = setters.get(i) {
-            if auth.fields_configured {
-                setter(ui, SAVED_SENTINEL.into());
+    for i in 0..6 {
+        if i < auth.field_keys.len() {
+            let current = getters[i](ui);
+            if switched_broker || current.is_empty() {
+                if auth.fields_configured {
+                    setters[i](ui, SAVED_SENTINEL.into());
+                } else if switched_broker {
+                    setters[i](ui, "".into());
+                }
             }
+        } else if switched_broker {
+            setters[i](ui, "".into());
         }
     }
     // CTA: the ONE next action for THIS session. DISCONNECTED and
@@ -341,16 +368,36 @@ fn apply_authoritative_broker_ui(
     }
 }
 
+#[cfg(test)]
 fn sync_broker_ui(
     ui: &vayren_shell::AppWindow,
     sections: &serde_json::Value,
     form: &Rc<RefCell<vayren_shell::remote_live::RemoteBrokerForm>>,
 ) {
+    sync_broker_ui_selected(ui, sections, form, None, false);
+}
+
+fn sync_broker_ui_selected(
+    ui: &vayren_shell::AppWindow,
+    sections: &serde_json::Value,
+    form: &Rc<RefCell<vayren_shell::remote_live::RemoteBrokerForm>>,
+    preferred_id: Option<&str>,
+    stale: bool,
+) {
     // Authoritative EC2 session first: SYSTEM reads the same unified
     // snapshot LIVE reads, so the two screens cannot disagree. Legacy
     // `broker` below is only for older gateways without the section.
-    if let Some(auth) = vayren_shell::remote_live::authoritative_broker(sections) {
+    if let Some(auth) = vayren_shell::remote_live::authoritative_broker_for(sections, preferred_id)
+    {
         apply_authoritative_broker_ui(ui, sections, &auth, form);
+        if stale && ui.get_conn_is_connected() {
+            ui.set_conn_pill_label("Connected (Stale)".into());
+            ui.set_conn_pill_tone(2);
+            ui.set_conn_is_degraded(true);
+            ui.set_conn_status_message(
+                "Gateway snapshot stale — awaiting fresh broker verification.".into(),
+            );
+        }
         return;
     }
     let Some(b) = sections.get("broker").and_then(|v| v.as_object()) else {
@@ -476,7 +523,7 @@ fn sync_broker_ui(
         );
     } else if status == "DISCONNECTED" || !connected {
         ui.set_conn_pill_label("Not Connected".into());
-        ui.set_conn_pill_tone(3);
+        ui.set_conn_pill_tone(0);
         ui.set_conn_is_connected(false);
         ui.set_conn_is_failed(false);
         ui.set_conn_error_message(reason.into());
@@ -1241,6 +1288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_server_status_tone(2);
         ui.set_worker_status(slint::SharedString::from("UNKNOWN"));
         ui.set_worker_status_tone(0);
+        ui.set_server_host_label(extract_host_label(&url).into());
         let (remote_tx, remote_rx) = mpsc::channel::<vayren_shell::remote_live::RemoteUiUpdate>();
         // Control commands cross to the pump thread (it owns the socket) and
         // come back as CommandAck. The gateway authorizes each one.
@@ -1248,6 +1296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vayren_shell::remote_live::spawn_remote_bootstrap(url, remote_tx, command_rx);
         Some((remote_rx, command_tx))
     } else {
+        ui.set_server_host_label("".into());
         None
     };
     // A cloneable handle for interactions that are wired BEFORE the fetch
@@ -1261,6 +1310,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vayren_shell::remote_live::RemoteBrokerForm::default(),
     ));
     let server_op_pending = Arc::new(Mutex::new(Option::<Instant>::None));
+    let restart_sm = Rc::new(RefCell::new(
+        vayren_shell::restart_state::RestartStateMachine::new(),
+    ));
+    let selected_remote_broker: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let latest_remote_sections: Rc<RefCell<Option<serde_json::Value>>> =
+        Rc::new(RefCell::new(None));
+    let initial_health_requested = Rc::new(RefCell::new(false));
+    let silent_health_inflight = Rc::new(RefCell::new(false));
+    let auth_stuck_since: Rc<RefCell<Option<(String, Instant, Option<Instant>)>>> =
+        Rc::new(RefCell::new(None));
     shell::wire(&ui);
     shell::wire_zoom(&ui, zoom.clone());
     shell::wire_lab(
@@ -1432,20 +1491,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let run_seq = Arc::clone(&lab_run_seq);
         let server_op_timer_pending = server_op_pending.clone();
         let timer_broker_form = broker_form.clone();
+        let restart_sm_timer = restart_sm.clone();
+        let sel_remote_timer = selected_remote_broker.clone();
+        let latest_sec_timer = latest_remote_sections.clone();
+        let init_health_timer = initial_health_requested.clone();
+        let silent_health_timer = silent_health_inflight.clone();
+        let auth_stuck_timer = auth_stuck_since.clone();
         fetch_timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(15),
             move || {
                 let Some(ui) = weak.upgrade() else { return };
-                if let Ok(mut pending) = server_op_timer_pending.try_lock() {
-                    if let Some(t0) = *pending {
-                        if t0.elapsed() > COMMAND_DEADLINE {
-                            *pending = None;
-                            ui.set_server_op_busy(false);
-                            ui.set_server_op_tone(3);
-                            ui.set_server_op_feedback(slint::SharedString::from(
-                                "✕ Gateway silent for 20s — outcome UNKNOWN; run Gateway Health or Retry",
-                            ));
+                if !restart_sm_timer.borrow().is_busy() {
+                    if let Ok(mut pending) = server_op_timer_pending.try_lock() {
+                        if let Some(t0) = *pending {
+                            if t0.elapsed() > COMMAND_DEADLINE {
+                                *pending = None;
+                                ui.set_server_op_busy(false);
+                                ui.set_server_op_tone(3);
+                                ui.set_server_op_feedback(slint::SharedString::from(
+                                    "✕ Gateway silent for 20s — outcome UNKNOWN; run Gateway Health or Retry",
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    let directive = restart_sm_timer.borrow_mut().tick(Instant::now());
+                    sync_restart_sm_ui(&ui, &restart_sm_timer.borrow());
+                    if matches!(
+                        directive,
+                        vayren_shell::restart_state::RestartDirective::SendHealthVerify
+                    ) {
+                        if let Some((_, ref cmd_tx)) = remote_rx.as_ref() {
+                            let _ = cmd_tx.send(vayren_shell::remote_live::RemoteCommand {
+                                action: "server_op".to_string(),
+                                params: serde_json::json!({ "op": "health" }),
+                            });
                         }
                     }
                 }
@@ -1510,6 +1591,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                                 dirty = true;
                             }
+                            RemoteUiUpdate::WelcomeMeta {
+                                gateway_instance_id,
+                                gateway_pid,
+                            } => {
+                                restart_sm_timer.borrow_mut().observe_gateway_identity(
+                                    &gateway_instance_id,
+                                    gateway_pid,
+                                    Instant::now(),
+                                );
+                            }
                             RemoteUiUpdate::Snapshot {
                                 sections,
                                 resync,
@@ -1520,6 +1611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if resync {
                                     println!("Remote resync: replacing state with fresh snapshot");
                                 }
+                                *latest_sec_timer.borrow_mut() = Some(sections.clone());
                                 apply_remote_snapshot_header_ui(
                                     &ui,
                                     &mut live_state.borrow_mut(),
@@ -1533,7 +1625,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     stale,
                                     stale_reason.as_deref(),
                                 );
-                                sync_broker_ui(&ui, &sections, &timer_broker_form);
+                                sync_broker_ui_selected(
+                                    &ui,
+                                    &sections,
+                                    &timer_broker_form,
+                                    sel_remote_timer.borrow().as_deref(),
+                                    stale,
+                                );
+                                observe_auth_watchdog(
+                                    &sections,
+                                    stale,
+                                    sel_remote_timer.borrow().as_deref(),
+                                    &auth_stuck_timer,
+                                    &ui,
+                                    command_tx,
+                                );
+                                let directive = restart_sm_timer
+                                    .borrow_mut()
+                                    .on_fresh_snapshot(&sections, stale, Instant::now());
+                                if restart_sm_timer.borrow().is_busy() {
+                                    sync_restart_sm_ui(&ui, &restart_sm_timer.borrow());
+                                }
+                                if matches!(
+                                    directive,
+                                    vayren_shell::restart_state::RestartDirective::SendHealthVerify
+                                ) {
+                                    let _ = command_tx.send(vayren_shell::remote_live::RemoteCommand {
+                                        action: "server_op".to_string(),
+                                        params: serde_json::json!({ "op": "health" }),
+                                    });
+                                } else if !stale
+                                    && !restart_sm_timer.borrow().is_busy()
+                                    && !*init_health_timer.borrow()
+                                {
+                                    *init_health_timer.borrow_mut() = true;
+                                    *silent_health_timer.borrow_mut() = true;
+                                    let _ = command_tx.send(vayren_shell::remote_live::RemoteCommand {
+                                        action: "server_op".to_string(),
+                                        params: serde_json::json!({ "op": "health" }),
+                                    });
+                                }
                                 if let Some(dl) = sections.get("download") {
                                     market_download::apply_download_snapshot(
                                         &mut market_state.borrow_mut().download,
@@ -1544,6 +1675,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 dirty = true;
                             }
                             RemoteUiUpdate::StateUpdate { sections } => {
+                                *latest_sec_timer.borrow_mut() = Some(sections.clone());
                                 apply_remote_snapshot_header_ui(
                                     &ui,
                                     &mut live_state.borrow_mut(),
@@ -1556,7 +1688,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     st.snapshot_stale_reason.clear();
                                     apply_remote_sections(&mut st, &sections, false);
                                 }
-                                sync_broker_ui(&ui, &sections, &timer_broker_form);
+                                sync_broker_ui_selected(
+                                    &ui,
+                                    &sections,
+                                    &timer_broker_form,
+                                    sel_remote_timer.borrow().as_deref(),
+                                    false,
+                                );
+                                observe_auth_watchdog(
+                                    &sections,
+                                    false,
+                                    sel_remote_timer.borrow().as_deref(),
+                                    &auth_stuck_timer,
+                                    &ui,
+                                    command_tx,
+                                );
                                 if let Some(dl) = sections.get("download") {
                                     market_download::apply_download_snapshot(
                                         &mut market_state.borrow_mut().download,
@@ -1577,6 +1723,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } => {
                                 eprintln!("remote UI: link {label} ({detail})");
                                 if label == "OFFLINE" || label == "ERROR" {
+                                    *silent_health_timer.borrow_mut() = false;
+                                    *auth_stuck_timer.borrow_mut() = None;
                                     // Historical Download must never sit on a
                                     // silent no-op when the gateway is down.
                                     {
@@ -1593,15 +1741,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     mark_link(&mut st, &label, &detail, reconnects);
                                     apply_remote_link_header_ui(&ui, &mut st, &label);
                                 }
+                                mark_remote_broker_link_state(&ui, &label);
+                                let directive = {
+                                    let mut sm = restart_sm_timer.borrow_mut();
+                                    let d = sm.on_link_update(&label, Instant::now());
+                                    if sm.is_busy() || sm.phase.is_terminal() {
+                                        sync_restart_sm_ui(&ui, &sm);
+                                    }
+                                    d
+                                };
+                                if matches!(
+                                    directive,
+                                    vayren_shell::restart_state::RestartDirective::SendHealthVerify
+                                ) {
+                                    let _ = command_tx.send(vayren_shell::remote_live::RemoteCommand {
+                                        action: "server_op".to_string(),
+                                        params: serde_json::json!({ "op": "health" }),
+                                    });
+                                }
                                 dirty = true;
                             }
                             RemoteUiUpdate::CommandUnknown { actions } => {
-                                handle_remote_command_unknown_ui(
-                                    &ui,
-                                    &mut live_state.borrow_mut(),
-                                    &server_op_timer_pending,
-                                    &actions,
-                                );
+                                let filtered: Vec<String> = if restart_sm_timer.borrow().is_busy() {
+                                    actions
+                                        .into_iter()
+                                        .filter(|a| a != "server_op")
+                                        .collect()
+                                } else {
+                                    actions
+                                };
+                                if !filtered.is_empty() {
+                                    handle_remote_command_unknown_ui(
+                                        &ui,
+                                        &mut live_state.borrow_mut(),
+                                        &server_op_timer_pending,
+                                        &filtered,
+                                    );
+                                }
                                 dirty = true;
                             }
                             RemoteUiUpdate::Heartbeat { rtt_ms, timestamp } => {
@@ -1680,13 +1856,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     shell::apply_market(&ui, &market_state.borrow());
                                 }
                                 if action == "server_op" {
-                                    apply_server_op_ack(
-                                        &ui,
-                                        ok,
-                                        &detail,
-                                        &payload,
-                                        &server_op_timer_pending,
-                                    );
+                                    let op = payload
+                                        .get("op")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    if op == "restart" {
+                                        if let Ok(mut lock) = server_op_timer_pending.lock() {
+                                            *lock = None;
+                                        }
+                                        let mut sm = restart_sm_timer.borrow_mut();
+                                        sm.on_restart_ack(ok, &detail, &payload, Instant::now());
+                                        sync_restart_sm_ui(&ui, &sm);
+                                    } else if op == "health" && restart_sm_timer.borrow().is_busy() {
+                                        if let Ok(mut lock) = server_op_timer_pending.lock() {
+                                            *lock = None;
+                                        }
+                                        if ok {
+                                            apply_health_payload_ui(&ui, &payload, false);
+                                        }
+                                        let mut sm = restart_sm_timer.borrow_mut();
+                                        sm.on_health_result(ok, &detail, &payload, Instant::now());
+                                        sync_restart_sm_ui(&ui, &sm);
+                                    } else if op == "health" && *silent_health_timer.borrow() {
+                                        *silent_health_timer.borrow_mut() = false;
+                                        if let Ok(mut lock) = server_op_timer_pending.lock() {
+                                            *lock = None;
+                                        }
+                                        ui.set_server_op_busy(false);
+                                        if ok {
+                                            apply_health_payload_ui(&ui, &payload, false);
+                                        }
+                                    } else {
+                                        if op == "health" {
+                                            *silent_health_timer.borrow_mut() = false;
+                                        }
+                                        apply_server_op_ack(
+                                            &ui,
+                                            ok,
+                                            &detail,
+                                            &payload,
+                                            &server_op_timer_pending,
+                                        );
+                                    }
                                     live_state.borrow_mut().server_code_status =
                                         ui.get_server_code_status().to_string();
                                 }
@@ -1717,7 +1928,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     // refresh must actually refresh).
                                     if let Some(snapshot) = payload.get("snapshot") {
                                         if snapshot.is_object() {
-                                            sync_broker_ui(&ui, snapshot, &timer_broker_form);
+                                            *latest_sec_timer.borrow_mut() = Some(snapshot.clone());
+                                            sync_broker_ui_selected(
+                                                &ui,
+                                                snapshot,
+                                                &timer_broker_form,
+                                                sel_remote_timer.borrow().as_deref(),
+                                                false,
+                                            );
                                         }
                                     }
                                 }
@@ -2184,27 +2402,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         );
     }
-    shell::apply_connection(&ui, &current_workspace.borrow());
-    // Name the verdict's owner: with a gateway link the panel renders the
-    // EC2 session, otherwise this PC's local session. A local green must
-    // never be mistaken for the production session again.
     if remote_command_tx.is_some() {
+        // In remote mode, initialize SYSTEM to awaiting-EC2 state rather than
+        // painting this PC's local BrokerWorkspace before gateway handshake completes.
+        ui.set_conn_pill_label("Connecting…".into());
+        ui.set_conn_pill_tone(2);
+        ui.set_conn_cta_enabled(false);
+        ui.set_conn_status_message("Connecting to EC2 gateway…".into());
         ui.set_conn_session_origin("EC2 gateway · authoritative session".into());
     } else {
+        shell::apply_connection(&ui, &current_workspace.borrow());
         ui.set_conn_session_origin("This PC · local session".into());
     }
 
     // Wire broker connection interactions
     {
+        let handle = ui.as_weak();
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
         let is_remote = remote_command_tx.is_some();
+        let sel_remote = selected_remote_broker.clone();
+        let latest_sec = latest_remote_sections.clone();
+        let form_ref = broker_form.clone();
+        let live_ref = live_state.clone();
         ui.on_broker_select_requested(move |id: slint::SharedString| {
             let id_str = id.as_str().to_string();
             println!("Broker detail opened: {}", id_str);
-            // In remote mode the EC2 session owns broker details;
-            // only query local backend when operating locally.
-            if !is_remote {
+            if is_remote {
+                *sel_remote.borrow_mut() = Some(id_str.clone());
+                if let (Some(ui), Some(sec)) = (handle.upgrade(), latest_sec.borrow().as_ref()) {
+                    let stale = live_ref.borrow().snapshot_stale;
+                    sync_broker_ui_selected(&ui, sec, &form_ref, Some(&id_str), stale);
+                }
+            } else {
                 spawn_fetch(
                     &backend,
                     &tx,
@@ -2287,7 +2517,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         });
     }
-    wire_server_ops(&ui, remote_command_tx.clone(), server_op_pending.clone());
+    wire_server_ops(
+        &ui,
+        remote_command_tx.clone(),
+        server_op_pending.clone(),
+        restart_sm.clone(),
+        silent_health_inflight.clone(),
+    );
     {
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
@@ -2730,9 +2966,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         });
     }
-    ui.on_broker_add_requested(move || {
-        println!("Add broker requested");
-    });
+    {
+        let handle = ui.as_weak();
+        ui.on_broker_add_requested(move || {
+            println!("Add broker requested");
+            if let Some(ui) = handle.upgrade() {
+                ui.set_conn_status_message(
+                    "Supported venues (Zerodha, FYERS) are registered by backend config — select one on the left to configure."
+                        .into(),
+                );
+            }
+        });
+    }
     // REMOVE wiring removed with the footer (no backend remove verb exists).
     {
         // CONFIG SAVE (save-only, never connects): one field is stored via
@@ -3115,7 +3360,7 @@ fn apply_remote_snapshot_header_ui(
             } else if status == "ERROR" {
                 3
             } else {
-                2
+                0
             });
             ui.set_server_status(slint::SharedString::from("CONNECTED"));
             ui.set_server_status_tone(1);
@@ -3128,9 +3373,235 @@ fn apply_remote_snapshot_header_ui(
         let status = sc
             .get("status")
             .and_then(|v| v.as_str())
-            .unwrap_or("SERVER CODE: NOT UPDATED");
+            .unwrap_or("SERVER CODE: UNKNOWN");
         ui.set_server_code_status(slint::SharedString::from(status));
         state.server_code_status = status.to_string();
+    }
+}
+
+fn extract_host_label(url: &str) -> String {
+    let stripped = url
+        .trim()
+        .strip_prefix("wss://")
+        .or_else(|| url.trim().strip_prefix("ws://"))
+        .unwrap_or(url.trim());
+    let host_port = stripped.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    host.split('.').next().unwrap_or("").to_string()
+}
+
+fn mark_remote_broker_link_state(ui: &vayren_shell::AppWindow, label: &str) {
+    use slint::Model;
+    use vayren_domain::broker_connection::{progress_steps, ConnectionState};
+
+    let (pill, tone, cta, desc, msg) = match label {
+        "OFFLINE" | "ERROR" => (
+            "Gateway Offline",
+            3,
+            "Gateway Offline",
+            "EC2 gateway offline — broker session unverified until reconnect.",
+            "EC2 gateway offline — broker session state unverified until reconnect.",
+        ),
+        "RECONNECTING" | "AUTHENTICATING" => (
+            "Reconnecting…",
+            2,
+            "Reconnecting…",
+            "Reconnecting to EC2 gateway — awaiting fresh broker session…",
+            "Reconnecting to EC2 gateway — verifying broker session…",
+        ),
+        _ => return,
+    };
+    ui.set_conn_pill_label(pill.into());
+    ui.set_conn_pill_tone(tone);
+    ui.set_conn_is_connected(false);
+    ui.set_conn_is_degraded(false);
+    ui.set_conn_cta_enabled(false);
+    ui.set_conn_cta_label(cta.into());
+    ui.set_conn_cta_arrow(false);
+    ui.set_conn_disconnect_enabled(false);
+    ui.set_conn_disconnect_visible(false);
+    ui.set_conn_description(desc.into());
+    ui.set_conn_status_message(msg.into());
+    ui.set_conn_progress(
+        Rc::new(slint::VecModel::from(
+            progress_steps(ConnectionState::Ready)
+                .into_iter()
+                .map(|s| vayren_shell::ProgressStepView {
+                    index: s.index,
+                    title: s.title.into(),
+                    subtitle: s.subtitle.into(),
+                    state: s.state,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    let rows: Vec<vayren_shell::BrokerRowView> = ui
+        .get_conn_brokers()
+        .iter()
+        .map(|mut row| {
+            if row.selected || row.connected {
+                row.status_label = pill.into();
+                row.status_tone = tone;
+                row.connected = false;
+            }
+            row
+        })
+        .collect();
+    if !rows.is_empty() {
+        ui.set_conn_brokers(Rc::new(slint::VecModel::from(rows)).into());
+    }
+}
+
+fn sync_restart_sm_ui(
+    ui: &vayren_shell::AppWindow,
+    sm: &vayren_shell::restart_state::RestartStateMachine,
+) {
+    ui.set_server_restart_active(sm.is_busy());
+    ui.set_server_op_busy(sm.is_busy());
+    ui.set_server_op_tone(sm.tone);
+    ui.set_server_op_feedback(slint::SharedString::from(sm.feedback.as_str()));
+}
+
+fn observe_auth_watchdog(
+    sections: &serde_json::Value,
+    stale: bool,
+    preferred_id: Option<&str>,
+    auth_stuck: &Rc<RefCell<Option<(String, Instant, Option<Instant>)>>>,
+    ui: &vayren_shell::AppWindow,
+    cmd: &mpsc::Sender<vayren_shell::remote_live::RemoteCommand>,
+) {
+    if stale {
+        return;
+    }
+    let Some(auth) = vayren_shell::remote_live::authoritative_broker_for(sections, preferred_id)
+    else {
+        *auth_stuck.borrow_mut() = None;
+        return;
+    };
+    let verdict = vayren_shell::remote_live::session_verdict(&auth);
+    if !verdict.in_progress {
+        *auth_stuck.borrow_mut() = None;
+        return;
+    }
+    let now = Instant::now();
+    let mut slot = auth_stuck.borrow_mut();
+    let should_probe = match slot.as_mut() {
+        Some((prev_id, started, last_probe)) if prev_id == &auth.broker_id => {
+            let elapsed = now.saturating_duration_since(*started);
+            if elapsed >= Duration::from_secs(60) {
+                ui.set_conn_cta_enabled(true);
+                ui.set_conn_form_enabled(true);
+                ui.set_conn_status_message(
+                    "Authentication check exceeded 60s — click Refresh or Retry to re-verify."
+                        .into(),
+                );
+            } else if elapsed >= Duration::from_secs(40) {
+                ui.set_conn_status_message(
+                    "Waiting on broker authentication (>40s) — verifying current state…".into(),
+                );
+            }
+            if elapsed >= Duration::from_secs(40)
+                && last_probe.map_or(true, |p| {
+                    now.saturating_duration_since(p) >= Duration::from_secs(10)
+                })
+            {
+                *last_probe = Some(now);
+                true
+            } else {
+                false
+            }
+        }
+        _ => {
+            *slot = Some((auth.broker_id.clone(), now, None));
+            false
+        }
+    };
+    if should_probe {
+        let _ = cmd.send(vayren_shell::remote_live::RemoteCommand {
+            action: "broker_status".to_string(),
+            params: serde_json::json!({ "broker_id": auth.broker_id }),
+        });
+    }
+}
+
+fn apply_health_payload_ui(
+    ui: &vayren_shell::AppWindow,
+    payload: &serde_json::Value,
+    set_feedback: bool,
+) {
+    let ec2_status = payload
+        .get("ec2_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("HEALTHY");
+    let gw_status = payload
+        .get("gateway_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ACTIVE");
+    let gw_pid = payload
+        .get("gateway_pid")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let worker_status = payload
+        .get("trading_worker_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("STOPPED");
+    let uptime = payload
+        .get("uptime")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+
+    let mem_pct = payload
+        .get("memory")
+        .and_then(|m| m.get("percent"))
+        .and_then(|p| p.as_f64())
+        .unwrap_or(0.0);
+    let disk_pct = payload
+        .get("disk")
+        .and_then(|d| d.get("percent"))
+        .and_then(|p| p.as_f64())
+        .unwrap_or(0.0);
+    ui.set_server_metrics(slint::SharedString::from(format!(
+        "RAM: {:.0}% · Disk: {:.0}% · Up: {}",
+        mem_pct, disk_pct, uptime
+    )));
+
+    ui.set_server_status(slint::SharedString::from(if ec2_status == "HEALTHY" {
+        "CONNECTED"
+    } else {
+        ec2_status
+    }));
+    ui.set_server_status_tone(if ec2_status == "HEALTHY" { 1 } else { 3 });
+    ui.set_worker_status(slint::SharedString::from(worker_status));
+    ui.set_worker_status_tone(if worker_status == "RUNNING" {
+        1
+    } else if worker_status == "ERROR" {
+        3
+    } else {
+        0
+    });
+
+    if let Some(sc) = payload.get("server_code").and_then(|v| v.as_object()) {
+        let sc_status = sc
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("SERVER CODE: UNKNOWN");
+        ui.set_server_code_status(slint::SharedString::from(sc_status));
+        let mut footer = ui.get_live_footer();
+        footer.server_code_status = slint::SharedString::from(sc_status);
+        ui.set_live_footer(footer);
+    }
+
+    if set_feedback {
+        let broker = payload
+            .get("selected_broker")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none");
+        ui.set_server_op_tone(1);
+        ui.set_server_op_feedback(slint::SharedString::from(format!(
+            "✓ EC2 {} · Gateway {} (PID {}) · Worker {} · Broker {} · Up {}",
+            ec2_status, gw_status, gw_pid, worker_status, broker, uptime
+        )));
     }
 }
 
@@ -3145,8 +3616,8 @@ fn apply_remote_link_header_ui(
             ui.set_server_status_tone(3);
             ui.set_worker_status(slint::SharedString::from("UNKNOWN"));
             ui.set_worker_status_tone(0);
-            ui.set_server_code_status(slint::SharedString::from("SERVER CODE: NOT UPDATED"));
-            state.server_code_status = "SERVER CODE: NOT UPDATED".to_string();
+            ui.set_server_code_status(slint::SharedString::from("SERVER CODE: UNKNOWN"));
+            state.server_code_status = "SERVER CODE: UNKNOWN".to_string();
         }
         "STALE" => {
             ui.set_server_status(slint::SharedString::from("STALE"));
@@ -3240,72 +3711,7 @@ fn apply_server_op_ack(
     let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("");
     match op {
         "health" => {
-            ui.set_server_op_tone(1);
-            let ec2_status = payload
-                .get("ec2_status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("HEALTHY");
-            let gw_status = payload
-                .get("gateway_status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("ACTIVE");
-            let gw_pid = payload
-                .get("gateway_pid")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let worker_status = payload
-                .get("trading_worker_status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("STOPPED");
-            let uptime = payload
-                .get("uptime")
-                .and_then(|v| v.as_str())
-                .unwrap_or("-");
-
-            let mem_pct = payload
-                .get("memory")
-                .and_then(|m| m.get("percent"))
-                .and_then(|p| p.as_f64())
-                .unwrap_or(0.0);
-            let disk_pct = payload
-                .get("disk")
-                .and_then(|d| d.get("percent"))
-                .and_then(|p| p.as_f64())
-                .unwrap_or(0.0);
-            let metrics_str = format!(
-                "RAM: {:.0}% · Disk: {:.0}% · Up: {}",
-                mem_pct, disk_pct, uptime
-            );
-            ui.set_server_metrics(slint::SharedString::from(metrics_str));
-
-            ui.set_server_status(slint::SharedString::from(if ec2_status == "HEALTHY" {
-                "CONNECTED"
-            } else {
-                ec2_status
-            }));
-            ui.set_server_status_tone(if ec2_status == "HEALTHY" { 1 } else { 3 });
-            ui.set_worker_status(slint::SharedString::from(worker_status));
-            ui.set_worker_status_tone(if worker_status == "RUNNING" { 1 } else { 2 });
-
-            let broker = payload
-                .get("selected_broker")
-                .and_then(|v| v.as_str())
-                .unwrap_or("none");
-            if let Some(sc) = payload.get("server_code").and_then(|v| v.as_object()) {
-                let sc_status = sc
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("SERVER CODE: NOT UPDATED");
-                ui.set_server_code_status(slint::SharedString::from(sc_status));
-                let mut footer = ui.get_live_footer();
-                footer.server_code_status = slint::SharedString::from(sc_status);
-                ui.set_live_footer(footer);
-            }
-            let feedback = format!(
-                "✓ EC2 {} · Gateway {} (PID {}) · Worker {} · Broker {} · Up {}",
-                ec2_status, gw_status, gw_pid, worker_status, broker, uptime
-            );
-            ui.set_server_op_feedback(slint::SharedString::from(feedback));
+            apply_health_payload_ui(ui, payload, true);
         }
         "status" => {
             ui.set_server_op_tone(1);
@@ -3339,7 +3745,7 @@ fn apply_server_op_ack(
             let status = payload
                 .get("status")
                 .and_then(|v| v.as_str())
-                .unwrap_or("SERVER CODE: NOT UPDATED");
+                .unwrap_or("SERVER CODE: UNKNOWN");
             ui.set_server_code_status(slint::SharedString::from(status));
             let mut footer = ui.get_live_footer();
             footer.server_code_status = slint::SharedString::from(status);
@@ -3390,12 +3796,25 @@ fn wire_server_ops(
     ui: &vayren_shell::AppWindow,
     command_tx: Option<mpsc::Sender<vayren_shell::remote_live::RemoteCommand>>,
     pending_time: Arc<Mutex<Option<Instant>>>,
+    restart_sm: Rc<RefCell<vayren_shell::restart_state::RestartStateMachine>>,
+    silent_health_inflight: Rc<RefCell<bool>>,
 ) {
     let handle = ui.as_weak();
     let cmd = command_tx.clone();
     let pt = pending_time.clone();
+    let rsm = restart_sm.clone();
+    let silent_flag = silent_health_inflight.clone();
     ui.on_server_op_health(move || {
         println!("SERVER OP: health requested");
+        if rsm.borrow().is_busy() {
+            if let Some(ui) = handle.upgrade() {
+                ui.set_server_op_feedback(slint::SharedString::from(
+                    "Gateway restart verification in progress — please wait.",
+                ));
+            }
+            return;
+        }
+        *silent_flag.borrow_mut() = false;
         if let Some(ui) = handle.upgrade() {
             ui.set_server_op_busy(true);
             ui.set_server_op_tone(0);
@@ -3419,8 +3838,12 @@ fn wire_server_ops(
     let handle = ui.as_weak();
     let cmd = command_tx.clone();
     let pt = pending_time.clone();
+    let rsm = restart_sm.clone();
     ui.on_server_op_backup(move || {
         println!("SERVER OP: backup requested");
+        if rsm.borrow().is_busy() {
+            return;
+        }
         if let Some(ui) = handle.upgrade() {
             ui.set_server_op_busy(true);
             ui.set_server_op_tone(0);
@@ -3446,6 +3869,9 @@ fn wire_server_ops(
     let _pt = pending_time.clone();
     ui.on_refresh_server_code(move || {
         println!("SERVER OP: refresh server code requested");
+        if let Some(ui) = handle.upgrade() {
+            ui.set_server_code_status(slint::SharedString::from("SERVER CODE: CHECKING"));
+        }
         if let Some(ref sender) = cmd {
             let _ = sender.send(vayren_shell::remote_live::RemoteCommand {
                 action: "server_op".to_string(),
@@ -3472,10 +3898,9 @@ fn wire_server_ops(
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let status = if !local_sha.is_empty()
-                && !remote_sha.is_empty()
-                && local_sha.eq_ignore_ascii_case(&remote_sha)
-            {
+            let status = if local_sha.is_empty() || remote_sha.is_empty() {
+                "SERVER CODE: UNKNOWN"
+            } else if local_sha.eq_ignore_ascii_case(&remote_sha) {
                 "SERVER CODE: UPDATED"
             } else {
                 "SERVER CODE: NOT UPDATED"
@@ -3490,8 +3915,12 @@ fn wire_server_ops(
     let handle = ui.as_weak();
     let cmd = command_tx.clone();
     let pt = pending_time.clone();
+    let rsm = restart_sm.clone();
     ui.on_server_op_logs(move || {
         println!("SERVER OP: logs requested");
+        if rsm.borrow().is_busy() {
+            return;
+        }
         if let Some(ui) = handle.upgrade() {
             ui.set_server_op_busy(true);
             ui.set_server_op_tone(0);
@@ -3515,26 +3944,38 @@ fn wire_server_ops(
     let handle = ui.as_weak();
     let cmd = command_tx;
     let pt = pending_time;
+    let rsm = restart_sm;
     ui.on_server_op_restart(move || {
         println!("SERVER OP: restart requested");
+        let Some(ref sender) = cmd else {
+            if let Some(ui) = handle.upgrade() {
+                ui.set_server_op_busy(false);
+                ui.set_server_restart_active(false);
+                ui.set_server_op_tone(3);
+                ui.set_server_op_feedback(slint::SharedString::from(
+                    "✕ Remote gateway not connected",
+                ));
+            }
+            return;
+        };
+        let mut sm = rsm.borrow_mut();
+        if let Err(dup_msg) = sm.begin_restart(Instant::now()) {
+            if let Some(ui) = handle.upgrade() {
+                ui.set_server_op_tone(2);
+                ui.set_server_op_feedback(slint::SharedString::from(dup_msg));
+            }
+            return;
+        }
         if let Some(ui) = handle.upgrade() {
-            ui.set_server_op_busy(true);
-            ui.set_server_op_tone(0);
-            ui.set_server_op_feedback(slint::SharedString::from("Restarting gateway service..."));
+            sync_restart_sm_ui(&ui, &sm);
         }
         if let Ok(mut lock) = pt.lock() {
-            *lock = Some(Instant::now());
+            *lock = None;
         }
-        if let Some(ref sender) = cmd {
-            let _ = sender.send(vayren_shell::remote_live::RemoteCommand {
-                action: "server_op".to_string(),
-                params: serde_json::json!({ "op": "restart", "confirmed": true }),
-            });
-        } else if let Some(ui) = handle.upgrade() {
-            ui.set_server_op_busy(false);
-            ui.set_server_op_tone(3);
-            ui.set_server_op_feedback(slint::SharedString::from("✕ Remote gateway not connected"));
-        }
+        let _ = sender.send(vayren_shell::remote_live::RemoteCommand {
+            action: "server_op".to_string(),
+            params: serde_json::json!({ "op": "restart", "confirmed": true }),
+        });
     });
 }
 
@@ -3698,476 +4139,6 @@ fn send_remote_broker_command(
             });
         });
     }
-}
-
-/// Remote graphical client (read-only; also the packaged default).
-///
-/// Startup order: paint CONNECTING immediately → bootstrap thread proves the
-/// token (`hello`), paints AUTHENTICATING while it does, applies the first
-/// snapshot, subscribes, and hands the live client to the pump thread
-/// (RECONNECTING with `subscribe{last_seq}` on drops; `resync:true` replaces
-/// state). The 50ms UI timer applies arrivals — the UI thread never blocks
-/// on the network, and a dead link never freezes the window.
-///
-/// A missing or rejected credential paints OFFLINE with the one-time setup
-/// note instead of exiting: the bootstrap keeps retrying (1s→30s backoff,
-/// token re-resolved per attempt), so provisioning the OS credential later
-/// connects with zero restart. No secret is ever painted or logged.
-///
-/// Command authority: trading controls follow the gateway's granted role.
-/// A `trade` credential makes START/STOP live — each command is still
-/// authorized server-side and refused with its exact reason when a check
-/// fails — while a `read` credential leaves them honestly inert. Other
-/// workspaces (Market/Lab/Portfolio/Research, SYSTEM broker panel) render
-/// honest-empty: the remote gateway does not serve their local stores in this
-/// phase, and nothing is invented for them.
-#[allow(dead_code)]
-fn run_remote_ui(argv: Vec<String>, url: String) -> Result<(), Box<dyn std::error::Error>> {
-    use vayren_shell::remote_live::{
-        apply_remote_sections, apply_remote_snapshot_outcome, init_remote_state, mark_link,
-        push_remote_event, spawn_remote_bootstrap, RemoteCommand, RemoteUiUpdate,
-    };
-
-    println!("VAYREN starting (remote graphical client)...");
-    println!("Gateway: {url}");
-
-    let live_state = init_remote_state();
-
-    println!("Initializing Slint UI...");
-    let ui = vayren_shell::AppWindow::new()?;
-    let zoom = Rc::new(RefCell::new(
-        vayren_shell::viewport::ChartViewportZoom::default(),
-    ));
-    let live_state = Rc::new(RefCell::new(live_state));
-    shell::wire(&ui);
-    shell::wire_zoom(&ui, zoom.clone());
-
-    shell::wire_portfolio(
-        &ui,
-        Rc::new(RefCell::new(portfolio::PortfolioState::default())),
-    );
-    shell::wire_research(
-        &ui,
-        Rc::new(RefCell::new(research_state::demo_research_state())),
-    );
-    shell::apply(&ui, &shell::demo_snapshot());
-    shell::apply_connection(&ui, &BrokerWorkspace::empty());
-    // Remote mode renders the EC2 gateway's authoritative session — label it
-    // so a gateway verdict can never be mistaken for this PC's session.
-    ui.set_conn_session_origin("EC2 gateway · authoritative session".into());
-    shell::apply_market(&ui, &market::MarketState::default());
-    shell::apply_lab(&ui, &shell::demo_lab_state());
-    shell::apply_portfolio(&ui, &portfolio::PortfolioState::default());
-    shell::apply_research(&ui, &research_state::demo_research_state());
-    shell::apply_live(&ui, &live_state.borrow());
-    shell::apply_zoom(&ui, &zoom.borrow());
-
-    live_state.borrow_mut().gateway.url = url.clone();
-    live_state.borrow_mut().gateway.status = "CONNECTING".to_string();
-    ui.set_server_status(slint::SharedString::from("CONNECTING"));
-    ui.set_server_status_tone(2);
-    ui.set_worker_status(slint::SharedString::from("UNKNOWN"));
-    ui.set_worker_status_tone(0);
-    let (remote_tx, remote_rx) = mpsc::channel::<RemoteUiUpdate>();
-    let (command_tx, command_rx) = mpsc::channel::<RemoteCommand>();
-    let remote_live_cmd_tx = command_tx.clone();
-    shell::wire_live_with_dispatcher(&ui, live_state.clone(), move |st| {
-        vayren_shell::remote_live::dispatch_pending_actions(st, &remote_live_cmd_tx);
-    });
-    // SYSTEM → BROKERS form state: which EC2 venue CONNECT targets plus the
-    // schema key order its values map onto. Rebuilt from every snapshot so
-    // the panel can never submit values against a stale venue or order.
-    let broker_form = Rc::new(RefCell::new(
-        vayren_shell::remote_live::RemoteBrokerForm::default(),
-    ));
-    // Bootstrap owns the first connect (with enrollment retries); on success
-    // it hands the live client to the pump and exits.
-    spawn_remote_bootstrap(url, remote_tx, command_rx);
-
-    let server_op_pending = Arc::new(Mutex::new(Option::<Instant>::None));
-    wire_server_ops(&ui, Some(command_tx.clone()), server_op_pending.clone());
-    {
-        let handle = ui.as_weak();
-        let cmd = command_tx.clone();
-        ui.on_broker_set_default_requested(move |id: slint::SharedString| {
-            let broker_id = id.as_str().to_string();
-            if broker_id.is_empty() {
-                return;
-            }
-            if let Some(ui) = handle.upgrade() {
-                if ui.get_conn_default_saving() {
-                    return;
-                }
-                ui.set_conn_default_saving(true);
-            }
-            let _ = cmd.send(RemoteCommand {
-                action: "select_broker".to_string(),
-                params: serde_json::json!({ "broker": broker_id }),
-            });
-        });
-    }
-
-    // SYSTEM → BROKERS CONNECT/RETRY/DISCONNECT against the EC2-owned
-    // session. The packaged client has no local backend, so these intents
-    // travel as authenticated gateway commands (the server re-authorizes
-    // every one and answers with a resync snapshot). Credentials are the
-    // user's fresh form input only — saved vault/sentinel values are never
-    // re-sent, and nothing is sent on a read-only or down link.
-    {
-        let handle = ui.as_weak();
-        let cmd = command_tx.clone();
-        let form_state = broker_form.clone();
-        let gate = live_state.clone();
-        ui.on_broker_connect_requested(
-            move |v0: slint::SharedString,
-                  v1: slint::SharedString,
-                  v2: slint::SharedString,
-                  v3: slint::SharedString,
-                  v4: slint::SharedString,
-                  v5: slint::SharedString| {
-                let (broker_id, keys) = match form_state.borrow().clone() {
-                    f if f.broker_id.is_empty() => (String::new(), Vec::new()),
-                    f => (f.broker_id, f.keys),
-                };
-                let values = [
-                    v0.as_str().to_string(),
-                    v1.as_str().to_string(),
-                    v2.as_str().to_string(),
-                    v3.as_str().to_string(),
-                    v4.as_str().to_string(),
-                    v5.as_str().to_string(),
-                ];
-                if remote_retry_guard(&handle, &form_state) {
-                    return;
-                }
-                send_remote_broker_command(
-                    &handle,
-                    &cmd,
-                    &gate,
-                    "connect_broker",
-                    &broker_id,
-                    Some(vayren_shell::remote_live::zip_broker_credentials(
-                        &keys, &values,
-                    )),
-                    "Authenticating with the EC2 broker session…",
-                );
-            },
-        );
-    }
-    {
-        let handle = ui.as_weak();
-        let cmd = command_tx.clone();
-        let form_state = broker_form.clone();
-        let gate = live_state.clone();
-        ui.on_broker_login_requested(move || {
-            // Retry with the gateway's stored config (token reuse path):
-            // no credential values cross at all.
-            if remote_retry_guard(&handle, &form_state) {
-                return;
-            }
-            let broker_id = form_state.borrow().broker_id.clone();
-            send_remote_broker_command(
-                &handle,
-                &cmd,
-                &gate,
-                "connect_broker",
-                &broker_id,
-                Some(serde_json::Value::Object(serde_json::Map::new())),
-                "Authenticating with the EC2 broker session…",
-            );
-        });
-    }
-    {
-        let handle = ui.as_weak();
-        let cmd = command_tx.clone();
-        let form_state = broker_form.clone();
-        let gate = live_state.clone();
-        ui.on_broker_disconnect_requested(move || {
-            let broker_id = form_state.borrow().broker_id.clone();
-            send_remote_broker_command(
-                &handle,
-                &cmd,
-                &gate,
-                "safe_disconnect",
-                &broker_id,
-                None,
-                "DISCONNECT requested — stopping engine, reconciling exposure, then releasing the broker…",
-            );
-        });
-    }
-
-    let fetch_timer = slint::Timer::default();
-    {
-        let weak = ui.as_weak();
-        let live_state = live_state.clone();
-        let server_op_timer_pending = server_op_pending.clone();
-        let mut next_live_timer_tick =
-            std::time::Instant::now() + std::time::Duration::from_secs(1);
-        fetch_timer.start(
-            slint::TimerMode::Repeated,
-            std::time::Duration::from_millis(15),
-            move || {
-                let Some(ui) = weak.upgrade() else { return };
-                if let Ok(mut pending) = server_op_timer_pending.try_lock() {
-                    if let Some(t0) = *pending {
-                        if t0.elapsed() > COMMAND_DEADLINE {
-                            *pending = None;
-                            ui.set_server_op_busy(false);
-                            ui.set_server_op_tone(3);
-                            ui.set_server_op_feedback(slint::SharedString::from(
-                                "✕ Gateway silent for 20s — outcome UNKNOWN; run Gateway Health or Retry",
-                            ));
-                        }
-                    }
-                }
-                // Control intents go to the gateway, which owns the
-                // authoritative service and re-authorizes every one.
-                vayren_shell::remote_live::dispatch_pending_actions(
-                    &mut live_state.borrow_mut(),
-                    &command_tx,
-                );
-                if live_state.borrow_mut().expire_pending_action() {
-                    let _ = command_tx.send(vayren_shell::remote_live::RemoteCommand {
-                        action: "refresh".to_string(),
-                        params: serde_json::json!({}),
-                    });
-                    shell::apply_live(&ui, &live_state.borrow());
-                }
-                let mut dirty = false;
-                for update in remote_rx.try_iter() {
-                    match update {
-                        RemoteUiUpdate::Role { role } => {
-                            vayren_shell::remote_live::apply_role(
-                                &mut live_state.borrow_mut(),
-                                &role,
-                            );
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::Snapshot {
-                            sections,
-                            resync,
-                            stale,
-                            stale_reason,
-                            ..
-                        } => {
-                            if resync {
-                                println!("Remote resync: replacing state with fresh snapshot");
-                            }
-                            apply_remote_snapshot_header_ui(
-                                &ui,
-                                &mut live_state.borrow_mut(),
-                                &sections,
-                                stale,
-                            );
-                            apply_remote_snapshot_outcome(
-                                &mut live_state.borrow_mut(),
-                                &sections,
-                                resync,
-                                stale,
-                                stale_reason.as_deref(),
-                            );
-                            sync_broker_ui(&ui, &sections, &broker_form);
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::StateUpdate { sections } => {
-                            apply_remote_snapshot_header_ui(
-                                &ui,
-                                &mut live_state.borrow_mut(),
-                                &sections,
-                                false,
-                            );
-                            {
-                                let mut st = live_state.borrow_mut();
-                                st.snapshot_stale = false;
-                                st.snapshot_stale_reason.clear();
-                                apply_remote_sections(&mut st, &sections, false);
-                            }
-                            sync_broker_ui(&ui, &sections, &broker_form);
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::StreamEvent { name, payload } => {
-                            push_remote_event(&mut live_state.borrow_mut(), &name, &payload);
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::Link {
-                            label,
-                            detail,
-                            reconnects,
-                        } => {
-                            eprintln!("remote UI: link {label} ({detail})");
-                            {
-                                let mut st = live_state.borrow_mut();
-                                mark_link(&mut st, &label, &detail, reconnects);
-                                apply_remote_link_header_ui(&ui, &mut st, &label);
-                            }
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::CommandUnknown { actions } => {
-                            handle_remote_command_unknown_ui(
-                                &ui,
-                                &mut live_state.borrow_mut(),
-                                &server_op_timer_pending,
-                                &actions,
-                            );
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::Heartbeat { rtt_ms, timestamp } => {
-                            if let Some(ms) = rtt_ms {
-                                live_state.borrow_mut().gateway.latency_ms = Some(ms);
-                            }
-                            live_state.borrow_mut().gateway.last_heartbeat = timestamp;
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::CommandAccepted { action, payload } => {
-                            let _ = &payload;
-                            apply_lifecycle_accepted(&mut live_state.borrow_mut(), &action);
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::CommandProgress { action, payload } => {
-                            apply_lifecycle_progress(
-                                &mut live_state.borrow_mut(),
-                                &action,
-                                &payload,
-                            );
-                            if action == "server_op" {
-                                if let Ok(mut pending) = server_op_timer_pending.lock() {
-                                    if pending.is_some() {
-                                        *pending = Some(Instant::now());
-                                    }
-                                }
-                            }
-                            if action_is_broker_command(&action) {
-                                if let Ok(mut pending) = BROKER_PENDING.lock() {
-                                    if pending.is_some() {
-                                        *pending = Some(Instant::now());
-                                    }
-                                }
-                            }
-                            dirty = true;
-                        }
-                        RemoteUiUpdate::CommandAck {
-                            action,
-                            ok,
-                            detail,
-                            payload,
-                        } => {
-                            if action == "server_op" {
-                                let restart = payload
-                                    .get("op")
-                                    .and_then(|v| v.as_str())
-                                    .map(|op| op == "restart")
-                                    .unwrap_or(false);
-                                apply_server_op_ack(
-                                    &ui,
-                                    ok,
-                                    &detail,
-                                    &payload,
-                                    &server_op_timer_pending,
-                                );
-                                // A restart request is not proof of recovery:
-                                // immediately ask for real gateway/worker health.
-                                if ok && restart {
-                                    let _ =
-                                        command_tx.send(vayren_shell::remote_live::RemoteCommand {
-                                            action: "server_op".to_string(),
-                                            params: serde_json::json!({"op": "health"}),
-                                        });
-                                }
-                            }
-                            if action == "select_broker" {
-                                ui.set_conn_default_saving(false);
-                                if !ok {
-                                    ui.set_conn_error_message(detail.clone().into());
-                                    ui.set_conn_status_message(detail.clone().into());
-                                }
-                            }
-                            if action_is_broker_command(&action) {
-                                if let Ok(mut pending) = BROKER_PENDING.lock() {
-                                    *pending = None;
-                                }
-                            }
-                            if action == "select_broker"
-                                || action == "connect_broker"
-                                || action == "disconnect_broker"
-                                || action == "safe_disconnect"
-                                || action == "save_broker_credentials"
-                                || action == "broker_status"
-                            {
-                                if let Some(snapshot) = payload.get("snapshot") {
-                                    if snapshot.is_object() {
-                                        sync_broker_ui(&ui, snapshot, &broker_form);
-                                    }
-                                }
-                            }
-                            if action == "safe_disconnect" {
-                                // BLOCKED/FAILED are honest outcomes: the
-                                // broker was deliberately kept connected.
-                                // Keep the pill authoritative: a failed
-                                // disconnect must not claim the venue link is
-                                // down while the same snapshot proves the
-                                // session is still connected.
-                                let still_connected = payload
-                                    .get("snapshot")
-                                    .map(vayren_shell::remote_live::broker_connected)
-                                    .unwrap_or(false);
-                                ui.set_conn_status_message(detail.clone().into());
-                                ui.set_conn_error_message(detail.clone().into());
-                                ui.set_conn_is_failed(!ok && !still_connected);
-                                ui.set_conn_cta_enabled(true);
-                                ui.set_conn_form_enabled(true);
-                            }
-                            if action == "connect_broker"
-                                || action == "disconnect_broker"
-                                || action == "save_broker_credentials"
-                            {
-                                // The gateway forces a resync snapshot that
-                                // repaints the panel from the authoritative
-                                // session; failures also paint here so a
-                                // refused request can never look pending.
-                                ui.set_conn_status_message(detail.clone().into());
-                                if !ok {
-                                    ui.set_conn_is_failed(true);
-                                    ui.set_conn_error_message(detail.clone().into());
-                                    ui.set_conn_pill_label("Connection Failed".into());
-                                    ui.set_conn_pill_tone(3);
-                                    ui.set_conn_cta_enabled(true);
-                                    ui.set_conn_form_enabled(true);
-                                }
-                            }
-                            apply_lifecycle_ack(
-                                &mut live_state.borrow_mut(),
-                                &action,
-                                ok,
-                                &detail,
-                                &payload,
-                            );
-                            dirty = true;
-                        }
-                    }
-                }
-                if dirty {
-                    shell::apply_live(&ui, &live_state.borrow());
-                } else if std::time::Instant::now() >= next_live_timer_tick {
-                    next_live_timer_tick =
-                        std::time::Instant::now() + std::time::Duration::from_secs(1);
-                    let st = live_state.borrow();
-                    if ui.get_active_screen() == ShellScreen::Live
-                        || (st.session == live::SessionStatus::Running
-                            && st.start_epoch_secs.is_some())
-                    {
-                        shell::apply_live_clock_tick(&ui, &st);
-                    }
-                }
-            },
-        );
-    }
-    let initial = shell::initial_screen(&argv);
-    shell::select(&ui, initial);
-    println!("VAYREN UI ready (remote) - entering event loop");
-    ui.run()?;
-
-    println!("VAYREN shutdown complete");
-    Ok(())
 }
 
 #[cfg(test)]
@@ -4436,5 +4407,59 @@ mod tests {
         // whatever CWD the app was launched from.
         let home = home_dir();
         assert!(!home.trim().is_empty());
+    }
+
+    #[test]
+    fn offline_link_sets_server_code_unknown_and_clears_broker_connected() {
+        let ui = test_ui();
+        let form = Rc::new(RefCell::new(
+            vayren_shell::remote_live::RemoteBrokerForm::default(),
+        ));
+        apply_authoritative_broker_ui(
+            &ui,
+            &serde_json::json!({}),
+            &authority_for("CONNECTED"),
+            &form,
+        );
+        assert!(ui.get_conn_is_connected());
+
+        let mut st = live::LiveState::default();
+        ui.set_server_code_status("SERVER CODE: UPDATED".into());
+        apply_remote_link_header_ui(&ui, &mut st, "OFFLINE");
+        mark_remote_broker_link_state(&ui, "OFFLINE");
+
+        assert_eq!(ui.get_server_code_status(), "SERVER CODE: UNKNOWN");
+        assert_eq!(st.server_code_status, "SERVER CODE: UNKNOWN");
+        assert!(!ui.get_conn_is_connected());
+        assert_eq!(ui.get_conn_pill_label(), "Gateway Offline");
+    }
+
+    #[test]
+    fn stale_snapshot_refuses_bright_green_broker_connected_and_preserves_typing() {
+        let ui = test_ui();
+        let form = Rc::new(RefCell::new(
+            vayren_shell::remote_live::RemoteBrokerForm::default(),
+        ));
+        let auth = authority_for("CONNECTED");
+        apply_authoritative_broker_ui(&ui, &serde_json::json!({}), &auth, &form);
+        // Simulate operator actively typing a new secret on the same broker.
+        ui.set_broker_field_v1("NEW-SECRET-INPUT".into());
+        let sections = serde_json::json!({
+            "broker_session": {"broker_id": "fyers", "state": "CONNECTED", "account_id": "XV1"},
+            "brokers": [{"id": "fyers", "display_name": "FYERS", "configured": true,
+                "credential_schema": [
+                    {"key": "app_id", "label": "App ID", "secret": false, "required": true},
+                    {"key": "secret", "label": "Secret", "secret": true, "required": true}
+                ]}]
+        });
+        sync_broker_ui_selected(&ui, &sections, &form, Some("fyers"), true);
+        assert_eq!(ui.get_broker_field_v1(), "NEW-SECRET-INPUT");
+        assert_eq!(ui.get_conn_pill_label(), "Connected (Stale)");
+        assert_eq!(ui.get_conn_pill_tone(), 2);
+        assert!(ui.get_conn_is_degraded());
+        assert_eq!(
+            extract_host_label("wss://ip-172-31-12-198.taila678c5.ts.net/vayren/v1"),
+            "ip-172-31-12-198"
+        );
     }
 }

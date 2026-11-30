@@ -22,6 +22,7 @@ pub mod perf_trades;
 pub mod python_bridge;
 pub mod remote_live;
 pub mod remote_source;
+pub mod restart_state;
 pub mod shell;
 pub mod ui_settings;
 

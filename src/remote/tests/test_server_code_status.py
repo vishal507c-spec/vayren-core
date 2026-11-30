@@ -5,7 +5,13 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from remote.server_code_status import (
+    STATE_CHECKING,
+    STATE_NOT_UPDATED,
+    STATE_UNKNOWN,
+    STATE_UPDATED,
+    STATUS_CHECKING,
     STATUS_NOT_UPDATED,
+    STATUS_UNKNOWN,
     STATUS_UPDATED,
     clear_cache_for_testing,
     evaluate_code_status,
@@ -74,38 +80,38 @@ def test_evaluate_code_status_all_three_different_not_updated() -> None:
     assert updated is False
 
 
-def test_evaluate_code_status_github_unreachable_empty_not_updated() -> None:
-    """When GitHub is unreachable or fails to return SHA."""
+def test_evaluate_code_status_github_unreachable_empty_unknown() -> None:
+    """When GitHub is unreachable or times out, report UNKNOWN (never NOT UPDATED)."""
     status, updated, detail = evaluate_code_status(
         github_sha="",
         deployed_sha=SHA_A,
         running_sha=SHA_A,
     )
-    assert status == STATUS_NOT_UPDATED
+    assert status == STATUS_UNKNOWN
     assert updated is False
     assert "unreachable" in detail.lower()
 
 
-def test_evaluate_code_status_deployed_empty_not_updated() -> None:
-    """When deployed working directory SHA cannot be read."""
+def test_evaluate_code_status_deployed_empty_unknown() -> None:
+    """When deployed working directory SHA cannot be read, report UNKNOWN."""
     status, updated, detail = evaluate_code_status(
         github_sha=SHA_A,
         deployed_sha="",
         running_sha=SHA_A,
     )
-    assert status == STATUS_NOT_UPDATED
+    assert status == STATUS_UNKNOWN
     assert updated is False
     assert "unavailable" in detail.lower()
 
 
-def test_evaluate_code_status_running_empty_not_updated() -> None:
-    """When running process SHA is unavailable."""
+def test_evaluate_code_status_running_empty_unknown() -> None:
+    """When running process SHA is unavailable, report UNKNOWN."""
     status, updated, detail = evaluate_code_status(
         github_sha=SHA_A,
         deployed_sha=SHA_A,
         running_sha="",
     )
-    assert status == STATUS_NOT_UPDATED
+    assert status == STATUS_UNKNOWN
     assert updated is False
     assert "unavailable" in detail.lower()
 
@@ -163,7 +169,49 @@ def test_get_server_code_status_running_mismatch() -> None:
 
         res = get_server_code_status(force=True)
         assert res["status"] == STATUS_NOT_UPDATED
+        assert res["state"] == STATE_NOT_UPDATED
         assert res["updated"] is False
         assert res["running_sha"] == SHA_B
         assert res["deployed_sha"] == SHA_A
         assert res["github_sha"] == SHA_A
+
+
+def test_get_server_code_status_nonblocking_cold_returns_checking_then_updates() -> None:
+    """Cold nonblocking call must report CHECKING, never false NOT UPDATED."""
+    import threading
+
+    gate = threading.Event()
+
+    def slow_fetch(_repo_dir: object) -> str:
+        gate.wait(timeout=2.0)
+        return SHA_A
+
+    with (
+        patch("remote.server_code_status.fetch_github_origin_sha", side_effect=slow_fetch),
+        patch("remote.server_code_status._read_head_commit_sha", return_value=SHA_A),
+        patch("remote.server_code_status._read_tracked_dirty_files", return_value=[]),
+    ):
+        set_running_sha_for_testing(SHA_A)
+        cold = get_server_code_status(force=False, nonblocking=True)
+        assert cold["status"] == STATUS_CHECKING
+        assert cold["state"] == STATE_CHECKING
+        assert cold["updated"] is False
+        gate.set()
+        done = get_server_code_status(force=True)
+        assert done["status"] == STATUS_UPDATED
+        assert done["state"] == STATE_UPDATED
+        assert done["updated"] is True
+
+
+def test_get_server_code_status_github_timeout_returns_unknown() -> None:
+    """When GitHub times out / returns empty, status must be UNKNOWN."""
+    with (
+        patch("remote.server_code_status.fetch_github_origin_sha", return_value=""),
+        patch("remote.server_code_status._read_head_commit_sha", return_value=SHA_A),
+        patch("remote.server_code_status._read_tracked_dirty_files", return_value=[]),
+    ):
+        set_running_sha_for_testing(SHA_A)
+        res = get_server_code_status(force=True)
+        assert res["status"] == STATUS_UNKNOWN
+        assert res["state"] == STATE_UNKNOWN
+        assert res["updated"] is False

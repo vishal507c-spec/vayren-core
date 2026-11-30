@@ -297,7 +297,8 @@ def build_snapshot(live: dict[str, Any]) -> dict[str, Any]:
             server_code = get_server_code_status(force=False, nonblocking=True)
         except Exception as exc:  # noqa: BLE001
             server_code = {
-                "status": "SERVER CODE: NOT UPDATED",
+                "status": "SERVER CODE: UNKNOWN",
+                "state": "UNKNOWN",
                 "updated": False,
                 "error": str(exc),
             }
@@ -375,6 +376,8 @@ def build_snapshot(live: dict[str, Any]) -> dict[str, Any]:
             "execution_reason": str(execution.get("reason", "") or ""),
             "kill_halted": bool(kill.get("halted", False)),
             "websocket": str(websocket.get("status", "") or "NOT REPORTED"),
+            "gateway_instance_id": str(live.get("gateway_instance_id", "") or ""),
+            "gateway_pid": int(live.get("gateway_pid", 0) or 0),
             "source": "execution readiness + kill switch + transport",
         },
         "blockers": [str(item) for item in (live.get("start_blockers", []) or [])],

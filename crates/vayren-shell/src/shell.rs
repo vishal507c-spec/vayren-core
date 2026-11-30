@@ -225,7 +225,7 @@ pub fn apply_connection(ui: &AppWindow, workspace: &BrokerWorkspace) {
                             | ConnectionState::Verifying => ("Authenticating", 2, false),
                             ConnectionState::Failed => ("Connection Failed", 3, false),
                             ConnectionState::NotConfigured | ConnectionState::Ready => {
-                                ("Not Connected", 3, false)
+                                ("Not Connected", 0, false)
                             }
                         }
                     } else {
