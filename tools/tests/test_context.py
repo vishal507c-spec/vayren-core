@@ -8,8 +8,11 @@ validators (stale references fail loudly, never silently).
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -227,6 +230,60 @@ def test_cache_hit_on_repeat() -> None:
 
 def test_self_check_passes_on_live_index() -> None:
     assert self_check() == []
+
+
+def test_self_check_detects_unstable_ordering(monkeypatch: pytest.MonkeyPatch) -> None:
+    import context_engine
+
+    routes = _routes()[:1]
+    calls = 0
+    orig_symbol_context = context_engine.symbol_context
+
+    def unstable_symbol_context(route: dict, *args: object, **kwargs: object) -> dict[str, dict]:
+        nonlocal calls
+        calls += 1
+        out = orig_symbol_context(route, *args, **kwargs)  # type: ignore[arg-type]
+        if calls % 2 == 0:
+            for entry in out.values():
+                if isinstance(entry.get("callers"), list):
+                    entry["callers"] = list(reversed(entry["callers"]))
+            return dict(reversed(list(out.items())))
+        return out
+
+    monkeypatch.setattr(context_engine, "symbol_context", unstable_symbol_context)
+    errors = self_check(routes)
+    assert calls == 2
+    assert any("nondeterministic packet" in err for err in errors)
+
+
+def test_self_check_batches_callers_while_keeping_independent_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import context_engine
+
+    context_engine._GIT_CALLERS.clear()
+    context_engine._git_available.cache_clear()
+    sub_calls = 0
+    build_calls = 0
+    orig_run = subprocess.run
+    orig_build = context_engine.build_packet
+
+    def spy_run(*args: object, **kwargs: object) -> object:
+        nonlocal sub_calls
+        sub_calls += 1
+        return orig_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_build(*args: object, **kwargs: object) -> tuple[dict, str]:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    monkeypatch.setattr(context_engine, "build_packet", spy_build)
+    routes = _routes()
+    assert self_check(routes) == []
+    assert build_calls == len(routes) * 2
+    assert sub_calls <= 2
 
 
 # ── snippets / boundary escalation / packet validation ─────────────────

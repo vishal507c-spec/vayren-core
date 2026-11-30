@@ -62,29 +62,132 @@ class PacketError(Exception):
     """Packet failure — caller maps to STALE/UNKNOWN, never to partial output."""
 
 
-def symbol_extent(root: Path, relpath: str, line: int, kind: str) -> tuple[int, int]:
-    """(start, end) 1-based extent of the symbol body. Deterministic, bounded.
+_PARSE_CACHE_LIMIT = 128
+# Content-SHA-keyed cache: (sha256, parse_py) -> (lines, {start_lineno: end_lineno}).
+# Strictly content-addressed so disk edits change sha256 and never serve stale lines/AST.
+_CROSS_REQUEST_PARSE_CACHE: dict[tuple[str, bool], tuple[list[str], dict[int, int]]] = {}
 
-    Python uses the AST (exact); Rust/Slint brace-match; anything else falls
-    back to the definition line so callers can apply the context window.
-    """
-    try:
-        text = (root / relpath).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise PacketError(f"cannot read target file: {relpath}") from exc
+
+def _extract_lines_and_extents(raw: bytes, *, parse_py: bool) -> tuple[list[str], dict[int, int]]:
+    text = raw.decode("utf-8")
     lines = text.splitlines()
-    if relpath.endswith(".py"):
+    extents: dict[int, int] = {}
+    if parse_py:
         try:
             tree = ast.parse(text)
         except SyntaxError:
-            return (line, line)
+            return lines, extents
         for node in tree.body:
-            if (
-                isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.lineno == line
-            ):
-                return (line, node.end_lineno or line)
-        return (line, line)
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                extents[node.lineno] = node.end_lineno or node.lineno
+    return lines, extents
+
+
+def _cached_lines_and_extents(
+    raw: bytes, sha: str, *, parse_py: bool
+) -> tuple[list[str], dict[int, int]]:
+    key = (sha, parse_py)
+    cached = _CROSS_REQUEST_PARSE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    value = _extract_lines_and_extents(raw, parse_py=parse_py)
+    if len(_CROSS_REQUEST_PARSE_CACHE) >= _PARSE_CACHE_LIMIT:
+        _CROSS_REQUEST_PARSE_CACHE.clear()
+    _CROSS_REQUEST_PARSE_CACHE[key] = value
+    return value
+
+
+class _FileSnapshot:
+    """Verified single-read snapshot of one file inside a packet build."""
+
+    __slots__ = ("relpath", "raw", "lines", "py_extents", "sha", "checked", "has_ast")
+
+    def __init__(
+        self,
+        relpath: str,
+        raw: bytes,
+        lines: list[str],
+        py_extents: dict[int, int],
+        sha: str,
+        checked: bool,
+        has_ast: bool,
+    ) -> None:
+        self.relpath = relpath
+        self.raw = raw
+        self.lines = lines
+        self.py_extents = py_extents
+        self.sha = sha
+        self.checked = checked
+        self.has_ast = has_ast
+
+
+def _read_bytes_sha(path: Path, relpath: str) -> tuple[bytes, str]:
+    """Read raw file bytes once and return (bytes, sha256 hex digest)."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise PacketError(f"cannot read target file: {relpath}") from exc
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+class _FileSnapshotCache:
+    """Shared per-build source/AST/manifest cache so each file is read and parsed once."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._snapshots: dict[str, _FileSnapshot] = {}
+        self._manifest: dict | None = None
+        self._manifest_loaded = False
+
+    def _manifest_sha(self, relpath: str) -> str | None:
+        if not self._manifest_loaded:
+            data = repo_index._read_json(repo_index.MANIFEST_FILE)
+            self._manifest = data if isinstance(data, dict) else None
+            self._manifest_loaded = True
+        if not isinstance(self._manifest, dict):
+            return None
+        entry = self._manifest.get(relpath)
+        return entry.get("sha") if isinstance(entry, dict) else None
+
+    def get(self, relpath: str, *, checked: bool = False, need_ast: bool = True) -> _FileSnapshot:
+        parse_py = need_ast and relpath.endswith(".py")
+        snap = self._snapshots.get(relpath)
+        if snap is not None and (snap.checked or not checked):
+            if parse_py and not snap.has_ast:
+                lines, py_extents = _cached_lines_and_extents(snap.raw, snap.sha, parse_py=True)
+                snap = _FileSnapshot(
+                    relpath, snap.raw, lines, py_extents, snap.sha, snap.checked, True
+                )
+                self._snapshots[relpath] = snap
+            return snap
+
+        path = self.root / relpath
+        if checked and not path.is_file():
+            raise PacketError(f"target deleted: {relpath}")
+        raw, sha = _read_bytes_sha(path, relpath)
+
+        if checked:
+            expected = self._manifest_sha(relpath)
+            if expected is not None and sha != expected:
+                repo_index.refresh()
+                self._manifest_loaded = False
+                expected = self._manifest_sha(relpath)
+                raw, sha = _read_bytes_sha(path, relpath)
+                if expected is not None and sha != expected:
+                    raise PacketError(f"target changed during packet build: {relpath}")
+
+        lines, py_extents = _cached_lines_and_extents(raw, sha, parse_py=parse_py)
+        snap = _FileSnapshot(relpath, raw, lines, py_extents, sha, checked, parse_py)
+        self._snapshots[relpath] = snap
+        return snap
+
+
+def _extent_from_snapshot(
+    lines: list[str], py_extents: dict[int, int], relpath: str, line: int, kind: str
+) -> tuple[int, int]:
+    if relpath.endswith(".py"):
+        end_line = py_extents.get(line)
+        return (line, end_line) if end_line is not None else (line, line)
     if relpath.endswith((".rs", ".slint")) and kind != "mod":
         depth = 0
         opened = False
@@ -101,30 +204,58 @@ def symbol_extent(root: Path, relpath: str, line: int, kind: str) -> tuple[int, 
     return (line, line)
 
 
-def read_snippet(
-    root: Path, relpath: str, start: int, end: int, *, before: int = 0, after: int = 0
+def symbol_extent(
+    root: Path,
+    relpath: str,
+    line: int,
+    kind: str,
+    *,
+    _snapshot_cache: _FileSnapshotCache | None = None,
+) -> tuple[int, int]:
+    """(start, end) 1-based extent of the symbol body. Deterministic, bounded.
+
+    Python uses the AST (exact); Rust/Slint brace-match; anything else falls
+    back to the definition line so callers can apply the context window.
+    """
+    cache = _snapshot_cache or _FileSnapshotCache(root)
+    snap = cache.get(relpath, checked=False, need_ast=True)
+    return _extent_from_snapshot(snap.lines, snap.py_extents, relpath, line, kind)
+
+
+def _slice_snippet(
+    lines: list[str], start: int, end: int, *, before: int = 0, after: int = 0
 ) -> dict:
-    """Bounded numbered snippet {start, end, text}. Never dumps whole files."""
-    try:
-        lines = (root / relpath).read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise PacketError(f"cannot read target file: {relpath}") from exc
     total = len(lines)
     lo = max(1, start - before)
     hi = min(total, end + after)
     return {"start": lo, "end": hi, "text": "\n".join(lines[lo - 1 : hi])}
 
 
-def _target_manifest_sha(relpath: str) -> str | None:
-    manifest = repo_index._read_json(repo_index.MANIFEST_FILE)
-    if not isinstance(manifest, dict):
-        return None
-    entry = manifest.get(relpath)
-    return entry.get("sha") if isinstance(entry, dict) else None
+def read_snippet(
+    root: Path,
+    relpath: str,
+    start: int,
+    end: int,
+    *,
+    before: int = 0,
+    after: int = 0,
+    _snapshot_cache: _FileSnapshotCache | None = None,
+) -> dict:
+    """Bounded numbered snippet {start, end, text}. Never dumps whole files."""
+    cache = _snapshot_cache or _FileSnapshotCache(root)
+    snap = cache.get(relpath, checked=False, need_ast=False)
+    return _slice_snippet(snap.lines, start, end, before=before, after=after)
 
 
 def read_snippet_checked(
-    root: Path, relpath: str, start: int, end: int, *, before: int = 0, after: int = 0
+    root: Path,
+    relpath: str,
+    start: int,
+    end: int,
+    *,
+    before: int = 0,
+    after: int = 0,
+    _snapshot_cache: _FileSnapshotCache | None = None,
 ) -> dict:
     """Snippet read guarded by the warm-index manifest (race-safe).
 
@@ -132,44 +263,38 @@ def read_snippet_checked(
     changed underneath us, refresh once and retry, else STALE (never stale
     snippets or line numbers).
     """
-    expected = _target_manifest_sha(relpath)
-    path = root / relpath
-    if not path.is_file():
-        raise PacketError(f"target deleted: {relpath}")
-    try:
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError as exc:
-        raise PacketError(f"cannot read target file: {relpath}") from exc
-    if expected is not None and actual != expected:
-        repo_index.refresh()
-        expected = _target_manifest_sha(relpath)
-        try:
-            actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError as exc:
-            raise PacketError(f"cannot read target file: {relpath}") from exc
-        if expected is not None and actual != expected:
-            raise PacketError(f"target changed during packet build: {relpath}")
-    return read_snippet(root, relpath, start, end, before=before, after=after)
+    cache = _snapshot_cache or _FileSnapshotCache(root)
+    snap = cache.get(relpath, checked=True, need_ast=False)
+    return _slice_snippet(snap.lines, start, end, before=before, after=after)
 
 
-def _body_snippet(root: Path, target: dict, symbol: dict, context_lines: int) -> dict:
-    start, end = symbol_extent(root, target["file"], symbol["line"], symbol["kind"])
+def _body_snippet(
+    root: Path,
+    target: dict,
+    symbol: dict,
+    context_lines: int,
+    *,
+    _snapshot_cache: _FileSnapshotCache | None = None,
+) -> dict:
+    cache = _snapshot_cache or _FileSnapshotCache(root)
+    relpath = target["file"]
+    snap = cache.get(relpath, checked=True)
+    start, end = _extent_from_snapshot(
+        snap.lines, snap.py_extents, relpath, symbol["line"], symbol["kind"]
+    )
     total = end - start + 1
     truncated = total > MAX_BODY_LINES
-    if truncated:
-        end = start + MAX_BODY_LINES - 1
-    snippet = read_snippet_checked(
-        root, target["file"], start, end, before=context_lines, after=context_lines
+    clamped_end = start + MAX_BODY_LINES - 1 if truncated else end
+    snippet = _slice_snippet(
+        snap.lines, start, clamped_end, before=context_lines, after=context_lines
     )
     try:
-        declaration = (
-            (root / target["file"]).read_text(encoding="utf-8").splitlines()[symbol["line"] - 1]
-        )
-    except (OSError, IndexError):
+        declaration = snap.lines[symbol["line"] - 1]
+    except IndexError:
         declaration = ""
     return {
         "start": start,
-        "end": symbol_extent(root, target["file"], symbol["line"], symbol["kind"])[1],
+        "end": end,
         "total_lines": total,
         "declaration": declaration.strip(),
         "snippet": snippet,
@@ -178,13 +303,20 @@ def _body_snippet(root: Path, target: dict, symbol: dict, context_lines: int) ->
 
 
 def _caller_entries(
-    payload: dict, root: Path, surface: dict, context_lines: int, with_snippets: bool
+    payload: dict,
+    root: Path,
+    surface: dict,
+    context_lines: int,
+    with_snippets: bool,
+    *,
+    _snapshot_cache: _FileSnapshotCache | None = None,
 ) -> tuple[list[dict], dict]:
     """Caller refs (+bounded snippets for material callers).
 
     Returns (entries, caps) with snippet cap and ref cap counts; ranked by
     materiality (test > same-file > same-module > cross-module).
     """
+    cache = _snapshot_cache or _FileSnapshotCache(root)
     by_qual = payload.get("maps", {}).get("by_qual", {})
     if not by_qual:
         by_qual = {s["qualified"]: s for s in payload["graph"].get("symbols", [])}
@@ -226,10 +358,12 @@ def _caller_entries(
             "why": why,
         }
         if with_snippets and index < CALLER_SNIPPET_CAP:
-            start, end = symbol_extent(root, symbol["file"], symbol["line"], symbol["kind"])
-            entry["snippet"] = read_snippet_checked(
-                root,
-                symbol["file"],
+            snap = cache.get(symbol["file"], checked=True)
+            start, end = _extent_from_snapshot(
+                snap.lines, snap.py_extents, symbol["file"], symbol["line"], symbol["kind"]
+            )
+            entry["snippet"] = _slice_snippet(
+                snap.lines,
                 start,
                 min(end, start + MAX_BODY_LINES - 1),
                 before=context_lines,
@@ -252,9 +386,16 @@ def _caller_entries(
 
 
 def _test_entries(
-    payload: dict, root: Path, surface: dict, context_lines: int, with_snippets: bool
+    payload: dict,
+    root: Path,
+    surface: dict,
+    context_lines: int,
+    with_snippets: bool,
+    *,
+    _snapshot_cache: _FileSnapshotCache | None = None,
 ) -> list[dict]:
     """Direct test symbols (call edges into targets) + module refs + missing flag."""
+    cache = _snapshot_cache or _FileSnapshotCache(root)
     graph = payload["graph"]
     target_quals = {
         s["qualified"] for t in surface.get("targets", []) for s in t.get("symbols", [])
@@ -279,17 +420,19 @@ def _test_entries(
         entry: dict = {"path": path, "relevance": "direct" if path in direct_files else "module"}
         if with_snippets and hitting:
             entry["symbols"] = []
+            snap = cache.get(path, checked=True)
             for symbol in hitting[:TEST_SYMBOL_CAP]:
-                start, end = symbol_extent(root, path, symbol["line"], symbol["kind"])
+                start, end = _extent_from_snapshot(
+                    snap.lines, snap.py_extents, path, symbol["line"], symbol["kind"]
+                )
                 called = sorted(set(symbol.get("calls", [])) & target_quals)
                 entry["symbols"].append(
                     {
                         "qualified": symbol["qualified"],
                         "line": symbol["line"],
                         "why": f"calls {', '.join(called)}",
-                        "snippet": read_snippet_checked(
-                            root,
-                            path,
+                        "snippet": _slice_snippet(
+                            snap.lines,
                             start,
                             min(end, start + MAX_BODY_LINES - 1),
                             before=0,
@@ -767,6 +910,7 @@ def _assemble(
             ),
         )
         fallback_keep = {s["qualified"] for s in ranked[:FALLBACK_BODY_CAP]}
+    snapshot_cache = _FileSnapshotCache(ROOT)
     targets: list[dict] = []
     for target in surface.get("targets", []) or []:
         entry = {
@@ -789,11 +933,15 @@ def _assemble(
             if full_bodies or symbol.get("route_listed", False):
                 item["callers"] = symbol.get("callers", [])
                 item["tests"] = symbol.get("tests", [])
-                item["body"] = _body_snippet(ROOT, target, symbol, context_lines)
+                item["body"] = _body_snippet(
+                    ROOT, target, symbol, context_lines, _snapshot_cache=snapshot_cache
+                )
             elif symbol["qualified"] in fallback_keep:
                 item["callers"] = symbol.get("callers", [])
                 item["tests"] = symbol.get("tests", [])
-                item["body"] = _body_snippet(ROOT, target, symbol, context_lines)
+                item["body"] = _body_snippet(
+                    ROOT, target, symbol, context_lines, _snapshot_cache=snapshot_cache
+                )
                 item["body_kept"] = "fallback-cap"
             else:
                 # Navigation ref: pointer only (callers/tests stay in their
@@ -804,8 +952,12 @@ def _assemble(
         targets.append(entry)
     targets.sort(key=lambda t: t["file"])
 
-    callers, caller_caps = _caller_entries(payload, ROOT, surface, context_lines, with_snippets)
-    tests = _test_entries(payload, ROOT, surface, context_lines, with_snippets)
+    callers, caller_caps = _caller_entries(
+        payload, ROOT, surface, context_lines, with_snippets, _snapshot_cache=snapshot_cache
+    )
+    tests = _test_entries(
+        payload, ROOT, surface, context_lines, with_snippets, _snapshot_cache=snapshot_cache
+    )
     declared_by_module = {
         m["id"]: list(m.get("depends_on_declared", [])) for m in graph.get("modules", [])
     }

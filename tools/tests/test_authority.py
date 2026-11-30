@@ -403,3 +403,53 @@ def test_route_language_matches_policy() -> None:
     ]
     violations = check_languages(routes, policy)
     assert len(violations) == 1 and violations[0].symbol == "bad"
+
+
+def test_fast_prefilters_detect_utf8_and_spaced_violations() -> None:
+    utf8_header = "# Boundary → UBL — § rule\n"
+    reg_files = _full_registries(
+        {
+            "src/data/shadow.py": f"{utf8_header}venue_registry: dict = {{}}\n",
+            "src/data/bad_writer.py": f"{utf8_header}obj . register('x')\n",
+        }
+    )
+    reg_rules = _rule_ids(check_registries(reg_files))
+    assert {"shadow-registry-map", "unauthorized-registry-writer"} <= reg_rules
+
+    sel_files = {
+        "src/broker/selection_store.py": "s = BrokerSelection(n, e, t, r)\n",
+        "src/app/services/broker_selection_service.py": "s = BrokerSelection(n, e, t, r)\n",
+        "src/data/bad_sel.py": f"{utf8_header}(settings\n  .provider) = 'y'\n",
+    }
+    assert "direct-provider-write" in _rule_ids(check_selection_writers(sel_files))
+
+    bridge_files = {
+        "src/market/custom_loader.py": (
+            f"{utf8_header}from core . native.loader import load_vayren_core\nimport requests\n"
+        )
+    }
+    assert "bridge-import-violation" in _rule_ids(check_bridges(bridge_files))
+
+    contract_files = {"src/broker/utf8_pub.py": f"{utf8_header}A = 1\n__all__ = ['A', 'Missing']\n"}
+    assert "stale-export" in _rule_ids(check_contracts(contract_files))
+
+
+def test_authority_uses_shared_ast_cache_and_sees_edits_immediately(tmp_path: Path) -> None:
+    import ast_cache
+    import validate_authority
+
+    target = tmp_path / "src" / "data" / "mod.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("# → ok\nval = 1\n", encoding="utf-8")
+
+    files = validate_authority.collect_product_files(tmp_path, cache=ast_cache.AstCache())
+    assert files == {"src/data/mod.py": "# → ok\nval = 1\n"}
+
+    cache1 = ast_cache.AstCache()
+    files1 = validate_authority.collect_product_files(tmp_path, cache=cache1)
+    assert check_contracts(files1, ast_cache=cache1) == []
+
+    target.write_text("# → edited\nX = 1\n__all__ = ['Missing']\n", encoding="utf-8")
+    cache2 = ast_cache.AstCache()
+    files2 = validate_authority.collect_product_files(tmp_path, cache=cache2)
+    assert "stale-export" in _rule_ids(check_contracts(files2, ast_cache=cache2))

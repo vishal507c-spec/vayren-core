@@ -275,3 +275,47 @@ def test_gate_without_git_warns_instead_of_erroring(monkeypatch) -> None:
     report = check_changes()
     assert report.verdict == "PASS"
     assert any("no git work tree" in warning for warning in report.warnings)
+
+
+def test_core_native_fast_filter_handles_utf8_backslash_and_split_strings(tmp_path: Path) -> None:
+    import validate_language_ownership as ownership
+
+    assert {"target", "node_modules"} <= ownership.SKIP_DIRS
+
+    clean = _write(
+        tmp_path / "clean_utf8.py",
+        '# → § — Core engine native pattern\nPAT = r"\\bcore\\n"\nval = 1\n',
+    )
+    assert _imports_core_native(clean) is False
+
+    spaced = _write(
+        tmp_path / "spaced.py",
+        "# → comment\nfrom core . native.loader import load_vayren_core\n",
+    )
+    assert _imports_core_native(spaced) is True
+
+    split_importlib = _write(
+        tmp_path / "split.py",
+        'import importlib\nimportlib.import_module("core." "native.loader")\n',
+    )
+    assert _imports_core_native(split_importlib) is True
+
+
+def test_validate_imports_immediate_violation_on_edit(tmp_path: Path, monkeypatch) -> None:
+    import ast_cache
+    import validate_imports
+
+    mod = tmp_path / "src" / "strategy" / "sample.py"
+    mod.parent.mkdir(parents=True)
+    mod.write_text(
+        "# → clean\nfrom typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n    from execution import x\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(validate_imports, "ROOT", tmp_path)
+    rc, out = validate_imports.run([], cache=ast_cache.AstCache())
+    assert rc == 0 and "PASSED" in out
+
+    mod.write_text("# → invalid\nif True:\n    import execution\n", encoding="utf-8")
+    rc2, out2 = validate_imports.run([], cache=ast_cache.AstCache())
+    assert rc2 == 1 and "execution" in out2

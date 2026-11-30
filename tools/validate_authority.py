@@ -21,8 +21,10 @@ import functools
 import json
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 # CHAPTERS tuple removed - Python packages now live under src/
@@ -197,8 +199,21 @@ class AuthorityViolation:
         )
 
 
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]+")
+
+
 def _is_test(rel: str) -> bool:
     return "/tests/" in rel or Path(rel).name.startswith("test_")
+
+
+@functools.lru_cache(maxsize=1024)
+def _has_unicode_alpha(source: str) -> bool:
+    return not source.isascii() and any(
+        ch.isalpha() for chunk in _NON_ASCII_RE.findall(source) for ch in chunk
+    )
+
+
+_STMT_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
 
 
 @functools.lru_cache(maxsize=1024)
@@ -209,9 +224,29 @@ def _parse(source: str) -> ast.AST | None:
         return None
 
 
+def _parse_for(rel: str, source: str, ast_cache: Any = None, root: Path = ROOT) -> ast.AST | None:
+    if ast_cache is not None:
+        path = root / rel
+        if ast_cache.source(path) is source:
+            return ast_cache.parse(path)
+    return _parse(source)
+
+
+def _iter_stmt_nodes(tree: ast.AST) -> Iterator[ast.AST]:
+    """Yield AST nodes across statement blocks without descending into expressions."""
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        yield node
+        for field in _STMT_FIELDS:
+            children = getattr(node, field, None)
+            if isinstance(children, list):
+                stack.extend(children)
+
+
 def _defined_names(tree: ast.AST) -> set[str]:
     names: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _iter_stmt_nodes(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, ast.Assign):
@@ -245,24 +280,34 @@ def _all_names(tree: ast.AST) -> set[str] | None:
     return None
 
 
-_REGISTRY_FAST_TOKENS = (*REGISTRIES.keys(), "register")
-_REGISTRY_MAP_TOKENS = ("REGISTRY", "_PROVIDERS", "_ADAPTERS", "_PLUGINS", "_VENUES")
+_REGISTRY_MAP_TOKEN_RE = re.compile(
+    r"(?:^[ \t]*|,\s*)[A-Za-z0-9_]*(?:REGISTRY|_PROVIDERS|_ADAPTERS|_PLUGINS|_VENUES)\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+_REGISTER_CALL_RE = re.compile(r"\.\s*register\b")
+_PROVIDER_ATTR_RE = re.compile(r"\.\s*provider\b[\s\S]{0,120}?=(?!=)")
+_CORE_NATIVE_RE = re.compile(r"core\s*\.\s*native")
+_BRIDGE_FAST_TOKENS = ("ctypes", "cffi")
+_AUTHORITY_DEF_RE = re.compile(
+    r"\b(?:def|class)\s+(?:" + "|".join(re.escape(name) for name in AUTHORITIES) + r")\b"
+)
 
 
-def check_registries(files: dict[str, str]) -> list[AuthorityViolation]:
+def check_registries(files: dict[str, str], *, ast_cache: Any = None) -> list[AuthorityViolation]:
     """Single registry per authority; no shadow maps; canonical writers only."""
     out: list[AuthorityViolation] = []
     sites: dict[str, list[str]] = {}
     for rel, source in files.items():
         if _is_test(rel):
             continue
-        if (
-            source.isascii()
-            and not any(tok in source for tok in _REGISTRY_FAST_TOKENS)
-            and not any(tok in source.upper() for tok in _REGISTRY_MAP_TOKENS)
-        ):
+        has_reg_ref = any(tok in source for tok in REGISTRIES) or bool(
+            _REGISTER_CALL_RE.search(source)
+        )
+        has_map_ref = bool(_REGISTRY_MAP_TOKEN_RE.search(source))
+        has_u = _has_unicode_alpha(source)
+        if not has_u and not has_reg_ref and not has_map_ref:
             continue
-        tree = _parse(source)
+        tree = _parse_for(rel, source, ast_cache)
         if not isinstance(tree, ast.Module):
             continue
         for node in tree.body:
@@ -289,6 +334,8 @@ def check_registries(files: dict[str, str]) -> list[AuthorityViolation]:
                             ),
                         )
                     )
+        if not has_u and not has_reg_ref:
+            continue
         unauthorized_writer = False
         dup_calls: list[AuthorityViolation] = []
         for node in ast.walk(tree):
@@ -388,7 +435,7 @@ def _module_level_targets(tree: ast.AST) -> set[str]:
     return names
 
 
-def check_authorities(files: dict[str, str]) -> list[AuthorityViolation]:
+def check_authorities(files: dict[str, str], *, ast_cache: Any = None) -> list[AuthorityViolation]:
     """One canonical definition site per authority symbol (§3 output format).
 
     Two shapes are collected, because an authority can be either: a class/def
@@ -397,22 +444,28 @@ def check_authorities(files: dict[str, str]) -> list[AuthorityViolation]:
     """
     out: list[AuthorityViolation] = []
     sites: dict[str, list[str]] = {}
+    authority_names = set(AUTHORITIES)
     for rel, source in files.items():
         if _is_test(rel):
             continue
-        if source.isascii() and not any(name in source for name in AUTHORITIES):
+        has_u = _has_unicode_alpha(source)
+        has_def = has_u or bool(_AUTHORITY_DEF_RE.search(source))
+        has_name = has_u or any(name in source for name in AUTHORITIES)
+        if not has_def and not has_name:
             continue
-        tree = _parse(source)
+        tree = _parse_for(rel, source, ast_cache)
         if tree is None:
             continue
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                and node.name in AUTHORITIES
-            ):
-                sites.setdefault(node.name, []).append(rel)
-        for name in _module_level_targets(tree) & set(AUTHORITIES):
-            sites.setdefault(name, []).append(rel)
+        if has_def:
+            for node in _iter_stmt_nodes(tree):
+                if (
+                    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    and node.name in AUTHORITIES
+                ):
+                    sites.setdefault(node.name, []).append(rel)
+        if has_name:
+            for name in _module_level_targets(tree) & authority_names:
+                sites.setdefault(name, []).append(rel)
     for name, canonical in AUTHORITIES.items():
         found = sorted(set(sites.get(name, [])))
         if not found:
@@ -442,9 +495,11 @@ def check_authorities(files: dict[str, str]) -> list[AuthorityViolation]:
     for rel, source in files.items():
         if _is_test(rel):
             continue
-        if source.isascii() and not any(name in source for name in MIGRATED_TABLE_AUTHORITIES):
+        if not _has_unicode_alpha(source) and not any(
+            name in source for name in MIGRATED_TABLE_AUTHORITIES
+        ):
             continue
-        tree = _parse(source)
+        tree = _parse_for(rel, source, ast_cache)
         if not isinstance(tree, ast.Module):
             continue
         flagged: set[str] = set()
@@ -488,15 +543,21 @@ def check_authorities(files: dict[str, str]) -> list[AuthorityViolation]:
     return out
 
 
-def check_selection_writers(files: dict[str, str]) -> list[AuthorityViolation]:
+def check_selection_writers(
+    files: dict[str, str], *, ast_cache: Any = None
+) -> list[AuthorityViolation]:
     """BrokerSelection has one write path; no direct `.provider =` writes."""
     out: list[AuthorityViolation] = []
     for rel, source in files.items():
         if _is_test(rel):
             continue
-        if source.isascii() and "BrokerSelection" not in source and "provider" not in source:
+        if (
+            not _has_unicode_alpha(source)
+            and "BrokerSelection" not in source
+            and not _PROVIDER_ATTR_RE.search(source)
+        ):
             continue
-        tree = _parse(source)
+        tree = _parse_for(rel, source, ast_cache)
         if tree is None:
             continue
         for node in ast.walk(tree):
@@ -534,13 +595,15 @@ def check_selection_writers(files: dict[str, str]) -> list[AuthorityViolation]:
     return out
 
 
-def check_contracts(files: dict[str, str]) -> list[AuthorityViolation]:
+def check_contracts(files: dict[str, str], *, ast_cache: Any = None) -> list[AuthorityViolation]:
     """__all__ entries resolve; contractual surfaces keep __all__."""
     out: list[AuthorityViolation] = []
     for rel, source in files.items():
         if _is_test(rel):
             continue
-        tree = _parse(source)
+        if rel not in REQUIRED_ALL and not _has_unicode_alpha(source) and "__all__" not in source:
+            continue
+        tree = _parse_for(rel, source, ast_cache)
         if tree is None:
             continue
         exported = _all_names(tree)
@@ -604,7 +667,7 @@ def _is_bridge(rel: str, tree: ast.AST) -> bool:
         return False
     if Path(rel).name.startswith("native_"):
         return True
-    for node in ast.walk(tree):
+    for node in _iter_stmt_nodes(tree):
         if isinstance(node, ast.Import):
             if any(alias.name.split(".")[0] in BRIDGE_CONTENT_MODULES for alias in node.names):
                 return True
@@ -617,14 +680,21 @@ def _is_bridge(rel: str, tree: ast.AST) -> bool:
     return False
 
 
-def check_bridges(files: dict[str, str]) -> list[AuthorityViolation]:
+def check_bridges(files: dict[str, str], *, ast_cache: Any = None) -> list[AuthorityViolation]:
     """FFI boundaries: restricted imports, no IO/threading/network/exec."""
     out: list[AuthorityViolation] = []
     stdlib = set(sys.stdlib_module_names)
     for rel, source in files.items():
         if _is_test(rel) or Path(rel).name.startswith("test_"):
             continue
-        tree = _parse(source)
+        if (
+            not Path(rel).name.startswith("native_")
+            and not _has_unicode_alpha(source)
+            and not any(tok in source for tok in _BRIDGE_FAST_TOKENS)
+            and not _CORE_NATIVE_RE.search(source)
+        ):
+            continue
+        tree = _parse_for(rel, source, ast_cache)
         if tree is None:
             continue
         if not _is_bridge(rel, tree):
@@ -731,7 +801,9 @@ def check_ui_tokens(slint_files: dict[str, str]) -> list[AuthorityViolation]:
     return out
 
 
-def check_route_contracts(routes: list[dict], files: dict[str, str]) -> list[AuthorityViolation]:
+def check_route_contracts(
+    routes: list[dict], files: dict[str, str], *, ast_cache: Any = None
+) -> list[AuthorityViolation]:
     """Route symbols resolve in an ancestor package __all__ (contract drift).
 
     Scoped to the two domains whose package surface is contractual
@@ -743,10 +815,10 @@ def check_route_contracts(routes: list[dict], files: dict[str, str]) -> list[Aut
     contract_domains = ("src/strategy/", "src/broker/")
     all_maps: dict[str, set[str]] = {}
     for rel, source in files.items():
-        if _is_test(rel):
+        if not rel.endswith("__init__.py") or _is_test(rel):
             continue
-        tree = _parse(source)
-        if tree is None or not rel.endswith("__init__.py"):
+        tree = _parse_for(rel, source, ast_cache)
+        if tree is None:
             continue
         exported = _all_names(tree)
         if exported is not None:
@@ -847,14 +919,32 @@ def check_route_languages(routes: list[dict], policy_rules: list[dict]) -> list[
     return out
 
 
-def collect_product_files(root: Path = ROOT) -> dict[str, str]:
+def collect_product_files(root: Path = ROOT, cache: Any = None) -> dict[str, str]:
     """All non-test product .py sources (single scan shared by every rule).
 
-    Uses os.walk with pruning instead of pathlib.rglob (42× faster on Windows).
+    Uses shared AstCache when provided, or pruned os.walk standalone.
     """
+    chapter_re = __import__("re").compile(r"^\d{2}_[a-z]+$")
+    if cache is not None:
+        files: dict[str, str] = {}
+        for path in cache.py_files(root):
+            try:
+                rel = path.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            top = rel.split("/", 1)[0]
+            if top != "src" and not chapter_re.match(top):
+                continue
+            if _is_test(rel):
+                continue
+            text = cache.source(path)
+            if text is not None:
+                files[rel] = text
+        return files
+
     import os
 
-    files: dict[str, str] = {}
+    files = {}
     skip = {
         "__pycache__",
         ".venv",
@@ -867,7 +957,6 @@ def collect_product_files(root: Path = ROOT) -> dict[str, str]:
         "99_archive",
         "90_brain",
     }
-    chapter_re = __import__("re").compile(r"^\d{2}_[a-z]+$")
     # Walk src/ and any numbered chapter dirs
     scan_roots: list[Path] = []
     src_dir = root / "src"
@@ -919,28 +1008,27 @@ def collect_slint_files(root: Path = ROOT) -> dict[str, str]:
     return files
 
 
-def main() -> int:
+def run(argv: list[str] | None = None, *, cache: Any = None) -> tuple[int, str]:
     parser = argparse.ArgumentParser(description="Validate architecture authority invariants")
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
-        files = collect_product_files()
+        files = collect_product_files(cache=cache)
         slint = collect_slint_files()
         routes_path = ROOT / "docs" / "task_routes.json"
         routes_data = json.loads(routes_path.read_text(encoding="utf-8"))
         policy_path = ROOT / "docs" / "ownership_policy.json"
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, KeyError) as exc:
-        print(f"Authority validation ERROR: {exc}")
-        return 2
+        return 2, f"Authority validation ERROR: {exc}\n"
     violations: list[AuthorityViolation] = []
-    violations.extend(check_registries(files))
-    violations.extend(check_authorities(files))
-    violations.extend(check_selection_writers(files))
-    violations.extend(check_contracts(files))
-    violations.extend(check_bridges(files))
+    violations.extend(check_registries(files, ast_cache=cache))
+    violations.extend(check_authorities(files, ast_cache=cache))
+    violations.extend(check_selection_writers(files, ast_cache=cache))
+    violations.extend(check_contracts(files, ast_cache=cache))
+    violations.extend(check_bridges(files, ast_cache=cache))
     violations.extend(check_ui_tokens(slint))
-    violations.extend(check_route_contracts(routes_data.get("routes", []), files))
+    violations.extend(check_route_contracts(routes_data.get("routes", []), files, ast_cache=cache))
     route_list = routes_data.get("routes", [])
     violations.extend(check_route_languages(route_list, policy.get("rules", [])))
     if args.json:
@@ -948,26 +1036,35 @@ def main() -> int:
             "ok": not violations,
             "violations": [v.__dict__ for v in violations],
         }
-        print(json.dumps(payload, indent=2))
-    elif violations:
-        print("ARCHITECTURE FAIL")
-        print("")
+        return (1 if violations else 0), json.dumps(payload, indent=2) + "\n"
+    if violations:
+        lines = ["ARCHITECTURE FAIL", ""]
         for violation in violations[:30]:
-            print(f"rule: {violation.rule}")
-            print(f"domain: {violation.domain}")
-            print(f"file: {violation.file}")
-            print(f"symbol: {violation.symbol}")
-            print(f"reason: {violation.reason}")
-            print(f"canonical: {violation.canonical}")
-            print(f"fix: {violation.fix}")
-            print("")
-    else:
-        print(
-            f"Authority validation PASSED "
-            f"({len(files)} python files, {len(slint)} slint files, "
-            f"{len(routes_data.get('routes', []))} routes checked)"
-        )
-    return 1 if violations else 0
+            lines.extend(
+                [
+                    f"rule: {violation.rule}",
+                    f"domain: {violation.domain}",
+                    f"file: {violation.file}",
+                    f"symbol: {violation.symbol}",
+                    f"reason: {violation.reason}",
+                    f"canonical: {violation.canonical}",
+                    f"fix: {violation.fix}",
+                    "",
+                ]
+            )
+        return 1, "\n".join(lines) + "\n"
+    return (
+        0,
+        f"Authority validation PASSED "
+        f"({len(files)} python files, {len(slint)} slint files, "
+        f"{len(routes_data.get('routes', []))} routes checked)\n",
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    rc, output = run(argv)
+    print(output, end="")
+    return rc
 
 
 if __name__ == "__main__":

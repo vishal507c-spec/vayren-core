@@ -8,8 +8,10 @@ import argparse
 import ast
 import json
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -91,6 +93,9 @@ def _is_type_checking_guard(node: ast.If) -> bool:
     return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
 
 
+_STMT_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
+
+
 def _iter_runtime_imports(tree: ast.AST) -> Iterator[ast.stmt]:
     """Yield Import/ImportFrom nodes, skipping TYPE_CHECKING-guarded blocks."""
     stack: list[tuple[ast.AST, bool]] = [(tree, False)]
@@ -102,11 +107,41 @@ def _iter_runtime_imports(tree: ast.AST) -> Iterator[ast.stmt]:
             continue
         if isinstance(node, (ast.Import, ast.ImportFrom)) and not in_tc:
             yield node
-        stack.extend((child, in_tc) for child in ast.iter_child_nodes(node))
+            continue
+        for field in _STMT_FIELDS:
+            children = getattr(node, field, None)
+            if isinstance(children, list):
+                stack.extend((child, in_tc) for child in children)
+
+
+def _iter_all_imports(tree: ast.AST) -> Iterator[ast.Import | ast.ImportFrom]:
+    """Yield every Import/ImportFrom statement node without walking expressions."""
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            yield node
+            continue
+        for field in _STMT_FIELDS:
+            children = getattr(node, field, None)
+            if isinstance(children, list):
+                stack.extend(children)
 
 
 def _collect_py_files() -> list[Path]:
-    skip = {".git", "target", ".venv", "venv", "__pycache__", "node_modules"}
+    skip = {
+        ".git",
+        "target",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        ".pytest_cache",
+        ".ruff_cache",
+        "docs",
+        "99_archive",
+        "90_brain",
+    }
     py_files = []
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = [d for d in dirnames if d not in skip]
@@ -117,14 +152,22 @@ def _collect_py_files() -> list[Path]:
 
 
 _ALL_FORBIDDEN_IMPORTS = frozenset(SDK_DENYLIST | NETWORK_DENYLIST | set(DOMAIN_DEPS))
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]+")
 
 
-def main() -> int:
+def _has_unicode_alpha(source: str) -> bool:
+    return not source.isascii() and any(
+        ch.isalpha() for chunk in _NON_ASCII_RE.findall(source) for ch in chunk
+    )
+
+
+def run(argv: list[str] | None = None, *, cache: Any = None) -> tuple[int, str]:
     parser = argparse.ArgumentParser(description="Validate import rules across the repository")
     parser.add_argument("--json", action="store_true", help="print a JSON summary instead of text")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     errors: list[str] = []
-    for pyfile in _collect_py_files():
+    py_files = cache.py_files(ROOT) if cache is not None else _collect_py_files()
+    for pyfile in py_files:
         is_test = "test" in pyfile.name or pyfile.parent.name == "tests"
         if is_test:
             continue
@@ -133,24 +176,38 @@ def main() -> int:
             rel = pyfile.relative_to(ROOT).as_posix()
         except ValueError:
             continue
-        try:
-            source = pyfile.read_text(encoding="utf-8")
-        except OSError:
+        if rel.startswith("docs/"):
             continue
+        if cache is not None:
+            source = cache.source(pyfile)
+            if source is None:
+                continue
+        else:
+            try:
+                source = pyfile.read_text(encoding="utf-8")
+            except OSError:
+                continue
         if "import" not in source:
             continue
         need_domain_parse = domain is not None
-        has_candidate = (not source.isascii()) or any(
+        has_candidate = _has_unicode_alpha(source) or any(
             tok in source for tok in _ALL_FORBIDDEN_IMPORTS
         )
         if not need_domain_parse and not has_candidate:
             continue
-        try:
-            tree = ast.parse(source)
-        except SyntaxError:
-            if domain is not None:
-                errors.append(f"Syntax error: {pyfile}")
-            continue
+        if cache is not None:
+            tree = cache.parse(pyfile)
+            if tree is None:
+                if domain is not None and cache.has_syntax_error(pyfile):
+                    errors.append(f"Syntax error: {pyfile}")
+                continue
+        else:
+            try:
+                tree = ast.parse(source)
+            except SyntaxError:
+                if domain is not None:
+                    errors.append(f"Syntax error: {pyfile}")
+                continue
         if not has_candidate:
             continue
 
@@ -160,9 +217,7 @@ def main() -> int:
         )
 
         if check_sdk or check_net:
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.Import, ast.ImportFrom)):
-                    continue
+            for node in _iter_all_imports(tree):
                 names: list[str] = []
                 if isinstance(node, ast.Import):
                     names = [a.name.split(".")[0] for a in node.names]
@@ -212,15 +267,19 @@ def main() -> int:
                     f"(not allowed from {domain}) | {stmt}"
                 )
     if args.json:
-        print(json.dumps({"ok": not errors, "error_count": len(errors), "errors": errors}))
-        return 1 if errors else 0
+        return (1 if errors else 0), (
+            json.dumps({"ok": not errors, "error_count": len(errors), "errors": errors}) + "\n"
+        )
     if errors:
-        print("Import validation FAILED:")
-        for e in errors:
-            print(f"  - {e}")
-        return 1
-    print("Import validation PASSED")
-    return 0
+        out = ["Import validation FAILED:", *(f"  - {e}" for e in errors)]
+        return 1, "\n".join(out) + "\n"
+    return 0, "Import validation PASSED\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    rc, output = run(argv)
+    print(output, end="")
+    return rc
 
 
 if __name__ == "__main__":

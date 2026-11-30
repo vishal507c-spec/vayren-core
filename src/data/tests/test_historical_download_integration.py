@@ -511,16 +511,18 @@ def test_head_sweep_fetches_newest_to_oldest_and_commits_before_older_422(
     db_file = tmp_path / "HEADSYM.db"
     cdb = historical_download_engine.CandleDB(str(db_file))
     cdb.connect()
-    cdb.upsert([
-        {
-            "date": datetime(2026, 10, 12, 9, 15),
-            "open": 100.0,
-            "high": 101.0,
-            "low": 99.0,
-            "close": 100.5,
-            "volume": 1000,
-        }
-    ])
+    cdb.upsert(
+        [
+            {
+                "date": datetime(2026, 10, 12, 9, 15),
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.5,
+                "volume": 1000,
+            }
+        ]
+    )
 
     requested: list[tuple[datetime, datetime]] = []
 

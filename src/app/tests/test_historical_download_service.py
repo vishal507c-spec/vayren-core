@@ -846,10 +846,7 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
         time.sleep(0.05)
     assert progress[-1]["mode"] == "complete"
     assert requested_windows
-    assert any(
-        w[1].strftime("%Y-%m-%d %H:%M:%S") > committed_max
-        for w in requested_windows
-    )
+    assert any(w[1].strftime("%Y-%m-%d %H:%M:%S") > committed_max for w in requested_windows)
 
 
 def test_headless_ui_flow_aaatech_15m_updates_db_and_status(

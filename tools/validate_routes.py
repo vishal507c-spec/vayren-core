@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 ROUTES_FILE = ROOT / "docs" / "task_routes.json"
@@ -62,17 +63,22 @@ RS_SYMBOL = re.compile(
 RS_COMMENT = re.compile(r"^(?://|/\*|\*)")
 
 
-def _symbols_in(path: Path) -> set[str]:
+def _symbols_in(path: Path, cache: Any = None) -> set[str]:
     """Names declared in the file (def/class/alias for .py, Rust items for .rs).
 
     Lines are matched after stripping indentation, so `impl`-block and nested
     `mod` methods count exactly like top-level items.
     """
     pattern = PY_SYMBOL if path.suffix == ".py" else RS_SYMBOL
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return set()
+    if cache is not None and path.suffix == ".py":
+        text = cache.source(path)
+        if text is None:
+            return set()
+    else:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return set()
     names: set[str] = set()
     for line in text.splitlines():
         stripped = line.strip()
@@ -130,7 +136,7 @@ def _existing_paths() -> set[str]:
     return paths
 
 
-def validate(routes: list[dict], existing: set[str]) -> list[str]:
+def validate(routes: list[dict], existing: set[str], *, cache: Any = None) -> list[str]:
     """Pure check over route records + existing-path set. Returns error strings."""
     errors: list[str] = []
     seen_keys: set[str] = set()
@@ -203,33 +209,40 @@ def validate(routes: list[dict], existing: set[str]) -> list[str]:
             if mod_path not in existing:
                 errors.append(f"{where}: symbol file missing: {mod_path}")
                 continue
-            defined = _symbols_in(ROOT / mod_path)
+            defined = _symbols_in(ROOT / mod_path, cache=cache)
             for name in names:
                 if name not in defined:
                     errors.append(f"{where}: symbol '{name}' not found in {mod_path}")
     return errors
 
 
-def main() -> int:
+def run(argv: list[str] | None = None, *, cache: Any = None) -> tuple[int, str]:
     parser = argparse.ArgumentParser(description="Validate the task routing index")
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         routes = json.loads(ROUTES_FILE.read_text(encoding="utf-8"))["routes"]
         existing = _existing_paths()
     except (OSError, ValueError, KeyError) as exc:
-        print(f"Routes validation ERROR: {exc}")
-        return 2
-    errors = validate(routes, existing)
+        return 2, f"Routes validation ERROR: {exc}\n"
+    errors = validate(routes, existing, cache=cache)
     if args.json:
-        print(json.dumps({"ok": not errors, "errors": errors}, indent=2))
-    elif errors:
-        print(f"Routes validation FAILED ({len(errors)} errors):")
-        for error in errors[:30]:
-            print(f"  - {error}")
-    else:
-        print(f"Routes validation PASSED ({len(routes)} routes checked)")
-    return 1 if errors else 0
+        return (1 if errors else 0), json.dumps(
+            {"ok": not errors, "errors": errors}, indent=2
+        ) + "\n"
+    if errors:
+        lines = [
+            f"Routes validation FAILED ({len(errors)} errors):",
+            *(f"  - {e}" for e in errors[:30]),
+        ]
+        return 1, "\n".join(lines) + "\n"
+    return 0, f"Routes validation PASSED ({len(routes)} routes checked)\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    rc, output = run(argv)
+    print(output, end="")
+    return rc
 
 
 if __name__ == "__main__":

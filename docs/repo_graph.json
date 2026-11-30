@@ -1295,7 +1295,7 @@
       "to": "src/core/native"
     }
   ],
-  "entity_count": 7173,
+  "entity_count": 7233,
   "files": [
     {
       "domain": "CORE",
@@ -7248,7 +7248,7 @@
       "retention_state": null
     }
   ],
-  "inputs_hash": "a8ed8af6ffbcacf017a7c648f4865a6ba09efbeb67c1fead1d6f7f2b57cc7285",
+  "inputs_hash": "6e5ce2c96e6ec0193d540c7cb86e9ffe0a09ec76acc59ae9b19d3b3fa3a4cabd",
   "languages": [
     {
       "id": "RUST"
@@ -8723,7 +8723,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 17488,
+  "relationship_count": 17733,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -70204,7 +70204,8 @@
     {
       "called_by": [
         "data.download_broker_adapter:build_selected_broker_shim",
-        "data.tests.test_fyers_history_seam:_shim"
+        "data.tests.test_fyers_history_seam:_shim",
+        "data.tests.test_fyers_history_seam:test_fyers_min_history_date_is_on_2017_07_03_in_both_ist_and_utc"
       ],
       "callers_complete": true,
       "calls": [
@@ -70232,7 +70233,7 @@
       "file": "src/data/download_broker_adapter.py",
       "kind": "function",
       "language": "RUST",
-      "line": 196,
+      "line": 198,
       "module": "src/data",
       "name": "_selected_broker",
       "public": false,
@@ -70269,7 +70270,7 @@
       "file": "src/data/download_broker_adapter.py",
       "kind": "function",
       "language": "RUST",
-      "line": 229,
+      "line": 231,
       "module": "src/data",
       "name": "build_selected_broker_shim",
       "public": true,
@@ -70327,7 +70328,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 1325,
+      "line": 1328,
       "module": "src/data",
       "name": "AuthEngine",
       "public": true,
@@ -70518,7 +70519,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 1480,
+      "line": 1483,
       "module": "src/data",
       "name": "HistoricalDownloadEngine",
       "public": true,
@@ -70537,7 +70538,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 1259,
+      "line": 1262,
       "module": "src/data",
       "name": "InstrumentResolver",
       "public": true,
@@ -70618,7 +70619,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1362,
+      "line": 1365,
       "module": "src/data",
       "name": "_jitter_sleep",
       "public": false,
@@ -70653,7 +70654,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1356,
+      "line": 1359,
       "module": "src/data",
       "name": "_print_box",
       "public": false,
@@ -70670,7 +70671,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1369,
+      "line": 1372,
       "module": "src/data",
       "name": "_print_current_symbol_header",
       "public": false,
@@ -70690,7 +70691,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1381,
+      "line": 1384,
       "module": "src/data",
       "name": "_print_download_status",
       "public": false,
@@ -70710,7 +70711,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1421,
+      "line": 1424,
       "module": "src/data",
       "name": "_print_live_download_summary",
       "public": false,
@@ -70765,7 +70766,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1446,
+      "line": 1449,
       "module": "src/data",
       "name": "cleanup_candle_dbs",
       "public": true,
@@ -70780,7 +70781,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1319,
+      "line": 1322,
       "module": "src/data",
       "name": "configure_broker_context",
       "public": true,
@@ -70925,7 +70926,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1283,
+      "line": 1286,
       "module": "src/data",
       "name": "load_symbols",
       "public": true,
@@ -70942,7 +70943,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1915,
+      "line": 1921,
       "module": "src/data",
       "name": "main",
       "public": true,
@@ -72074,6 +72075,23 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [
+        "data.download_broker_adapter:SelectedBrokerKite"
+      ],
+      "dotted": "data.tests.test_fyers_history_seam.test_fyers_min_history_date_is_on_2017_07_03_in_both_ist_and_utc",
+      "file": "src/data/tests/test_fyers_history_seam.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 54,
+      "module": "src/data",
+      "name": "test_fyers_min_history_date_is_on_2017_07_03_in_both_ist_and_utc",
+      "public": true,
+      "qualified": "data.tests.test_fyers_history_seam:test_fyers_min_history_date_is_on_2017_07_03_in_both_ist_and_utc",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
         "data.download_broker_adapter:BrokerValidationError",
         "data.tests.test_fyers_history_seam:_shim"
       ],
@@ -72224,6 +72242,21 @@
       "name": "test_fyers_routes_symbols_and_candles_via_active_fyers_session",
       "public": true,
       "qualified": "data.tests.test_historical_download_integration:test_fyers_routes_symbols_and_candles_via_active_fyers_session",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.tests.test_historical_download_integration.test_head_sweep_fetches_newest_to_oldest_and_commits_before_older_422",
+      "file": "src/data/tests/test_historical_download_integration.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 503,
+      "module": "src/data",
+      "name": "test_head_sweep_fetches_newest_to_oldest_and_commits_before_older_422",
+      "public": true,
+      "qualified": "data.tests.test_historical_download_integration:test_head_sweep_fetches_newest_to_oldest_and_commits_before_older_422",
       "tests": []
     },
     {
@@ -107901,12 +107934,14 @@
     {
       "called_by": [],
       "callers_complete": true,
-      "calls": [],
+      "calls": [
+        "tools.ast_cache:collect_py_files"
+      ],
       "dotted": "tools.ast_cache.AstCache",
       "file": "tools/ast_cache.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 51,
+      "line": 52,
       "module": "tools",
       "name": "AstCache",
       "public": true,
@@ -107914,14 +107949,16 @@
       "tests": []
     },
     {
-      "called_by": [],
+      "called_by": [
+        "tools.ast_cache:AstCache"
+      ],
       "callers_complete": true,
       "calls": [],
       "dotted": "tools.ast_cache.collect_py_files",
       "file": "tools/ast_cache.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 37,
+      "line": 38,
       "module": "tools",
       "name": "collect_py_files",
       "public": true,
@@ -107938,11 +107975,30 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1214,
+      "line": 1545,
       "module": "tools",
       "name": "_add_phase_args",
       "public": false,
       "qualified": "tools.benchmark:_add_phase_args",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.benchmark:_merge_non_code",
+        "tools.benchmark:_plan_non_code",
+        "tools.benchmark:impact_plan"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.benchmark._append_unique",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 572,
+      "module": "tools",
+      "name": "_append_unique",
+      "public": false,
+      "qualified": "tools.benchmark:_append_unique",
       "tests": []
     },
     {
@@ -107955,7 +108011,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 927,
+      "line": 1258,
       "module": "tools",
       "name": "_cell",
       "public": false,
@@ -107968,13 +108024,16 @@
       ],
       "callers_complete": true,
       "calls": [
-        "tools.benchmark:_is_runtime_noise"
+        "tools.benchmark:_expand_entries",
+        "tools.benchmark:_is_runtime_noise",
+        "tools.benchmark:_normalize_path",
+        "tools.benchmark:_parse_name_status"
       ],
       "dotted": "tools.benchmark._changed_files",
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 367,
+      "line": 523,
       "module": "tools",
       "name": "_changed_files",
       "public": false,
@@ -107987,13 +108046,14 @@
       ],
       "callers_complete": true,
       "calls": [
+        "tools.benchmark:_normalize_path",
         "tools.benchmark:_rust_domain_of"
       ],
       "dotted": "tools.benchmark._domain_of",
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 325,
+      "line": 461,
       "module": "tools",
       "name": "_domain_of",
       "public": false,
@@ -108018,6 +108078,28 @@
       "name": "_env_info",
       "public": false,
       "qualified": "tools.benchmark:_env_info",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.benchmark:_changed_files",
+        "tools.benchmark:impact_plan",
+        "tools.benchmark:requires_safety_escalation"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.benchmark:_is_runtime_noise",
+        "tools.benchmark:_normalize_path"
+      ],
+      "dotted": "tools.benchmark._expand_entries",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 433,
+      "module": "tools",
+      "name": "_expand_entries",
+      "public": false,
+      "qualified": "tools.benchmark:_expand_entries",
       "tests": []
     },
     {
@@ -108057,16 +108139,36 @@
     },
     {
       "called_by": [
-        "tools.benchmark:_changed_files",
         "tools.benchmark:impact_plan"
       ],
       "callers_complete": true,
       "calls": [],
+      "dotted": "tools.benchmark._is_recognized_non_code",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 652,
+      "module": "tools",
+      "name": "_is_recognized_non_code",
+      "public": false,
+      "qualified": "tools.benchmark:_is_recognized_non_code",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.benchmark:_changed_files",
+        "tools.benchmark:_expand_entries",
+        "tools.benchmark:_parse_name_status"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.benchmark:_normalize_path"
+      ],
       "dotted": "tools.benchmark._is_runtime_noise",
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 347,
+      "line": 483,
       "module": "tools",
       "name": "_is_runtime_noise",
       "public": false,
@@ -108083,11 +108185,69 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 764,
+      "line": 1095,
       "module": "tools",
       "name": "_last_task_start",
       "public": false,
       "qualified": "tools.benchmark:_last_task_start",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.benchmark:impact_plan"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.benchmark:_append_unique",
+        "tools.benchmark:_merge_pyright"
+      ],
+      "dotted": "tools.benchmark._merge_non_code",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 905,
+      "module": "tools",
+      "name": "_merge_non_code",
+      "public": false,
+      "qualified": "tools.benchmark:_merge_non_code",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.benchmark:_merge_non_code"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.benchmark._merge_pyright",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 656,
+      "module": "tools",
+      "name": "_merge_pyright",
+      "public": false,
+      "qualified": "tools.benchmark:_merge_pyright",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.benchmark:_changed_files",
+        "tools.benchmark:_domain_of",
+        "tools.benchmark:_expand_entries",
+        "tools.benchmark:_is_runtime_noise",
+        "tools.benchmark:_parse_name_status"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.benchmark._normalize_path",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 425,
+      "module": "tools",
+      "name": "_normalize_path",
+      "public": false,
+      "qualified": "tools.benchmark:_normalize_path",
       "tests": []
     },
     {
@@ -108132,6 +108292,26 @@
     },
     {
       "called_by": [
+        "tools.benchmark:_changed_files"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.benchmark:_is_runtime_noise",
+        "tools.benchmark:_normalize_path"
+      ],
+      "dotted": "tools.benchmark._parse_name_status",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 503,
+      "module": "tools",
+      "name": "_parse_name_status",
+      "public": false,
+      "qualified": "tools.benchmark:_parse_name_status",
+      "tests": []
+    },
+    {
+      "called_by": [
         "tools.benchmark:cmd_phases",
         "tools.benchmark:cmd_record"
       ],
@@ -108141,11 +108321,30 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 824,
+      "line": 1155,
       "module": "tools",
       "name": "_phase_ops_dict",
       "public": false,
       "qualified": "tools.benchmark:_phase_ops_dict",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.benchmark:impact_plan"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.benchmark:_append_unique"
+      ],
+      "dotted": "tools.benchmark._plan_non_code",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 580,
+      "module": "tools",
+      "name": "_plan_non_code",
+      "public": false,
+      "qualified": "tools.benchmark:_plan_non_code",
       "tests": []
     },
     {
@@ -108195,7 +108394,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 332,
+      "line": 468,
       "module": "tools",
       "name": "_rust_domain_of",
       "public": false,
@@ -108212,7 +108411,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 935,
+      "line": 1266,
       "module": "tools",
       "name": "_speed_section",
       "public": false,
@@ -108248,7 +108447,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 778,
+      "line": 1109,
       "module": "tools",
       "name": "_wall_since",
       "public": false,
@@ -108267,7 +108466,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 757,
+      "line": 1088,
       "module": "tools",
       "name": "cmd_begin",
       "public": true,
@@ -108311,7 +108510,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 729,
+      "line": 1060,
       "module": "tools",
       "name": "cmd_impact",
       "public": true,
@@ -108331,7 +108530,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 847,
+      "line": 1178,
       "module": "tools",
       "name": "cmd_phases",
       "public": true,
@@ -108356,7 +108555,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 787,
+      "line": 1118,
       "module": "tools",
       "name": "cmd_record",
       "public": true,
@@ -108376,7 +108575,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 860,
+      "line": 1191,
       "module": "tools",
       "name": "cmd_record_action",
       "public": true,
@@ -108398,7 +108597,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 879,
+      "line": 1210,
       "module": "tools",
       "name": "cmd_replay",
       "public": true,
@@ -108419,7 +108618,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 962,
+      "line": 1293,
       "module": "tools",
       "name": "cmd_scoreboard",
       "public": true,
@@ -108432,15 +108631,19 @@
       ],
       "callers_complete": true,
       "calls": [
+        "tools.benchmark:_append_unique",
         "tools.benchmark:_domain_of",
-        "tools.benchmark:_is_runtime_noise",
+        "tools.benchmark:_expand_entries",
+        "tools.benchmark:_is_recognized_non_code",
+        "tools.benchmark:_merge_non_code",
+        "tools.benchmark:_plan_non_code",
         "tools.benchmark:requires_safety_escalation"
       ],
       "dotted": "tools.benchmark.impact_plan",
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 415,
+      "line": 661,
       "module": "tools",
       "name": "impact_plan",
       "public": true,
@@ -108465,7 +108668,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1232,
+      "line": 1563,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -108477,12 +108680,14 @@
         "tools.benchmark:impact_plan"
       ],
       "callers_complete": true,
-      "calls": [],
+      "calls": [
+        "tools.benchmark:_expand_entries"
+      ],
       "dotted": "tools.benchmark.requires_safety_escalation",
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 354,
+      "line": 490,
       "module": "tools",
       "name": "requires_safety_escalation",
       "public": true,
@@ -108502,7 +108707,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 596,
+      "line": 927,
       "module": "tools",
       "name": "run_impact_plan",
       "public": true,
@@ -108852,7 +109057,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 538,
+      "line": 625,
       "module": "tools",
       "name": "_actual_changed",
       "public": false,
@@ -108869,7 +109074,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 349,
+      "line": 427,
       "module": "tools",
       "name": "_cache_key",
       "public": false,
@@ -108878,6 +109083,7 @@
     },
     {
       "called_by": [
+        "tools.context_engine:_prefetch_callers",
         "tools.context_engine:find_callers"
       ],
       "callers_complete": true,
@@ -108895,6 +109101,42 @@
     },
     {
       "called_by": [
+        "tools.context_engine:self_check"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.context_engine:_git_available"
+      ],
+      "dotted": "tools.context_engine._prefetch_callers",
+      "file": "tools/context_engine.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 107,
+      "module": "tools",
+      "name": "_prefetch_callers",
+      "public": false,
+      "qualified": "tools.context_engine:_prefetch_callers",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.context_engine:symbol_context"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.context_engine._read_source_cached",
+      "file": "tools/context_engine.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 272,
+      "module": "tools",
+      "name": "_read_source_cached",
+      "public": false,
+      "qualified": "tools.context_engine:_read_source_cached",
+      "tests": []
+    },
+    {
+      "called_by": [
         "tools.context_engine:find_callers"
       ],
       "callers_complete": true,
@@ -108903,7 +109145,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 106,
+      "line": 169,
       "module": "tools",
       "name": "_scan_callers",
       "public": false,
@@ -108920,7 +109162,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 439,
+      "line": 518,
       "module": "tools",
       "name": "_store_cache",
       "public": false,
@@ -108945,7 +109187,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 361,
+      "line": 439,
       "module": "tools",
       "name": "build_packet",
       "public": true,
@@ -108962,7 +109204,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 230,
+      "line": 308,
       "module": "tools",
       "name": "change_surface",
       "public": true,
@@ -108979,7 +109221,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 271,
+      "line": 349,
       "module": "tools",
       "name": "escalate",
       "public": true,
@@ -108996,7 +109238,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 449,
+      "line": 528,
       "module": "tools",
       "name": "execution_plan",
       "public": true,
@@ -109005,6 +109247,7 @@
     },
     {
       "called_by": [
+        "tools.context_engine:self_check",
         "tools.context_engine:symbol_context"
       ],
       "callers_complete": true,
@@ -109016,7 +109259,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 140,
+      "line": 203,
       "module": "tools",
       "name": "find_callers",
       "public": true,
@@ -109040,7 +109283,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 588,
+      "line": 675,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -109057,7 +109300,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 465,
+      "line": 544,
       "module": "tools",
       "name": "render_handoff",
       "public": true,
@@ -109091,7 +109334,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 281,
+      "line": 359,
       "module": "tools",
       "name": "safety_check",
       "public": true,
@@ -109108,7 +109351,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 322,
+      "line": 400,
       "module": "tools",
       "name": "scope_check",
       "public": true,
@@ -109125,7 +109368,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 242,
+      "line": 320,
       "module": "tools",
       "name": "select_tests",
       "public": true,
@@ -109138,13 +109381,15 @@
       ],
       "callers_complete": true,
       "calls": [
-        "tools.context_engine:build_packet"
+        "tools.context_engine:_prefetch_callers",
+        "tools.context_engine:build_packet",
+        "tools.context_engine:find_callers"
       ],
       "dotted": "tools.context_engine.self_check",
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 511,
+      "line": 590,
       "module": "tools",
       "name": "self_check",
       "public": true,
@@ -109157,6 +109402,7 @@
       ],
       "callers_complete": true,
       "calls": [
+        "tools.context_engine:_read_source_cached",
         "tools.context_engine:find_callers",
         "tools.context_engine:resolve_symbol",
         "tools.context_engine:symbol_snippet"
@@ -109165,7 +109411,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 206,
+      "line": 286,
       "module": "tools",
       "name": "symbol_context",
       "public": true,
@@ -109182,7 +109428,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 196,
+      "line": 262,
       "module": "tools",
       "name": "symbol_snippet",
       "public": true,
@@ -109199,7 +109445,7 @@
       "file": "tools/context_engine.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 559,
+      "line": 646,
       "module": "tools",
       "name": "validate_packet",
       "public": true,
@@ -109208,11 +109454,10 @@
     },
     {
       "called_by": [
+        "tools.context_packet:_FileSnapshotCache",
+        "tools.context_packet:_read_bytes_sha",
         "tools.context_packet:build_packet",
-        "tools.context_packet:main",
-        "tools.context_packet:read_snippet",
-        "tools.context_packet:read_snippet_checked",
-        "tools.context_packet:symbol_extent"
+        "tools.context_packet:main"
       ],
       "callers_complete": true,
       "calls": [],
@@ -109231,6 +109476,55 @@
     },
     {
       "called_by": [
+        "tools.context_packet:_FileSnapshotCache"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.context_packet._FileSnapshot",
+      "file": "tools/context_packet.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 100,
+      "module": "tools",
+      "name": "_FileSnapshot",
+      "public": false,
+      "qualified": "tools.context_packet:_FileSnapshot",
+      "tests": [
+        "tools/tests/test_context_packet.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.context_packet:_assemble",
+        "tools.context_packet:_body_snippet",
+        "tools.context_packet:_caller_entries",
+        "tools.context_packet:_test_entries",
+        "tools.context_packet:read_snippet",
+        "tools.context_packet:read_snippet_checked",
+        "tools.context_packet:symbol_extent"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.context_packet:PacketError",
+        "tools.context_packet:_FileSnapshot",
+        "tools.context_packet:_cached_lines_and_extents",
+        "tools.context_packet:_read_bytes_sha"
+      ],
+      "dotted": "tools.context_packet._FileSnapshotCache",
+      "file": "tools/context_packet.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 133,
+      "module": "tools",
+      "name": "_FileSnapshotCache",
+      "public": false,
+      "qualified": "tools.context_packet:_FileSnapshotCache",
+      "tests": [
+        "tools/tests/test_context_packet.py"
+      ]
+    },
+    {
+      "called_by": [
         "tools.context_packet:_assemble"
       ],
       "callers_complete": true,
@@ -109242,7 +109536,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 464,
+      "line": 607,
       "module": "tools",
       "name": "_apply_budget",
       "public": false,
@@ -109257,6 +109551,7 @@
       ],
       "callers_complete": true,
       "calls": [
+        "tools.context_packet:_FileSnapshotCache",
         "tools.context_packet:_apply_budget",
         "tools.context_packet:_body_snippet",
         "tools.context_packet:_caller_entries",
@@ -109271,7 +109566,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 725,
+      "line": 868,
       "module": "tools",
       "name": "_assemble",
       "public": false,
@@ -109286,14 +109581,15 @@
       ],
       "callers_complete": true,
       "calls": [
-        "tools.context_packet:read_snippet_checked",
-        "tools.context_packet:symbol_extent"
+        "tools.context_packet:_FileSnapshotCache",
+        "tools.context_packet:_extent_from_snapshot",
+        "tools.context_packet:_slice_snippet"
       ],
       "dotted": "tools.context_packet._body_snippet",
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 155,
+      "line": 271,
       "module": "tools",
       "name": "_body_snippet",
       "public": false,
@@ -109312,7 +109608,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 391,
+      "line": 534,
       "module": "tools",
       "name": "_budget_of",
       "public": false,
@@ -109332,7 +109628,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 486,
+      "line": 629,
       "module": "tools",
       "name": "_cache_key",
       "public": false,
@@ -109351,7 +109647,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 554,
+      "line": 697,
       "module": "tools",
       "name": "_cache_load",
       "public": false,
@@ -109370,7 +109666,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 513,
+      "line": 656,
       "module": "tools",
       "name": "_cache_paths",
       "public": false,
@@ -109391,7 +109687,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 563,
+      "line": 706,
       "module": "tools",
       "name": "_cache_store",
       "public": false,
@@ -109402,18 +109698,40 @@
     },
     {
       "called_by": [
+        "tools.context_packet:_FileSnapshotCache"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.context_packet:_extract_lines_and_extents"
+      ],
+      "dotted": "tools.context_packet._cached_lines_and_extents",
+      "file": "tools/context_packet.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 86,
+      "module": "tools",
+      "name": "_cached_lines_and_extents",
+      "public": false,
+      "qualified": "tools.context_packet:_cached_lines_and_extents",
+      "tests": [
+        "tools/tests/test_context_packet.py"
+      ]
+    },
+    {
+      "called_by": [
         "tools.context_packet:_assemble"
       ],
       "callers_complete": true,
       "calls": [
-        "tools.context_packet:read_snippet_checked",
-        "tools.context_packet:symbol_extent"
+        "tools.context_packet:_FileSnapshotCache",
+        "tools.context_packet:_extent_from_snapshot",
+        "tools.context_packet:_slice_snippet"
       ],
       "dotted": "tools.context_packet._caller_entries",
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 180,
+      "line": 305,
       "module": "tools",
       "name": "_caller_entries",
       "public": false,
@@ -109432,11 +109750,52 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 318,
+      "line": 461,
       "module": "tools",
       "name": "_contract_context",
       "public": false,
       "qualified": "tools.context_packet:_contract_context",
+      "tests": [
+        "tools/tests/test_context_packet.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.context_packet:_body_snippet",
+        "tools.context_packet:_caller_entries",
+        "tools.context_packet:_test_entries",
+        "tools.context_packet:symbol_extent"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.context_packet._extent_from_snapshot",
+      "file": "tools/context_packet.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 185,
+      "module": "tools",
+      "name": "_extent_from_snapshot",
+      "public": false,
+      "qualified": "tools.context_packet:_extent_from_snapshot",
+      "tests": [
+        "tools/tests/test_context_packet.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.context_packet:_cached_lines_and_extents"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.context_packet._extract_lines_and_extents",
+      "file": "tools/context_packet.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 71,
+      "module": "tools",
+      "name": "_extract_lines_and_extents",
+      "public": false,
+      "qualified": "tools.context_packet:_extract_lines_and_extents",
       "tests": [
         "tools/tests/test_context_packet.py"
       ]
@@ -109451,7 +109810,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 517,
+      "line": 660,
       "module": "tools",
       "name": "_hit_still_valid",
       "public": false,
@@ -109470,7 +109829,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 335,
+      "line": 478,
       "module": "tools",
       "name": "_impact_context",
       "public": false,
@@ -109490,7 +109849,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 580,
+      "line": 723,
       "module": "tools",
       "name": "_index_fingerprint",
       "public": false,
@@ -109509,7 +109868,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 387,
+      "line": 530,
       "module": "tools",
       "name": "_levels_for_scope",
       "public": false,
@@ -109528,7 +109887,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1024,
+      "line": 1176,
       "module": "tools",
       "name": "_numbered",
       "public": false,
@@ -109547,11 +109906,32 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 364,
+      "line": 507,
       "module": "tools",
       "name": "_plan_context",
       "public": false,
       "qualified": "tools.context_packet:_plan_context",
+      "tests": [
+        "tools/tests/test_context_packet.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.context_packet:_FileSnapshotCache"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.context_packet:PacketError"
+      ],
+      "dotted": "tools.context_packet._read_bytes_sha",
+      "file": "tools/context_packet.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 124,
+      "module": "tools",
+      "name": "_read_bytes_sha",
+      "public": false,
+      "qualified": "tools.context_packet:_read_bytes_sha",
       "tests": [
         "tools/tests/test_context_packet.py"
       ]
@@ -109568,11 +109948,34 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 587,
+      "line": 730,
       "module": "tools",
       "name": "_routes_sha",
       "public": false,
       "qualified": "tools.context_packet:_routes_sha",
+      "tests": [
+        "tools/tests/test_context_packet.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.context_packet:_body_snippet",
+        "tools.context_packet:_caller_entries",
+        "tools.context_packet:_test_entries",
+        "tools.context_packet:read_snippet",
+        "tools.context_packet:read_snippet_checked"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.context_packet._slice_snippet",
+      "file": "tools/context_packet.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 225,
+      "module": "tools",
+      "name": "_slice_snippet",
+      "public": false,
+      "qualified": "tools.context_packet:_slice_snippet",
       "tests": [
         "tools/tests/test_context_packet.py"
       ]
@@ -109587,7 +109990,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 937,
+      "line": 1089,
       "module": "tools",
       "name": "_stale_packet",
       "public": false,
@@ -109606,7 +110009,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 911,
+      "line": 1063,
       "module": "tools",
       "name": "_status_packet",
       "public": false,
@@ -109625,7 +110028,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 420,
+      "line": 563,
       "module": "tools",
       "name": "_strip_for_budget",
       "public": false,
@@ -109636,37 +110039,19 @@
     },
     {
       "called_by": [
-        "tools.context_packet:read_snippet_checked"
-      ],
-      "callers_complete": true,
-      "calls": [],
-      "dotted": "tools.context_packet._target_manifest_sha",
-      "file": "tools/context_packet.py",
-      "kind": "function",
-      "language": "PYTHON",
-      "line": 118,
-      "module": "tools",
-      "name": "_target_manifest_sha",
-      "public": false,
-      "qualified": "tools.context_packet:_target_manifest_sha",
-      "tests": [
-        "tools/tests/test_context_packet.py"
-      ]
-    },
-    {
-      "called_by": [
         "tools.context_packet:_assemble"
       ],
       "callers_complete": true,
       "calls": [
-        "tools.context_packet:read_snippet_checked",
-        "tools.context_packet:symbol_extent"
+        "tools.context_packet:_FileSnapshotCache",
+        "tools.context_packet:_extent_from_snapshot",
+        "tools.context_packet:_slice_snippet"
       ],
       "dotted": "tools.context_packet._test_entries",
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 254,
+      "line": 388,
       "module": "tools",
       "name": "_test_entries",
       "public": false,
@@ -109691,7 +110076,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 686,
+      "line": 829,
       "module": "tools",
       "name": "_try_hit",
       "public": false,
@@ -109708,7 +110093,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1028,
+      "line": 1180,
       "module": "tools",
       "name": "audit_zero_discovery",
       "public": true,
@@ -109729,7 +110114,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1081,
+      "line": 1233,
       "module": "tools",
       "name": "benchmark",
       "public": true,
@@ -109760,7 +110145,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 594,
+      "line": 737,
       "module": "tools",
       "name": "build_packet",
       "public": true,
@@ -109782,7 +110167,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1111,
+      "line": 1263,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -109801,7 +110186,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1052,
+      "line": 1204,
       "module": "tools",
       "name": "measure_reduction",
       "public": true,
@@ -109811,18 +110196,17 @@
       ]
     },
     {
-      "called_by": [
-        "tools.context_packet:read_snippet_checked"
-      ],
+      "called_by": [],
       "callers_complete": true,
       "calls": [
-        "tools.context_packet:PacketError"
+        "tools.context_packet:_FileSnapshotCache",
+        "tools.context_packet:_slice_snippet"
       ],
       "dotted": "tools.context_packet.read_snippet",
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 104,
+      "line": 234,
       "module": "tools",
       "name": "read_snippet",
       "public": true,
@@ -109832,22 +110216,17 @@
       ]
     },
     {
-      "called_by": [
-        "tools.context_packet:_body_snippet",
-        "tools.context_packet:_caller_entries",
-        "tools.context_packet:_test_entries"
-      ],
+      "called_by": [],
       "callers_complete": true,
       "calls": [
-        "tools.context_packet:PacketError",
-        "tools.context_packet:_target_manifest_sha",
-        "tools.context_packet:read_snippet"
+        "tools.context_packet:_FileSnapshotCache",
+        "tools.context_packet:_slice_snippet"
       ],
       "dotted": "tools.context_packet.read_snippet_checked",
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 126,
+      "line": 250,
       "module": "tools",
       "name": "read_snippet_checked",
       "public": true,
@@ -109868,7 +110247,7 @@
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 961,
+      "line": 1113,
       "module": "tools",
       "name": "render_text",
       "public": true,
@@ -109878,20 +110257,17 @@
       ]
     },
     {
-      "called_by": [
-        "tools.context_packet:_body_snippet",
-        "tools.context_packet:_caller_entries",
-        "tools.context_packet:_test_entries"
-      ],
+      "called_by": [],
       "callers_complete": true,
       "calls": [
-        "tools.context_packet:PacketError"
+        "tools.context_packet:_FileSnapshotCache",
+        "tools.context_packet:_extent_from_snapshot"
       ],
       "dotted": "tools.context_packet.symbol_extent",
       "file": "tools/context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 65,
+      "line": 207,
       "module": "tools",
       "name": "symbol_extent",
       "public": true,
@@ -115996,7 +116372,8 @@
         "tools.repo_index:_publish",
         "tools.repo_index:_save_lookup",
         "tools.repo_index:ensure_fresh",
-        "tools.repo_index:main"
+        "tools.repo_index:main",
+        "tools.repo_index:resolve_query"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116004,7 +116381,7 @@
       "file": "tools/repo_index.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 71,
+      "line": 72,
       "module": "tools",
       "name": "IndexError",
       "public": true,
@@ -116016,7 +116393,8 @@
     {
       "called_by": [
         "tools.repo_index:_locked",
-        "tools.repo_index:main"
+        "tools.repo_index:main",
+        "tools.repo_index:resolve_query"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116024,7 +116402,7 @@
       "file": "tools/repo_index.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 75,
+      "line": 76,
       "module": "tools",
       "name": "IndexLockedError",
       "public": true,
@@ -116044,7 +116422,7 @@
       "file": "tools/repo_index.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 782,
+      "line": 802,
       "module": "tools",
       "name": "_NeedsFullError",
       "public": false,
@@ -116065,7 +116443,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 99,
+      "line": 100,
       "module": "tools",
       "name": "_atomic_replace",
       "public": false,
@@ -116087,7 +116465,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 150,
+      "line": 151,
       "module": "tools",
       "name": "_build_manifest",
       "public": false,
@@ -116098,6 +116476,7 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_collect_dirty_delta",
         "tools.repo_index:_manifest_paths",
         "tools.repo_index:_patch_incremental",
         "tools.repo_index:build_filemeta",
@@ -116109,7 +116488,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 56,
+      "line": 57,
       "module": "tools",
       "name": "_canonical_relpaths",
       "public": false,
@@ -116120,6 +116499,32 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.repo_index:_canonical_relpaths",
+        "tools.repo_index:_confirm_changed",
+        "tools.repo_index:_fast_changed",
+        "tools.repo_index:_manifest_paths"
+      ],
+      "dotted": "tools.repo_index._collect_dirty_delta",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1037,
+      "module": "tools",
+      "name": "_collect_dirty_delta",
+      "public": false,
+      "qualified": "tools.repo_index:_collect_dirty_delta",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_collect_dirty_delta",
         "tools.repo_index:refresh"
       ],
       "callers_complete": true,
@@ -116131,7 +116536,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 185,
+      "line": 186,
       "module": "tools",
       "name": "_confirm_changed",
       "public": false,
@@ -116152,7 +116557,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 367,
+      "line": 368,
       "module": "tools",
       "name": "_expected_roots",
       "public": false,
@@ -116163,6 +116568,7 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_collect_dirty_delta",
         "tools.repo_index:freshness",
         "tools.repo_index:refresh"
       ],
@@ -116174,7 +116580,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 166,
+      "line": 167,
       "module": "tools",
       "name": "_fast_changed",
       "public": false,
@@ -116185,6 +116591,7 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_live_file_parse",
         "tools.repo_index:_patch_incremental",
         "tools.repo_index:build_filemeta"
       ],
@@ -116194,7 +116601,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 240,
+      "line": 241,
       "module": "tools",
       "name": "_file_imports",
       "public": false,
@@ -116217,7 +116624,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 456,
+      "line": 476,
       "module": "tools",
       "name": "_full_rebuild",
       "public": false,
@@ -116228,6 +116635,74 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_resolve_dirty_deps",
+        "tools.repo_index:_resolve_dirty_file",
+        "tools.repo_index:_resolve_dirty_symbol"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.repo_index:_file_imports"
+      ],
+      "dotted": "tools.repo_index._live_file_parse",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1097,
+      "module": "tools",
+      "name": "_live_file_parse",
+      "public": false,
+      "qualified": "tools.repo_index:_live_file_parse",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.repo_index:_load_lookup",
+        "tools.repo_index:_read_json",
+        "tools.repo_index:_state_fingerprint"
+      ],
+      "dotted": "tools.repo_index._load_last_good",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1018,
+      "module": "tools",
+      "name": "_load_last_good",
+      "public": false,
+      "qualified": "tools.repo_index:_load_last_good",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.repo_index._load_live_canonical",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1058,
+      "module": "tools",
+      "name": "_load_live_canonical",
+      "public": false,
+      "qualified": "tools.repo_index:_load_live_canonical",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_load_last_good",
         "tools.repo_index:benchmark",
         "tools.repo_index:ensure_fresh",
         "tools.repo_index:freshness",
@@ -116240,7 +116715,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 395,
+      "line": 396,
       "module": "tools",
       "name": "_load_lookup",
       "public": false,
@@ -116261,7 +116736,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 214,
+      "line": 215,
       "module": "tools",
       "name": "_locked",
       "public": false,
@@ -116272,6 +116747,7 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_collect_dirty_delta",
         "tools.repo_index:_full_rebuild",
         "tools.repo_index:freshness",
         "tools.repo_index:refresh"
@@ -116285,7 +116761,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 126,
+      "line": 127,
       "module": "tools",
       "name": "_manifest_paths",
       "public": false,
@@ -116309,7 +116785,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 465,
+      "line": 485,
       "module": "tools",
       "name": "_patch_incremental",
       "public": false,
@@ -116320,6 +116796,7 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_publish",
         "tools.repo_index:_save_lookup",
         "tools.repo_index:self_check"
       ],
@@ -116329,7 +116806,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 376,
+      "line": 377,
       "module": "tools",
       "name": "_payload_has_sets",
       "public": false,
@@ -116346,19 +116823,18 @@
       "calls": [
         "tools.repo_index:IndexError",
         "tools.repo_index:_atomic_replace",
+        "tools.repo_index:_payload_has_sets",
         "tools.repo_index:_read_json",
-        "tools.repo_index:_save_lookup",
         "tools.repo_index:_sha_bytes",
         "tools.repo_index:_sha_file",
         "tools.repo_index:_state_fingerprint",
-        "tools.repo_index:_write_json_atomic",
         "tools.repo_index:build_maps"
       ],
       "dotted": "tools.repo_index._publish",
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 416,
+      "line": 417,
       "module": "tools",
       "name": "_publish",
       "public": false,
@@ -116369,6 +116845,7 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_load_last_good",
         "tools.repo_index:_publish",
         "tools.repo_index:freshness",
         "tools.repo_index:refresh"
@@ -116379,7 +116856,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 91,
+      "line": 92,
       "module": "tools",
       "name": "_read_json",
       "public": false,
@@ -116398,7 +116875,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 87,
+      "line": 88,
       "module": "tools",
       "name": "_rel_posix",
       "public": false,
@@ -116409,8 +116886,134 @@
     },
     {
       "called_by": [
-        "tools.repo_index:_publish"
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
       ],
+      "callers_complete": true,
+      "calls": [
+        "tools.repo_index:_live_file_parse",
+        "tools.repo_index:_resolved_result",
+        "tools.repo_index:_unknown_result",
+        "tools.repo_index:query_with_maps"
+      ],
+      "dotted": "tools.repo_index._resolve_dirty_deps",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1405,
+      "module": "tools",
+      "name": "_resolve_dirty_deps",
+      "public": false,
+      "qualified": "tools.repo_index:_resolve_dirty_deps",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.repo_index:_live_file_parse",
+        "tools.repo_index:_resolved_result",
+        "tools.repo_index:_unknown_result"
+      ],
+      "dotted": "tools.repo_index._resolve_dirty_file",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1201,
+      "module": "tools",
+      "name": "_resolve_dirty_file",
+      "public": false,
+      "qualified": "tools.repo_index:_resolve_dirty_file",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.repo_index:_live_file_parse",
+        "tools.repo_index:_resolved_result",
+        "tools.repo_index:_symbol_match_list",
+        "tools.repo_index:_unknown_result",
+        "tools.repo_index:query_with_maps"
+      ],
+      "dotted": "tools.repo_index._resolve_dirty_symbol",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1234,
+      "module": "tools",
+      "name": "_resolve_dirty_symbol",
+      "public": false,
+      "qualified": "tools.repo_index:_resolve_dirty_symbol",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.repo_index:_collect_dirty_delta",
+        "tools.repo_index:_load_last_good",
+        "tools.repo_index:_load_live_canonical",
+        "tools.repo_index:_resolve_dirty_deps",
+        "tools.repo_index:_resolve_dirty_file",
+        "tools.repo_index:_resolve_dirty_symbol",
+        "tools.repo_index:_resolved_result",
+        "tools.repo_index:_unknown_result",
+        "tools.repo_index:_unresolved_parse_errors",
+        "tools.repo_index:query_with_maps"
+      ],
+      "dotted": "tools.repo_index._resolve_from_dirty_worktree",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1513,
+      "module": "tools",
+      "name": "_resolve_from_dirty_worktree",
+      "public": false,
+      "qualified": "tools.repo_index:_resolve_from_dirty_worktree",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_resolve_dirty_deps",
+        "tools.repo_index:_resolve_dirty_file",
+        "tools.repo_index:_resolve_dirty_symbol",
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.repo_index._resolved_result",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1005,
+      "module": "tools",
+      "name": "_resolved_result",
+      "public": false,
+      "qualified": "tools.repo_index:_resolved_result",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [],
       "callers_complete": true,
       "calls": [
         "tools.repo_index:IndexError",
@@ -116421,7 +117024,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 386,
+      "line": 387,
       "module": "tools",
       "name": "_save_lookup",
       "public": false,
@@ -116443,7 +117046,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 79,
+      "line": 80,
       "module": "tools",
       "name": "_sha_bytes",
       "public": false,
@@ -116467,7 +117070,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 83,
+      "line": 84,
       "module": "tools",
       "name": "_sha_file",
       "public": false,
@@ -116488,7 +117091,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 142,
+      "line": 143,
       "module": "tools",
       "name": "_stat_entry",
       "public": false,
@@ -116499,6 +117102,7 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_load_last_good",
         "tools.repo_index:_publish",
         "tools.repo_index:freshness"
       ],
@@ -116510,7 +117114,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 406,
+      "line": 407,
       "module": "tools",
       "name": "_state_fingerprint",
       "public": false,
@@ -116529,7 +117133,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 411,
+      "line": 412,
       "module": "tools",
       "name": "_stored_fingerprint",
       "public": false,
@@ -116540,7 +117144,68 @@
     },
     {
       "called_by": [
-        "tools.repo_index:_publish",
+        "tools.repo_index:_resolve_dirty_symbol"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.repo_index._symbol_match_list",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1195,
+      "module": "tools",
+      "name": "_symbol_match_list",
+      "public": false,
+      "qualified": "tools.repo_index:_symbol_match_list",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_resolve_dirty_deps",
+        "tools.repo_index:_resolve_dirty_file",
+        "tools.repo_index:_resolve_dirty_symbol",
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.repo_index._unknown_result",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 994,
+      "module": "tools",
+      "name": "_unknown_result",
+      "public": false,
+      "qualified": "tools.repo_index:_unknown_result",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:resolve_query"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.repo_index._unresolved_parse_errors",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1187,
+      "module": "tools",
+      "name": "_unresolved_parse_errors",
+      "public": false,
+      "qualified": "tools.repo_index:_unresolved_parse_errors",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
         "tools.repo_index:refresh"
       ],
       "callers_complete": true,
@@ -116551,7 +117216,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 119,
+      "line": 120,
       "module": "tools",
       "name": "_write_json_atomic",
       "public": false,
@@ -116573,7 +117238,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 936,
+      "line": 956,
       "module": "tools",
       "name": "benchmark",
       "public": true,
@@ -116595,7 +117260,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 270,
+      "line": 271,
       "module": "tools",
       "name": "build_filemeta",
       "public": true,
@@ -116614,7 +117279,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 302,
+      "line": 303,
       "module": "tools",
       "name": "build_maps",
       "public": true,
@@ -116625,7 +117290,7 @@
     },
     {
       "called_by": [
-        "tools.repo_index:main"
+        "tools.repo_index:resolve_query"
       ],
       "callers_complete": true,
       "calls": [
@@ -116638,7 +117303,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 887,
+      "line": 907,
       "module": "tools",
       "name": "ensure_fresh",
       "public": true,
@@ -116668,7 +117333,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 844,
+      "line": 864,
       "module": "tools",
       "name": "freshness",
       "public": true,
@@ -116684,17 +117349,16 @@
         "tools.repo_index:IndexError",
         "tools.repo_index:IndexLockedError",
         "tools.repo_index:benchmark",
-        "tools.repo_index:ensure_fresh",
         "tools.repo_index:freshness",
-        "tools.repo_index:query_with_maps",
         "tools.repo_index:refresh",
+        "tools.repo_index:resolve_query",
         "tools.repo_index:self_check"
       ],
       "dotted": "tools.repo_index.main",
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 974,
+      "line": 1626,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -116705,8 +117369,11 @@
     },
     {
       "called_by": [
+        "tools.repo_index:_resolve_dirty_deps",
+        "tools.repo_index:_resolve_dirty_symbol",
+        "tools.repo_index:_resolve_from_dirty_worktree",
         "tools.repo_index:benchmark",
-        "tools.repo_index:main",
+        "tools.repo_index:resolve_query",
         "tools.repo_index:self_check"
       ],
       "callers_complete": true,
@@ -116715,7 +117382,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 330,
+      "line": 331,
       "module": "tools",
       "name": "query_with_maps",
       "public": true,
@@ -116749,11 +117416,45 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 786,
+      "line": 806,
       "module": "tools",
       "name": "refresh",
       "public": true,
       "qualified": "tools.repo_index:refresh",
+      "tests": [
+        "tools/tests/test_repo_index.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.repo_index:main"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.repo_index:IndexError",
+        "tools.repo_index:IndexLockedError",
+        "tools.repo_index:_collect_dirty_delta",
+        "tools.repo_index:_load_last_good",
+        "tools.repo_index:_load_live_canonical",
+        "tools.repo_index:_resolve_dirty_deps",
+        "tools.repo_index:_resolve_dirty_file",
+        "tools.repo_index:_resolve_dirty_symbol",
+        "tools.repo_index:_resolve_from_dirty_worktree",
+        "tools.repo_index:_resolved_result",
+        "tools.repo_index:_unknown_result",
+        "tools.repo_index:_unresolved_parse_errors",
+        "tools.repo_index:ensure_fresh",
+        "tools.repo_index:query_with_maps"
+      ],
+      "dotted": "tools.repo_index.resolve_query",
+      "file": "tools/repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1572,
+      "module": "tools",
+      "name": "resolve_query",
+      "public": true,
+      "qualified": "tools.repo_index:resolve_query",
       "tests": [
         "tools/tests/test_repo_index.py"
       ]
@@ -116774,7 +117475,7 @@
       "file": "tools/repo_index.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 902,
+      "line": 922,
       "module": "tools",
       "name": "self_check",
       "public": true,
@@ -116972,6 +117673,8 @@
     {
       "called_by": [
         "tools.run_validators:_run_one",
+        "tools.run_validators:_run_one_batch",
+        "tools.run_validators:_run_shared_batch",
         "tools.run_validators:run_all"
       ],
       "callers_complete": true,
@@ -116980,11 +117683,50 @@
       "file": "tools/run_validators.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 42,
+      "line": 52,
       "module": "tools",
       "name": "ValidatorResult",
       "public": true,
       "qualified": "tools.run_validators:ValidatorResult",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.run_validators:_run_one_batch"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_validators:ValidatorResult"
+      ],
+      "dotted": "tools.run_validators._run_one",
+      "file": "tools/run_validators.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 95,
+      "module": "tools",
+      "name": "_run_one",
+      "public": false,
+      "qualified": "tools.run_validators:_run_one",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.run_validators:run_all"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_validators:ValidatorResult",
+        "tools.run_validators:_run_one"
+      ],
+      "dotted": "tools.run_validators._run_one_batch",
+      "file": "tools/run_validators.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 124,
+      "module": "tools",
+      "name": "_run_one_batch",
+      "public": false,
+      "qualified": "tools.run_validators:_run_one_batch",
       "tests": []
     },
     {
@@ -116995,15 +117737,15 @@
       "calls": [
         "tools.run_validators:ValidatorResult"
       ],
-      "dotted": "tools.run_validators._run_one",
+      "dotted": "tools.run_validators._run_shared_batch",
       "file": "tools/run_validators.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 51,
+      "line": 61,
       "module": "tools",
-      "name": "_run_one",
+      "name": "_run_shared_batch",
       "public": false,
-      "qualified": "tools.run_validators:_run_one",
+      "qualified": "tools.run_validators:_run_shared_batch",
       "tests": []
     },
     {
@@ -117016,7 +117758,7 @@
       "file": "tools/run_validators.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 109,
+      "line": 181,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -117030,13 +117772,14 @@
       "callers_complete": true,
       "calls": [
         "tools.run_validators:ValidatorResult",
-        "tools.run_validators:_run_one"
+        "tools.run_validators:_run_one_batch",
+        "tools.run_validators:_run_shared_batch"
       ],
       "dotted": "tools.run_validators.run_all",
       "file": "tools/run_validators.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 74,
+      "line": 128,
       "module": "tools",
       "name": "run_all",
       "public": true,
@@ -117114,6 +117857,7 @@
       "called_by": [
         "tools.tests.test_authority:test_builtin_venue_seeding_passes",
         "tools.tests.test_authority:test_duplicate_registry_fails",
+        "tools.tests.test_authority:test_fast_prefilters_detect_utf8_and_spaced_violations",
         "tools.tests.test_authority:test_instrument_builtin_seeding_passes",
         "tools.tests.test_authority:test_instrument_registry_holder_passes",
         "tools.tests.test_authority:test_registry_constructed_outside_holder_fails",
@@ -117138,6 +117882,7 @@
     },
     {
       "called_by": [
+        "tools.tests.test_authority:test_authority_uses_shared_ast_cache_and_sees_edits_immediately",
         "tools.tests.test_authority:test_bridge_cross_domain_import_fails",
         "tools.tests.test_authority:test_bridge_io_call_fails",
         "tools.tests.test_authority:test_bridge_third_party_import_fails",
@@ -117147,6 +117892,7 @@
         "tools.tests.test_authority:test_duplicate_palette_token_fails",
         "tools.tests.test_authority:test_duplicate_registry_fails",
         "tools.tests.test_authority:test_exec_call_in_bridge_fails",
+        "tools.tests.test_authority:test_fast_prefilters_detect_utf8_and_spaced_violations",
         "tools.tests.test_authority:test_ffi_projected_table_is_not_a_restatement",
         "tools.tests.test_authority:test_function_local_constant_is_not_a_table_authority",
         "tools.tests.test_authority:test_hardcoded_token_outside_palette_fails",
@@ -117177,6 +117923,23 @@
       "name": "_rule_ids",
       "public": false,
       "qualified": "tools.tests.test_authority:_rule_ids",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_authority:_rule_ids"
+      ],
+      "dotted": "tools.tests.test_authority.test_authority_uses_shared_ast_cache_and_sees_edits_immediately",
+      "file": "tools/tests/test_authority.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 437,
+      "module": "tools",
+      "name": "test_authority_uses_shared_ast_cache_and_sees_edits_immediately",
+      "public": true,
+      "qualified": "tools.tests.test_authority:test_authority_uses_shared_ast_cache_and_sees_edits_immediately",
       "tests": []
     },
     {
@@ -117410,6 +118173,24 @@
       "name": "test_exec_call_in_bridge_fails",
       "public": true,
       "qualified": "tools.tests.test_authority:test_exec_call_in_bridge_fails",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_authority:_full_registries",
+        "tools.tests.test_authority:_rule_ids"
+      ],
+      "dotted": "tools.tests.test_authority.test_fast_prefilters_detect_utf8_and_spaced_violations",
+      "file": "tools/tests/test_authority.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 408,
+      "module": "tools",
+      "name": "test_fast_prefilters_detect_utf8_and_spaced_violations",
+      "public": true,
+      "qualified": "tools.tests.test_authority:test_fast_prefilters_detect_utf8_and_spaced_violations",
       "tests": []
     },
     {
@@ -118094,6 +118875,8 @@
         "tools.tests.test_context:test_malformed_task_input",
         "tools.tests.test_context:test_missing_target_blocked",
         "tools.tests.test_context:test_packet_symbols_carry_lines_and_callers",
+        "tools.tests.test_context:test_self_check_batches_callers_while_keeping_independent_builds",
+        "tools.tests.test_context:test_self_check_detects_unstable_ordering",
         "tools.tests.test_context:test_snippet_in_packet_with_window",
         "tools.tests.test_context:test_test_selection_reports_reason",
         "tools.tests.test_context:test_unknown_task_uses_controlled_discovery",
@@ -118105,7 +118888,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 36,
+      "line": 39,
       "module": "tools",
       "name": "_routes",
       "public": false,
@@ -118122,7 +118905,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 54,
+      "line": 57,
       "module": "tools",
       "name": "test_alias_resolves_to_same_context",
       "public": true,
@@ -118139,7 +118922,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 172,
+      "line": 175,
       "module": "tools",
       "name": "test_allowed_target_passes_safety",
       "public": true,
@@ -118154,7 +118937,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 250,
+      "line": 307,
       "module": "tools",
       "name": "test_boundary_crossing_escalates",
       "public": true,
@@ -118171,7 +118954,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 217,
+      "line": 220,
       "module": "tools",
       "name": "test_cache_hit_on_repeat",
       "public": true,
@@ -118186,7 +118969,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 211,
+      "line": 214,
       "module": "tools",
       "name": "test_cache_key_stable_and_sensitive",
       "public": true,
@@ -118203,7 +118986,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 117,
+      "line": 120,
       "module": "tools",
       "name": "test_change_surface_generation",
       "public": true,
@@ -118220,7 +119003,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 111,
+      "line": 114,
       "module": "tools",
       "name": "test_dependency_resolution",
       "public": true,
@@ -118235,7 +119018,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 129,
+      "line": 132,
       "module": "tools",
       "name": "test_escalation_levels_are_deterministic",
       "public": true,
@@ -118252,7 +119035,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 199,
+      "line": 202,
       "module": "tools",
       "name": "test_execution_plan_from_packet",
       "public": true,
@@ -118269,7 +119052,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 151,
+      "line": 154,
       "module": "tools",
       "name": "test_forbidden_target_blocked",
       "public": true,
@@ -118286,7 +119069,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 45,
+      "line": 48,
       "module": "tools",
       "name": "test_known_task_routes_to_correct_context",
       "public": true,
@@ -118303,7 +119086,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 165,
+      "line": 168,
       "module": "tools",
       "name": "test_language_mismatch_blocked",
       "public": true,
@@ -118320,7 +119103,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 66,
+      "line": 69,
       "module": "tools",
       "name": "test_malformed_task_input",
       "public": true,
@@ -118337,7 +119120,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 158,
+      "line": 161,
       "module": "tools",
       "name": "test_missing_target_blocked",
       "public": true,
@@ -118354,7 +119137,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 100,
+      "line": 103,
       "module": "tools",
       "name": "test_packet_symbols_carry_lines_and_callers",
       "public": true,
@@ -118369,7 +119152,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 78,
+      "line": 81,
       "module": "tools",
       "name": "test_resolve_symbol_inline",
       "public": true,
@@ -118384,7 +119167,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 85,
+      "line": 88,
       "module": "tools",
       "name": "test_resolve_symbol_live_tree",
       "public": true,
@@ -118399,7 +119182,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 191,
+      "line": 194,
       "module": "tools",
       "name": "test_scope_blocks_on_forbidden_file",
       "public": true,
@@ -118414,7 +119197,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 186,
+      "line": 189,
       "module": "tools",
       "name": "test_scope_escalates_on_unexpected_file",
       "public": true,
@@ -118429,11 +119212,45 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 181,
+      "line": 184,
       "module": "tools",
       "name": "test_scope_ok_when_planned_matches",
       "public": true,
       "qualified": "tools.tests.test_context:test_scope_ok_when_planned_matches",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_context:_routes"
+      ],
+      "dotted": "tools.tests.test_context.test_self_check_batches_callers_while_keeping_independent_builds",
+      "file": "tools/tests/test_context.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 259,
+      "module": "tools",
+      "name": "test_self_check_batches_callers_while_keeping_independent_builds",
+      "public": true,
+      "qualified": "tools.tests.test_context:test_self_check_batches_callers_while_keeping_independent_builds",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_context:_routes"
+      ],
+      "dotted": "tools.tests.test_context.test_self_check_detects_unstable_ordering",
+      "file": "tools/tests/test_context.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 235,
+      "module": "tools",
+      "name": "test_self_check_detects_unstable_ordering",
+      "public": true,
+      "qualified": "tools.tests.test_context:test_self_check_detects_unstable_ordering",
       "tests": []
     },
     {
@@ -118444,7 +119261,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 228,
+      "line": 231,
       "module": "tools",
       "name": "test_self_check_passes_on_live_index",
       "public": true,
@@ -118461,7 +119278,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 242,
+      "line": 299,
       "module": "tools",
       "name": "test_snippet_in_packet_with_window",
       "public": true,
@@ -118476,7 +119293,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 235,
+      "line": 292,
       "module": "tools",
       "name": "test_symbol_snippet_window",
       "public": true,
@@ -118493,7 +119310,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 138,
+      "line": 141,
       "module": "tools",
       "name": "test_test_selection_reports_reason",
       "public": true,
@@ -118510,7 +119327,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 60,
+      "line": 63,
       "module": "tools",
       "name": "test_unknown_task_uses_controlled_discovery",
       "public": true,
@@ -118527,7 +119344,7 @@
       "file": "tools/tests/test_context.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 264,
+      "line": 321,
       "module": "tools",
       "name": "test_validate_packet_detects_stale_content",
       "public": true,
@@ -118545,7 +119362,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 47,
+      "line": 48,
       "module": "tools",
       "name": "_broker_registry_line",
       "public": false,
@@ -118586,7 +119403,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 42,
+      "line": 43,
       "module": "tools",
       "name": "_packet",
       "public": false,
@@ -118603,7 +119420,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 265,
+      "line": 266,
       "module": "tools",
       "name": "test_ambiguous_task_preserved",
       "public": true,
@@ -118620,7 +119437,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 94,
+      "line": 95,
       "module": "tools",
       "name": "test_automatic_escalation",
       "public": true,
@@ -118637,7 +119454,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 256,
+      "line": 257,
       "module": "tools",
       "name": "test_blocked_task_preserved",
       "public": true,
@@ -118652,7 +119469,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 220,
+      "line": 221,
       "module": "tools",
       "name": "test_cache_hit_identical",
       "public": true,
@@ -118669,7 +119486,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 231,
+      "line": 232,
       "module": "tools",
       "name": "test_cache_invalidation_on_config",
       "public": true,
@@ -118684,7 +119501,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 271,
+      "line": 272,
       "module": "tools",
       "name": "test_cache_key_includes_intent_params",
       "public": true,
@@ -118701,7 +119518,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 130,
+      "line": 131,
       "module": "tools",
       "name": "test_caller_snippets_material_only",
       "public": true,
@@ -118716,7 +119533,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 313,
+      "line": 314,
       "module": "tools",
       "name": "test_changed_target_race_guard",
       "public": true,
@@ -118733,7 +119550,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 195,
+      "line": 196,
       "module": "tools",
       "name": "test_context_budget_enforced",
       "public": true,
@@ -118750,7 +119567,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 187,
+      "line": 188,
       "module": "tools",
       "name": "test_context_budget_tracked",
       "public": true,
@@ -118767,7 +119584,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 157,
+      "line": 158,
       "module": "tools",
       "name": "test_contract_context_pointer",
       "public": true,
@@ -118784,7 +119601,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 298,
+      "line": 299,
       "module": "tools",
       "name": "test_cross_module_boundary",
       "public": true,
@@ -118795,11 +119612,26 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [],
+      "dotted": "tools.tests.test_context_packet.test_cross_request_cache_updates_immediately_on_edit",
+      "file": "tools/tests/test_context_packet.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 442,
+      "module": "tools",
+      "name": "test_cross_request_cache_updates_immediately_on_edit",
+      "public": true,
+      "qualified": "tools.tests.test_context_packet:test_cross_request_cache_updates_immediately_on_edit",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
       "dotted": "tools.tests.test_context_packet.test_deterministic_output",
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 250,
+      "line": 251,
       "module": "tools",
       "name": "test_deterministic_output",
       "public": true,
@@ -118817,7 +119649,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 100,
+      "line": 101,
       "module": "tools",
       "name": "test_exact_target_snippet",
       "public": true,
@@ -118835,7 +119667,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 176,
+      "line": 177,
       "module": "tools",
       "name": "test_execution_plan_deterministic",
       "public": true,
@@ -118852,7 +119684,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 241,
+      "line": 242,
       "module": "tools",
       "name": "test_freshness_evidence",
       "public": true,
@@ -118869,7 +119701,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 370,
+      "line": 371,
       "module": "tools",
       "name": "test_golden_packet",
       "public": true,
@@ -118886,7 +119718,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 306,
+      "line": 307,
       "module": "tools",
       "name": "test_impact_incomplete_for_rust",
       "public": true,
@@ -118903,7 +119735,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 59,
+      "line": 60,
       "module": "tools",
       "name": "test_level_l0_routing_only",
       "public": true,
@@ -118920,7 +119752,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 68,
+      "line": 69,
       "module": "tools",
       "name": "test_level_l1_target",
       "public": true,
@@ -118937,7 +119769,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 77,
+      "line": 78,
       "module": "tools",
       "name": "test_level_l2_impact",
       "public": true,
@@ -118954,7 +119786,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 85,
+      "line": 86,
       "module": "tools",
       "name": "test_level_l3_safety",
       "public": true,
@@ -118971,7 +119803,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 116,
+      "line": 117,
       "module": "tools",
       "name": "test_line_correctness_matches_index",
       "public": true,
@@ -118986,7 +119818,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 292,
+      "line": 293,
       "module": "tools",
       "name": "test_missing_contract_explicit",
       "public": true,
@@ -119003,7 +119835,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 278,
+      "line": 279,
       "module": "tools",
       "name": "test_missing_symbol_unknown",
       "public": true,
@@ -119020,7 +119852,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 284,
+      "line": 285,
       "module": "tools",
       "name": "test_missing_test_explicit",
       "public": true,
@@ -119035,7 +119867,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 335,
+      "line": 336,
       "module": "tools",
       "name": "test_no_repository_writes",
       "public": true,
@@ -119050,7 +119882,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 358,
+      "line": 359,
       "module": "tools",
       "name": "test_reduction_ordering",
       "public": true,
@@ -119067,7 +119899,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 167,
+      "line": 168,
       "module": "tools",
       "name": "test_safety_boundaries_explicit",
       "public": true,
@@ -119078,11 +119910,26 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [],
+      "dotted": "tools.tests.test_context_packet.test_single_snapshot_and_ast_per_build",
+      "file": "tools/tests/test_context_packet.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 394,
+      "module": "tools",
+      "name": "test_single_snapshot_and_ast_per_build",
+      "public": true,
+      "qualified": "tools.tests.test_context_packet:test_single_snapshot_and_ast_per_build",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
       "dotted": "tools.tests.test_context_packet.test_symbol_extent_python",
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 323,
+      "line": 324,
       "module": "tools",
       "name": "test_symbol_extent_python",
       "public": true,
@@ -119097,7 +119944,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 329,
+      "line": 330,
       "module": "tools",
       "name": "test_symbol_extent_rust",
       "public": true,
@@ -119114,7 +119961,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 147,
+      "line": 148,
       "module": "tools",
       "name": "test_test_snippets_ranked",
       "public": true,
@@ -119131,7 +119978,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 203,
+      "line": 204,
       "module": "tools",
       "name": "test_truncation_marker_oversized_symbol",
       "public": true,
@@ -119148,7 +119995,7 @@
       "file": "tools/tests/test_context_packet.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 352,
+      "line": 353,
       "module": "tools",
       "name": "test_zero_discovery_audit",
       "public": true,
@@ -120627,7 +121474,7 @@
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 72,
+      "line": 74,
       "module": "tools",
       "name": "test_ast_cache_collects_py_without_build_dirs",
       "public": true,
@@ -120638,11 +121485,26 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [],
+      "dotted": "tools.tests.test_gate_workflow.test_changed_files_preserves_renames_and_deletes",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 213,
+      "module": "tools",
+      "name": "test_changed_files_preserves_renames_and_deletes",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_changed_files_preserves_renames_and_deletes",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
       "dotted": "tools.tests.test_gate_workflow.test_gate_guard_blocks_unstamped_or_modified_worktree",
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 97,
+      "line": 99,
       "module": "tools",
       "name": "test_gate_guard_blocks_unstamped_or_modified_worktree",
       "public": true,
@@ -120653,11 +121515,26 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [],
+      "dotted": "tools.tests.test_gate_workflow.test_impact_plan_docs_graph_gitignore_mixed_rename_unknown",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 141,
+      "module": "tools",
+      "name": "test_impact_plan_docs_graph_gitignore_mixed_rename_unknown",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_impact_plan_docs_graph_gitignore_mixed_rename_unknown",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
       "dotted": "tools.tests.test_gate_workflow.test_module_check_isolates_mutators_from_pure_tools_tests",
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 65,
+      "line": 67,
       "module": "tools",
       "name": "test_module_check_isolates_mutators_from_pure_tools_tests",
       "public": true,
@@ -120672,7 +121549,7 @@
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 54,
+      "line": 56,
       "module": "tools",
       "name": "test_module_check_never_uses_not_slow_marker_and_escalates_safety",
       "public": true,
@@ -120687,7 +121564,7 @@
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 31,
+      "line": 33,
       "module": "tools",
       "name": "test_remote_domain_mapped_with_app_consumer",
       "public": true,
@@ -120702,7 +121579,7 @@
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 82,
+      "line": 84,
       "module": "tools",
       "name": "test_run_validators_covers_all_canonical_checks",
       "public": true,
@@ -120713,11 +121590,26 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [],
+      "dotted": "tools.tests.test_gate_workflow.test_run_validators_shares_scan_and_ast_cache",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 249,
+      "module": "tools",
+      "name": "test_run_validators_shares_scan_and_ast_cache",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_run_validators_shares_scan_and_ast_cache",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
       "dotted": "tools.tests.test_gate_workflow.test_runtime_noise_does_not_escalate_fast_check",
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 21,
+      "line": 23,
       "module": "tools",
       "name": "test_runtime_noise_does_not_escalate_fast_check",
       "public": true,
@@ -120732,7 +121624,7 @@
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 39,
+      "line": 41,
       "module": "tools",
       "name": "test_strategy_risk_stoploss_mandates_safety_tests_in_fast_check",
       "public": true,
@@ -120742,6 +121634,7 @@
     {
       "called_by": [
         "tools.tests.test_language_governance:test_core_native_dynamic_import_detected",
+        "tools.tests.test_language_governance:test_core_native_fast_filter_handles_utf8_backslash_and_split_strings",
         "tools.tests.test_language_governance:test_core_native_importer_boundary",
         "tools.tests.test_language_governance:test_no_assign_catches_every_store_shape",
         "tools.tests.test_language_governance:test_no_loop_catches_comprehensions",
@@ -120791,6 +121684,23 @@
       "name": "test_core_native_dynamic_import_detected",
       "public": true,
       "qualified": "tools.tests.test_language_governance:test_core_native_dynamic_import_detected",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_language_governance:_write"
+      ],
+      "dotted": "tools.tests.test_language_governance.test_core_native_fast_filter_handles_utf8_backslash_and_split_strings",
+      "file": "tools/tests/test_language_governance.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 280,
+      "module": "tools",
+      "name": "test_core_native_fast_filter_handles_utf8_backslash_and_split_strings",
+      "public": true,
+      "qualified": "tools.tests.test_language_governance:test_core_native_fast_filter_handles_utf8_backslash_and_split_strings",
       "tests": []
     },
     {
@@ -121041,6 +121951,21 @@
       "name": "test_unauthorized_programming_extension_fails",
       "public": true,
       "qualified": "tools.tests.test_language_governance:test_unauthorized_programming_extension_fails",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_language_governance.test_validate_imports_immediate_violation_on_edit",
+      "file": "tools/tests/test_language_governance.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 304,
+      "module": "tools",
+      "name": "test_validate_imports_immediate_violation_on_edit",
+      "public": true,
+      "qualified": "tools.tests.test_language_governance:test_validate_imports_immediate_violation_on_edit",
       "tests": []
     },
     {
@@ -122165,6 +123090,24 @@
     },
     {
       "called_by": [
+        "tools.tests.test_repo_index:test_failed_rebuild_preserves_all_last_good_index_artifacts",
+        "tools.tests.test_repo_index:test_unchanged_symbol_resolves_amid_unrelated_broken_wip"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_repo_index._snapshot_index_digests",
+      "file": "tools/tests/test_repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 615,
+      "module": "tools",
+      "name": "_snapshot_index_digests",
+      "public": false,
+      "qualified": "tools.tests.test_repo_index:_snapshot_index_digests",
+      "tests": []
+    },
+    {
+      "called_by": [
         "tools.tests.test_repo_index:test_added_file",
         "tools.tests.test_repo_index:test_caller_change",
         "tools.tests.test_repo_index:test_modified_file_incremental",
@@ -122193,6 +123136,8 @@
         "tools.tests.test_repo_index:test_concurrent_updates_serialized",
         "tools.tests.test_repo_index:test_contract_change_triggers_full_rebuild",
         "tools.tests.test_repo_index:test_dependency_change",
+        "tools.tests.test_repo_index:test_dirty_worktree_symbol_move_delete_rename_and_import_change",
+        "tools.tests.test_repo_index:test_failed_rebuild_preserves_all_last_good_index_artifacts",
         "tools.tests.test_repo_index:test_generator_failure_preserves_previous",
         "tools.tests.test_repo_index:test_incremental_equals_full_rebuild",
         "tools.tests.test_repo_index:test_interrupted_update_recovery",
@@ -122202,9 +123147,11 @@
         "tools.tests.test_repo_index:test_modified_file_incremental",
         "tools.tests.test_repo_index:test_ownership_change_triggers_full_rebuild",
         "tools.tests.test_repo_index:test_route_change_updates_declared_deps",
+        "tools.tests.test_repo_index:test_stale_cached_probe_without_refresh_rejects_modified_dependencies",
         "tools.tests.test_repo_index:test_stale_index_never_validated_as_fresh",
         "tools.tests.test_repo_index:test_symbol_line_movement",
-        "tools.tests.test_repo_index:test_test_change"
+        "tools.tests.test_repo_index:test_test_change",
+        "tools.tests.test_repo_index:test_unchanged_symbol_resolves_amid_unrelated_broken_wip"
       ],
       "callers_complete": true,
       "calls": [],
@@ -122228,6 +123175,8 @@
         "tools.tests.test_repo_index:test_corrupted_index_recovery",
         "tools.tests.test_repo_index:test_deleted_file",
         "tools.tests.test_repo_index:test_dependency_change",
+        "tools.tests.test_repo_index:test_dirty_worktree_symbol_move_delete_rename_and_import_change",
+        "tools.tests.test_repo_index:test_failed_rebuild_preserves_all_last_good_index_artifacts",
         "tools.tests.test_repo_index:test_generator_failure_preserves_previous",
         "tools.tests.test_repo_index:test_incremental_equals_full_rebuild",
         "tools.tests.test_repo_index:test_initial_index_creation",
@@ -122241,10 +123190,12 @@
         "tools.tests.test_repo_index:test_ownership_change_triggers_full_rebuild",
         "tools.tests.test_repo_index:test_renamed_file",
         "tools.tests.test_repo_index:test_route_change_updates_declared_deps",
+        "tools.tests.test_repo_index:test_stale_cached_probe_without_refresh_rejects_modified_dependencies",
         "tools.tests.test_repo_index:test_stale_index_never_validated_as_fresh",
         "tools.tests.test_repo_index:test_symbol_line_movement",
         "tools.tests.test_repo_index:test_symbol_removed",
         "tools.tests.test_repo_index:test_test_change",
+        "tools.tests.test_repo_index:test_unchanged_symbol_resolves_amid_unrelated_broken_wip",
         "tools.tests.test_repo_index:test_warm_lookup_matches_graph_queries"
       ],
       "callers_complete": true,
@@ -122387,6 +123338,43 @@
       "name": "test_dependency_change",
       "public": true,
       "qualified": "tools.tests.test_repo_index:test_dependency_change",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_repo_index:_write",
+        "tools.tests.test_repo_index:sb"
+      ],
+      "dotted": "tools.tests.test_repo_index.test_dirty_worktree_symbol_move_delete_rename_and_import_change",
+      "file": "tools/tests/test_repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 667,
+      "module": "tools",
+      "name": "test_dirty_worktree_symbol_move_delete_rename_and_import_change",
+      "public": true,
+      "qualified": "tools.tests.test_repo_index:test_dirty_worktree_symbol_move_delete_rename_and_import_change",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_repo_index:_snapshot_index_digests",
+        "tools.tests.test_repo_index:_write",
+        "tools.tests.test_repo_index:sb"
+      ],
+      "dotted": "tools.tests.test_repo_index.test_failed_rebuild_preserves_all_last_good_index_artifacts",
+      "file": "tools/tests/test_repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 626,
+      "module": "tools",
+      "name": "test_failed_rebuild_preserves_all_last_good_index_artifacts",
+      "public": true,
+      "qualified": "tools.tests.test_repo_index:test_failed_rebuild_preserves_all_last_good_index_artifacts",
       "tests": []
     },
     {
@@ -122631,6 +123619,24 @@
         "tools.tests.test_repo_index:_write",
         "tools.tests.test_repo_index:sb"
       ],
+      "dotted": "tools.tests.test_repo_index.test_stale_cached_probe_without_refresh_rejects_modified_dependencies",
+      "file": "tools/tests/test_repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 733,
+      "module": "tools",
+      "name": "test_stale_cached_probe_without_refresh_rejects_modified_dependencies",
+      "public": true,
+      "qualified": "tools.tests.test_repo_index:test_stale_cached_probe_without_refresh_rejects_modified_dependencies",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_repo_index:_write",
+        "tools.tests.test_repo_index:sb"
+      ],
       "dotted": "tools.tests.test_repo_index.test_stale_index_never_validated_as_fresh",
       "file": "tools/tests/test_repo_index.py",
       "kind": "function",
@@ -122695,6 +123701,25 @@
       "name": "test_test_change",
       "public": true,
       "qualified": "tools.tests.test_repo_index:test_test_change",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_repo_index:_snapshot_index_digests",
+        "tools.tests.test_repo_index:_write",
+        "tools.tests.test_repo_index:sb"
+      ],
+      "dotted": "tools.tests.test_repo_index.test_unchanged_symbol_resolves_amid_unrelated_broken_wip",
+      "file": "tools/tests/test_repo_index.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 647,
+      "module": "tools",
+      "name": "test_unchanged_symbol_resolves_amid_unrelated_broken_wip",
+      "public": true,
+      "qualified": "tools.tests.test_repo_index:test_unchanged_symbol_resolves_amid_unrelated_broken_wip",
       "tests": []
     },
     {
@@ -124610,7 +125635,7 @@
         "tools.validate_authority:check_route_languages",
         "tools.validate_authority:check_selection_writers",
         "tools.validate_authority:check_ui_tokens",
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -124618,7 +125643,7 @@
       "file": "tools/validate_authority.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 184,
+      "line": 186,
       "module": "tools",
       "name": "AuthorityViolation",
       "public": true,
@@ -124636,7 +125661,7 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 229,
+      "line": 264,
       "module": "tools",
       "name": "_all_names",
       "public": false,
@@ -124648,12 +125673,14 @@
         "tools.validate_authority:check_contracts"
       ],
       "callers_complete": true,
-      "calls": [],
+      "calls": [
+        "tools.validate_authority:_iter_stmt_nodes"
+      ],
       "dotted": "tools.validate_authority._defined_names",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 212,
+      "line": 247,
       "module": "tools",
       "name": "_defined_names",
       "public": false,
@@ -124672,7 +125699,7 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 586,
+      "line": 649,
       "module": "tools",
       "name": "_denied_call",
       "public": false,
@@ -124689,7 +125716,7 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 576,
+      "line": 639,
       "module": "tools",
       "name": "_dotted",
       "public": false,
@@ -124698,15 +125725,38 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:check_bridges"
+        "tools.validate_authority:check_authorities",
+        "tools.validate_authority:check_bridges",
+        "tools.validate_authority:check_contracts",
+        "tools.validate_authority:check_registries",
+        "tools.validate_authority:check_selection_writers"
       ],
       "callers_complete": true,
       "calls": [],
+      "dotted": "tools.validate_authority._has_unicode_alpha",
+      "file": "tools/validate_authority.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 210,
+      "module": "tools",
+      "name": "_has_unicode_alpha",
+      "public": false,
+      "qualified": "tools.validate_authority:_has_unicode_alpha",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_authority:check_bridges"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.validate_authority:_iter_stmt_nodes"
+      ],
       "dotted": "tools.validate_authority._is_bridge",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 596,
+      "line": 659,
       "module": "tools",
       "name": "_is_bridge",
       "public": false,
@@ -124729,11 +125779,30 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 200,
+      "line": 205,
       "module": "tools",
       "name": "_is_test",
       "public": false,
       "qualified": "tools.validate_authority:_is_test",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_authority:_defined_names",
+        "tools.validate_authority:_is_bridge",
+        "tools.validate_authority:check_authorities"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.validate_authority._iter_stmt_nodes",
+      "file": "tools/validate_authority.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 235,
+      "module": "tools",
+      "name": "_iter_stmt_nodes",
+      "public": false,
+      "qualified": "tools.validate_authority:_iter_stmt_nodes",
       "tests": []
     },
     {
@@ -124746,11 +125815,28 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 364,
+      "line": 411,
       "module": "tools",
       "name": "_module_level_targets",
       "public": false,
       "qualified": "tools.validate_authority:_module_level_targets",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_authority:_parse_for"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.validate_authority._parse",
+      "file": "tools/validate_authority.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 220,
+      "module": "tools",
+      "name": "_parse",
+      "public": false,
+      "qualified": "tools.validate_authority:_parse",
       "tests": []
     },
     {
@@ -124763,34 +125849,38 @@
         "tools.validate_authority:check_selection_writers"
       ],
       "callers_complete": true,
-      "calls": [],
-      "dotted": "tools.validate_authority._parse",
+      "calls": [
+        "tools.validate_authority:_parse"
+      ],
+      "dotted": "tools.validate_authority._parse_for",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 205,
+      "line": 227,
       "module": "tools",
-      "name": "_parse",
+      "name": "_parse_for",
       "public": false,
-      "qualified": "tools.validate_authority:_parse",
+      "qualified": "tools.validate_authority:_parse_for",
       "tests": []
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
         "tools.validate_authority:AuthorityViolation",
+        "tools.validate_authority:_has_unicode_alpha",
         "tools.validate_authority:_is_test",
+        "tools.validate_authority:_iter_stmt_nodes",
         "tools.validate_authority:_module_level_targets",
-        "tools.validate_authority:_parse"
+        "tools.validate_authority:_parse_for"
       ],
       "dotted": "tools.validate_authority.check_authorities",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 391,
+      "line": 438,
       "module": "tools",
       "name": "check_authorities",
       "public": true,
@@ -124799,21 +125889,22 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
         "tools.validate_authority:AuthorityViolation",
         "tools.validate_authority:_denied_call",
+        "tools.validate_authority:_has_unicode_alpha",
         "tools.validate_authority:_is_bridge",
         "tools.validate_authority:_is_test",
-        "tools.validate_authority:_parse"
+        "tools.validate_authority:_parse_for"
       ],
       "dotted": "tools.validate_authority.check_bridges",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 620,
+      "line": 683,
       "module": "tools",
       "name": "check_bridges",
       "public": true,
@@ -124822,21 +125913,22 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
         "tools.validate_authority:AuthorityViolation",
         "tools.validate_authority:_all_names",
         "tools.validate_authority:_defined_names",
+        "tools.validate_authority:_has_unicode_alpha",
         "tools.validate_authority:_is_test",
-        "tools.validate_authority:_parse"
+        "tools.validate_authority:_parse_for"
       ],
       "dotted": "tools.validate_authority.check_contracts",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 537,
+      "line": 598,
       "module": "tools",
       "name": "check_contracts",
       "public": true,
@@ -124845,19 +125937,20 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
         "tools.validate_authority:AuthorityViolation",
+        "tools.validate_authority:_has_unicode_alpha",
         "tools.validate_authority:_is_test",
-        "tools.validate_authority:_parse"
+        "tools.validate_authority:_parse_for"
       ],
       "dotted": "tools.validate_authority.check_registries",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 252,
+      "line": 296,
       "module": "tools",
       "name": "check_registries",
       "public": true,
@@ -124866,20 +125959,20 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
         "tools.validate_authority:AuthorityViolation",
         "tools.validate_authority:_all_names",
         "tools.validate_authority:_is_test",
-        "tools.validate_authority:_parse"
+        "tools.validate_authority:_parse_for"
       ],
       "dotted": "tools.validate_authority.check_route_contracts",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 734,
+      "line": 804,
       "module": "tools",
       "name": "check_route_contracts",
       "public": true,
@@ -124888,7 +125981,7 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
@@ -124898,7 +125991,7 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 784,
+      "line": 856,
       "module": "tools",
       "name": "check_route_languages",
       "public": true,
@@ -124907,19 +126000,20 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
         "tools.validate_authority:AuthorityViolation",
+        "tools.validate_authority:_has_unicode_alpha",
         "tools.validate_authority:_is_test",
-        "tools.validate_authority:_parse"
+        "tools.validate_authority:_parse_for"
       ],
       "dotted": "tools.validate_authority.check_selection_writers",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 491,
+      "line": 546,
       "module": "tools",
       "name": "check_selection_writers",
       "public": true,
@@ -124928,7 +126022,7 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
@@ -124938,7 +126032,7 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 698,
+      "line": 768,
       "module": "tools",
       "name": "check_ui_tokens",
       "public": true,
@@ -124947,7 +126041,7 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [
@@ -124957,7 +126051,7 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 850,
+      "line": 922,
       "module": "tools",
       "name": "collect_product_files",
       "public": true,
@@ -124966,7 +126060,7 @@
     },
     {
       "called_by": [
-        "tools.validate_authority:main"
+        "tools.validate_authority:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -124974,7 +126068,7 @@
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 896,
+      "line": 985,
       "module": "tools",
       "name": "collect_slint_files",
       "public": true,
@@ -124983,6 +126077,25 @@
     },
     {
       "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.validate_authority:run"
+      ],
+      "dotted": "tools.validate_authority.main",
+      "file": "tools/validate_authority.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1064,
+      "module": "tools",
+      "name": "main",
+      "public": true,
+      "qualified": "tools.validate_authority:main",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_authority:main"
+      ],
       "callers_complete": true,
       "calls": [
         "tools.validate_authority:AuthorityViolation",
@@ -124997,20 +126110,20 @@
         "tools.validate_authority:collect_product_files",
         "tools.validate_authority:collect_slint_files"
       ],
-      "dotted": "tools.validate_authority.main",
+      "dotted": "tools.validate_authority.run",
       "file": "tools/validate_authority.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 922,
+      "line": 1011,
       "module": "tools",
-      "name": "main",
+      "name": "run",
       "public": true,
-      "qualified": "tools.validate_authority:main",
+      "qualified": "tools.validate_authority:run",
       "tests": []
     },
     {
       "called_by": [
-        "tools.validate_imports:main"
+        "tools.validate_imports:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -125018,11 +126131,28 @@
       "file": "tools/validate_imports.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 108,
+      "line": 131,
       "module": "tools",
       "name": "_collect_py_files",
       "public": false,
       "qualified": "tools.validate_imports:_collect_py_files",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_imports:run"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.validate_imports._has_unicode_alpha",
+      "file": "tools/validate_imports.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 158,
+      "module": "tools",
+      "name": "_has_unicode_alpha",
+      "public": false,
+      "qualified": "tools.validate_imports:_has_unicode_alpha",
       "tests": []
     },
     {
@@ -125035,7 +126165,7 @@
       "file": "tools/validate_imports.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 81,
+      "line": 83,
       "module": "tools",
       "name": "_is_type_checking_guard",
       "public": false,
@@ -125044,7 +126174,24 @@
     },
     {
       "called_by": [
-        "tools.validate_imports:main"
+        "tools.validate_imports:run"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.validate_imports._iter_all_imports",
+      "file": "tools/validate_imports.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 117,
+      "module": "tools",
+      "name": "_iter_all_imports",
+      "public": false,
+      "qualified": "tools.validate_imports:_iter_all_imports",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_imports:run"
       ],
       "callers_complete": true,
       "calls": [
@@ -125054,7 +126201,7 @@
       "file": "tools/validate_imports.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 94,
+      "line": 99,
       "module": "tools",
       "name": "_iter_runtime_imports",
       "public": false,
@@ -125063,7 +126210,7 @@
     },
     {
       "called_by": [
-        "tools.validate_imports:main"
+        "tools.validate_imports:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -125071,7 +126218,7 @@
       "file": "tools/validate_imports.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 65,
+      "line": 67,
       "module": "tools",
       "name": "check_file_domain",
       "public": true,
@@ -125082,15 +126229,13 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [
-        "tools.validate_imports:_collect_py_files",
-        "tools.validate_imports:_iter_runtime_imports",
-        "tools.validate_imports:check_file_domain"
+        "tools.validate_imports:run"
       ],
       "dotted": "tools.validate_imports.main",
       "file": "tools/validate_imports.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 122,
+      "line": 279,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -125099,7 +126244,30 @@
     },
     {
       "called_by": [
-        "tools.validate_language_ownership:main"
+        "tools.validate_imports:main"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.validate_imports:_collect_py_files",
+        "tools.validate_imports:_has_unicode_alpha",
+        "tools.validate_imports:_iter_all_imports",
+        "tools.validate_imports:_iter_runtime_imports",
+        "tools.validate_imports:check_file_domain"
+      ],
+      "dotted": "tools.validate_imports.run",
+      "file": "tools/validate_imports.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 164,
+      "module": "tools",
+      "name": "run",
+      "public": true,
+      "qualified": "tools.validate_imports:run",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_language_ownership:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -125107,7 +126275,7 @@
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 108,
+      "line": 129,
       "module": "tools",
       "name": "_classify_file",
       "public": false,
@@ -125116,7 +126284,7 @@
     },
     {
       "called_by": [
-        "tools.validate_language_ownership:main"
+        "tools.validate_language_ownership:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -125124,7 +126292,7 @@
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 91,
+      "line": 102,
       "module": "tools",
       "name": "_current_py_files",
       "public": false,
@@ -125133,7 +126301,7 @@
     },
     {
       "called_by": [
-        "tools.validate_language_ownership:main"
+        "tools.validate_language_ownership:run"
       ],
       "callers_complete": true,
       "calls": [
@@ -125143,7 +126311,7 @@
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 236,
+      "line": 296,
       "module": "tools",
       "name": "_defines",
       "public": false,
@@ -125152,17 +126320,35 @@
     },
     {
       "called_by": [
-        "tools.validate_language_ownership:main"
+        "tools.validate_language_ownership:_imports_core_native"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.validate_language_ownership._has_unicode_alpha",
+      "file": "tools/validate_language_ownership.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 170,
+      "module": "tools",
+      "name": "_has_unicode_alpha",
+      "public": false,
+      "qualified": "tools.validate_language_ownership:_has_unicode_alpha",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_language_ownership:run"
       ],
       "callers_complete": true,
       "calls": [
+        "tools.validate_language_ownership:_has_unicode_alpha",
         "tools.validate_language_ownership:_is_core_native_string"
       ],
       "dotted": "tools.validate_language_ownership._imports_core_native",
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 143,
+      "line": 176,
       "module": "tools",
       "name": "_imports_core_native",
       "public": false,
@@ -125179,7 +126365,7 @@
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 194,
+      "line": 254,
       "module": "tools",
       "name": "_is_core_native_string",
       "public": false,
@@ -125188,7 +126374,7 @@
     },
     {
       "called_by": [
-        "tools.validate_language_ownership:main"
+        "tools.validate_language_ownership:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -125196,7 +126382,7 @@
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 80,
+      "line": 91,
       "module": "tools",
       "name": "_load_json",
       "public": false,
@@ -125213,7 +126399,7 @@
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 209,
+      "line": 269,
       "module": "tools",
       "name": "_target_names",
       "public": false,
@@ -125222,7 +126408,7 @@
     },
     {
       "called_by": [
-        "tools.validate_language_ownership:main"
+        "tools.validate_language_ownership:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -125230,7 +126416,7 @@
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 128,
+      "line": 149,
       "module": "tools",
       "name": "core_native_importer_allowed",
       "public": true,
@@ -125241,19 +126427,13 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [
-        "tools.validate_language_ownership:_classify_file",
-        "tools.validate_language_ownership:_current_py_files",
-        "tools.validate_language_ownership:_defines",
-        "tools.validate_language_ownership:_imports_core_native",
-        "tools.validate_language_ownership:_load_json",
-        "tools.validate_language_ownership:core_native_importer_allowed",
-        "tools.validate_language_ownership:rust_module_forbidden"
+        "tools.validate_language_ownership:run"
       ],
       "dotted": "tools.validate_language_ownership.main",
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 277,
+      "line": 523,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -125265,12 +126445,37 @@
         "tools.validate_language_ownership:main"
       ],
       "callers_complete": true,
+      "calls": [
+        "tools.validate_language_ownership:_classify_file",
+        "tools.validate_language_ownership:_current_py_files",
+        "tools.validate_language_ownership:_defines",
+        "tools.validate_language_ownership:_imports_core_native",
+        "tools.validate_language_ownership:_load_json",
+        "tools.validate_language_ownership:core_native_importer_allowed",
+        "tools.validate_language_ownership:rust_module_forbidden"
+      ],
+      "dotted": "tools.validate_language_ownership.run",
+      "file": "tools/validate_language_ownership.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 342,
+      "module": "tools",
+      "name": "run",
+      "public": true,
+      "qualified": "tools.validate_language_ownership:run",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_language_ownership:run"
+      ],
+      "callers_complete": true,
       "calls": [],
       "dotted": "tools.validate_language_ownership.rust_module_forbidden",
       "file": "tools/validate_language_ownership.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 138,
+      "line": 159,
       "module": "tools",
       "name": "rust_module_forbidden",
       "public": true,
@@ -125350,7 +126555,7 @@
     },
     {
       "called_by": [
-        "tools.validate_routes:main"
+        "tools.validate_routes:run"
       ],
       "callers_complete": true,
       "calls": [],
@@ -125358,7 +126563,7 @@
       "file": "tools/validate_routes.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 86,
+      "line": 92,
       "module": "tools",
       "name": "_existing_paths",
       "public": false,
@@ -125375,7 +126580,7 @@
       "file": "tools/validate_routes.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 65,
+      "line": 66,
       "module": "tools",
       "name": "_symbols_in",
       "public": false,
@@ -125386,14 +126591,13 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [
-        "tools.validate_routes:_existing_paths",
-        "tools.validate_routes:validate"
+        "tools.validate_routes:run"
       ],
       "dotted": "tools.validate_routes.main",
       "file": "tools/validate_routes.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 213,
+      "line": 242,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -125406,13 +126610,33 @@
       ],
       "callers_complete": true,
       "calls": [
+        "tools.validate_routes:_existing_paths",
+        "tools.validate_routes:validate"
+      ],
+      "dotted": "tools.validate_routes.run",
+      "file": "tools/validate_routes.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 219,
+      "module": "tools",
+      "name": "run",
+      "public": true,
+      "qualified": "tools.validate_routes:run",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_routes:run"
+      ],
+      "callers_complete": true,
+      "calls": [
         "tools.validate_routes:_symbols_in"
       ],
       "dotted": "tools.validate_routes.validate",
       "file": "tools/validate_routes.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 133,
+      "line": 139,
       "module": "tools",
       "name": "validate",
       "public": true,
@@ -126221,16 +127445,35 @@
     {
       "called_by": [],
       "callers_complete": true,
-      "calls": [],
+      "calls": [
+        "tools.validate_structure:run"
+      ],
       "dotted": "tools.validate_structure.main",
+      "file": "tools/validate_structure.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 163,
+      "module": "tools",
+      "name": "main",
+      "public": true,
+      "qualified": "tools.validate_structure:main",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.validate_structure:main"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.validate_structure.run",
       "file": "tools/validate_structure.py",
       "kind": "function",
       "language": "PYTHON",
       "line": 146,
       "module": "tools",
-      "name": "main",
+      "name": "run",
       "public": true,
-      "qualified": "tools.validate_structure:main",
+      "qualified": "tools.validate_structure:run",
       "tests": []
     }
   ],

@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 TOOLS_DIR = ROOT / "tools"
 if str(TOOLS_DIR) not in sys.path:
@@ -134,3 +136,152 @@ def test_gate_guard_blocks_unstamped_or_modified_worktree(tmp_path: Path) -> Non
     tracked.write_text("x = 2\n", encoding="utf-8")
     invalidated = gate_guard.verify_gate(target="merge", root=tmp_path, stamp_path=stamp)
     assert invalidated.ok is False
+
+
+def test_impact_plan_docs_graph_gitignore_mixed_rename_unknown() -> None:
+    # Ordinary docs-only: lightweight, never full gate
+    docs_only = benchmark.impact_plan(["docs/ai_memory.md"])
+    assert docs_only["full_gate"] is False
+    assert docs_only["level"] == 0
+    assert docs_only["pyright"] == "none"
+
+    # Governance/canonical-input markdown preserves relevant checks
+    contracts_doc = benchmark.impact_plan(["docs/module_contracts.md"])
+    assert contracts_doc["full_gate"] is False
+    assert "python tools/validate_repo_graph.py" in contracts_doc["extra_cmds"]
+    readme_doc = benchmark.impact_plan(["src/strategy/README.md"])
+    assert "python tools/validate_structure.py" in readme_doc["extra_cmds"]
+
+    # Generated graph-only + docs+graph verify freshness/consistency without full suite
+    for sample in (["docs/repo_graph.json"], ["docs/ai_memory.md", "docs/repo_graph.json"]):
+        graph_plan = benchmark.impact_plan(sample)
+        assert graph_plan["full_gate"] is False
+        assert graph_plan["pyright"] == "none"
+        assert graph_plan["pytest"] == []
+        assert "python tools/validate_repo_graph.py" in graph_plan["extra_cmds"]
+
+    # .gitignore-only: targeted ruff + validators + governance tests (not .lstrip('.') bug)
+    gi = benchmark.impact_plan([".gitignore"])
+    assert gi["full_gate"] is False
+    assert gi["pyright"] == "none"
+    assert "ruff check ." in gi["extra_cmds"]
+    assert "python tools/run_validators.py" in gi["extra_cmds"]
+    assert "tools/tests/test_router.py" in gi["pytest"]
+
+    # Mixed docs + code never skips code tests or safety checks
+    mixed_broker = benchmark.impact_plan(["docs/ai_memory.md", "src/broker/vocab.py"])
+    assert mixed_broker["full_gate"] is False
+    assert mixed_broker["safety_escalated"] is True
+    assert "src/broker/tests/test_broker_contracts.py" in mixed_broker["pytest"]
+    for req in benchmark.SAFETY_MANDATORY_TESTS:
+        assert req in mixed_broker["pytest"]
+
+    mixed_tools = benchmark.impact_plan(["docs/notes.md", "tools/benchmark.py"])
+    assert mixed_tools["full_gate"] is False
+    assert "tools/tests" in mixed_tools["pytest"]
+    assert mixed_tools["pyright"] == "full"
+
+    mixed_test = benchmark.impact_plan(["docs/notes.md", "tools/tests/test_router.py"])
+    assert mixed_test["full_gate"] is False
+    assert mixed_test["pytest"] == ["tools/tests/test_router.py"]
+
+    # Rename/delete preserves origin domain, reverse deps, safety & validators
+    rename_plan = benchmark.impact_plan(["src/strategy/old_rules.py -> docs/old_rules.md"])
+    assert rename_plan["full_gate"] is False
+    assert rename_plan["level"] == 3
+    assert rename_plan["safety_escalated"] is True
+    assert "src/execution/tests" in rename_plan["pytest"]
+    assert "src/app/tests" in rename_plan["pytest"]
+    assert "python tools/validate_routes.py" in rename_plan["extra_cmds"]
+    assert rename_plan["pyright"] == "full"
+
+    delete_plan = benchmark.impact_plan(["src/broker/removed_module.py"])
+    assert delete_plan["full_gate"] is False
+    assert delete_plan["level"] == 3
+    assert "src/broker/tests" in delete_plan["pytest"]
+    assert "src/app/tests" in delete_plan["pytest"]
+    assert "python tools/validate_repo_graph.py" in delete_plan["extra_cmds"]
+    assert delete_plan["pyright"] == "full"
+
+    # Unknown path still conservatively escalates to Level 4 full gate
+    unknown = benchmark.impact_plan(["mystery/unknown.xyz"])
+    assert unknown["full_gate"] is True
+    assert unknown["level"] == 4
+    assert unknown["pytest"] == ["full suite"]
+
+
+def test_changed_files_preserves_renames_and_deletes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "status" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "R  src/broker/old.py -> src/broker/new.py\n"
+                    " D src/data/gone.py\n"
+                    " M .gitignore\n"
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="R100\tsrc/broker/old.py\tsrc/broker/new.py\nD\tsrc/data/gone.py\nM\t.gitignore\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(benchmark.subprocess, "run", _fake_run)
+    for files in (
+        benchmark._changed_files(None),
+        benchmark._changed_files(None, staged=True),
+        benchmark._changed_files(None, base="main"),
+    ):
+        assert files == [
+            ".gitignore",
+            "src/broker/new.py",
+            "src/broker/old.py",
+            "src/data/gone.py",
+        ]
+
+
+def test_run_validators_shares_scan_and_ast_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ast
+
+    collect_calls = 0
+    read_counts: dict[str, int] = {}
+    parse_counts: dict[str, int] = {}
+    orig_collect = ast_cache.collect_py_files
+    orig_read_text = ast_cache.Path.read_text
+    orig_ast_parse = ast_cache.ast.parse
+
+    def spy_collect(root: Path = ast_cache.ROOT) -> list[Path]:
+        nonlocal collect_calls
+        collect_calls += 1
+        return orig_collect(root)
+
+    def spy_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.suffix == ".py":
+            key = str(self)
+            read_counts[key] = read_counts.get(key, 0) + 1
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_parse(source: str | bytes, *args: object, **kwargs: object) -> ast.AST:
+        text = source.decode("utf-8", errors="ignore") if isinstance(source, bytes) else source
+        if "class BrokerRegistry" in text:
+            parse_counts["BrokerRegistry"] = parse_counts.get("BrokerRegistry", 0) + 1
+        return orig_ast_parse(source, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ast_cache, "collect_py_files", spy_collect)
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    monkeypatch.setattr(ast, "parse", spy_parse)
+
+    shared = ast_cache.AstCache()
+    ok, results = run_validators.run_all(cache=shared)
+    assert ok is True
+    assert len(results) == len(run_validators.VALIDATOR_COMMANDS)
+    assert all(r.returncode == 0 for r in results)
+    assert collect_calls == 1
+    assert parse_counts.get("BrokerRegistry", 0) <= 1
+    assert all(count <= 1 for p, count in read_counts.items() if "src" in p)

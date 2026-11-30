@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -419,38 +420,57 @@ def _publish(graph: dict, manifest: dict, filemeta: dict, mode: str) -> dict:
     if errors:
         raise IndexError(f"patched graph invalid: {errors[0]} ({len(errors)} total)")
     maps = build_maps(graph)
+    payload = {"graph": graph, "maps": maps}
+    if _payload_has_sets(payload):
+        raise IndexError("lookup payload must not contain sets (determinism)")
+
+    pid = os.getpid()
     graph_text = json.dumps(graph, indent=2, sort_keys=True) + "\n"
-    graph_tmp = repo_graph.GRAPH_PATH.with_name(f"{repo_graph.GRAPH_PATH.name}.tmp-{os.getpid()}")
-    graph_tmp.write_text(graph_text, encoding="utf-8", newline="\n")
-    manifest_tmp = MANIFEST_FILE.with_name(f"{MANIFEST_FILE.name}.tmp-{os.getpid()}")
-    filemeta_tmp = FILEMETA_FILE.with_name(f"{FILEMETA_FILE.name}.tmp-{os.getpid()}")
-    manifest_tmp.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
-    )
-    filemeta_tmp.write_text(
-        json.dumps(filemeta, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
-    )
-    _save_lookup({"graph": graph, "maps": maps})
-    state = {
-        "index_version": INDEX_VERSION,
-        "schema_version": repo_graph.SCHEMA_VERSION,
-        "generator_sha": _sha_file(TOOLS_DIR / "repo_graph.py"),
-        "inputs_hash": graph["inputs_hash"],
-        "manifest_sha": _sha_bytes(json.dumps(manifest, sort_keys=True).encode("utf-8")),
-        "graph_sha": _sha_bytes(graph_text.encode("utf-8")),
-        "mode": mode,
-        "status": "READY",
-    }
-    state["fingerprint"] = _state_fingerprint(state)
-    _atomic_replace(graph_tmp, repo_graph.GRAPH_PATH)
-    _atomic_replace(manifest_tmp, MANIFEST_FILE)
-    _atomic_replace(filemeta_tmp, FILEMETA_FILE)
-    _write_json_atomic(STATE_FILE, state)
-    # Post-publish verification: state attests exactly what is on disk.
-    reread = _read_json(STATE_FILE)
-    if not isinstance(reread, dict) or _state_fingerprint(reread) != state["fingerprint"]:
-        raise IndexError("post-publish state verification failed")
-    return state
+    graph_tmp = repo_graph.GRAPH_PATH.with_name(f"{repo_graph.GRAPH_PATH.name}.tmp-{pid}")
+    manifest_tmp = MANIFEST_FILE.with_name(f"{MANIFEST_FILE.name}.tmp-{pid}")
+    filemeta_tmp = FILEMETA_FILE.with_name(f"{FILEMETA_FILE.name}.tmp-{pid}")
+    lookup_tmp = LOOKUP_FILE.with_name(f"{LOOKUP_FILE.name}.tmp-{pid}")
+    state_tmp = STATE_FILE.with_name(f"{STATE_FILE.name}.tmp-{pid}")
+    tmps = (graph_tmp, manifest_tmp, filemeta_tmp, lookup_tmp, state_tmp)
+    try:
+        graph_tmp.write_text(graph_text, encoding="utf-8", newline="\n")
+        manifest_tmp.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        )
+        filemeta_tmp.write_text(
+            json.dumps(filemeta, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        )
+        with open(lookup_tmp, "wb") as handle:
+            pickle.dump(payload, handle, protocol=PICKLE_PROTOCOL)
+        state = {
+            "index_version": INDEX_VERSION,
+            "schema_version": repo_graph.SCHEMA_VERSION,
+            "generator_sha": _sha_file(TOOLS_DIR / "repo_graph.py"),
+            "inputs_hash": graph["inputs_hash"],
+            "manifest_sha": _sha_bytes(json.dumps(manifest, sort_keys=True).encode("utf-8")),
+            "graph_sha": _sha_bytes(graph_text.encode("utf-8")),
+            "mode": mode,
+            "status": "READY",
+        }
+        state["fingerprint"] = _state_fingerprint(state)
+        state_tmp.write_text(
+            json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+        )
+        # Promote only after every staged file is complete and valid.
+        _atomic_replace(graph_tmp, repo_graph.GRAPH_PATH)
+        _atomic_replace(manifest_tmp, MANIFEST_FILE)
+        _atomic_replace(filemeta_tmp, FILEMETA_FILE)
+        _atomic_replace(lookup_tmp, LOOKUP_FILE)
+        _atomic_replace(state_tmp, STATE_FILE)
+        reread = _read_json(STATE_FILE)
+        if not isinstance(reread, dict) or _state_fingerprint(reread) != state["fingerprint"]:
+            raise IndexError("post-publish state verification failed")
+        return state
+    finally:
+        for tmp in tmps:
+            if tmp.exists():
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
 
 
 def _full_rebuild(modules_hint: list[str]) -> tuple[dict, dict, dict, str]:
@@ -971,6 +991,638 @@ def benchmark() -> dict:
     return out
 
 
+def _unknown_result(kind: str, name: str, reason: str) -> dict:
+    return {
+        "status": "UNKNOWN",
+        "kind": kind,
+        "name": name,
+        "result": None,
+        "source": "unavailable",
+        "reason": reason,
+    }
+
+
+def _resolved_result(
+    kind: str, name: str, result: dict | list, source: str, reason: str = ""
+) -> dict:
+    return {
+        "status": "RESOLVED",
+        "kind": kind,
+        "name": name,
+        "result": result,
+        "source": source,
+        "reason": reason,
+    }
+
+
+def _load_last_good() -> tuple[dict, dict[str, dict], dict[str, dict], dict] | None:
+    """Load last-known-good index artifacts if self-consistent (never mutates disk)."""
+    state = _read_json(STATE_FILE)
+    manifest = _read_json(MANIFEST_FILE)
+    filemeta = _read_json(FILEMETA_FILE)
+    if (
+        not isinstance(state, dict)
+        or state.get("status") != "READY"
+        or _state_fingerprint(state) != state.get("fingerprint")
+        or not isinstance(manifest, dict)
+        or not isinstance(filemeta, dict)
+    ):
+        return None
+    payload = _load_lookup()
+    if payload is None:
+        return None
+    return state, manifest, filemeta, payload
+
+
+def _collect_dirty_delta(manifest: dict[str, dict], indexed_modules: list[str]) -> dict:
+    """Read-only diff between disk and last-good manifest (includes added/renamed/deleted)."""
+    all_modules = sorted(set(indexed_modules) | set(repo_graph.discover_module_roots()))
+    live_paths = _manifest_paths(all_modules)
+    candidates = _fast_changed(manifest, live_paths)
+    changed_list, _ = _confirm_changed(manifest, candidates)
+    changed_set = set(changed_list)
+    canonical_set = set(_canonical_relpaths())
+    deleted = {p for p in changed_set if not (ROOT / p).is_file()}
+    modified = {p for p in changed_set if p in manifest and (ROOT / p).is_file()}
+    added = {p for p in changed_set if p not in manifest and (ROOT / p).is_file()}
+    return {
+        "all_modules": all_modules,
+        "changed_set": changed_set,
+        "deleted": deleted,
+        "modified": modified,
+        "added": added,
+        "canonical_changed": changed_set & canonical_set,
+    }
+
+
+def _load_live_canonical(canonical_changed: set[str]) -> tuple[dict, dict, str | None]:
+    """Validate any changed canonical files and load rules/retention/routes safely."""
+    rules: list[dict] = []
+    retention_files: dict = {}
+    routes_error: str | None = None
+    try:
+        policy_data = json.loads(repo_graph.POLICY_PATH.read_text(encoding="utf-8"))
+        if not isinstance(policy_data, dict):
+            return {}, {}, "docs/ownership_policy.json is not a JSON object"
+        rules = [r for r in policy_data.get("rules", []) if isinstance(r, dict)]
+    except (OSError, ValueError) as exc:
+        return {}, {}, f"docs/ownership_policy.json invalid: {exc}"
+    try:
+        ret_data = json.loads(repo_graph.RETENTION_PATH.read_text(encoding="utf-8"))
+        if not isinstance(ret_data, dict):
+            return {}, {}, "docs/language_retention.json is not a JSON object"
+        retention_files = ret_data.get("files", {})
+    except (OSError, ValueError) as exc:
+        return {}, {}, f"docs/language_retention.json invalid: {exc}"
+    try:
+        routes_data = json.loads(repo_graph.ROUTES_PATH.read_text(encoding="utf-8"))
+        if not isinstance(routes_data, dict):
+            routes_error = "docs/task_routes.json is not a JSON object"
+    except (OSError, ValueError) as exc:
+        routes_error = f"docs/task_routes.json invalid: {exc}"
+    info = {
+        "rules": rules,
+        "retention": retention_files,
+        "routes_error": routes_error,
+        "ownership_changed": any(
+            p.endswith(("ownership_policy.json", "language_retention.json"))
+            for p in canonical_changed
+        ),
+        "routes_changed": any(p.endswith("task_routes.json") for p in canonical_changed),
+        "imports_changed": any(p.endswith("validate_imports.py") for p in canonical_changed),
+    }
+    return info, retention_files, None
+
+
+def _live_file_parse(
+    relpath: str,
+    modules: list[str],
+    mod_info: dict[str, dict],
+    rules: list[dict],
+    retention_files: dict,
+) -> tuple[dict | None, list[dict], dict, dict[str, str], list[str], str | None]:
+    """Parse one source file directly from disk; fail closed with explicit error."""
+    path = ROOT / relpath
+    if not path.is_file():
+        return None, [], {}, {}, [], f"file missing or deleted: {relpath}"
+    mid = repo_graph.owning_module(relpath, modules)
+    if mid is None:
+        return None, [], {}, {}, [], f"file outside known modules: {relpath}"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, [], {}, {}, [], f"cannot read {relpath}: {exc}"
+
+    info = mod_info.get(mid)
+    if info is None:
+        rule_id, domain, lang = repo_graph.classify(relpath, rules)
+        synthetic = repo_graph.synthetic_for(mid)
+        info = {
+            "owner": rule_id or (mid if synthetic else "UNKNOWN"),
+            "domain": domain or (synthetic["domain"] if synthetic else "UNKNOWN"),
+            "language": lang or (synthetic["required_language"] if synthetic else "PYTHON"),
+            "owner_source": "policy" if rule_id else ("synthetic" if synthetic else "unknown"),
+        }
+    is_test = repo_graph.is_test_file(relpath)
+    record: dict = {"path": relpath, "module": mid, "is_test": is_test}
+    if is_test:
+        record.update(
+            {
+                "owner": info["owner"],
+                "domain": info["domain"],
+                "language": info["language"],
+                "owner_source": info["owner_source"],
+                "retention_state": None,
+            }
+        )
+    else:
+        rule_id, domain, lang = repo_graph.classify(relpath, rules)
+        if rule_id is not None:
+            record.update(
+                {
+                    "owner": rule_id,
+                    "domain": domain,
+                    "language": lang or "UNKNOWN",
+                    "owner_source": "policy",
+                }
+            )
+        else:
+            record.update(
+                {
+                    "owner": info["owner"],
+                    "domain": info["domain"],
+                    "language": info["language"],
+                    "owner_source": info["owner_source"],
+                }
+            )
+        record["retention_state"] = retention_files.get(relpath, {}).get("state")
+
+    alias_data: dict = {"aliases": {}, "raw": {}}
+    local: dict[str, str] = {}
+    if relpath.endswith(".py"):
+        try:
+            ast.parse(text)
+        except SyntaxError as exc:
+            return None, [], alias_data, local, [], f"SyntaxError in {relpath}:{exc.lineno}"
+        notes: list[dict] = []
+        found, local, alias_data = repo_graph.parse_python_symbols(relpath, text, notes)
+    elif relpath.endswith(".rs"):
+        found = repo_graph.parse_rust_symbols(relpath, text.splitlines())
+    else:
+        found = repo_graph.parse_slint_symbols(relpath, text.splitlines())
+
+    symbols: list[dict] = []
+    for sym in found:
+        sym["module"] = record["module"]
+        sym["language"] = record["language"]
+        sym["calls"] = []
+        sym["called_by"] = []
+        sym["callers_complete"] = relpath.endswith(".py")
+        sym["tests"] = []
+        symbols.append(sym)
+    imports = _file_imports(relpath, text, modules)
+    return record, symbols, alias_data, local, imports, None
+
+
+def _unresolved_parse_errors(graph: dict) -> dict[str, str]:
+    return {
+        str(u.get("ref", "")): str(u.get("reason", "parse-failed"))
+        for u in graph.get("unresolved", [])
+        if u.get("kind") == "parse-failed"
+    }
+
+
+def _symbol_match_list(symbols: list[dict], name: str) -> list[dict]:
+    if ":" in name or "::" in name:
+        return [s for s in symbols if s["qualified"] == name]
+    return [s for s in symbols if s["name"] == name]
+
+
+def _resolve_dirty_file(
+    name: str,
+    graph: dict,
+    delta: dict,
+    canon: dict,
+    mod_info: dict[str, dict],
+    retention: dict,
+    parse_errors: dict[str, str],
+) -> dict:
+    relpath = name.replace("\\", "/").lstrip("./")
+    if not (ROOT / relpath).is_file():
+        return _unknown_result(
+            "file", name, f"file missing, renamed, or deleted on disk: {relpath}"
+        )
+    if relpath in parse_errors:
+        return _unknown_result("file", name, f"file failed to parse: {parse_errors[relpath]}")
+    unchanged = (
+        relpath not in delta["changed_set"]
+        and not canon["ownership_changed"]
+        and (ROOT / relpath).is_file()
+    )
+    if unchanged:
+        rec = repo_graph.query_file(graph, relpath)
+        if rec is not None:
+            return _resolved_result("file", name, rec, "index", "file and ownership inputs match")
+    rec, _syms, _alias, _local, _imp, err = _live_file_parse(
+        relpath, delta["all_modules"], mod_info, canon["rules"], retention
+    )
+    if err is not None or rec is None:
+        return _unknown_result("file", name, err or f"cannot resolve file: {relpath}")
+    return _resolved_result("file", name, rec, "live", "resolved modified/new file from source")
+
+
+def _resolve_dirty_symbol(
+    name: str,
+    payload: dict,
+    filemeta: dict[str, dict],
+    delta: dict,
+    canon: dict,
+    mod_info: dict[str, dict],
+    retention: dict,
+    parse_errors: dict[str, str],
+) -> dict:
+    graph = payload["graph"]
+    short = name.rsplit(":", 1)[-1].rsplit("::", 1)[-1]
+    cached_hits = query_with_maps(payload, "symbol", name)
+    assert isinstance(cached_hits, list)
+    cached_files = {s["file"] for s in cached_hits}
+    cached_modules = {s["module"] for s in cached_hits}
+    caller_files: set[str] = set()
+    by_qual = payload["maps"]["by_qual"]
+    for sym in cached_hits:
+        for cq in sym.get("called_by", []):
+            cs = by_qual.get(cq)
+            if cs is not None:
+                caller_files.add(cs["file"])
+    importer_files = {
+        rp
+        for rp, meta in filemeta.items()
+        if cached_modules & set(meta.get("imports", []))
+        or ({s["dotted"] for s in cached_hits} & set(meta.get("alias_targets", [])))
+    }
+    test_files = {t for sym in cached_hits for t in sym.get("tests", [])}
+    affecting_existing = cached_files | caller_files | importer_files | test_files
+
+    dirty_src = sorted(
+        p
+        for p in (delta["modified"] | delta["added"])
+        if p.endswith(tuple(repo_graph.INDEX_EXTENSIONS))
+    )
+    # Also check parse-failed files from a partial refresh that mention or belong to affected scope.
+    broken_in_graph = sorted(set(parse_errors) - delta["deleted"])
+
+    def _touches_scope(relpath: str) -> bool:
+        if relpath in affecting_existing:
+            return True
+        if filemeta.get(relpath, {}).get("module") in cached_modules:
+            return True
+        try:
+            text = (ROOT / relpath).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return True
+        return short in text
+
+    for broken_rel in broken_in_graph:
+        if _touches_scope(broken_rel):
+            return _unknown_result(
+                "symbol",
+                name,
+                f"cannot verify symbol {name!r}: broken WIP in "
+                f"{broken_rel} ({parse_errors[broken_rel]})",
+            )
+
+    relevant_dirty = [d for d in dirty_src if _touches_scope(d)]
+    # Fast path: file and every affecting dependency/importer are clean on disk.
+    if (
+        cached_hits
+        and not (affecting_existing & delta["changed_set"])
+        and not relevant_dirty
+        and not canon["ownership_changed"]
+    ):
+        return _resolved_result(
+            "symbol", name, cached_hits, "index", "file and dependencies verified unchanged"
+        )
+
+    # Parse every dirty file touching this symbol's scope from live source.
+    live_by_file: dict[str, dict] = {}
+    for relpath in relevant_dirty:
+        rec, syms, alias_data, local, imports, err = _live_file_parse(
+            relpath, delta["all_modules"], mod_info, canon["rules"], retention
+        )
+        if err is not None:
+            return _unknown_result("symbol", name, f"cannot verify symbol {name!r}: {err}")
+        live_by_file[relpath] = {
+            "record": rec,
+            "symbols": syms,
+            "alias": alias_data,
+            "local": local,
+            "imports": imports,
+        }
+
+    # Combine survivors from unaffected files with live symbols from dirty/new files.
+    results: list[dict] = [
+        dict(sym)
+        for sym in cached_hits
+        if sym["file"] not in delta["deleted"] and sym["file"] not in delta["modified"]
+    ]
+    for _relpath, parsed in live_by_file.items():
+        results.extend(_symbol_match_list(parsed["symbols"], name))
+
+    if not results:
+        if cached_files & delta["deleted"]:
+            gone = sorted(cached_files & delta["deleted"])
+            return _unknown_result(
+                "symbol", name, f"defining file deleted or renamed: {', '.join(gone)}"
+            )
+        if cached_files & delta["modified"]:
+            edited = sorted(cached_files & delta["modified"])
+            return _unknown_result(
+                "symbol",
+                name,
+                f"symbol {name!r} removed or renamed in modified file: {', '.join(edited)}",
+            )
+        return _unknown_result("symbol", name, f"symbol {name!r} not found in index or live source")
+
+    # Recompute live caller/call edges across changed files so import edits never stay stale.
+    target_quals = {s["qualified"]: s for s in results}
+    live_dotted = {
+        sym["dotted"]: sym["qualified"]
+        for parsed in live_by_file.values()
+        for sym in parsed["symbols"]
+    }
+    combined_dotted = {s["dotted"]: s["qualified"] for s in graph.get("symbols", [])}
+    for s in results:
+        combined_dotted[s["dotted"]] = s["qualified"]
+    combined_dotted.update(live_dotted)
+
+    for sym in results:
+        relpath = sym["file"]
+        sym_calls = list(sym.get("calls", []))
+        if relpath in live_by_file and relpath.endswith(".py"):
+            call_map = repo_graph.resolve_file_calls(
+                combined_dotted, live_by_file[relpath]["alias"], live_by_file[relpath]["local"]
+            )
+            sym_calls = call_map.get(sym["qualified"], [])
+        sym["calls"] = sym_calls
+        if sym_calls and sym["qualified"] in target_quals:
+            target_quals[sym["qualified"]]["calls"] = sym_calls
+
+    if caller_files & delta["changed_set"] or any(
+        d in live_by_file and d.endswith(".py") for d in relevant_dirty
+    ):
+        updated_callers_map: dict[str, set[str]] = {}
+        for sym in results:
+            q = sym["qualified"]
+            kept = {
+                cq
+                for cq in sym.get("called_by", [])
+                if (cs := by_qual.get(cq)) is not None
+                and cs["file"] not in delta["deleted"]
+                and cs["file"] not in live_by_file
+            }
+            updated_callers_map[q] = kept
+        for d, parsed in live_by_file.items():
+            if not d.endswith(".py"):
+                continue
+            call_map = repo_graph.resolve_file_calls(
+                combined_dotted, parsed["alias"], parsed["local"]
+            )
+            for caller_q, targets in call_map.items():
+                for target_q in targets:
+                    if target_q in updated_callers_map:
+                        updated_callers_map[target_q].add(caller_q)
+        for sym in results:
+            sym["called_by"] = sorted(updated_callers_map.get(sym["qualified"], set()))
+            sym["tests"] = [t for t in sym.get("tests", []) if t not in delta["deleted"]]
+
+    results.sort(key=lambda s: s["qualified"])
+    source = "live" if any(s["file"] in live_by_file for s in results) else "index"
+    if source == "index" and (affecting_existing & delta["changed_set"]):
+        source = "mixed"
+    return _resolved_result("symbol", name, results, source, "resolved with live dependency checks")
+
+
+def _resolve_dirty_deps(
+    kind: str,
+    name: str,
+    payload: dict,
+    filemeta: dict[str, dict],
+    delta: dict,
+    canon: dict,
+    mod_info: dict[str, dict],
+    retention: dict,
+    parse_errors: dict[str, str],
+) -> dict:
+    if canon.get("routes_error"):
+        return _unknown_result(kind, name, str(canon["routes_error"]))
+    if canon["imports_changed"]:
+        return _unknown_result(
+            kind, name, "validate_imports.py changed during dirty state; full rebuild required"
+        )
+    graph = payload["graph"]
+    module = repo_graph.query_module(graph, name)
+    if module is None:
+        return _unknown_result(kind, name, f"module not in index: {name}")
+
+    dirty_src = sorted(
+        p
+        for p in (delta["modified"] | delta["added"])
+        if p.endswith(tuple(repo_graph.INDEX_EXTENSIONS))
+    )
+    if kind == "deps":
+        scope_dirty = [
+            p for p in dirty_src if repo_graph.owning_module(p, delta["all_modules"]) == name
+        ]
+        scope_broken = [
+            p for p in parse_errors if repo_graph.owning_module(p, delta["all_modules"]) == name
+        ]
+        if scope_broken:
+            return _unknown_result(
+                kind, name, f"cannot verify deps for {name}: parse failed in {scope_broken[0]}"
+            )
+        if (
+            not scope_dirty
+            and not [p for p in delta["deleted"] if p.startswith(name + "/")]
+            and not canon["routes_changed"]
+        ):
+            cached = query_with_maps(payload, "deps", name)
+            assert isinstance(cached, dict)
+            return _resolved_result(kind, name, cached, "index", "module sources unchanged")
+
+        actual: set[str] = set()
+        for rp, meta in filemeta.items():
+            if (
+                meta.get("module") == name
+                and not meta.get("is_test")
+                and rp not in delta["changed_set"]
+            ):
+                actual.update(t for t in meta.get("imports", []) if t != name)
+        for rp in scope_dirty:
+            rec, _s, _a, _l, imports, err = _live_file_parse(
+                rp, delta["all_modules"], mod_info, canon["rules"], retention
+            )
+            if err is not None or rec is None:
+                return _unknown_result(kind, name, f"cannot verify deps for {name}: {err}")
+            if not rec["is_test"]:
+                actual.update(t for t in imports if t != name)
+        declared = list(module["depends_on_declared"])
+        if canon["routes_changed"]:
+            routes_doc = json.loads(repo_graph.ROUTES_PATH.read_text(encoding="utf-8"))
+            declared = sorted(
+                {
+                    dep
+                    for r in routes_doc.get("routes", [])
+                    if isinstance(r, dict) and r.get("owner_module") == name
+                    for dep in r.get("depends_on", [])
+                    if dep != name
+                }
+            )
+        return _resolved_result(
+            kind, name, {"module": name, "declared": declared, "actual": sorted(actual)}, "live"
+        )
+
+    # kind == "dependents"
+    for p in parse_errors:
+        if filemeta.get(p, {}).get("module") != name:
+            return _unknown_result(
+                kind, name, f"cannot verify dependents for {name}: broken WIP in {p}"
+            )
+    if not dirty_src and not delta["deleted"]:
+        cached = query_with_maps(payload, "dependents", name)
+        assert isinstance(cached, dict)
+        return _resolved_result(kind, name, cached, "index", "dependents verified unchanged")
+    dependents_set: set[str] = set()
+    for rp, meta in filemeta.items():
+        if meta.get("is_test") or rp in delta["changed_set"]:
+            continue
+        if name in meta.get("imports", []) and meta.get("module") != name:
+            dependents_set.add(meta["module"])
+    for rp in dirty_src:
+        rec, _s, _a, _l, imports, err = _live_file_parse(
+            rp, delta["all_modules"], mod_info, canon["rules"], retention
+        )
+        if err is not None or rec is None:
+            return _unknown_result(kind, name, f"cannot verify dependents for {name}: {err}")
+        if not rec["is_test"] and name in imports and rec["module"] != name:
+            dependents_set.add(rec["module"])
+    return _resolved_result(
+        kind, name, {"module": name, "depended_on_by": sorted(dependents_set)}, "live"
+    )
+
+
+def _resolve_from_dirty_worktree(kind: str, name: str, rebuild_error: str) -> dict:
+    """Resolve a query safely when full rebuild fails or tree is mid-edit (fail closed)."""
+    last_good = _load_last_good()
+    if last_good is None:
+        return _unknown_result(
+            kind, name, f"no valid last-good index available after rebuild failure: {rebuild_error}"
+        )
+    _state, manifest, filemeta, payload = last_good
+    graph = payload["graph"]
+    mod_info = {m["id"]: m for m in graph.get("modules", [])}
+    delta = _collect_dirty_delta(manifest, list(mod_info))
+    canon, retention, canon_err = _load_live_canonical(delta["canonical_changed"])
+    if canon_err is not None:
+        return _unknown_result(kind, name, f"cannot verify query: {canon_err}")
+    parse_errors = _unresolved_parse_errors(graph)
+
+    if kind == "file":
+        return _resolve_dirty_file(name, graph, delta, canon, mod_info, retention, parse_errors)
+    if kind == "symbol":
+        return _resolve_dirty_symbol(
+            name, payload, filemeta, delta, canon, mod_info, retention, parse_errors
+        )
+    if kind in ("deps", "dependents"):
+        return _resolve_dirty_deps(
+            kind, name, payload, filemeta, delta, canon, mod_info, retention, parse_errors
+        )
+
+    # module / tests / owner / contract: require affecting scope to be free of broken/stale edits
+    affected_broken = [
+        p
+        for p in sorted((delta["changed_set"] - delta["deleted"]) | set(parse_errors))
+        if p.endswith(tuple(repo_graph.INDEX_EXTENSIONS))
+        and (
+            kind in ("owner", "contract")
+            or repo_graph.owning_module(p, delta["all_modules"]) == name
+        )
+    ]
+    if canon["ownership_changed"] or (kind in ("contract", "tests") and canon["routes_changed"]):
+        return _unknown_result(
+            kind,
+            name,
+            f"cannot verify {kind} for {name!r}: canonical inputs changed ({rebuild_error})",
+        )
+    if (delta["deleted"] or affected_broken) and any(
+        p in parse_errors or p in delta["modified"] or p in delta["added"] for p in affected_broken
+    ):
+        return _unknown_result(
+            kind,
+            name,
+            f"cannot verify {kind} for {name!r}: uncommitted WIP in {affected_broken[0]}",
+        )
+    if kind == "module" and not (ROOT / name).is_dir():
+        return _unknown_result(kind, name, f"module directory missing on disk: {name}")
+    res = query_with_maps(payload, kind, name)
+    if res is None or res == []:
+        return _unknown_result(kind, name, f"{kind} {name!r} not found in index")
+    return _resolved_result(kind, name, res, "index", "target scope verified unchanged")
+
+
+def resolve_query(kind: str, name: str, *, allow_refresh: bool = True) -> dict:
+    """Resolve an index query safely even in a dirty worktree (never serve stale RESOLVED).
+
+    Uses fresh index when clean, falls back to per-file dependency verification
+    + live source parsing when rebuild fails or tree has unrelated broken WIP,
+    and returns ``{"status": "UNKNOWN", "reason": ...}`` if verification fails.
+    """
+    if kind not in repo_graph.QUERIES:
+        return _unknown_result(kind, name, f"unknown query kind: {kind}")
+    if not name:
+        return _unknown_result(kind, name, "query name must be non-empty")
+
+    if not allow_refresh:
+        return _resolve_from_dirty_worktree(kind, name, "refresh skipped (dirty probe)")
+
+    try:
+        payload = ensure_fresh()
+    except (IndexError, IndexLockedError, repo_graph.GraphError, OSError, ValueError) as exc:
+        return _resolve_from_dirty_worktree(kind, name, str(exc))
+
+    parse_errors = _unresolved_parse_errors(payload["graph"])
+    if parse_errors:
+        last_good = _load_last_good()
+        if last_good is not None:
+            _state, manifest, filemeta, _ = last_good
+            mod_info = {m["id"]: m for m in payload["graph"].get("modules", [])}
+            delta = _collect_dirty_delta(manifest, list(mod_info))
+            canon, retention, canon_err = _load_live_canonical(delta["canonical_changed"])
+            if canon_err is not None:
+                return _unknown_result(kind, name, canon_err)
+            if kind == "file":
+                return _resolve_dirty_file(
+                    name, payload["graph"], delta, canon, mod_info, retention, parse_errors
+                )
+            if kind == "symbol":
+                return _resolve_dirty_symbol(
+                    name, payload, filemeta, delta, canon, mod_info, retention, parse_errors
+                )
+            if kind in ("deps", "dependents"):
+                return _resolve_dirty_deps(
+                    kind, name, payload, filemeta, delta, canon, mod_info, retention, parse_errors
+                )
+            for broken_rel, reason in parse_errors.items():
+                if repo_graph.owning_module(broken_rel, delta["all_modules"]) == name:
+                    return _unknown_result(
+                        kind, name, f"cannot verify {kind} {name!r}: {broken_rel} ({reason})"
+                    )
+
+    result = query_with_maps(payload, kind, name)
+    if result is None or result == []:
+        return _unknown_result(kind, name, f"{kind} {name!r} not found in index")
+    return _resolved_result(kind, name, result, "index", "fresh index verified")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Always-warm repository index")
     parser.add_argument(
@@ -1014,22 +1666,22 @@ def main(argv: list[str] | None = None) -> int:
         if not args.name:
             print("REPO_INDEX FAIL: --name is required with --query", file=sys.stderr)
             return 1
-        try:
-            payload = ensure_fresh()
-            result = query_with_maps(payload, args.query, args.name)
-        except (
-            IndexError,
-            IndexLockedError,
-            OSError,
-            ValueError,
-            repo_graph.GraphError,
-        ) as exc:
-            print(f"REPO_INDEX FAIL: {exc}")
-            return 1
-        if result is None or result == []:
-            print(json.dumps({"status": "UNKNOWN", "query": args.query, "name": args.name}))
+        resolved = resolve_query(args.query, args.name)
+        if resolved["status"] != "RESOLVED":
+            print(
+                json.dumps(
+                    {
+                        "status": "UNKNOWN",
+                        "query": args.query,
+                        "name": args.name,
+                        "reason": resolved["reason"],
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
             return 2
-        print(json.dumps(result, indent=2, sort_keys=True))
+        print(json.dumps(resolved["result"], indent=2, sort_keys=True))
         return 0
     parser.print_help()
     return 2

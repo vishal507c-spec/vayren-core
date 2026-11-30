@@ -7,6 +7,7 @@ UI/AI/data tasks.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import json
 import sys
@@ -388,3 +389,78 @@ def test_golden_packet(golden: dict) -> None:
             "has_forbidden",
         }
     assert packet["evidence"]["index_fingerprint"]
+
+
+def test_single_snapshot_and_ast_per_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    target = "src/broker/providers/fyers/session_adapter.py"
+    reads = 0
+    ast_parses = 0
+    orig_read_bytes = Path.read_bytes
+    orig_read_text = Path.read_text
+    orig_ast_parse = ast.parse
+
+    def spy_read_bytes(self: Path) -> bytes:
+        nonlocal reads
+        if self.as_posix().endswith(target):
+            reads += 1
+        return orig_read_bytes(self)
+
+    def spy_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal reads
+        if self.as_posix().endswith(target):
+            reads += 1
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_ast_parse(source: str | bytes, *args: object, **kwargs: object) -> ast.AST:
+        nonlocal ast_parses
+        text = source.decode("utf-8", errors="ignore") if isinstance(source, bytes) else source
+        if "class FyersSessionAdapter" in text:
+            ast_parses += 1
+        return orig_ast_parse(source, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+    monkeypatch.setattr(Path, "read_text", spy_read_text)
+    monkeypatch.setattr(ast, "parse", spy_ast_parse)
+    context_packet._CROSS_REQUEST_PARSE_CACHE.clear()
+
+    packet, cache_status = build_packet("", file=target, use_cache=False)
+    assert packet["status"] == "RESOLVED"
+    assert len(packet["targets"][0]["symbols"]) > 1
+    assert cache_status == "miss"
+    assert reads == 1
+    assert ast_parses == 1
+
+    # Second call reuses the content-SHA AST parse entry cleanly (0 extra AST parses).
+    packet2, cache_status2 = build_packet("", file=target, use_cache=False)
+    assert ast_parses == 1
+    assert {k: v for k, v in packet.items() if k != "meta"} == {
+        k: v for k, v in packet2.items() if k != "meta"
+    }
+    assert cache_status2 == "miss"
+
+
+def test_cross_request_cache_updates_immediately_on_edit(tmp_path: Path) -> None:
+    target = tmp_path / "mod.py"
+    target.write_text("class Widget:\n    def draw(self):\n        return 1\n", encoding="utf-8")
+    context_packet._CROSS_REQUEST_PARSE_CACHE.clear()
+
+    assert symbol_extent(tmp_path, "mod.py", 1, "class") == (1, 3)
+    first_body = context_packet._body_snippet(
+        tmp_path, {"file": "mod.py"}, {"line": 1, "kind": "class"}, 0
+    )
+    assert first_body["end"] == 3
+    assert "return 1" in first_body["snippet"]["text"]
+
+    # Immediate edit on disk changes content SHA so snippet and AST extent update at once.
+    target.write_text(
+        "class Widget:\n    def draw(self):\n        val = 42\n        return val\n",
+        encoding="utf-8",
+    )
+    assert symbol_extent(tmp_path, "mod.py", 1, "class") == (1, 4)
+    second_body = context_packet._body_snippet(
+        tmp_path, {"file": "mod.py"}, {"line": 1, "kind": "class"}, 0
+    )
+    assert second_body["end"] == 4
+    assert "val = 42" in second_body["snippet"]["text"]
+    snip = read_snippet_checked(tmp_path, "mod.py", 1, 4)
+    assert snip == {"start": 1, "end": 4, "text": target.read_text(encoding="utf-8").strip()}

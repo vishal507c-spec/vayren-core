@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -74,7 +76,16 @@ NO_REINTRODUCE: dict[str, tuple[list[str], str]] = {
 
 RUST_FORBIDDEN_MODULES = ("strategy", "research", "ai", "ml", "model_experiment")
 
-SKIP_DIRS = {".venv", "__pycache__", "99_archive", ".git", ".ruff_cache", ".pytest_cache"}
+SKIP_DIRS = {
+    ".venv",
+    "__pycache__",
+    "99_archive",
+    ".git",
+    ".ruff_cache",
+    ".pytest_cache",
+    "target",
+    "node_modules",
+}
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -88,11 +99,21 @@ def _load_json(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _current_py_files() -> list[str]:
-    """Collect all .py files using pruned os.walk (42× faster than rglob)."""
-    import os
+def _current_py_files(cache: Any = None) -> list[str]:
+    """Collect all .py files using pruned os.walk (or shared AstCache scan)."""
+    if cache is not None:
+        out: list[str] = []
+        for path in cache.py_files(ROOT):
+            try:
+                rel = path.relative_to(ROOT).as_posix()
+            except ValueError:
+                continue
+            if any(part in SKIP_DIRS for part in Path(rel).parts[:-1]):
+                continue
+            out.append(rel)
+        return sorted(out)
 
-    out: list[str] = []
+    out = []
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for f in filenames:
@@ -140,18 +161,57 @@ def rust_module_forbidden(rel_path: str) -> bool:
     return Path(rel_path).stem.lower() in RUST_FORBIDDEN_MODULES
 
 
-def _imports_core_native(path: Path, _cache: dict[str, ast.Module | None] | None = None) -> bool:
-    if _cache is not None and str(path) in _cache:
+_CORE_NATIVE_IMPORT_RE = re.compile(
+    r"""core(?:\s*\.\s*|\s*['"]\s*['"]\s*\.\s*|\s*\.\s*['"]\s*['"]\s*)native"""
+)
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7f]+")
+
+
+def _has_unicode_alpha(source: str) -> bool:
+    return not source.isascii() and any(
+        ch.isalpha() for chunk in _NON_ASCII_RE.findall(source) for ch in chunk
+    )
+
+
+def _imports_core_native(
+    path: Path,
+    _cache: dict[str, ast.Module | None] | None = None,
+    *,
+    ast_cache: Any = None,
+) -> bool:
+    if ast_cache is not None:
+        src = ast_cache.source(path)
+        if src is None:
+            return False
+    elif _cache is not None and str(path) in _cache:
         tree = _cache[str(path)]
         if tree is None:
             return False
+        src = None
     else:
         try:
             src = path.read_text(encoding="utf-8")
         except OSError:
             return False
-        if src.isascii() and ("core" not in src or "native" not in src):
+    if src is not None:
+        has_candidate = (
+            _has_unicode_alpha(src)
+            or bool(_CORE_NATIVE_IMPORT_RE.search(src))
+            or ("importlib" in src and ("\\" in src or "native" in src))
+            or ("__import__" in src and ("\\" in src or "native" in src))
+        )
+        if not has_candidate:
             return False
+    if ast_cache is not None:
+        tree = ast_cache.parse(path)
+        if tree is None:
+            return False
+    elif _cache is not None and str(path) in _cache:
+        tree = _cache[str(path)]
+        if tree is None:
+            return False
+    else:
+        assert src is not None
         try:
             tree = ast.parse(src)
         except SyntaxError:
@@ -233,7 +293,7 @@ def _target_names(target: ast.expr) -> set[str]:
     return set()
 
 
-def _defines(path: Path, name: str, kind: str) -> bool:
+def _defines(path: Path, name: str, kind: str, *, ast_cache: Any = None) -> bool:
     """Pure: does `path` re-declare `name` in the forbidden shape `kind`?
 
     Kinds:
@@ -244,10 +304,15 @@ def _defines(path: Path, name: str, kind: str) -> bool:
                 comprehension. Bodies reached only through a helper CALL are out
                 of scope: that is a different symbol and a separate decision.
     """
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError):
-        return False
+    if ast_cache is not None:
+        tree = ast_cache.parse(path)
+        if tree is None:
+            return False
+    else:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            return False
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
             if kind == "no-def":
@@ -274,21 +339,21 @@ def _defines(path: Path, name: str, kind: str) -> bool:
     return False
 
 
-def main() -> int:
+def run(cache: Any = None) -> tuple[int, str]:
+    lines: list[str] = []
     errors: list[str] = []
     warnings: list[str] = []
 
     policy = _load_json(DOCS / "ownership_policy.json")
     if not policy:
-        print("Language ownership validation FAILED: missing docs/ownership_policy.json")
-        return 1
+        return 1, "Language ownership validation FAILED: missing docs/ownership_policy.json\n"
 
     retention_data = _load_json(DOCS / "language_retention.json")
     if not retention_data:
         errors.append("missing required file: docs/language_retention.json")
 
     rules = policy.get("rules", [])
-    current = _current_py_files()
+    current = _current_py_files(cache)
 
     per_file_retention: dict[str, dict] = {}
     for file_path, entry in retention_data.get("files", {}).items():
@@ -382,7 +447,7 @@ def main() -> int:
                     "which does not exist (retarget the guard or drop the entry)"
                 )
                 continue
-            if _defines(target, name, kind):
+            if _defines(target, name, kind, ast_cache=cache):
                 errors.append(f"migrated authority reintroduced in Python: {name} in {rel}")
 
     for file_path, entry in per_file_retention.items():
@@ -404,8 +469,6 @@ def main() -> int:
             if deps:
                 errors.append(f"vayren-core must stay dependency-free (std only): {deps[:120]}")
 
-    import os
-
     crate_skip = SKIP_DIRS | {"target", "node_modules"}
     crates_root = ROOT / "crates"
     if crates_root.is_dir():
@@ -419,12 +482,10 @@ def main() -> int:
 
     _ast_cache: dict[str, ast.Module | None] = {}
     for rel in current:
+        if core_native_importer_allowed(rel):
+            continue
         target = ROOT / rel
-        if (
-            target.is_file()
-            and _imports_core_native(target, _cache=_ast_cache)
-            and not core_native_importer_allowed(rel)
-        ):
+        if target.is_file() and _imports_core_native(target, _cache=_ast_cache, ast_cache=cache):
             errors.append(
                 f"UNAUTHORIZED BRIDGE: {rel} imports core.native outside the "
                 f"native_* bridge boundary (bridges must be marshal-delegate-return "
@@ -447,16 +508,22 @@ def main() -> int:
         )
 
     for warning in warnings[:20]:
-        print(f"warn: {warning}")
+        lines.append(f"warn: {warning}")
 
     if errors:
-        print(f"Language ownership validation FAILED ({len(errors)} errors):")
+        lines.append(f"Language ownership validation FAILED ({len(errors)} errors):")
         for error in errors:
-            print(f"  - {error}")
-        return 1
+            lines.append(f"  - {error}")
+        return 1, "\n".join(lines) + "\n"
 
-    print(f"Language ownership validation PASSED ({len(current)} files checked)")
-    return 0
+    lines.append(f"Language ownership validation PASSED ({len(current)} files checked)")
+    return 0, "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    rc, output = run()
+    sys.stdout.write(output)
+    return rc
 
 
 if __name__ == "__main__":

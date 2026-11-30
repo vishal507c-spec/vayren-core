@@ -101,6 +101,69 @@ def _git_available(root: Path) -> bool:
 
 _FALLBACK_CALLERS: dict[tuple[str, str, str], list[str]] = {}
 _GIT_CALLERS: dict[tuple[str, str, str], list[str]] = {}
+_IMMUTABLE_SOURCE_MAP: dict[tuple[str, str], str | None] | None = None
+
+
+def _prefetch_callers(routes: list[dict], root: Path) -> None:
+    """Populate _GIT_CALLERS across route symbols using one batched git grep."""
+    if not _git_available(root):
+        return
+    pairs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    root_key = str(root)
+    for route in routes:
+        for mod_path, names in route.get("symbols", {}).items():
+            for name in names:
+                pair = (name, mod_path)
+                if (
+                    pair not in seen_pairs
+                    and (name, mod_path, root_key) not in _GIT_CALLERS
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                    and len(name) >= 2
+                ):
+                    seen_pairs.add(pair)
+                    pairs.append(pair)
+    if len(pairs) <= 1:
+        return
+    unique_names = sorted({name for name, _ in pairs})
+    chunk_size = 64
+    by_file: dict[str, list[str]] = {}
+    for start in range(0, len(unique_names), chunk_size):
+        chunk = unique_names[start : start + chunk_size]
+        cmd = ["git", "grep", "-z", "-E"]
+        for name in chunk:
+            cmd.extend(["-e", name])
+        cmd.extend(["--", *CHAPTERS])
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                check=False,
+            )
+        except OSError:
+            return
+        if proc.returncode == 1:
+            continue
+        if proc.returncode != 0:
+            return
+        for raw_line in proc.stdout.splitlines():
+            rel, sep, text = raw_line.partition("\x00")
+            rel = rel.strip()
+            if not sep or not rel or "/tests/" in rel:
+                continue
+            by_file.setdefault(rel, []).append(text)
+    joined = {rel: "\n".join(lines) for rel, lines in by_file.items()}
+    compiled = {name: re.compile(name, re.MULTILINE) for name in unique_names}
+    for name, mod_path in pairs:
+        pat = compiled[name]
+        hits = sorted(rel for rel, txt in joined.items() if rel != mod_path and pat.search(txt))[
+            :10
+        ]
+        _GIT_CALLERS[(name, mod_path, root_key)] = hits
 
 
 def _scan_callers(name: str, defining_file: str, root: Path, limit: int = 10) -> list[str]:
@@ -193,6 +256,9 @@ def find_callers(name: str, defining_file: str, root: Path = ROOT) -> list[str]:
     return res
 
 
+_ORIG_FIND_CALLERS = find_callers
+
+
 def symbol_snippet(source: str, line: int | None, window: int) -> str:
     """Pure: window lines around a 1-based definition line (bounded excerpt)."""
     if not line or window <= 0:
@@ -203,14 +269,26 @@ def symbol_snippet(source: str, line: int | None, window: int) -> str:
     return "\n".join(f"{n + 1}: {lines[n]}" for n in range(start, min(len(lines), line + window)))
 
 
+def _read_source_cached(mod_path: str, root: Path) -> str | None:
+    if _IMMUTABLE_SOURCE_MAP is not None:
+        key = (str(root), mod_path)
+        if key in _IMMUTABLE_SOURCE_MAP:
+            return _IMMUTABLE_SOURCE_MAP[key]
+    try:
+        text = (root / mod_path).read_text(encoding="utf-8")
+    except OSError:
+        text = None
+    if _IMMUTABLE_SOURCE_MAP is not None:
+        _IMMUTABLE_SOURCE_MAP[(str(root), mod_path)] = text
+    return text
+
+
 def symbol_context(route: dict, root: Path = ROOT, window: int = 0) -> dict[str, dict]:
     """Resolve every route symbol: file, line, callers, contract surface."""
     resolved: dict[str, dict] = {}
     for mod_path, names in route.get("symbols", {}).items():
-        path = root / mod_path
-        try:
-            source = path.read_text(encoding="utf-8")
-        except OSError:
+        source = _read_source_cached(mod_path, root)
+        if source is None:
             resolved.update({n: {"file": mod_path, "line": None} for n in names})
             continue
         for name in names:
@@ -390,13 +468,14 @@ def build_packet(
             },
             "miss",
         )
-    key = _cache_key(task, level, scope, window)
-    cache_file = CACHE_DIR / f"{key}.json"
-    if use_cache and cache_file.is_file():
-        try:
-            return json.loads(cache_file.read_text(encoding="utf-8")), "hit"
-        except (OSError, ValueError):
-            pass
+    cache_file: Path | None = None
+    if use_cache:
+        cache_file = CACHE_DIR / f"{_cache_key(task, level, scope, window)}.json"
+        if cache_file.is_file():
+            try:
+                return json.loads(cache_file.read_text(encoding="utf-8")), "hit"
+            except (OSError, ValueError):
+                pass
     route, how = match_route(task, routes)
     if route is None:
         packet = {"status": "UNKNOWN", **unknown_package(task)}
@@ -436,8 +515,8 @@ def build_packet(
     return packet, "miss"
 
 
-def _store_cache(cache_file: Path, packet: dict, use_cache: bool) -> None:
-    if not use_cache:
+def _store_cache(cache_file: Path | None, packet: dict, use_cache: bool) -> None:
+    if not use_cache or cache_file is None:
         return
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -510,26 +589,34 @@ def render_handoff(packet: dict) -> str:
 
 def self_check(routes: list[dict] | None = None) -> list[str]:
     """Engine + metadata self-validation (CI): schema, resolvability, determinism."""
+    global _IMMUTABLE_SOURCE_MAP
     routes = load_routes() if routes is None else routes
     errors: list[str] = []
     required = {"key", "owner_module", "language", "primary_files", "validation", "forbidden"}
-    for route in routes:
-        key = str(route.get("key", "?"))
-        missing = required - set(route.keys())
-        if missing:
-            errors.append(f"{key}: packet schema missing {sorted(missing)}")
-        packet, _ = build_packet(key, routes, level="L3", use_cache=False)
-        if packet.get("status") != "OK":
-            errors.append(f"{key}: self-route failed")
-            continue
-        for name, info in packet.get("symbols", {}).items():
-            if info.get("line") is None:
-                errors.append(f"{key}: symbol '{name}' has no line")
-        again, _ = build_packet(key, routes, level="L3", use_cache=False)
-        content = {k: v for k, v in packet.items() if k != "meta"}
-        content_again = {k: v for k, v in again.items() if k != "meta"}
-        if content_again != content:
-            errors.append(f"{key}: nondeterministic packet")
+    prev_sources = _IMMUTABLE_SOURCE_MAP
+    _IMMUTABLE_SOURCE_MAP = {}
+    try:
+        if find_callers is _ORIG_FIND_CALLERS:
+            _prefetch_callers(routes, ROOT)
+        for route in routes:
+            key = str(route.get("key", "?"))
+            missing = required - set(route.keys())
+            if missing:
+                errors.append(f"{key}: packet schema missing {sorted(missing)}")
+            packet, _ = build_packet(key, routes, level="L3", use_cache=False)
+            if packet.get("status") != "OK":
+                errors.append(f"{key}: self-route failed")
+                continue
+            for name, info in packet.get("symbols", {}).items():
+                if info.get("line") is None:
+                    errors.append(f"{key}: symbol '{name}' has no line")
+            again, _ = build_packet(key, routes, level="L3", use_cache=False)
+            content = {k: v for k, v in packet.items() if k != "meta"}
+            content_again = {k: v for k, v in again.items() if k != "meta"}
+            if content_again != content:
+                errors.append(f"{key}: nondeterministic packet")
+    finally:
+        _IMMUTABLE_SOURCE_MAP = prev_sources
     if not routes:
         errors.append("no routes loaded")
     return errors

@@ -143,7 +143,7 @@ DOMAIN_STRUCTURE: dict[str, list[str]] = {
 SRC_DIR = ROOT / "src"
 
 
-def main() -> int:
+def run() -> tuple[int, str]:
     errors: list[str] = []
     for domain, required in DOMAIN_STRUCTURE.items():
         domain_path = SRC_DIR / domain
@@ -155,13 +155,15 @@ def main() -> int:
             if not item_path.exists():
                 errors.append(f"Missing: src/{domain}/{item}")
     if errors:
-        print("Structure validation FAILED:")
-        for e in errors:
-            print(f"  - {e}")
-        return 1
-    print("Structure validation PASSED")
-    print(f"  {len(DOMAIN_STRUCTURE)} domains checked")
-    return 0
+        lines = ["Structure validation FAILED:", *(f"  - {e}" for e in errors)]
+        return 1, "\n".join(lines) + "\n"
+    return 0, f"Structure validation PASSED\n  {len(DOMAIN_STRUCTURE)} domains checked\n"
+
+
+def main() -> int:
+    rc, output = run()
+    print(output, end="")
+    return rc
 
 
 if __name__ == "__main__":

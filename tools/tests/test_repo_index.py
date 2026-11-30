@@ -610,3 +610,134 @@ def test_missing_module_import_ignored(sb: Path) -> None:
     assert validate_graph(graph, sb) == []
     module = next(m for m in graph["modules"] if m["id"] == "05_strategy/strategy")
     assert "ghost_module" not in module["depends_on_actual"]
+
+
+def _snapshot_index_digests() -> dict[str, str]:
+    paths = {
+        "graph": repo_graph.GRAPH_PATH,
+        "state": repo_index.STATE_FILE,
+        "manifest": repo_index.MANIFEST_FILE,
+        "filemeta": repo_index.FILEMETA_FILE,
+        "lookup": repo_index.LOOKUP_FILE,
+    }
+    return {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in paths.items()}
+
+
+def test_failed_rebuild_preserves_all_last_good_index_artifacts(sb: Path) -> None:
+    repo_index.refresh()
+    before = _snapshot_index_digests()
+    # Duplicate top-level symbol in strategy triggers validate_graph IndexError during rebuild.
+    _write(
+        sb,
+        "05_strategy/strategy/broken_dup.py",
+        "class StrategyRegistry:\n    pass\n",
+    )
+    # Also test validate_graph error directly (duplicate name inside same file).
+    _write(
+        sb,
+        "05_strategy/strategy/broken_wip.py",
+        "def dup_wip():\n    return 1\n\ndef dup_wip():\n    return 2\n",
+    )
+    with pytest.raises(repo_index.IndexError):
+        repo_index.refresh()
+    assert _snapshot_index_digests() == before
+    assert not list(repo_index.INDEX_DIR.glob("*.tmp-*"))
+
+
+def test_unchanged_symbol_resolves_amid_unrelated_broken_wip(sb: Path) -> None:
+    repo_index.refresh()
+    before = _snapshot_index_digests()
+    # Unrelated module has broken WIP causing rebuild to fail.
+    _write(
+        sb,
+        "05_strategy/strategy/broken_wip.py",
+        "def dup_wip():\n    return 1\n\ndef dup_wip():\n    return 2\n",
+    )
+    res = repo_index.resolve_query("symbol", "BrokerRegistry")
+    assert res["status"] == "RESOLVED", res
+    assert res["result"][0]["file"] == "09_broker/broker/registry.py"
+    assert res["result"][0]["line"] == 1
+    assert _snapshot_index_digests() == before
+
+    # Syntax-broken unrelated WIP also allows unrelated symbol resolution via CLI.
+    (sb / "05_strategy" / "strategy" / "broken_wip.py").write_text("def oops(:\n", encoding="utf-8")
+    assert repo_index.main(["--query", "symbol", "--name", "BrokerRegistry"]) == 0
+
+
+def test_dirty_worktree_symbol_move_delete_rename_and_import_change(sb: Path) -> None:
+    repo_index.refresh()
+    # Break full rebuild cleanly with duplicate def in unrelated 06_backtest module.
+    _write(
+        sb,
+        "06_backtest/backtest/wip_broken.py",
+        "def bad():\n    return 1\n\ndef bad():\n    return 2\n",
+    )
+
+    # 1. Symbol moved lines inside modified file -> live line, never stale line.
+    _write(
+        sb,
+        "09_broker/broker/registry.py",
+        "# header 1\n# header 2\n# header 3\n"
+        "class BrokerRegistry:\n    pass\n\n\n"
+        "def default_registry():\n    return BrokerRegistry()\n",
+    )
+    moved = repo_index.resolve_query("symbol", "BrokerRegistry")
+    assert moved["status"] == "RESOLVED"
+    assert moved["source"] == "live"
+    assert moved["result"][0]["line"] == 4
+
+    # 2. Symbol deleted from modified file -> UNKNOWN with exact reason (never stale RESOLVED).
+    _write(sb, "09_broker/broker/registry.py", "def only_helper():\n    return 1\n")
+    deleted = repo_index.resolve_query("symbol", "BrokerRegistry")
+    assert deleted["status"] == "UNKNOWN"
+    assert "removed" in deleted["reason"] or "not found" in deleted["reason"]
+
+    # 3. Renamed / deleted file -> old path UNKNOWN, new path resolved from current source.
+    src = sb / "03_market" / "market" / "bar.py"
+    src.rename(sb / "03_market" / "market" / "candle.py")
+    old_file = repo_index.resolve_query("file", "03_market/market/bar.py")
+    assert old_file["status"] == "UNKNOWN"
+    assert "deleted" in old_file["reason"] or "missing" in old_file["reason"]
+    new_file = repo_index.resolve_query("file", "03_market/market/candle.py")
+    assert new_file["status"] == "RESOLVED"
+    assert new_file["source"] == "live"
+    assert new_file["result"]["path"] == "03_market/market/candle.py"
+    moved_sym = repo_index.resolve_query("symbol", "Bar")
+    assert moved_sym["status"] == "RESOLVED"
+    assert [s["file"] for s in moved_sym["result"]] == ["03_market/market/candle.py"]
+
+    # 4. Import change -> deps reflects live imports, never stale cached deps.
+    _write(
+        sb,
+        "05_strategy/strategy/runtime.py",
+        "from strategy.registry import StrategyRegistry\n"
+        "from broker.registry import default_registry\n\n\n"
+        "class Runtime:\n    def run(self):\n"
+        "        return (StrategyRegistry(), default_registry())\n",
+    )
+    deps = repo_index.resolve_query("deps", "05_strategy/strategy")
+    assert deps["status"] == "RESOLVED"
+    assert deps["source"] == "live"
+    assert "09_broker/broker" in deps["result"]["actual"]
+
+    # 5. Broken affecting file fails closed with UNKNOWN + exact reason.
+    _write(sb, "05_strategy/strategy/runtime.py", "def broken_runtime(:\n")
+    broken_sym = repo_index.resolve_query("symbol", "StrategyRegistry")
+    assert broken_sym["status"] == "UNKNOWN"
+    assert "runtime.py" in broken_sym["reason"]
+    broken_deps = repo_index.resolve_query("deps", "05_strategy/strategy")
+    assert broken_deps["status"] == "UNKNOWN"
+    assert "runtime.py" in broken_deps["reason"]
+
+
+def test_stale_cached_probe_without_refresh_rejects_modified_dependencies(sb: Path) -> None:
+    repo_index.refresh()
+    # Remove import edge from runtime.py -> StrategyRegistry without calling refresh().
+    _write(
+        sb,
+        "05_strategy/strategy/runtime.py",
+        "class Runtime:\n    def run(self):\n        return None\n",
+    )
+    res = repo_index.resolve_query("symbol", "StrategyRegistry", allow_refresh=False)
+    assert res["status"] == "RESOLVED"
+    assert "strategy.runtime:Runtime" not in res["result"][0]["called_by"]

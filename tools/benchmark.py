@@ -305,6 +305,106 @@ PUBLIC_FRAGMENTS = ("__init__.py", "/events/", "/manifest.py", "/models/")
 # Files whose change always escalates to the full gate.
 FULL_GATE_FILES = ("pyproject.toml", "conftest.py", "Makefile")
 
+# Markdown files read by tooling/governance or checked by active-doc tests.
+# Verified by auditing tools/*.py, .github/workflows/*, and tools/tests/*.py:
+#   - docs/module_contracts.md: canonical repo_graph input (CONTRACTS_PATH + hash)
+#   - src/*/README.md: checked for existence by validate_structure.py
+#   - ACTIVE_DOC_FILES: checked for stale deleted refs by test_desktop.py
+GOVERNANCE_DOC_GRAPH = "docs/module_contracts.md"
+STRUCTURE_DOC_FILES = frozenset(
+    {"src/app/README.md", "src/strategy/README.md", "src/broker/README.md"}
+)
+ACTIVE_DOC_FILES = frozenset(
+    {
+        "AI_ENTRY.md",
+        "AGENTS.md",
+        "README.md",
+        "docs/architecture.md",
+        "docs/event_catalog.md",
+        GOVERNANCE_DOC_GRAPH,
+        *STRUCTURE_DOC_FILES,
+        "tools/README.md",
+        "tools/forensics/README.md",
+        "tools/speed/README.md",
+    }
+)
+_ACTIVE_DOCS_CHECK_CMD = (
+    "python -m pytest tools/tests/test_desktop.py "
+    "-k test_no_stale_deleted_refs_in_active_docs -q --no-header"
+)
+_RETENTION_CHECK_CMD = (
+    "python -m pytest tools/tests/test_desktop.py -k test_retention_ledger_healthy -q --no-header"
+)
+
+# Non-code governance/generated/config inputs mapped to exact effect checks.
+_NON_CODE_SPECS: dict[str, dict] = {
+    "docs/repo_graph.json": {
+        "level": 1,
+        "reason": "generated repo graph verification",
+        "pytest": [],
+        "extra_cmds": ["python tools/validate_repo_graph.py"],
+    },
+    ".gitignore": {
+        "level": 2,
+        "reason": ".gitignore visibility and validator checks",
+        "pytest": [
+            "tools/tests/test_router.py",
+            "tools/tests/test_gate_workflow.py",
+            "tools/tests/test_language_governance.py",
+        ],
+        "extra_cmds": [
+            "ruff check .",
+            "ruff format --check .",
+            "python tools/run_validators.py",
+        ],
+    },
+    "docs/task_routes.json": {
+        "level": 3,
+        "reason": "task routing governance update",
+        "pytest": [
+            "tools/tests/test_router.py",
+            "tools/tests/test_context.py",
+            "tools/tests/test_authority.py",
+        ],
+        "extra_cmds": [
+            "python tools/validate_routes.py",
+            "python tools/validate_authority.py",
+            "python tools/validate_repo_graph.py",
+            "python tools/context_engine.py --check",
+        ],
+    },
+    "docs/ownership_policy.json": {
+        "level": 3,
+        "reason": "ownership policy update",
+        "pytest": [
+            "tools/tests/test_language_governance.py",
+            "tools/tests/test_authority.py",
+        ],
+        "extra_cmds": [
+            "python tools/validate_language_ownership.py",
+            "python tools/validate_architecture_gate.py",
+            "python tools/validate_authority.py",
+            "python tools/validate_repo_graph.py",
+            _RETENTION_CHECK_CMD,
+        ],
+    },
+    "docs/language_retention.json": {
+        "level": 3,
+        "reason": "language retention ledger update",
+        "pytest": [
+            "tools/tests/test_language_governance.py",
+            "tools/tests/test_authority.py",
+        ],
+        "extra_cmds": [
+            "python tools/validate_language_ownership.py",
+            "python tools/validate_architecture_gate.py",
+            "python tools/validate_authority.py",
+            "python tools/validate_repo_graph.py",
+            _RETENTION_CHECK_CMD,
+        ],
+    },
+}
+
 # Exact test mapping for targeted non-public files to run the smallest safe
 # test set without pulling in heavy integration suites (e.g. broker selenium mocks).
 TARGETED_FILE_TESTS: dict[str, tuple[str, ...]] = {
@@ -322,11 +422,47 @@ TARGETED_FILE_TESTS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _normalize_path(raw: str) -> str:
+    """Normalize repo-relative POSIX path without stripping leading dots from dotfiles."""
+    posix = raw.strip().strip('"').replace("\\", "/")
+    while posix.startswith("./"):
+        posix = posix[2:]
+    return posix
+
+
+def _expand_entries(files: list[str]) -> tuple[list[str], set[str]]:
+    """Expand 'old -> new' rename notation into ordered unique paths + moved/deleted origins."""
+    expanded: list[str] = []
+    moved_or_deleted: set[str] = set()
+    seen: set[str] = set()
+    for raw in files:
+        text = str(raw).strip()
+        if " -> " in text:
+            old_raw, new_raw = text.split(" -> ", 1)
+            for candidate, is_old in (
+                (_normalize_path(old_raw), True),
+                (_normalize_path(new_raw), False),
+            ):
+                if not candidate or _is_runtime_noise(candidate):
+                    continue
+                if is_old:
+                    moved_or_deleted.add(candidate)
+                if candidate not in seen:
+                    seen.add(candidate)
+                    expanded.append(candidate)
+            continue
+        p = _normalize_path(text)
+        if p and not _is_runtime_noise(p) and p not in seen:
+            seen.add(p)
+            expanded.append(p)
+    return expanded, moved_or_deleted
+
+
 def _domain_of(path: str) -> str | None:
-    part = path.replace("\\", "/").split("/")
+    part = _normalize_path(path).split("/")
     if len(part) >= 2 and part[1] in REVERSE_DEPS:
         return part[1]
-    return _rust_domain_of(path.replace("\\", "/"))
+    return _rust_domain_of(_normalize_path(path))
 
 
 def _rust_domain_of(path: str) -> str | None:
@@ -345,7 +481,7 @@ def _rust_domain_of(path: str) -> str | None:
 
 
 def _is_runtime_noise(path: str) -> bool:
-    posix = path.replace("\\", "/").lstrip("./")
+    posix = _normalize_path(path)
     if posix.startswith(_RUNTIME_NOISE_PREFIXES):
         return True
     return posix.endswith(_RUNTIME_NOISE_SUFFIXES)
@@ -353,8 +489,8 @@ def _is_runtime_noise(path: str) -> bool:
 
 def requires_safety_escalation(files: list[str]) -> bool:
     """True if changes touch strategy, risk, stop-loss, execution, or live safety paths."""
-    for raw in files:
-        f = raw.replace("\\", "/").lstrip("./")
+    expanded, _ = _expand_entries(files)
+    for f in expanded:
         if f.endswith(".md"):
             continue
         if f.startswith(SAFETY_PATH_PREFIXES):
@@ -364,37 +500,50 @@ def requires_safety_escalation(files: list[str]) -> bool:
     return False
 
 
+def _parse_name_status(stdout: str) -> list[str]:
+    """Extract changed, added, deleted, and both endpoints of renamed paths."""
+    paths: set[str] = set()
+    for raw in stdout.splitlines():
+        if not raw.strip():
+            continue
+        parts = raw.split("\t")
+        status = parts[0].strip()
+        if status.startswith(("R", "C")) and len(parts) >= 3:
+            for item in (parts[1], parts[2]):
+                norm = _normalize_path(item)
+                if norm and not _is_runtime_noise(norm):
+                    paths.add(norm)
+        elif len(parts) >= 2:
+            norm = _normalize_path(parts[1])
+            if norm and not _is_runtime_noise(norm):
+                paths.add(norm)
+    return sorted(paths)
+
+
 def _changed_files(
     explicit: list[str] | None, *, staged: bool = False, base: str | None = None
 ) -> list[str]:
     if explicit:
-        return [f.replace("\\", "/").lstrip("./") for f in explicit]
+        expanded, _ = _expand_entries(explicit)
+        return expanded
     if base:
         proc = subprocess.run(
-            ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD"],
+            ["git", "diff", "--name-status", "-M", f"{base}...HEAD"],
             cwd=ROOT,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        return sorted(
-            p.strip()
-            for p in proc.stdout.splitlines()
-            if p.strip() and not _is_runtime_noise(p.strip())
-        )
+        return _parse_name_status(proc.stdout)
     if staged:
         proc = subprocess.run(
-            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            ["git", "diff", "--cached", "--name-status", "-M"],
             cwd=ROOT,
             capture_output=True,
             text=True,
             timeout=30,
         )
-        return sorted(
-            p.strip()
-            for p in proc.stdout.splitlines()
-            if p.strip() and not _is_runtime_noise(p.strip())
-        )
+        return _parse_name_status(proc.stdout)
     proc = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=ROOT,
@@ -402,20 +551,117 @@ def _changed_files(
         text=True,
         timeout=30,
     )
-    files: list[str] = []
+    files: set[str] = set()
     for line in proc.stdout.splitlines():
-        path = line[3:].strip().strip('"')
-        if " -> " in path:  # renamed: take the new path
-            path = path.split(" -> ")[-1].strip()
-        if path and not _is_runtime_noise(path):
-            files.append(path)
+        if len(line) < 4:
+            continue
+        raw = line[3:].strip()
+        if " -> " in raw:
+            old_raw, new_raw = raw.split(" -> ", 1)
+            for item in (old_raw, new_raw):
+                norm = _normalize_path(item)
+                if norm and not _is_runtime_noise(norm):
+                    files.add(norm)
+        else:
+            norm = _normalize_path(raw)
+            if norm and not _is_runtime_noise(norm):
+                files.add(norm)
     return sorted(files)
+
+
+def _append_unique(dst: list[str], items: list[str] | tuple[str, ...]) -> None:
+    seen = set(dst)
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            dst.append(item)
+
+
+def _plan_non_code(files: list[str], moved_or_deleted: set[str]) -> dict | None:
+    """Compute checks for non-code docs, generated graph, governance JSONs, CI, and .gitignore."""
+    if not files:
+        return None
+    level = 0
+    pytest_cmds: list[str] = []
+    extra_cmds: list[str] = []
+    reasons: list[str] = []
+    for f in files:
+        if f in _NON_CODE_SPECS:
+            spec = _NON_CODE_SPECS[f]
+            level = max(level, spec["level"])
+            reasons.append(spec["reason"])
+            _append_unique(pytest_cmds, spec["pytest"])
+            _append_unique(extra_cmds, spec["extra_cmds"])
+            continue
+        if f.startswith(".github/workflows/"):
+            level = max(level, 3)
+            reasons.append("CI workflow update")
+            _append_unique(
+                pytest_cmds,
+                ["tools/tests/test_shard_contract.py", "tools/tests/test_gate_workflow.py"],
+            )
+            _append_unique(extra_cmds, ["python tools/run_validators.py"])
+            continue
+        if f.endswith(".md"):
+            is_deleted = f in moved_or_deleted or (
+                f in ACTIVE_DOC_FILES and not (ROOT / f).is_file()
+            )
+            if f == GOVERNANCE_DOC_GRAPH:
+                level = max(level, 1)
+                reasons.append("contracts doc (repo_graph input)")
+                _append_unique(
+                    extra_cmds,
+                    ["python tools/validate_repo_graph.py", _ACTIVE_DOCS_CHECK_CMD],
+                )
+            elif f in STRUCTURE_DOC_FILES:
+                level = max(level, 1)
+                reasons.append("structure doc")
+                _append_unique(
+                    extra_cmds,
+                    ["python tools/validate_structure.py", _ACTIVE_DOCS_CHECK_CMD],
+                )
+            elif f in ACTIVE_DOC_FILES:
+                reasons.append("active docs")
+                _append_unique(extra_cmds, [_ACTIVE_DOCS_CHECK_CMD])
+            else:
+                reasons.append("docs only")
+            if is_deleted:
+                level = max(level, 1)
+                _append_unique(
+                    extra_cmds,
+                    [
+                        "python tools/validate_structure.py",
+                        "python tools/validate_routes.py",
+                        "python tools/validate_repo_graph.py",
+                    ],
+                )
+            continue
+        return None
+    unique_reasons = list(dict.fromkeys(reasons))
+    return {
+        "level": level,
+        "reason": " + ".join(unique_reasons) if unique_reasons else "docs only",
+        "pytest": pytest_cmds,
+        "extra_cmds": extra_cmds,
+        "pyright": "none",
+        "full_gate": False,
+        "safety_escalated": False,
+    }
+
+
+def _is_recognized_non_code(path: str) -> bool:
+    return path.endswith(".md") or path in _NON_CODE_SPECS or path.startswith(".github/workflows/")
+
+
+def _merge_pyright(a: str, b: str) -> str:
+    rank = {"none": 0, "files": 1, "full": 2}
+    return a if rank.get(a, 0) >= rank.get(b, 0) else b
 
 
 def impact_plan(files: list[str]) -> dict:
     """Compute the cheapest safe validation plan for changed files.
 
-    Levels: 0 docs-only · 1 test-only · 2 single-domain src ·
+    Levels: 0 docs-only · 1 test-only / generated-graph · 2 single-domain src ·
     3 public-surface/multi-domain · 4 full gate required.
     """
     if not files:
@@ -426,7 +672,7 @@ def impact_plan(files: list[str]) -> dict:
             "pyright": "none",
             "full_gate": False,
         }
-    flat = [f.replace("\\", "/").lstrip("./") for f in files if not _is_runtime_noise(f)]
+    flat, moved_or_deleted = _expand_entries(files)
     if not flat:
         return {
             "level": 0,
@@ -443,41 +689,59 @@ def impact_plan(files: list[str]) -> dict:
             "pyright": "full",
             "full_gate": True,
         }
-    if all(f.endswith(".md") for f in flat):
-        return {
-            "level": 0,
-            "reason": "docs only",
-            "pytest": [],
-            "pyright": "none",
-            "full_gate": False,
-        }
-    safety = requires_safety_escalation(flat)
-    if all("/tests/" in f for f in flat) and not safety:
-        return {
+
+    non_code = [f for f in flat if _is_recognized_non_code(f)]
+    code_files = [f for f in flat if not _is_recognized_non_code(f)]
+    non_code_plan = _plan_non_code(non_code, moved_or_deleted)
+    if not code_files:
+        assert non_code_plan is not None
+        return non_code_plan
+
+    safety = requires_safety_escalation(code_files)
+    # Deleted code/tooling paths (or explicitly moved-from paths) can break callers,
+    # routes, or ownership entries across consumers.
+    deleted_code = [
+        f
+        for f in code_files
+        if f in moved_or_deleted
+        or (f.endswith((".py", ".rs", ".slint")) and not (ROOT / f).is_file())
+    ]
+
+    if all("/tests/" in f for f in code_files) and not safety and not deleted_code:
+        plan: dict = {
             "level": 1,
             "reason": "test files only",
-            "pytest": sorted(set(flat)),
+            "pytest": sorted(set(code_files)),
             "pyright": "files",
             "full_gate": False,
             "safety_escalated": False,
         }
-    if all(f.startswith(("tools/", "scripts/")) for f in flat):
-        return {
+        return _merge_non_code(plan, non_code_plan)
+
+    if all(f.startswith(("tools/", "scripts/")) for f in code_files):
+        extra = [
+            "python tools/validate_structure.py",
+            "python tools/validate_imports.py",
+            "python tools/validate_routes.py",
+            "python tools/validate_repo_graph.py",
+            "python tools/validate_language_ownership.py",
+        ]
+        plan = {
             "level": 3,
             "reason": "tooling change (validators/harness/runners)",
             "pytest": ["tools/forensics/tests", "tools/tests"],
             "pyright": "full",
             "full_gate": False,
-            "extra_cmds": [
-                "python tools/validate_structure.py",
-                "python tools/validate_imports.py",
-            ],
+            "extra_cmds": extra,
             "safety_escalated": False,
         }
-    domains = {d for f in flat if (d := _domain_of(f)) is not None}
-    py_domains = {d for d in domains if d in REVERSE_DEPS}
-    rust_domains = {d for d in domains if d in RUST_DEPS}
-    if not domains:
+        return _merge_non_code(plan, non_code_plan)
+
+    domains = {d for f in code_files if (d := _domain_of(f)) is not None}
+    unrecognized = [
+        f for f in code_files if _domain_of(f) is None and not f.startswith(("tools/", "scripts/"))
+    ]
+    if not domains or unrecognized:
         return {
             "level": 4,
             "reason": "unrecognized paths, conservatively full gate",
@@ -486,8 +750,11 @@ def impact_plan(files: list[str]) -> dict:
             "full_gate": True,
             "safety_escalated": safety,
         }
-    public = any(frag in f for f in flat for frag in PUBLIC_FRAGMENTS if "/tests/" not in f)
-    expanded_rust = set()
+
+    py_domains = {d for d in domains if d in REVERSE_DEPS}
+    rust_domains = {d for d in domains if d in RUST_DEPS}
+    public = any(frag in f for f in code_files for frag in PUBLIC_FRAGMENTS if "/tests/" not in f)
+    expanded_rust: set[str] = set()
     for rd in rust_domains:
         expanded_rust.update(RUST_DEPS[rd])
     cargo_checks = [RUST_CHECKS[d] for d in RUST_ORDER if d in expanded_rust]
@@ -510,7 +777,23 @@ def impact_plan(files: list[str]) -> dict:
     if safety and RUST_TESTS["rust-core"] not in cargo_cmds:
         cargo_cmds.insert(0, RUST_TESTS["rust-core"])
 
-    if public or len(domains) > 1:
+    extra_cmds: list[str] = []
+    affected_deletes = (moved_or_deleted & set(code_files)) | set(deleted_code)
+    if affected_deletes:
+        _append_unique(
+            extra_cmds,
+            [
+                "python tools/validate_structure.py",
+                "python tools/validate_imports.py",
+                "python tools/validate_routes.py",
+                "python tools/validate_repo_graph.py",
+                "python tools/validate_language_ownership.py",
+            ],
+        )
+        if any(f.endswith(".py") for f in affected_deletes):
+            pyright_scope = "full"
+
+    if public or len(domains) > 1 or bool(affected_deletes):
         needed: set[str] = set()
         for d in py_domains:
             needed.update(REVERSE_DEPS[d])
@@ -529,41 +812,53 @@ def impact_plan(files: list[str]) -> dict:
         ):
             if d in needed and d in DOMAIN_TESTS:
                 pytest_paths.extend(DOMAIN_TESTS[d].split())
-        if any(f.startswith(("tools/", "scripts/")) for f in flat):
-            pytest_paths.extend(["tools/forensics/tests", "tools/tests"])
+        if any(f.startswith(("tools/", "scripts/")) for f in code_files):
+            _append_unique(pytest_paths, ["tools/forensics/tests", "tools/tests"])
+            _append_unique(
+                extra_cmds,
+                ["python tools/validate_structure.py", "python tools/validate_imports.py"],
+            )
         pytest_paths = _with_safety_tests(pytest_paths)
         reason = "public-surface or multi-domain change"
+        if affected_deletes:
+            reason = "rename/delete affecting module surface"
         if safety:
             reason += " + mandatory safety/SL gate"
-        return {
+        plan = {
             "level": 3,
             "reason": reason,
             "pytest": pytest_paths,
             "cargo_checks": cargo_checks,
             "cargo": cargo_cmds,
-            "pyright": "full" if (py_domains and public) else pyright_scope,
+            "extra_cmds": extra_cmds,
+            "pyright": "full"
+            if (py_domains and (public or bool(affected_deletes)))
+            else pyright_scope,
             "full_gate": False,
             "safety_escalated": safety,
         }
+        return _merge_non_code(plan, non_code_plan)
 
     if rust_domains and not py_domains and not safety:
-        return {
+        plan = {
             "level": 2,
             "reason": f"single-domain rust change ({sorted(rust_domains)[0]})",
             "pytest": [],
             "cargo_checks": cargo_checks,
             "cargo": cargo_cmds,
+            "extra_cmds": extra_cmds,
             "pyright": "none",
             "full_gate": False,
             "safety_escalated": False,
         }
+        return _merge_non_code(plan, non_code_plan)
 
     pytest_paths = []
-    if all("/tests/" in f for f in flat):
-        pytest_paths.extend(sorted(set(flat)))
-    elif all(f in TARGETED_FILE_TESTS for f in flat):
+    if all("/tests/" in f for f in code_files):
+        pytest_paths.extend(sorted(set(code_files)))
+    elif all(f in TARGETED_FILE_TESTS for f in code_files):
         seen_targets: set[str] = set()
-        for f in flat:
+        for f in code_files:
             for t in TARGETED_FILE_TESTS[f]:
                 if t not in seen_targets:
                     seen_targets.add(t)
@@ -573,24 +868,60 @@ def impact_plan(files: list[str]) -> dict:
         if domain in DOMAIN_TESTS:
             pytest_paths.extend(DOMAIN_TESTS[domain].split())
 
-    if any(f.startswith(("tools/", "scripts/")) for f in flat):
-        pytest_paths.extend(["tools/forensics/tests", "tools/tests"])
+    if any(f.startswith(("tools/", "scripts/")) for f in code_files):
+        _append_unique(pytest_paths, ["tools/forensics/tests", "tools/tests"])
+
+    if deleted_code:
+        _append_unique(
+            extra_cmds,
+            [
+                "python tools/validate_routes.py",
+                "python tools/validate_repo_graph.py",
+                "python tools/validate_language_ownership.py",
+            ],
+        )
+        if any(f.endswith(".py") for f in deleted_code):
+            pyright_scope = "full"
 
     pytest_paths = _with_safety_tests(pytest_paths)
     label = sorted(py_domains)[0] if py_domains else sorted(rust_domains)[0]
     reason = f"single-domain src change ({label})"
     if safety:
         reason += " + mandatory safety/SL gate"
-    return {
+    plan = {
         "level": 2,
         "reason": reason,
         "pytest": pytest_paths,
         "cargo_checks": cargo_checks,
         "cargo": cargo_cmds,
+        "extra_cmds": extra_cmds,
         "pyright": pyright_scope,
         "full_gate": False,
         "safety_escalated": safety,
     }
+    return _merge_non_code(plan, non_code_plan)
+
+
+def _merge_non_code(code_plan: dict, non_code_plan: dict | None) -> dict:
+    """Merge non-code doc/graph/gitignore checks into a code plan without skipping code tests."""
+    if non_code_plan is None:
+        return code_plan
+    merged = dict(code_plan)
+    merged["level"] = max(code_plan["level"], non_code_plan["level"])
+    merged_pytest = list(code_plan.get("pytest", []))
+    _append_unique(merged_pytest, non_code_plan.get("pytest", []))
+    merged["pytest"] = merged_pytest
+    merged_extra = list(code_plan.get("extra_cmds", []))
+    _append_unique(merged_extra, non_code_plan.get("extra_cmds", []))
+    merged["extra_cmds"] = merged_extra
+    merged["pyright"] = _merge_pyright(
+        code_plan.get("pyright", "none"), non_code_plan.get("pyright", "none")
+    )
+    if non_code_plan.get("reason") and non_code_plan["reason"] != "docs only":
+        merged["reason"] = f"{code_plan['reason']} + {non_code_plan['reason']}"
+    else:
+        merged["reason"] = f"{code_plan['reason']} (+ docs)"
+    return merged
 
 
 def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) -> int:
@@ -732,7 +1063,7 @@ def cmd_impact(args: argparse.Namespace) -> int:
         staged=getattr(args, "staged", False),
         base=getattr(args, "base", None),
     )
-    plan = impact_plan(files)
+    plan = impact_plan(args.files if args.files else files)
     print(
         f"# impact plan for {len(files)} changed file(s) - level {plan['level']}: {plan['reason']}"
     )

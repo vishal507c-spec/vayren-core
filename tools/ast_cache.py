@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import os
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,50 +50,82 @@ def collect_py_files(root: Path = ROOT) -> list[Path]:
 
 
 class AstCache:
-    """Parse-once cache for Python AST trees.
+    """Thread-safe scan/read/parse-once cache for Python files and AST trees.
 
-    Usage::
-
-        cache = AstCache()
-        tree = cache.parse(path)       # returns ast.Module or None
-        source = cache.source(path)    # returns source text or None
+    File reads and ``ast.parse`` are lazy: ``source(path)`` only reads text,
+    while ``parse(path)`` parses the AST on first demand and shares the result
+    across validators in the same run.
     """
 
     def __init__(self) -> None:
-        self._trees: dict[str, ast.Module | None] = {}
+        self._lock = threading.RLock()
+        self._py_files: dict[str, list[Path]] = {}
         self._sources: dict[str, str | None] = {}
+        self._trees: dict[str, ast.Module | None] = {}
+        self._syntax_errors: dict[str, bool] = {}
 
-    def _load(self, path: Path) -> None:
+    def py_files(self, root: Path = ROOT) -> list[Path]:
+        """Collect and cache sorted ``.py`` paths under *root* once."""
+        root_key = str(root.resolve())
+        with self._lock:
+            cached = self._py_files.get(root_key)
+        if cached is not None:
+            return cached
+        collected = collect_py_files(root)
+        with self._lock:
+            return self._py_files.setdefault(root_key, collected)
+
+    def _read_source(self, path: Path) -> str | None:
         key = str(path)
-        if key in self._sources:
-            return
+        with self._lock:
+            if key in self._sources:
+                return self._sources[key]
         try:
-            src = path.read_text(encoding="utf-8")
+            src: str | None = path.read_text(encoding="utf-8")
         except OSError:
-            self._sources[key] = None
-            self._trees[key] = None
-            return
-        self._sources[key] = src
-        try:
-            self._trees[key] = ast.parse(src)
-        except SyntaxError:
-            self._trees[key] = None
+            src = None
+        with self._lock:
+            if key not in self._sources:
+                self._sources[key] = src
+            return self._sources[key]
+
+    def _parse_tree(self, path: Path) -> tuple[ast.Module | None, bool]:
+        key = str(path)
+        with self._lock:
+            if key in self._trees:
+                return self._trees[key], self._syntax_errors.get(key, False)
+        src = self._read_source(path)
+        if src is None:
+            tree: ast.Module | None = None
+            bad_syntax = False
+        else:
+            try:
+                tree = ast.parse(src)
+                bad_syntax = False
+            except SyntaxError:
+                tree = None
+                bad_syntax = True
+        with self._lock:
+            if key not in self._trees:
+                self._trees[key] = tree
+                self._syntax_errors[key] = bad_syntax
+            return self._trees[key], self._syntax_errors[key]
 
     def parse(self, path: Path) -> ast.Module | None:
-        """Return cached AST for *path*, parsing on first access."""
-        key = str(path)
-        if key not in self._trees:
-            self._load(path)
-        return self._trees.get(key)
+        """Return cached AST for *path*, parsing lazily on first demand."""
+        tree, _ = self._parse_tree(path)
+        return tree
+
+    def has_syntax_error(self, path: Path) -> bool:
+        """Return True iff *path* exists cleanly on disk and fails ``ast.parse``."""
+        _, bad_syntax = self._parse_tree(path)
+        return bad_syntax
 
     def source(self, path: Path) -> str | None:
-        """Return cached source text for *path*, reading on first access."""
-        key = str(path)
-        if key not in self._sources:
-            self._load(path)
-        return self._sources.get(key)
+        """Return cached source text for *path*, reading lazily without parsing."""
+        return self._read_source(path)
 
     def preload(self, paths: list[Path]) -> None:
-        """Pre-parse a batch of files (useful for warming the cache)."""
+        """Pre-read and parse a batch of files."""
         for p in paths:
-            self._load(p)
+            self._parse_tree(p)
