@@ -1137,13 +1137,18 @@ def forward_sweep(
     The caller uses this to write the LISTING_START boundary.
     """
     eff_chunk_days = max(1, int(chunk_days or CHUNK_DAYS))
-    # Count total chunks for progress display
-    _chunk_count = 0
+    # Build contiguous chunk windows; head sweeps run newest-to-oldest so
+    # earliest DB candle moves backward without gaps and recent history commits
+    # before hitting any older venue plan/listing boundary.
+    chunks: List[Tuple[datetime, datetime]] = []
     _c = sweep_start
     while _c <= sweep_end:
-        _chunk_count += 1
-        _c = min(_c + timedelta(days=eff_chunk_days), sweep_end) + timedelta(minutes=1)
-    total_chunks = max(_chunk_count, 1)
+        _e = min(_c + timedelta(days=eff_chunk_days), sweep_end)
+        chunks.append((_c, _e))
+        _c = _e + timedelta(minutes=1)
+    if is_head_sweep:
+        chunks.reverse()
+    total_chunks = max(len(chunks), 1)
 
     # Record earliest before sweep (used for boundary verification)
     earliest_before: Optional[datetime] = None
@@ -1151,7 +1156,6 @@ def forward_sweep(
         earliest_before = candle_db.earliest()
 
     lbl = INTERVAL_LABEL.get(interval, interval)
-    chunk     = sweep_start
     total_new = 0
     n         = 0
 
@@ -1162,10 +1166,9 @@ def forward_sweep(
             except Exception:
                 pass
 
-    while chunk <= sweep_end:
+    for idx, (chunk, end) in enumerate(chunks):
         if should_abort is not None and should_abort():
             return False, total_new, False
-        end    = min(chunk + timedelta(days=eff_chunk_days), sweep_end)
         n     += 1
         req_from = chunk.strftime("%Y-%m-%d")
         req_to = end.strftime("%Y-%m-%d")
@@ -1228,8 +1231,7 @@ def forward_sweep(
               f"+{new:<6} │ DB={db_total:,} │ {pct:.1f}%",
               flush=True)
 
-        chunk = end + timedelta(minutes=1)
-        if chunk <= sweep_end and not _jitter_sleep(CHUNK_DELAY_MIN, CHUNK_DELAY_MAX, should_abort=should_abort):
+        if idx < len(chunks) - 1 and not _jitter_sleep(CHUNK_DELAY_MIN, CHUNK_DELAY_MAX, should_abort=should_abort):
             return False, total_new, False
 
     # Determine whether the entire head sweep yielded nothing

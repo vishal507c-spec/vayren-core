@@ -498,3 +498,77 @@ def test_cancel_and_restart_resumes_from_committed_db_candles(
     jobs = queue.jobs_for("RESUMESYM", "15minute")
     assert len(jobs) == 1
     assert jobs[0].from_dt > committed_latest
+
+
+def test_head_sweep_fetches_newest_to_oldest_and_commits_before_older_422(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(historical_download_engine, "DATA_FOLDER", str(tmp_path))
+    monkeypatch.setattr(historical_download_engine, "CHUNK_DELAY_MIN", 0.0)
+    monkeypatch.setattr(historical_download_engine, "CHUNK_DELAY_MAX", 0.0)
+    monkeypatch.setattr(historical_download_engine._throttle, "wait", lambda *_a, **_kw: True)
+
+    db_file = tmp_path / "HEADSYM.db"
+    cdb = historical_download_engine.CandleDB(str(db_file))
+    cdb.connect()
+    cdb.upsert([
+        {
+            "date": datetime(2026, 10, 12, 9, 15),
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.5,
+            "volume": 1000,
+        }
+    ])
+
+    requested: list[tuple[datetime, datetime]] = []
+
+    class _HeadOrderKite:
+        def instruments(self, exchange: str = "NSE"):
+            _ = exchange
+            return []
+
+        def historical_data(
+            self,
+            instrument_token: int,
+            from_date: datetime,
+            to_date: datetime,
+            interval: str,
+            continuous: bool = False,
+            oi: bool = False,
+        ):
+            _ = (instrument_token, interval, continuous, oi)
+            requested.append((from_date, to_date))
+            if from_date < datetime(2026, 1, 1):
+                raise RuntimeError("venue rejected historical request (HTTP 422): Invalid input")
+            return [
+                {
+                    "date": to_date.replace(hour=9, minute=15, second=0, microsecond=0),
+                    "open": 90.0,
+                    "high": 91.0,
+                    "low": 89.0,
+                    "close": 90.5,
+                    "volume": 500,
+                }
+            ]
+
+    fetcher = historical_download_engine.FetchEngine(_HeadOrderKite())
+    ok, inserted, all_zero = historical_download_engine.forward_sweep(
+        fetcher,
+        cdb,
+        1,
+        "HEADSYM",
+        "15minute",
+        datetime(2025, 7, 1, 9, 15),
+        datetime(2026, 10, 12, 9, 14),
+        is_head_sweep=True,
+        chunk_days=90,
+    )
+    assert ok is False
+    assert all_zero is False
+    assert inserted >= 1
+    assert requested[0][1] == datetime(2026, 10, 12, 9, 14)
+    assert cdb.count() == 1 + inserted
+    assert cdb.get_boundary("LISTING_START") is None
+    cdb.close()
