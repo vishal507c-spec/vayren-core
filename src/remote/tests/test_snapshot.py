@@ -384,3 +384,54 @@ def test_snapshot_projects_server_code_status():
     assert "server_code" in snap
     assert snap["server_code"]["status"] == STATUS_UPDATED
     assert snap["server_code"]["updated"] is True
+
+
+def test_invalid_risk_configuration_survives_remote_projection() -> None:
+    """Sizing READY must not turn an invalid risk policy into a green risk card."""
+    reason = "native risk kernel is stale: optional share-cap presence is unsupported"
+    snap = build_snapshot(
+        make_live(
+            risk_engine={
+                "sizing_status": "READY",
+                "sizing_reason": "READY",
+                "status": "BLOCKED",
+            },
+            risk={
+                "status": "BLOCKED",
+                "configuration_valid": False,
+                "configuration_reasons": [reason],
+                "policy": {"max_order_qty": None, "max_position_qty": None},
+                "limits": [
+                    ("max_order_qty", "UNCAPPED (DYNAMIC)", "invalid"),
+                    ("max_position_qty", "UNCAPPED (DYNAMIC)", "invalid"),
+                ],
+            },
+        )
+    )
+    assert snap["risk"]["status"] == "BLOCKED"
+    assert snap["risk"]["sizing_status"] == "READY"
+    assert snap["risk"]["configuration_valid"] is False
+    assert snap["risk"]["configuration_reasons"] == [reason]
+    assert snap["risk"]["limits"][0][1] == "UNCAPPED (DYNAMIC)"
+    assert snap["risk"]["policy"]["max_order_qty"] is None
+
+
+def test_valid_uncapped_policy_limits_survive_remote_projection() -> None:
+    snap = build_snapshot(
+        make_live(
+            session_status="RUNNING",
+            start_blockers=[],
+            feed="live",
+            risk_engine={"sizing_status": "READY", "status": "READY"},
+            risk={
+                "status": "READY",
+                "configuration_valid": True,
+                "configuration_reasons": [],
+                "policy": {"max_order_qty": None, "max_position_qty": None},
+                "limits": [("max_order_qty", "UNCAPPED (DYNAMIC)", "ok")],
+            },
+        )
+    )
+    assert snap["risk"]["status"] == "READY"
+    assert snap["risk"]["configuration_valid"] is True
+    assert snap["risk"]["limits"] == [["max_order_qty", "UNCAPPED (DYNAMIC)", "ok"]]

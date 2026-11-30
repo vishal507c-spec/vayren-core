@@ -33,6 +33,13 @@ pub const ACCOUNT_CONFIRMED: &str = "ACCOUNT_CONFIRMED";
 pub const RISK_CONFIGURATION_VALID: &str = "RISK_CONFIGURATION_VALID";
 pub const EXECUTION_SAFETY_ENABLED: &str = "EXECUTION_SAFETY_ENABLED";
 
+/// Feature bit for `vy_cer_risk_features`: this kernel understands the
+/// optional share-cap presence bits (`PRESENT_MAX_POSITION_QTY`,
+/// `PRESENT_MAX_ORDER_QTY`). Libraries built before those bits existed lack
+/// the export entirely and read the `0.0` `None` sentinel as a real limit, so
+/// a bridge that sends uncapped shares must check this bit and fail closed.
+pub const RISK_FEATURE_OPTIONAL_QTY_CAPS: u32 = 1 << 0;
+
 /// How a list of reasons reads inside one gate's detail.
 const REASON_JOIN: &str = "; ";
 

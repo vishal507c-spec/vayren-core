@@ -173,6 +173,11 @@ def _as_float(value: Any) -> float | None:
     return number
 
 
+def _risk_limit_text(value: float | int | None) -> str:
+    """Operator-facing risk limit: ``None`` is an explicit uncapped policy."""
+    return "UNCAPPED (DYNAMIC)" if value is None else f"{value:g}"
+
+
 def format_duration(seconds: int | float) -> str:
     """Format elapsed seconds as HH:MM:SS."""
     secs = max(0, int(seconds))
@@ -1655,7 +1660,12 @@ class LiveTradingService:
         from execution.broker.gates import risk_configuration_valid
         from execution.modes import gates_from_env  # pyright: ignore[reportMissingImports]
 
-        if risk_configuration_valid(RiskPolicy())[0]:
+        risk_policy = RiskPolicy()
+        try:
+            risk_valid, risk_reasons = risk_configuration_valid(risk_policy)
+        except Exception as exc:  # noqa: BLE001 - a status probe must never crash START
+            risk_valid, risk_reasons = False, (f"risk policy check unavailable: {exc}",)
+        if risk_valid:
             runtime_env.setdefault("RISK_LIMITS_VALID", "true")
         if not self.is_halted():
             runtime_env.setdefault("KILL_SWITCH_OFF", "true")
@@ -1664,7 +1674,17 @@ class LiveTradingService:
             missing = gates_from_env(runtime_env).missing()
         except Exception:
             missing = ("LIVE_GATES_UNREADABLE",)
-        blockers.extend(f"live gate off: {gate}" for gate in missing)
+        for gate in missing:
+            if gate == "RISK_LIMITS_VALID" and risk_reasons:
+                policy_facts = (
+                    f"max_position_qty={_risk_limit_text(risk_policy.max_position_qty)}, "
+                    f"max_order_qty={_risk_limit_text(risk_policy.max_order_qty)}"
+                )
+                blockers.append(
+                    f"live gate off: {gate} — {policy_facts}: {'; '.join(risk_reasons)}"
+                )
+            else:
+                blockers.append(f"live gate off: {gate}")
         if not self.is_live_confirmed():
             blockers.append("live confirmation required (explicit operator consent)")
         # Phase-3: a connected LIVE venue without usable broker capital must
@@ -2583,7 +2603,36 @@ class LiveTradingService:
         if self._config.strategy_name and not self._config.symbols and universe:
             self._config.symbols = universe
         quotes = self._universe_quotes(universe)
-        risk_status = "HALTED" if kill_halted else ("BLOCKED" if recon_blocks else "READY")
+        # Policy configuration is a separate fact from sizing: broker capital
+        # can be READY while the active policy is invalid (or the native kernel
+        # is stale). Keep both so the UI can never paint a green risk badge on
+        # a policy that cannot pass the LIVE gate.
+        risk_policy = RiskPolicy()
+        try:
+            from execution.broker.gates import risk_configuration_valid
+
+            risk_config_ok, risk_config_reasons = risk_configuration_valid(risk_policy)
+        except Exception as exc:  # noqa: BLE001 - a status probe must not crash a snapshot
+            risk_config_ok, risk_config_reasons = (
+                False,
+                (f"risk policy check unavailable: {exc}",),
+            )
+        risk_status = (
+            "HALTED"
+            if kill_halted
+            else ("BLOCKED" if (recon_blocks or not risk_config_ok) else "READY")
+        )
+        risk_policy_facts: dict[str, Any] = {
+            "max_position_qty": risk_policy.max_position_qty,
+            "max_order_qty": risk_policy.max_order_qty,
+            "max_notional": risk_policy.max_notional,
+            "max_exposure_pct": risk_policy.max_exposure_pct,
+            "daily_loss_limit": risk_policy.daily_loss_limit,
+            "strategy_loss_limit": risk_policy.strategy_loss_limit,
+            "cooldown_seconds": risk_policy.cooldown_seconds,
+            "max_orders_per_day": risk_policy.max_orders_per_day,
+            "require_fresh_data_seconds": risk_policy.require_fresh_data_seconds,
+        }
         now_iso = _utcnow_iso()
         now_time = now_iso.split("T")[1][:8] if "T" in now_iso else ""
 
@@ -2825,6 +2874,11 @@ class LiveTradingService:
                 "capital_source": (self._risk_capital.source if self._risk_capital else "none"),
                 "sizing_status": self._risk_status,
                 "sizing_reason": self._risk_reason,
+                # Configuration truth is independent of sizing: the LIVE gate
+                # reads this, and the UI renders the exact failed limits.
+                "configuration_valid": risk_config_ok,
+                "configuration_reasons": list(risk_config_reasons),
+                "policy": dict(risk_policy_facts),
             },
             "selected_symbol": self._selected_symbol,
             "broker": {
@@ -2861,9 +2915,35 @@ class LiveTradingService:
                         f"({self._risk_engine.leverage:g}x)",
                         "ok",
                     ),
-                    ("max_order_qty", "UNCAPPED (DYNAMIC)", "ok"),
-                    ("max_position_qty", "UNCAPPED (DYNAMIC)", "ok"),
+                    (
+                        "max_order_qty",
+                        _risk_limit_text(risk_policy.max_order_qty),
+                        "ok" if risk_config_ok else "invalid",
+                    ),
+                    (
+                        "max_position_qty",
+                        _risk_limit_text(risk_policy.max_position_qty),
+                        "ok" if risk_config_ok else "invalid",
+                    ),
+                    *[
+                        (name, _risk_limit_text(value), "ok")
+                        for name, value in (
+                            ("max_notional", risk_policy.max_notional),
+                            ("max_exposure_pct", risk_policy.max_exposure_pct),
+                            ("daily_loss_limit", risk_policy.daily_loss_limit),
+                            ("strategy_loss_limit", risk_policy.strategy_loss_limit),
+                            ("max_orders_per_day", risk_policy.max_orders_per_day),
+                            (
+                                "require_fresh_data_seconds",
+                                risk_policy.require_fresh_data_seconds,
+                            ),
+                        )
+                        if value is not None
+                    ],
                 ],
+                "configuration_valid": risk_config_ok,
+                "configuration_reasons": list(risk_config_reasons),
+                "policy": dict(risk_policy_facts),
                 "decisions": [],
             },
             "reconciliation": {
@@ -2965,7 +3045,13 @@ class LiveTradingService:
         else:
             strat_dim = "LOADED"
 
-        risk_val = str(self._risk_status or risk_status).upper()
+        # Overall risk dimension: a config-invalid policy or a recon/kill block
+        # outranks a READY sizing verdict. Sizing alone is never a green light.
+        risk_val = (
+            risk_status
+            if risk_status in ("HALTED", "BLOCKED")
+            else str(self._risk_status or risk_status).upper()
+        )
         if "BLOCKED" in risk_val or "FAIL" in risk_val or "NOT READY" in risk_val:
             rsk_dim = "BLOCKED"
         elif risk_val in ("READY", "OK", "PASS"):
@@ -4607,15 +4693,44 @@ class LiveTradingService:
                 "reason": strat_reason,
             }
         )
-        risk_status = str((snap.get("risk") or {}).get("status", ""))
-        if risk_status == "READY":
+        risk_section = snap.get("risk") or {}
+        risk_status = str(risk_section.get("status", ""))
+        risk_policy = risk_section.get("policy") or {}
+        risk_config_valid = risk_section.get("configuration_valid")
+        risk_config_reasons = tuple(
+            str(reason) for reason in (risk_section.get("configuration_reasons") or ())
+        )
+        if risk_config_valid is False:
+            if "max_position_qty" in risk_policy and "max_order_qty" in risk_policy:
+                facts = (
+                    f"max_position_qty={_risk_limit_text(risk_policy.get('max_position_qty'))}, "
+                    f"max_order_qty={_risk_limit_text(risk_policy.get('max_order_qty'))}"
+                )
+            else:
+                facts = "policy limits unavailable"
+            detail = "; ".join(risk_config_reasons) or "risk policy configuration invalid"
+            gates.append(
+                {
+                    "name": "Risk Engine Ready",
+                    "status": "BLOCKED",
+                    "reason": f"risk policy invalid — {facts}: {detail}",
+                }
+            )
+        elif risk_status == "READY":
+            if risk_policy:
+                caps = (
+                    f"max_order_qty {_risk_limit_text(risk_policy.get('max_order_qty'))}, "
+                    f"max_position_qty {_risk_limit_text(risk_policy.get('max_position_qty'))}"
+                )
+            else:
+                caps = "uncapped shares"
             gates.append(
                 {
                     "name": "Risk Engine Ready",
                     "status": "READY",
                     "reason": (
                         f"dynamic {self._risk_engine.per_trade_risk_pct * 100:.2f}% "
-                        "risk/trade (uncapped shares)"
+                        f"risk/trade ({caps})"
                     ),
                 }
             )

@@ -50,6 +50,25 @@ if _missing_exports:
         "Rebuild: `python scripts/build_rust.py`"
     )
 
+#: `vy_cer_risk_features` bit: the risk-policy kernel understands the optional
+#: `max_position_qty` / `max_order_qty` presence bits. Libraries built before
+#: 2026-11-29 lack the export and read the `0.0` `None` sentinel as a real
+#: limit, so an uncapped policy is misreported as invalid.
+RISK_FEATURE_OPTIONAL_QTY_CAPS = 1 << 0
+
+
+def _risk_features(lib: object) -> int:
+    """Feature mask from one loaded library; absent export means zero features."""
+    export = getattr(lib, "vy_cer_risk_features", None)
+    if export is None:
+        return 0
+    export.restype = ctypes.c_uint32  # type: ignore[attr-defined]
+    export.argtypes = []  # type: ignore[attr-defined]
+    return int(export())
+
+
+RISK_FEATURES = _risk_features(_lib)
+
 
 class RetryKind(IntEnum):
     """Retry class for one venue operation (kernel `vy_res_retry_kind`)."""
@@ -563,6 +582,11 @@ def native_risk_reasons(
     limit, not the ``None`` sentinel; ``None`` on ``max_position_qty`` or
     ``max_order_qty`` explicitly disables per-order / per-position share caps.
     """
+    if not (RISK_FEATURES & RISK_FEATURE_OPTIONAL_QTY_CAPS):
+        return (
+            "native risk kernel is stale: optional share-cap presence is "
+            "unsupported (rebuild libvayren_core and restart the backend)",
+        )
     optional: tuple[float | int | None, ...] = (
         max_notional,
         max_exposure_pct,

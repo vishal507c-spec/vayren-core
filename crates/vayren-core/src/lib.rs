@@ -4583,6 +4583,15 @@ pub unsafe extern "C" fn vy_cer_account(
     ks_write(&doc.out, buf, cap)
 }
 
+/// Risk-policy kernel feature mask. A bridge that sends optional share caps
+/// (`None` in Python) must require `RISK_FEATURE_OPTIONAL_QTY_CAPS`; an older
+/// library has no export and returns no mask, so the caller fails closed
+/// instead of misreading the `0.0` sentinel as an invalid limit.
+#[no_mangle]
+pub extern "C" fn vy_cer_risk_features() -> u32 {
+    live_readiness::RISK_FEATURE_OPTIONAL_QTY_CAPS
+}
+
 /// Risk policy validity: the mask and its wording in one answer.
 ///
 /// # Safety
@@ -5115,6 +5124,20 @@ mod live_readiness_ffi_tests {
         assert_eq!(fields[50], "1", "one blocker: the arm step");
         assert_eq!(fields[51], "EXPLICIT_ARM: arming is DISARMED, not ARMED");
         assert_eq!(fields.len(), 52);
+    }
+
+    #[test]
+    fn risk_feature_mask_advertises_optional_qty_caps() {
+        assert_ne!(
+            vy_cer_risk_features() & live_readiness::RISK_FEATURE_OPTIONAL_QTY_CAPS,
+            0
+        );
+        // The feature is only meaningful if an all-absent policy is valid:
+        // the 0.0 sentinel is not a limit when its presence bit is clear.
+        assert!(read(|buf, cap| unsafe {
+            vy_cer_risk(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0, buf, cap)
+        })
+        .is_empty());
     }
 
     #[test]

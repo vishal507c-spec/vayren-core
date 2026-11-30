@@ -179,6 +179,7 @@ def build_snapshot(live: dict[str, Any]) -> dict[str, Any]:
     websocket = live.get("websocket") or {}
     market_data = live.get("market_data") or {}
     risk_engine = live.get("risk_engine") or {}
+    live_risk = live.get("risk") or {}
     capital = live.get("capital") or {}
     recon = live.get("reconciliation") or {}
     execution = live.get("execution") or {}
@@ -248,12 +249,28 @@ def build_snapshot(live: dict[str, Any]) -> dict[str, Any]:
 
     sizing_status = str(risk_engine.get("sizing_status", "") or "").upper()
     risk_status = str(risk_engine.get("status", "") or "").upper()
-    ready = sizing_status == "READY" or risk_status == "READY"
+    # Policy configuration is a distinct fact from sizing. An explicit False
+    # blocks the overall risk section even when capital sizing is READY; a
+    # missing value (older backend) keeps the historical sizing-only verdict.
+    configuration_valid = live_risk.get("configuration_valid")
+    if configuration_valid is False:
+        ready = False
+    else:
+        ready = sizing_status == "READY" or risk_status == "READY"
+    risk_label = "BLOCKED" if configuration_valid is False else ("READY" if ready else "NOT READY")
     risk = {
-        "status": "READY" if ready else "NOT READY",
+        "status": risk_label,
         "sizing_status": sizing_status or "NOT REPORTED",
         "sizing_reason": str(risk_engine.get("sizing_reason", "") or ""),
-        "source": "risk engine sizing verdict",
+        "configuration_valid": configuration_valid,
+        "configuration_reasons": [
+            str(reason) for reason in (live_risk.get("configuration_reasons") or [])
+        ],
+        # Limits/policy are the backend's own facts; preserve them instead of
+        # reducing the risk section to a sizing verdict the UI cannot audit.
+        "limits": scrub(live_risk.get("limits") or []),
+        "policy": scrub(live_risk.get("policy") or {}),
+        "source": "risk engine sizing verdict + policy validation",
     }
     capital_block = {
         "available": _num(capital.get("available_margin") or capital.get("available")),

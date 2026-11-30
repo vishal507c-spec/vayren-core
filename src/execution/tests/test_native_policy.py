@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT / "src") not in sys.path:
@@ -69,3 +71,47 @@ def test_uncapped_risk_configuration_valid_and_explicit_cap_validation() -> None
     )
     assert bad_order_gt_pos is False
     assert "max_order_qty exceeds max_position_qty" in reasons_rel
+
+    ok_caps, reasons_caps = risk_configuration_valid(
+        RiskPolicy(max_order_qty=10.0, max_position_qty=100.0)
+    )
+    assert ok_caps is True
+    assert reasons_caps == ()
+
+
+def test_risk_feature_handshake_is_advertised() -> None:
+    """The current kernel must advertise optional share-cap presence bits."""
+    assert np.RISK_FEATURES & np.RISK_FEATURE_OPTIONAL_QTY_CAPS
+
+
+def test_risk_feature_handshake_distinguishes_old_and_new_libraries() -> None:
+    """No export (19-Nov DLL) and export-without-bit both read as no features."""
+    assert np._risk_features(SimpleNamespace()) == 0
+    assert np._risk_features(SimpleNamespace(vy_cer_risk_features=lambda: 0)) == 0
+    fresh = SimpleNamespace(
+        vy_cer_risk_features=lambda: np.RISK_FEATURE_OPTIONAL_QTY_CAPS,
+    )
+    assert np._risk_features(fresh) & np.RISK_FEATURE_OPTIONAL_QTY_CAPS
+
+
+def test_stale_native_risk_kernel_fails_closed(monkeypatch: Any) -> None:
+    """A library without the feature bit must never be trusted with `None` caps."""
+    from execution.broker.gates import risk_configuration_valid
+    from risk.models import RiskPolicy
+
+    monkeypatch.setattr(np, "RISK_FEATURES", 0)
+    reasons = np.native_risk_reasons(
+        max_position_qty=None,
+        max_order_qty=None,
+        max_notional=None,
+        max_exposure_pct=None,
+        daily_loss_limit=None,
+        strategy_loss_limit=None,
+        cooldown_seconds=0.0,
+        max_orders_per_day=None,
+        require_fresh_data_seconds=60.0,
+    )
+    assert len(reasons) == 1
+    assert "native risk kernel is stale" in reasons[0]
+    assert "rebuild libvayren_core" in reasons[0]
+    assert risk_configuration_valid(RiskPolicy())[0] is False

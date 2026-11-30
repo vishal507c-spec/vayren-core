@@ -109,6 +109,11 @@ def _configure(lib: ctypes.CDLL) -> ctypes.CDLL:
             ctypes.c_size_t,
             ctypes.POINTER(ctypes.c_int64),
         ]
+        # Optional capability handshake: old libraries have no feature export,
+        # so the bridge can distinguish "no features" from "not configured".
+        if hasattr(lib, "vy_cer_risk_features"):
+            lib.vy_cer_risk_features.restype = ctypes.c_uint32
+            lib.vy_cer_risk_features.argtypes = []
     except AttributeError as exc:
         raise NativeBridgeError(
             f"native library is missing a required core export ({exc}); "
