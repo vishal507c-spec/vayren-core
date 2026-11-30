@@ -248,7 +248,9 @@ def test_changed_files_preserves_renames_and_deletes(
 
 def test_run_validators_shares_scan_and_ast_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     import ast
+    import threading
 
+    spy_lock = threading.Lock()
     collect_calls = 0
     read_counts: dict[str, int] = {}
     parse_counts: dict[str, int] = {}
@@ -258,19 +260,22 @@ def test_run_validators_shares_scan_and_ast_cache(monkeypatch: pytest.MonkeyPatc
 
     def spy_collect(root: Path = ast_cache.ROOT) -> list[Path]:
         nonlocal collect_calls
-        collect_calls += 1
+        with spy_lock:
+            collect_calls += 1
         return orig_collect(root)
 
     def spy_read_text(self: Path, *args: object, **kwargs: object) -> str:
         if self.suffix == ".py":
             key = str(self)
-            read_counts[key] = read_counts.get(key, 0) + 1
+            with spy_lock:
+                read_counts[key] = read_counts.get(key, 0) + 1
         return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
 
     def spy_parse(source: str | bytes, *args: object, **kwargs: object) -> ast.AST:
         text = source.decode("utf-8", errors="ignore") if isinstance(source, bytes) else source
         if "class BrokerRegistry" in text:
-            parse_counts["BrokerRegistry"] = parse_counts.get("BrokerRegistry", 0) + 1
+            with spy_lock:
+                parse_counts["BrokerRegistry"] = parse_counts.get("BrokerRegistry", 0) + 1
         return orig_ast_parse(source, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(ast_cache, "collect_py_files", spy_collect)
@@ -285,3 +290,29 @@ def test_run_validators_shares_scan_and_ast_cache(monkeypatch: pytest.MonkeyPatc
     assert collect_calls == 1
     assert parse_counts.get("BrokerRegistry", 0) <= 1
     assert all(count <= 1 for p, count in read_counts.items() if "src" in p)
+
+
+def test_ast_cache_single_flight_under_concurrent_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    sample = tmp_path / "mod.py"
+    sample.write_text("class Example:\n    pass\n", encoding="utf-8")
+    orig_read_text = Path.read_text
+    reads = 0
+
+    def slow_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal reads
+        if self == sample:
+            reads += 1
+            time.sleep(0.02)
+        return orig_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", slow_read_text)
+    cache = ast_cache.AstCache()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: cache.parse(sample), range(4)))
+    assert reads == 1
+    assert all(tree is not None for tree in results)

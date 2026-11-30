@@ -59,10 +59,24 @@ class AstCache:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._path_locks: dict[str, threading.Lock] = {}
         self._py_files: dict[str, list[Path]] = {}
         self._sources: dict[str, str | None] = {}
         self._trees: dict[str, ast.Module | None] = {}
         self._syntax_errors: dict[str, bool] = {}
+
+    @staticmethod
+    def _norm_key(path: Path) -> str:
+        return os.path.normpath(os.fspath(path))
+
+    def _key_lock(self, kind: str, key: str) -> threading.Lock:
+        lock_key = f"{kind}:{key}"
+        with self._lock:
+            lock = self._path_locks.get(lock_key)
+            if lock is None:
+                lock = threading.Lock()
+                self._path_locks[lock_key] = lock
+            return lock
 
     def py_files(self, root: Path = ROOT) -> list[Path]:
         """Collect and cache sorted ``.py`` paths under *root* once."""
@@ -71,45 +85,57 @@ class AstCache:
             cached = self._py_files.get(root_key)
         if cached is not None:
             return cached
-        collected = collect_py_files(root)
-        with self._lock:
-            return self._py_files.setdefault(root_key, collected)
+        with self._key_lock("walk", root_key):
+            with self._lock:
+                cached = self._py_files.get(root_key)
+            if cached is not None:
+                return cached
+            collected = collect_py_files(root)
+            with self._lock:
+                self._py_files[root_key] = collected
+                return collected
 
     def _read_source(self, path: Path) -> str | None:
-        key = str(path)
+        key = self._norm_key(path)
         with self._lock:
             if key in self._sources:
                 return self._sources[key]
-        try:
-            src: str | None = path.read_text(encoding="utf-8")
-        except OSError:
-            src = None
-        with self._lock:
-            if key not in self._sources:
+        with self._key_lock("src", key):
+            with self._lock:
+                if key in self._sources:
+                    return self._sources[key]
+            try:
+                src: str | None = path.read_text(encoding="utf-8")
+            except OSError:
+                src = None
+            with self._lock:
                 self._sources[key] = src
-            return self._sources[key]
+                return src
 
     def _parse_tree(self, path: Path) -> tuple[ast.Module | None, bool]:
-        key = str(path)
+        key = self._norm_key(path)
         with self._lock:
             if key in self._trees:
                 return self._trees[key], self._syntax_errors.get(key, False)
         src = self._read_source(path)
-        if src is None:
-            tree: ast.Module | None = None
-            bad_syntax = False
-        else:
-            try:
-                tree = ast.parse(src)
+        with self._key_lock("ast", key):
+            with self._lock:
+                if key in self._trees:
+                    return self._trees[key], self._syntax_errors.get(key, False)
+            if src is None:
+                tree: ast.Module | None = None
                 bad_syntax = False
-            except SyntaxError:
-                tree = None
-                bad_syntax = True
-        with self._lock:
-            if key not in self._trees:
+            else:
+                try:
+                    tree = ast.parse(src)
+                    bad_syntax = False
+                except SyntaxError:
+                    tree = None
+                    bad_syntax = True
+            with self._lock:
                 self._trees[key] = tree
                 self._syntax_errors[key] = bad_syntax
-            return self._trees[key], self._syntax_errors[key]
+                return tree, bad_syntax
 
     def parse(self, path: Path) -> ast.Module | None:
         """Return cached AST for *path*, parsing lazily on first demand."""

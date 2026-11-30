@@ -1295,7 +1295,7 @@
       "to": "src/core/native"
     }
   ],
-  "entity_count": 7233,
+  "entity_count": 7234,
   "files": [
     {
       "domain": "CORE",
@@ -121479,6 +121479,21 @@
       "name": "test_ast_cache_collects_py_without_build_dirs",
       "public": true,
       "qualified": "tools.tests.test_gate_workflow:test_ast_cache_collects_py_without_build_dirs",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_gate_workflow.test_ast_cache_single_flight_under_concurrent_reads",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 295,
+      "module": "tools",
+      "name": "test_ast_cache_single_flight_under_concurrent_reads",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_ast_cache_single_flight_under_concurrent_reads",
       "tests": []
     },
     {
