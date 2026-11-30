@@ -114,7 +114,9 @@ class SelectedBrokerKite:
         """Earliest historical boundary supported by the active broker, or None."""
         canon = _KITE_TO_CANONICAL.get(str(interval), str(interval).lower())
         if self._broker_id == "fyers" and canon != "1d":
-            return datetime(2017, 7, 3)
+            # 09:15 IST = 03:45 UTC on 2017-07-03; 00:00 IST would be 2017-07-02 18:30 UTC
+            # which FYERS /data/history rejects with HTTP 422 Invalid input.
+            return datetime(2017, 7, 3, 9, 15)
         return None
 
     def _active_adapter(self) -> Any:

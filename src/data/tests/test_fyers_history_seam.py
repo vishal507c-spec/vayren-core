@@ -49,3 +49,14 @@ def test_rate_limit_is_preserved() -> None:
     shim._by_token = {1: "AAA"}
     with pytest.raises(RuntimeError, match="rate limited"):
         shim.historical_data(1, datetime(2026, 1, 1), datetime(2026, 2, 1), "15minute")
+
+
+def test_fyers_min_history_date_is_on_2017_07_03_in_both_ist_and_utc() -> None:
+    from datetime import UTC, timedelta, timezone
+
+    shim = SelectedBrokerKite("fyers", "unused.csv")
+    floor = shim.min_history_date("15minute")
+    assert floor is not None
+    ist = timezone(timedelta(hours=5, minutes=30))
+    utc_dt = floor.replace(tzinfo=ist).astimezone(UTC)
+    assert utc_dt.date().isoformat() == "2017-07-03"
