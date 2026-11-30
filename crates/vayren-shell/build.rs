@@ -94,6 +94,12 @@ fn main() {
         record(&app_out, &slint_files);
     }
 
+    let is_release = std::env::var("PROFILE").as_deref() == Ok("release")
+        && std::env::var_os("VAYREN_RELEASE_HARNESSES").is_none();
+    if is_release {
+        return;
+    }
+
     // Headless responsive harness (tests only): a separate compilation unit
     // so the harness Window gets Rust bindings without touching the app
     // entry. Included from lib.rs under cfg(test) only.

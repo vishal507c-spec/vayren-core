@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from data.download_broker_adapter import SelectedBrokerKite
+from data.download_broker_adapter import BrokerValidationError, SelectedBrokerKite
 
 
 class _RaisingAdapter:
@@ -27,11 +27,12 @@ def _shim(message: str, *, status: int | None = None) -> SelectedBrokerKite:
     )
 
 
-def test_http_422_invalid_input_is_no_data_for_that_window() -> None:
+def test_http_422_raises_validation_error_and_is_not_auth_or_empty_success() -> None:
     shim = _shim("Invalid input (HTTP 422)")
     shim._rows = [{"tradingsymbol": "AAA", "instrument_token": 1, "exchange": "NSE"}]
     shim._by_token = {1: "AAA"}
-    assert shim.historical_data(1, datetime(2016, 1, 1), datetime(2016, 2, 1), "15minute") == []
+    with pytest.raises(BrokerValidationError, match="HTTP 422"):
+        shim.historical_data(1, datetime(2016, 1, 1), datetime(2016, 2, 1), "15minute")
 
 
 def test_auth_expiry_is_still_an_auth_error() -> None:

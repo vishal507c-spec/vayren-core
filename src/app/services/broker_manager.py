@@ -2083,6 +2083,14 @@ class BrokerManager:
         spec = self._specs.get(broker_id)
         if spec is None or spec.build_adapter is None:
             return None
+        with self._lock:
+            existing = self._states.get(broker_id, {}).get("adapter")
+        if (
+            existing is not None
+            and not hasattr(existing, "enable_order_ws")
+            and bool(getattr(existing, "connected", True))
+        ):
+            return existing
         config: dict[str, str] = self._config_values(spec) or {}
         stored = self._session_store(spec).load_token() or {}
         token = str(stored.get("access_token", "") or "")

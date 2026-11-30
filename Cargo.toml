@@ -68,5 +68,14 @@ incremental = true
 [profile.release.build-override]
 opt-level = 2
 
+# vayren-shell embeds ~23 MB of Slint-generated UI binding glue (app.rs) and
+# carries no quant/compute kernels. Keeping heavy dependencies (vayren-core,
+# vayren-domain, slint/FemtoVG, rustls, serde) at [profile.release] opt-level=3
+# preserves runtime speed while avoiding ~12 min LLVM optimization passes over
+# 23 MB of generated UI callbacks.
+[profile.release.package.vayren-shell]
+opt-level = 0
+codegen-units = 256
+
 
 

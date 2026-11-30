@@ -59,14 +59,40 @@ API_KEY_ENV = "VAYREN_ZERODHA_API_KEY"
 ACCESS_TOKEN_ENV = "VAYREN_ZERODHA_ACCESS_TOKEN"
 
 _TERMINAL_STATUSES = frozenset({"COMPLETE", "REJECTED", "CANCELLED"})
+_KITE_INTERVAL_MAP: dict[str, str] = {
+    "1m": "minute",
+    "minute": "minute",
+    "3m": "3minute",
+    "3minute": "3minute",
+    "5m": "5minute",
+    "5minute": "5minute",
+    "10m": "10minute",
+    "10minute": "10minute",
+    "15m": "15minute",
+    "15minute": "15minute",
+    "30m": "30minute",
+    "30minute": "30minute",
+    "1h": "60minute",
+    "60m": "60minute",
+    "60minute": "60minute",
+    "1d": "day",
+    "d": "day",
+    "day": "day",
+}
 
 
 class BrokerError(RuntimeError):
     """Venue-normalized failure (carries a machine-readable code, no secrets)."""
 
-    def __init__(self, message: str, code: str = "BROKER_ERROR") -> None:
+    def __init__(
+        self,
+        message: str,
+        code: str = "BROKER_ERROR",
+        http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.http_status = http_status
 
 
 def _redact(text: str) -> str:
@@ -111,6 +137,7 @@ class ZerodhaTradingAdapter:
         self._last_orders: dict[str, dict[str, Any]] = {}
         self._seen_client_ids: dict[str, str] = {}
         self._cached_snapshot: tuple[dict[str, Any], ...] = ()
+        self._instruments_cache: dict[str, list[dict[str, Any]]] = {}
 
     # ── contract surface ────────────────────────────────────────
 
@@ -351,6 +378,92 @@ class ZerodhaTradingAdapter:
     def reference_spread(self, symbol: str) -> float | None:  # noqa: ARG002
         return None
 
+    # ── read-only market data ──────────────────────────────────
+
+    def instruments(self, exchange: str = "NSE") -> list[dict[str, Any]]:
+        """Read-only Kite instrument master for ``exchange`` using the active session."""
+        self._require_usable()
+        ex = str(exchange or self._exchange or "NSE").strip().upper()
+        cache = getattr(self, "_instruments_cache", None)
+        if isinstance(cache, dict) and ex in cache:
+            return list(cache[ex])
+        kite = self._kite_client()
+        try:
+            raw = kite.instruments(ex)
+        except Exception as exc:
+            raise self._mapped(exc, "instruments lookup failed") from None
+        rows = [dict(r) for r in raw if isinstance(r, dict)]
+        if not isinstance(cache, dict):
+            self._instruments_cache = {}
+        self._instruments_cache[ex] = rows
+        return list(rows)
+
+    def historical_data(
+        self,
+        instrument_token: int,
+        from_date: Any,
+        to_date: Any,
+        interval: str,
+        continuous: bool = False,
+        oi: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Read-only historical candles through the active authenticated Kite client."""
+        self._require_usable()
+        kite = self._kite_client()
+        kite_interval = _KITE_INTERVAL_MAP.get(str(interval).strip().lower(), str(interval))
+        try:
+            raw = kite.historical_data(
+                int(instrument_token),
+                from_date,
+                to_date,
+                kite_interval,
+                continuous=continuous,
+                oi=oi,
+            )
+        except Exception as exc:
+            raise self._mapped(exc, "historical data lookup failed") from None
+        return [dict(r) for r in (raw or []) if isinstance(r, dict)]
+
+    def fetch_candles(
+        self,
+        symbol: str,
+        interval: str,
+        start: Any,
+        end: Any,
+    ) -> list[dict[str, Any]]:
+        """Normalized candles for one symbol/interval/range via active Kite session."""
+        self._require_usable()
+        clean = str(symbol).strip().upper()
+        exchange = self._exchange or "NSE"
+        if ":" in clean:
+            ex_part, sym_part = clean.split(":", 1)
+            if ex_part:
+                exchange = ex_part
+            clean = sym_part
+        if clean.endswith("-EQ"):
+            clean = clean[:-3]
+        token: int | None = None
+        for row in self.instruments(exchange):
+            tsym = str(row.get("tradingsymbol", "")).strip().upper()
+            if tsym == clean and str(row.get("instrument_type", "EQ")).upper() == "EQ":
+                raw_tok = row.get("instrument_token")
+                if raw_tok is not None:
+                    token = int(raw_tok)
+                    break
+        if token is None:
+            for row in self.instruments(exchange):
+                if str(row.get("tradingsymbol", "")).strip().upper() == clean:
+                    raw_tok = row.get("instrument_token")
+                    if raw_tok is not None:
+                        token = int(raw_tok)
+                        break
+        if token is None:
+            raise BrokerError(
+                f"instrument token not found on {exchange} for {clean}",
+                code="INVALID_SYMBOL",
+            )
+        return self.historical_data(token, start, end, interval)
+
     # ── internals ───────────────────────────────────────────────
 
     def _kite_client(self) -> Any:
@@ -379,6 +492,13 @@ class ZerodhaTradingAdapter:
         """SDK exception → normalized BrokerError (messages only, no secrets)."""
         name = type(exc).__name__
         text = _redact(str(exc)) or fallback
+        raw_lower = str(exc).lower()
+        if "429" in raw_lower or "too many" in raw_lower or "rate limit" in raw_lower:
+            return BrokerError(
+                "rate limit (429): too many requests",
+                code="RATE_LIMIT",
+                http_status=429,
+            )
         if name in ("TokenException",):
             self._last_error = "authentication rejected by venue"
             return BrokerError(f"authentication rejected by venue: {text}", code="AUTH")

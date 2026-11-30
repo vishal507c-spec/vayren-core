@@ -597,3 +597,363 @@ def test_transient_broker_snapshot_does_not_cancel(
     service._watch_broker("fyers")
     assert service._broker_aborted is False
     assert service._engine._abort is False
+
+
+def test_active_job_events_separate_fields_handle_circuit_open_and_hide_empty_warning(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "AAATECH.db"
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "CREATE TABLE ohlcv ("
+            "candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
+            "low REAL, close REAL, volume INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv VALUES ('2024-01-02 09:15:00', 100.0, 102.0, 99.0, 101.0, 1000)"
+        )
+        conn.commit()
+
+    service = HistoricalDownloadService(str(tmp_path), _Manager(broker_id="fyers"))
+    service.refresh_universe(["AAATECH"])
+    service.handle_wire("dl:select:AAATECH")
+
+    service._busy = True
+    service._known_symbols = {"AAATECH"}
+    service._run_started_monotonic = time.monotonic()
+    service._status = service._empty_status()
+    service._status.update({"mode": "running", "run_broker": "FYERS", "run_rows": "0"})
+    service._on_engine_event(
+        {
+            "type": "job_start",
+            "broker": "FYERS",
+            "symbol": "AAATECH",
+            "interval": "15m",
+            "from_date": "2017-07-03",
+            "to_date": "2024-01-02",
+            "reason": "PARTIAL: missing head coverage",
+            "earliest": "2024-01-02 09:15",
+            "latest": "2024-01-02 09:15",
+        }
+    )
+    service._on_engine_event(
+        {
+            "type": "chunk_start",
+            "symbol": "AAATECH",
+            "interval": "15m",
+            "chunk": 1,
+            "total_chunks": 4,
+            "from_date": "2017-07-03",
+            "to_date": "2017-10-01",
+        }
+    )
+    service._on_engine_event(
+        {
+            "type": "waiting_retry",
+            "reason": "circuit_open",
+            "chunk": 1,
+            "retry_after_s": 15.0,
+            "retry_at": "16:20:00 IST",
+            "message": "Waiting to retry at 16:20:00 IST — venue circuit OPEN (request not sent)",
+        }
+    )
+    # Even if selection is cleared while busy, no "Select at least one stock." warning appears.
+    service.handle_wire("dl:clear-all")
+    waiting_snap = service.snapshot()
+    assert waiting_snap["plan"]["error"] == ""
+    wst = waiting_snap["status"]
+    assert wst["run_broker"] == "FYERS"
+    assert wst["run_symbol"] == "AAATECH"
+    assert wst["run_interval"] == "15m"
+    assert wst["run_chunk"] == "01/04 · 2017-07-03 → 2017-10-01"
+    assert wst["run_status"] == "Waiting to retry (16:20:00 IST)"
+    # Actual DB coverage must NOT reflect requested chunk 2017-07-03..2017-10-01!
+    assert wst["run_coverage"] == "2024-01-02 09:15 → 2024-01-02 09:15"
+    assert wst["run_rows"] == "0"
+
+    # Simulate failed request: must NOT increment rows or alter DB coverage.
+    service._on_engine_event(
+        {
+            "type": "chunk_aborted",
+            "symbol": "AAATECH",
+            "interval": "15m",
+            "chunk": 1,
+            "total_chunks": 4,
+            "reason": "fetch_failed",
+            "message": "Venue HTTP 500",
+        }
+    )
+    failed_snap = service.snapshot()["status"]
+    assert failed_snap["run_rows"] == "0"
+    assert failed_snap["run_coverage"] == "2024-01-02 09:15 → 2024-01-02 09:15"
+
+    # Simulated successful chunk adding 2 new rows while DB total is 3 -> run_rows shows 2!
+    service._on_engine_event(
+        {
+            "type": "chunk_done",
+            "symbol": "AAATECH",
+            "interval": "15m",
+            "chunk": 2,
+            "total_chunks": 4,
+            "from_date": "2024-01-02",
+            "to_date": "2024-01-03",
+            "new_rows": 2,
+            "db_total": 3,
+            "earliest": "2024-01-02 09:15",
+            "latest": "2024-01-02 09:45",
+            "pct": 50.0,
+        }
+    )
+    done_snap = service.snapshot()["status"]
+    assert done_snap["run_rows"] == "2"
+    assert done_snap["run_coverage"] == "2024-01-02 09:15 → 2024-01-02 09:45"
+    service._busy = False
+
+
+def test_active_broker_switch_even_when_old_connected_aborts_safely(tmp_path: Path) -> None:
+    class _DualConnectedManager(_Manager):
+        def is_connected(self, broker_id: str) -> bool:
+            _ = broker_id
+            return True  # both remain connected while UI active_broker switches
+
+    class FakeStop:
+        calls = 0
+
+        def wait(self, _seconds: float) -> bool:
+            self.calls += 1
+            return self.calls > 5
+
+    manager = _DualConnectedManager(broker_id="zerodha")
+    service = HistoricalDownloadService(str(tmp_path), manager)
+    cast(Any, service)._monitor_stop = FakeStop()
+    service._engine = type("E", (), {"_abort": False})()
+    service._watch_broker("fyers")
+    assert service._broker_aborted is True
+    assert service._engine._abort is True
+    assert "switched from fyers to zerodha" in service._broker_block.lower()
+
+
+def test_cancel_and_restart_via_service_resumes_from_committed_candles(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    monkeypatch.setattr(engine_module, "DATA_FOLDER", str(tmp_path))
+    monkeypatch.setattr(engine_module, "CHUNK_DELAY_MIN", 0.0)
+    monkeypatch.setattr(engine_module, "CHUNK_DELAY_MAX", 0.0)
+    monkeypatch.setattr(engine_module._throttle, "wait", lambda *_a, **_kw: True)
+    monkeypatch.setattr(engine_module, "is_market_open", lambda: False)
+    monkeypatch.setattr(engine_module, "_jitter_sleep", lambda *_a, **_kw: True)
+
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    target_min = today - timedelta(days=200)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+
+    requested_windows: list[tuple[str, datetime, datetime]] = []
+    first_chunk_committed = threading.Event()
+
+    class _StepAdapter:
+        def resolve_nse_symbols(self, symbols):
+            return [
+                {
+                    "tradingsymbol": sym,
+                    "instrument_token": 55501,
+                    "exchange": "NSE",
+                    "segment": "NSE",
+                    "venue_symbol": f"NSE:{sym}-EQ",
+                }
+                for sym in symbols
+            ]
+
+        def fetch_candles(self, symbol, _interval, start, end):
+            requested_windows.append((symbol, start, end))
+            if len(requested_windows) == 1:
+                first_chunk_committed.set()
+                return [
+                    {
+                        "date": start + timedelta(hours=9, minutes=15),
+                        "open": 50.0,
+                        "high": 52.0,
+                        "low": 49.0,
+                        "close": 51.0,
+                        "volume": 300,
+                    }
+                ]
+            time.sleep(0.15)
+            bar_day = end.replace(hour=15, minute=15, second=0, microsecond=0)
+            return [
+                {
+                    "date": start + timedelta(hours=9, minutes=15),
+                    "open": 51.0,
+                    "high": 53.0,
+                    "low": 50.0,
+                    "close": 52.0,
+                    "volume": 400,
+                },
+                {
+                    "date": bar_day,
+                    "open": 52.0,
+                    "high": 54.0,
+                    "low": 51.0,
+                    "close": 53.0,
+                    "volume": 450,
+                },
+            ]
+
+    class _LiveMgr(_Manager):
+        def __init__(self) -> None:
+            super().__init__(broker_id="fyers", connected=True, auth_valid=True)
+            self._adapter = _StepAdapter()
+
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return self._adapter
+
+    manager = _LiveMgr()
+    service = HistoricalDownloadService(str(tmp_path), manager)
+    service.refresh_universe(["AAATECH"])
+    service.handle_wire("dl:select:AAATECH")
+    progress: list[dict[str, Any]] = []
+    service.set_progress_emitter(progress.append)
+
+    res = service.handle_wire("dl:download")
+    assert res == {"ok": True, "broker": "fyers"}
+    assert first_chunk_committed.wait(timeout=5.0)
+    time.sleep(0.05)
+    assert service.handle_wire("dl:cancel")["ok"] is True
+
+    for _ in range(100):
+        if progress and progress[-1].get("kind") == "done":
+            break
+        time.sleep(0.05)
+    assert progress[-1]["mode"] == "failed"
+    assert "cancelled" in progress[-1]["note"].lower()
+    snap1 = service.snapshot()["status"]
+    assert snap1["run_broker"] == "FYERS"
+    assert int(snap1["run_rows"].replace(",", "")) >= 1
+    db_file = tmp_path / "AAATECH.db"
+    assert db_file.is_file()
+    with sqlite3.connect(db_file) as conn:
+        committed_max = conn.execute("SELECT MAX(candle_time) FROM ohlcv").fetchone()[0]
+
+    # Restart via UI Retry/Download button -> must resume after committed_max.
+    progress.clear()
+    requested_windows.clear()
+    res2 = service.handle_wire("dl:download")
+    assert res2 == {"ok": True, "broker": "fyers"}
+    for _ in range(100):
+        if progress and progress[-1].get("kind") == "done":
+            break
+        time.sleep(0.05)
+    assert progress[-1]["mode"] == "complete"
+    assert requested_windows
+    assert requested_windows[0][1].strftime("%Y-%m-%d %H:%M:%S") > committed_max
+
+
+def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    from app import headless
+
+    monkeypatch.setattr(engine_module, "DATA_FOLDER", str(tmp_path))
+    monkeypatch.setattr(engine_module, "CHUNK_DELAY_MIN", 0.0)
+    monkeypatch.setattr(engine_module, "CHUNK_DELAY_MAX", 0.0)
+    monkeypatch.setattr(engine_module._throttle, "wait", lambda *_a, **_kw: True)
+    monkeypatch.setattr(engine_module, "is_market_open", lambda: False)
+    monkeypatch.setattr(engine_module, "_jitter_sleep", lambda *_a, **_kw: True)
+
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    prior_day = today - timedelta(days=10)
+    head_day = today - timedelta(days=28)
+    target_min = today - timedelta(days=30)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+
+    db_file = tmp_path / "AAATECH.db"
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "CREATE TABLE ohlcv ("
+            "candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
+            "low REAL, close REAL, volume INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO ohlcv VALUES (?, 90.0, 91.0, 89.0, 90.5, 100)",
+            ((prior_day + timedelta(hours=9, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
+        )
+        conn.execute(
+            "INSERT INTO ohlcv VALUES (?, 90.5, 92.0, 90.0, 91.5, 120)",
+            ((head_day + timedelta(hours=9, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
+        )
+        conn.commit()
+    with sqlite3.connect(db_file) as conn:
+        rows_before = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
+
+    class _HeadlessAdapter:
+        def resolve_nse_symbols(self, symbols):
+            return [
+                {
+                    "tradingsymbol": sym,
+                    "instrument_token": 101000000010599,
+                    "exchange": "NSE",
+                    "segment": "NSE",
+                    "venue_symbol": f"NSE:{sym}-EQ",
+                }
+                for sym in symbols
+            ]
+
+        def fetch_candles(self, _symbol, _interval, start, end):
+            _ = start
+            # Include 1 duplicate already in DB + 1 new candle in missing tail.
+            return [
+                {
+                    "date": prior_day + timedelta(hours=9, minutes=15),
+                    "open": 90.0,
+                    "high": 91.0,
+                    "low": 89.0,
+                    "close": 90.5,
+                    "volume": 100,
+                },
+                {
+                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                    "open": 94.0,
+                    "high": 95.5,
+                    "low": 93.5,
+                    "close": 95.0,
+                    "volume": 250,
+                },
+            ]
+
+    class _HeadlessMgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _HeadlessAdapter()
+
+    orig_service = headless._DOWNLOAD_SERVICE
+    try:
+        headless._DOWNLOAD_SERVICE = None
+        svc = headless._ensure_download_service(str(tmp_path), _HeadlessMgr(broker_id="fyers"))
+        svc.refresh_universe(["AAATECH", "RELIANCE"])
+        progress: list[dict[str, Any]] = []
+        svc.set_progress_emitter(progress.append)
+
+        assert headless._download_action({"action": "dl:select:AAATECH"})["outcome"]["ok"] is True
+        assert headless._download_action({"action": "dl:interval:2"})["outcome"]["ok"] is True
+        dl_res = headless._download_action({"action": "dl:download"})
+        assert dl_res["outcome"]["ok"] is True
+
+        for _ in range(100):
+            if progress and progress[-1].get("kind") == "done":
+                break
+            time.sleep(0.05)
+
+        final_snap = svc.snapshot()
+        with sqlite3.connect(db_file) as conn:
+            rows_after = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
+        assert rows_before == 2
+        assert rows_after == 3
+        assert final_snap["status"]["mode"] == "complete"
+        assert final_snap["status"]["run_broker"] == "FYERS"
+        assert final_snap["status"]["run_symbol"] == "AAATECH"
+        assert final_snap["status"]["run_interval"] == "15m"
+        assert final_snap["status"]["run_rows"] == "1"  # duplicate ignored!
+    finally:
+        headless._DOWNLOAD_SERVICE = orig_service

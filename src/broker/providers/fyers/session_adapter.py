@@ -9,13 +9,17 @@ order execution: ``place_order``, ``cancel_order``, ``modify_order``,
 from __future__ import annotations
 
 import contextlib
+import csv
 import importlib
+import io
 import logging
 import queue
 import re
 import threading
 import time
 import urllib.parse
+import urllib.request
+import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -1546,7 +1550,10 @@ class FyersSessionAdapter:
                 }
             )
             body = self._raw_get_data(f"history?{query}")
-            if body.get("s") not in (None, "ok"):
+            status = body.get("s")
+            if status == "no_data":
+                return []
+            if status not in (None, "ok"):
                 raise BrokerError(
                     f"history rejected by venue: {body.get('message', '')}",
                     code=ErrorCode.NETWORK_ERROR,
@@ -1610,6 +1617,111 @@ class FyersSessionAdapter:
             }
             for r in rows
         ]
+
+    _NSE_CM_MASTER_URL = "https://public.fyers.in/sym_details/NSE_CM.csv"
+
+    def nse_instruments(self) -> list[dict[str, Any]]:
+        """NSE cash-equity symbol master from FYERS public symbol master CSV."""
+        cached = getattr(self, "_nse_instruments_cache", None)
+        if cached is not None:
+            return list(cached)
+        if not isinstance(getattr(self, "_http", None), _UrllibTransport):
+            return []
+        try:
+            with urllib.request.urlopen(self._NSE_CM_MASTER_URL, timeout=15) as resp:
+                raw_text = resp.read().decode("utf-8", errors="ignore")
+        except Exception as exc:
+            logger.warning("FYERS NSE_CM symbol master fetch failed: %s", exc)
+            return []
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for cols in csv.reader(io.StringIO(raw_text)):
+            if len(cols) < 10:
+                continue
+            venue_sym = cols[9].strip().upper()
+            if not (venue_sym.startswith("NSE:") and venue_sym.endswith("-EQ")):
+                continue
+            sym = venue_sym[4:-3].strip()
+            if not sym or sym in seen:
+                continue
+            seen.add(sym)
+            fytoken = cols[0].strip()
+            try:
+                token = int(fytoken) if fytoken else zlib.crc32(venue_sym.encode("utf-8"))
+            except ValueError:
+                token = zlib.crc32(venue_sym.encode("utf-8"))
+            rows.append(
+                {
+                    "tradingsymbol": sym,
+                    "exchange": "NSE",
+                    "segment": "NSE",
+                    "instrument_type": "EQ",
+                    "instrument_token": token,
+                    "venue_symbol": venue_sym,
+                    "fytoken": fytoken,
+                    "broker": "fyers",
+                }
+            )
+        self._nse_instruments_cache = rows
+        return list(rows)
+
+    def resolve_nse_symbols(self, symbols: Iterable[str]) -> list[dict[str, Any]]:
+        """Resolve specific NSE equity symbols via FYERS master and session quotes."""
+        wanted: list[str] = []
+        for raw in symbols:
+            clean = str(raw or "").strip().upper()
+            if clean.startswith("NSE:"):
+                clean = clean[4:]
+            if clean.endswith("-EQ"):
+                clean = clean[:-3]
+            if clean and clean not in wanted:
+                wanted.append(clean)
+        if not wanted:
+            return []
+        master = self.nse_instruments()
+        by_sym = {str(r["tradingsymbol"]).upper(): r for r in master}
+        out: list[dict[str, Any]] = []
+        missing: list[str] = []
+        for sym in wanted:
+            row = by_sym.get(sym)
+            if row is not None:
+                out.append(dict(row))
+            else:
+                missing.append(sym)
+        if missing and hasattr(self, "quotes"):
+            for i in range(0, len(missing), 50):
+                batch = missing[i : i + 50]
+                try:
+                    quoted = self.quotes(batch)
+                except AuthError:
+                    raise
+                except Exception as exc:
+                    if not master:
+                        logger.debug("FYERS quote symbol resolution skipped: %s", exc)
+                    quoted = {}
+                for sym in batch:
+                    info = quoted.get(sym) or quoted.get(self.to_venue_symbol(sym)) or {}
+                    if not isinstance(info, dict) or not info:
+                        continue
+                    fytoken = str(info.get("fyToken") or info.get("fytoken") or "").strip()
+                    venue_sym = self.to_venue_symbol(sym)
+                    try:
+                        token = int(fytoken) if fytoken else zlib.crc32(venue_sym.encode("utf-8"))
+                    except ValueError:
+                        token = zlib.crc32(venue_sym.encode("utf-8"))
+                    out.append(
+                        {
+                            "tradingsymbol": sym,
+                            "exchange": "NSE",
+                            "segment": "NSE",
+                            "instrument_type": "EQ",
+                            "instrument_token": token,
+                            "venue_symbol": venue_sym,
+                            "fytoken": fytoken,
+                            "broker": "fyers",
+                        }
+                    )
+        return out
 
     def market_status(self) -> dict[str, str]:
         """Provider market status per exchange segment (authoritative)."""

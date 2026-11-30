@@ -531,6 +531,7 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     let dl_status = &dl.status;
     ui.set_market_dl_status(DlStatus {
         mode: dl_status.mode.clone().into(),
+        broker: dl_status.broker.clone().into(),
         status: dl_status.status.clone().into(),
         symbol: dl_status.symbol.clone().into(),
         interval: dl_status.interval.clone().into(),

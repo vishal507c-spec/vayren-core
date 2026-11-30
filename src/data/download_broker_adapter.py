@@ -1,27 +1,23 @@
-"""Minimal KiteConnect-shaped seam for the preserved historical engine.
+"""KiteConnect-shaped seam for the Mode 1 historical download engine.
 
-The original standalone engine calls exactly two KiteConnect methods:
-``instruments(exchange)`` and ``historical_data(...)``. This module supplies
-those two calls from the broker that is authenticated and CONNECTED in
-VAYREN's SYSTEM UI, using only the public broker entrypoints (the registry
-factory and the manager's read-only adapter). It adds no download logic:
-parsing, retries, throttling, chunking, database writes and recovery stay in
-the preserved engine.
+Every request routes through the SINGLE broker that is authenticated and active
+in VAYREN's SYSTEM UI (`BrokerManager` — local or remote EC2 gateway). No
+separate Selenium/TOTP/token-file login is ever invoked here:
+- When FYERS is active: symbol resolution and candles both use FYERS.
+- When Zerodha is active: symbol resolution and candles both use Kite.
 
-Broker selection is fail-closed: no CONNECTED broker -> no download.
+Broker selection is fail-closed: no active connected session -> no download.
 """
 
 from __future__ import annotations
 
 import csv
 import os
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
-from data.provider.factory import build_provider
-from data.settings import DownloadSettings
-
-# Kite interval ids used by the preserved engine -> canonical VAYREN intervals.
+# Kite interval ids used by the historical engine -> canonical VAYREN intervals.
 _KITE_TO_CANONICAL: dict[str, str] = {
     "minute": "1m",
     "5minute": "5m",
@@ -30,6 +26,23 @@ _KITE_TO_CANONICAL: dict[str, str] = {
     "60minute": "1h",
     "day": "1d",
 }
+
+_ZERODHA_CHUNK_DAYS: dict[str, int] = {
+    "1m": 60,
+    "5m": 100,
+    "15m": 200,
+    "30m": 200,
+    "1h": 400,
+    "1d": 2000,
+}
+
+
+class BrokerValidationError(RuntimeError):
+    """Non-retriable venue request/range validation error (e.g. HTTP 400/422)."""
+
+    def __init__(self, message: str, *, http_status: int = 422) -> None:
+        super().__init__(message)
+        self.http_status = http_status
 
 
 def _universe_symbol_rows(symbols_csv: str) -> list[dict[str, Any]]:
@@ -63,7 +76,7 @@ def _universe_symbol_rows(symbols_csv: str) -> list[dict[str, Any]]:
 
 
 class SelectedBrokerKite:
-    """The two-call surface the original engine expects from KiteConnect."""
+    """The two-call surface the historical engine expects, backed by UI session."""
 
     def __init__(
         self,
@@ -71,22 +84,67 @@ class SelectedBrokerKite:
         symbols_csv: str,
         provider: Any = None,
         fyers: Any = None,
+        *,
+        symbols: Iterable[str] | None = None,
     ) -> None:
-        self._broker_id = broker_id
+        self._broker_id = str(broker_id or "").strip().lower()
+        self._symbols_csv = symbols_csv
         self._provider = provider
         self._fyers = fyers
-        self._rows = _universe_symbol_rows(symbols_csv)
-        self._by_token = {
-            int(row["instrument_token"]): str(row["tradingsymbol"]) for row in self._rows
-        }
+        self._requested_symbols = [
+            str(sym or "").strip().upper() for sym in (symbols or ()) if str(sym or "").strip()
+        ]
+        self._rows: list[dict[str, Any]] = []
+        self._by_token: dict[int, str] = {}
 
     @property
     def broker_id(self) -> str:
         return self._broker_id
 
+    def chunk_days_for(self, interval: str) -> int:
+        """Maximum safe chunk days per historical API request for active broker."""
+        canon = _KITE_TO_CANONICAL.get(str(interval), str(interval).lower())
+        if self._broker_id == "fyers":
+            return 365 if canon == "1d" else 90
+        if self._broker_id == "zerodha":
+            return _ZERODHA_CHUNK_DAYS.get(canon, 200)
+        return 200
+
+    def min_history_date(self, interval: str) -> datetime | None:
+        """Earliest historical boundary supported by the active broker, or None."""
+        canon = _KITE_TO_CANONICAL.get(str(interval), str(interval).lower())
+        if self._broker_id == "fyers" and canon != "1d":
+            return datetime(2017, 7, 3)
+        return None
+
+    def _active_adapter(self) -> Any:
+        return self._provider if self._provider is not None else self._fyers
+
+    def _index_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self._rows = [dict(r) for r in rows]
+        self._by_token = {}
+        for row in self._rows:
+            sym = str(row.get("tradingsymbol") or "").strip().upper()
+            tok = row.get("instrument_token")
+            if sym and tok is not None:
+                self._by_token[int(tok)] = sym
+        return [dict(r) for r in self._rows]
+
     def instruments(self, exchange: str = "NSE") -> list[dict[str, Any]]:
-        _ = exchange  # Kite signature compatibility; the universe is NSE-only.
-        return [dict(row) for row in self._rows]
+        """Resolve NSE equity instruments exclusively via the active broker."""
+        adapter = self._active_adapter()
+        if adapter is not None:
+            if hasattr(adapter, "resolve_nse_symbols") and self._requested_symbols:
+                rows = list(adapter.resolve_nse_symbols(self._requested_symbols))
+                return self._index_rows(rows)
+            if hasattr(adapter, "nse_instruments"):
+                rows = list(adapter.nse_instruments())
+                return self._index_rows(rows)
+            if hasattr(adapter, "instruments"):
+                rows = list(adapter.instruments(exchange))
+                return self._index_rows(rows)
+        # Fallback strictly for minimal unit-test doubles lacking instrument methods.
+        return self._index_rows(_universe_symbol_rows(self._symbols_csv))
 
     def historical_data(
         self,
@@ -104,21 +162,26 @@ class SelectedBrokerKite:
         canonical = _KITE_TO_CANONICAL.get(str(interval))
         if canonical is None:
             raise RuntimeError(f"invalid interval: {interval!r}")
-        adapter = self._provider if self._provider is not None else self._fyers
+        adapter = self._active_adapter()
         try:
-            return list(adapter.fetch_candles(symbol, canonical, from_date, to_date))
+            if hasattr(adapter, "fetch_candles"):
+                return list(adapter.fetch_candles(symbol, canonical, from_date, to_date))
+            return list(
+                adapter.historical_data(int(instrument_token), from_date, to_date, interval)
+            )
         except Exception as exc:
+            # Never mask an already-open API circuit as a generic or auth error.
+            if getattr(exc, "http_status", None) == 503 or "circuit open" in str(exc).lower():
+                raise
             message = str(exc)
             lowered = message.lower()
             status = getattr(exc, "http_status", None)
-            # FYERS rejects windows outside the account's history entitlement
-            # (and dates before listing) with HTTP 422 "Invalid input". That is
-            # a genuine NO-DATA answer for this chunk, not an expired token.
-            # Returning [] lets the PRESERVED engine's own head-sweep/boundary
-            # and no-data rules run unchanged.
             if status == 422 or ("422" in lowered and "invalid" in lowered):
-                return []
-            if "429" in lowered or "rate" in lowered:
+                raise BrokerValidationError(
+                    f"venue rejected historical request (HTTP 422): {message}",
+                    http_status=422,
+                ) from exc
+            if status == 429 or "429" in lowered or "rate" in lowered:
                 raise RuntimeError(f"rate limited by venue (HTTP 429): {message}") from exc
             if any(
                 marker in lowered
@@ -133,7 +196,7 @@ class SelectedBrokerKite:
 def _selected_broker(broker_manager: Any) -> str:
     """Fail-closed resolution of the broker selected+CONNECTED in SYSTEM."""
     snapshot = broker_manager.snapshot() or {}
-    broker_id = str(snapshot.get("active_broker") or "").strip()
+    broker_id = str(snapshot.get("active_broker") or "").strip().lower()
     if not broker_id or broker_id == "paper":
         raise RuntimeError(
             "No broker CONNECTED in VAYREN SYSTEM UI — historical download not started. "
@@ -145,7 +208,16 @@ def _selected_broker(broker_manager: Any) -> str:
             "historical download not started."
         )
     session = broker_manager.get_session_snapshot(broker_id) or {}
-    state = str(session.get("state") or "").strip()
+    auth_valid = session.get("auth_valid")
+    if auth_valid is False:
+        raise RuntimeError(
+            f"Broker {broker_id!r} session authentication failed/expired — "
+            "historical download not started."
+        )
+    state = str(session.get("state") or "").strip().upper()
+    # Post-market sessions can be DEGRADED on order WebSocket while REST auth stays valid.
+    if state == "DEGRADED" and auth_valid is True:
+        return broker_id
     if state and state != "CONNECTED":
         raise RuntimeError(
             f"Broker {broker_id!r} session state is {state!r}, not CONNECTED — "
@@ -155,26 +227,30 @@ def _selected_broker(broker_manager: Any) -> str:
 
 
 def build_selected_broker_shim(
-    broker_manager: Any, data_dir: str | None = None
+    broker_manager: Any,
+    data_dir: str | None = None,
+    *,
+    symbols: Iterable[str] | None = None,
 ) -> SelectedBrokerKite:
-    """Build the Kite-shaped seam from VAYREN's public auth infrastructure."""
+    """Build the Kite-shaped seam exclusively from the UI's active verified session."""
     broker_id = _selected_broker(broker_manager)
     symbols_csv = os.path.join(
         str(data_dir or os.path.dirname(os.path.abspath(__file__))), "symbols.csv"
     )
-
-    if broker_id == "zerodha":
-        settings = DownloadSettings(data_dir=data_dir or os.getcwd(), provider="zerodha")
-        provider = build_provider(settings)
-        return SelectedBrokerKite(broker_id, symbols_csv, provider=provider)
-
     adapter = broker_manager.read_only_adapter(broker_id)
-    if adapter is None or not hasattr(adapter, "fetch_candles"):
+    if adapter is None or (
+        not hasattr(adapter, "fetch_candles") and not hasattr(adapter, "historical_data")
+    ):
         raise RuntimeError(
             f"No authenticated historical session for broker {broker_id!r} — "
             "historical download not started."
         )
-    return SelectedBrokerKite(broker_id, symbols_csv, fyers=adapter)
+    return SelectedBrokerKite(
+        broker_id,
+        symbols_csv,
+        fyers=adapter,
+        symbols=symbols,
+    )
 
 
-__all__ = ["SelectedBrokerKite", "build_selected_broker_shim"]
+__all__ = ["BrokerValidationError", "SelectedBrokerKite", "build_selected_broker_shim"]

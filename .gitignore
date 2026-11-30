@@ -84,3 +84,4 @@ uv.lock
 # Preserved historical download engine runtime artifacts (regenerable)
 /src/data/logs/
 /src/data/symbols.csv
+/live/

@@ -284,6 +284,7 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
     let s = &d.status;
     ui.set_dl_status(DlStatus {
         mode: s.mode.clone().into(),
+        broker: s.broker.clone().into(),
         status: s.status.clone().into(),
         symbol: s.symbol.clone().into(),
         interval: s.interval.clone().into(),

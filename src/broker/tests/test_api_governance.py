@@ -164,9 +164,24 @@ def test_bypass_circuit_allows_one_read_on_behalf_of_a_risk_reducing_call() -> N
         == "order book"
     )
 
-    # Without the bypass the very same read is refused.
-    with pytest.raises(CircuitOpenError):
+    # Without the bypass the very same read is refused, carrying cooldown info.
+    with pytest.raises(CircuitOpenError) as exc_info:
         governor.call("GET orders", lambda: "order book", call_class=CallClass.READ)
+    assert exc_info.value.retry_after_s is not None
+    assert exc_info.value.retry_after_s > 0.0
+    assert exc_info.value.retry_at is not None
+
+    # HTTP 422 validation errors must never trip the read circuit.
+    def reject_422() -> None:
+        err = RuntimeError("Invalid input (HTTP 422)")
+        err.http_status = 422  # type: ignore[attr-defined]
+        raise err
+
+    fresh = APIGovernor()
+    for _ in range(6):
+        with pytest.raises(RuntimeError, match="422"):
+            fresh.call("history", reject_422, call_class=CallClass.READ)
+    assert fresh.read_circuit.state == CircuitBreakerState.CLOSED
 
 
 def test_historical_cache_reuses_until_ttl_and_invalidates(

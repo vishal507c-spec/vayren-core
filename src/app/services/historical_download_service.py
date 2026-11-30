@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,28 @@ _QUICK_DAYS = {"1M": 30, "3M": 90, "6M": 180, "1Y": 365, "MAX": 3650}
 # panel samples a bounded, clearly-labelled set; the preserved engine still
 # derives FULL coverage itself before downloading anything.
 _COVERAGE_SAMPLE_LIMIT = 8
+
+_ENGINE_LOG_TAGS = frozenset(
+    {
+        "HISTDL",
+        "FETCH",
+        "QUEUE",
+        "SCANNER",
+        "SWEEP",
+        "CLEANUP",
+        "CANDLEDB",
+        "AUTH",
+        "MIGRATION",
+        "1M",
+        "3M",
+        "5M",
+        "10M",
+        "15M",
+        "30M",
+        "1H",
+        "1D",
+    }
+)
 
 
 class _LogCapture(logging.Handler):
@@ -87,7 +110,13 @@ class HistoricalDownloadService:
         self._broker_block = ""
         self._broker_aborted = False
         self._last_error = ""
+        self._market_open_msg = ""
         self._all_complete = False
+        self._committed_rows = 0
+        self._has_structured_events = False
+        self._text_chunk_rows: dict[tuple[str, str], int] = {}
+        self._known_symbols: set[str] = set()
+        self._run_started_monotonic = 0.0
         self._engine_print_original: Any = None
         self._engine_print_had_attr = False
         self._monitor_stop = threading.Event()
@@ -205,7 +234,7 @@ class HistoricalDownloadService:
         return broker_id
 
     def _watch_broker(self, broker_id: str) -> None:
-        """Abort ONLY on a sustained, authoritative SYSTEM broker loss.
+        """Abort ONLY on a sustained, authoritative SYSTEM broker loss or switch.
 
         A desktop reconnect or an unrelated SYSTEM snapshot refresh must not
         cancel a healthy download. This watcher uses the manager's read-only
@@ -213,31 +242,54 @@ class HistoricalDownloadService:
         unhealthy checks before touching the engine's own abort flag.
         """
         misses = 0
+        last_reason = "SYSTEM broker changed or disconnected - download stopped"
+        expected_broker = broker_id.strip().lower()
         while not self._monitor_stop.wait(1.0):
             healthy = False
+            reason = "SYSTEM broker changed or disconnected - download stopped"
             try:
                 manager = self._broker_manager
-                if manager is not None and manager.is_connected(broker_id):
-                    state = manager.state(broker_id) or {}
-                    status = state.get("status")
-                    text = getattr(status, "value", str(status or ""))
-                    healthy = text in (
-                        "CONNECTED",
-                        "LIVE_READY",
-                        "MARKET_DATA_NOT_READY",
-                        "EXECUTION_NOT_READY",
-                    )
+                if manager is not None:
+                    snap = manager.snapshot() or {}
+                    active = str(snap.get("active_broker") or "").strip().lower()
+                    if active != expected_broker:
+                        reason = (
+                            f"SYSTEM broker changed or disconnected "
+                            f"(active broker switched from {broker_id} to {active or 'none'})"
+                        )
+                    elif manager.is_connected(broker_id):
+                        get_sess = getattr(manager, "get_session_snapshot", None)
+                        sess = get_sess(broker_id) if callable(get_sess) else None
+                        if isinstance(sess, dict) and sess.get("auth_valid") is False:
+                            reason = (
+                                "SYSTEM broker changed or disconnected "
+                                f"({broker_id} authentication expired)"
+                            )
+                        else:
+                            state = manager.state(broker_id) or {}
+                            status = state.get("status")
+                            text = getattr(status, "value", str(status or ""))
+                            healthy = text in (
+                                "CONNECTED",
+                                "LIVE_READY",
+                                "MARKET_DATA_NOT_READY",
+                                "EXECUTION_NOT_READY",
+                            )
             except Exception:  # noqa: BLE001 - fail closed, but only after repeats
                 healthy = False
-            misses = 0 if healthy else misses + 1
+            if healthy:
+                misses = 0
+                continue
+            misses += 1
+            last_reason = reason
             if misses < 3:
                 continue
             with self._lock:
                 self._broker_aborted = True
-                self._broker_block = "SYSTEM broker changed or disconnected - download stopped"
+                self._broker_block = last_reason
                 if self._engine is not None:
                     self._engine._abort = True
-            self._note("SYSTEM broker changed or disconnected - download stopping safely.")
+            self._note(f"{last_reason} - download stopping safely.")
             return
 
     # ── engine driver ────────────────────────────────────────────────────────
@@ -300,28 +352,51 @@ class HistoricalDownloadService:
             self._cancel.clear()
             self._chunks = 0
             self._last_error = ""
+            self._market_open_msg = ""
             self._all_complete = False
+            self._committed_rows = 0
+            self._has_structured_events = False
+            self._text_chunk_rows.clear()
+            self._known_symbols = {s.strip().upper() for s in self._selected if s.strip()}
+            self._run_started_monotonic = time.monotonic()
             self._busy = True
             self._log.clear()
             self._status = self._empty_status()
+            first_sym = self._selected[0] if self._selected else ""
+            init_cov = (
+                self._db_actual_bounds_str(first_sym)
+                if len(self._selected) == 1 and first_sym
+                else "Derived per symbol from candle DB"
+            )
+            broker_label = broker_id.upper()
+            init_range = (
+                f"{engine_module.target_start_dt().date().isoformat()} → "
+                f"{datetime.now().date().isoformat()}"
+            )
+            run_sym = first_sym if len(self._selected) == 1 else ", ".join(self._selected[:6])
             self._status.update(
                 {
                     "mode": "running",
+                    "run_broker": broker_label,
                     "run_status": "Downloading",
-                    "run_symbol": ", ".join(self._selected[:6]),
+                    "run_symbol": run_sym,
                     "run_interval": self._interval,
-                    "run_range": "Derived from candle DBs (10 years)",
-                    "progress_note": (f"Downloading with {broker_id} connected in SYSTEM…"),
+                    "run_range": init_range,
+                    "run_chunk": "Preparing…",
+                    "run_rows": "0",
+                    "run_coverage": init_cov,
+                    "progress_note": f"Starting Mode 1 download via {broker_label}…",
                 }
             )
             engine = engine_module.HistoricalDownloadEngine()
+            if hasattr(engine, "set_event_callback"):
+                engine.set_event_callback(self._on_engine_event)
             self._engine = engine
             self._broker_aborted = False
             self._monitor_stop.clear()
             self._capture = _LogCapture(self._on_engine_log)
             engine_module.log.addHandler(self._capture)
-            # The preserved engine reports real progress/chunk/row counters
-            # through print(). Capture those lines at the module boundary only
+            # Capture engine console output at the module boundary only
             # (never by replacing global stdout, which is the backend's IPC).
             engine_mod: Any = engine_module
             self._engine_print_had_attr = hasattr(engine_mod, "print")
@@ -344,12 +419,19 @@ class HistoricalDownloadService:
                     engine.run()
                     if self._broker_aborted:
                         self._finish("failed", self._broker_block)
+                    elif self._market_open_msg:
+                        self._finish("failed", self._market_open_msg)
+                    elif self._cancel.is_set():
+                        msg = (
+                            f"Download cancelled by user — {self._committed_rows:,} "
+                            "committed candle(s) saved in DB."
+                        )
+                        self._finish("failed", msg)
                     elif getattr(engine, "_abort", False):
-                        # The engine's OWN safety rules aborted it (token,
-                        # rate limit, no-data boundary). Never claim success.
                         reason = self._last_error or "Engine aborted before completion"
                         self._finish("failed", reason)
                     elif self._all_complete:
+                        self._populate_complete_stats()
                         self._finish("complete", "Download complete")
                     else:
                         reason = self._last_error or "Engine finished without completion proof"
@@ -368,53 +450,214 @@ class HistoricalDownloadService:
             self._thread.start()
             return {"ok": True, "broker": broker_id}
 
-    def _on_engine_log(self, line: str) -> None:
-        """Parse the preserved engine's OWN log/print lines into status facts.
+    def _db_actual_bounds_str(self, symbol: str) -> str:
+        """Read actual MIN(candle_time)/MAX(candle_time) directly from the candle DB."""
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return "No candles in DB yet"
+        candidates = [
+            os.path.join(self._data_dir, f"{re.sub(r'[^A-Za-z0-9_]', '', sym)}.db"),
+            os.path.join(self._data_dir, f"{re.sub(r'[^A-Za-z0-9_-]', '', sym)}.db"),
+        ]
+        path = next((p for p in candidates if os.path.isfile(p)), "")
+        if not path:
+            return "No candles in DB yet"
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            raw = conn.execute(
+                "SELECT MIN(candle_time), MAX(candle_time), COUNT(*) FROM ohlcv"
+            ).fetchone()
+            if not raw or not raw[2] or not raw[0] or not raw[1]:
+                return "No candles in DB yet"
+            return f"{str(raw[0])[:16]} → {str(raw[1])[:16]}"
+        except sqlite3.Error:
+            return "No candles in DB yet"
+        finally:
+            if conn is not None:
+                conn.close()
 
-        No percentage is invented: the engine prints ``n/total`` and its own
-        percentage after each chunk, and logs real row counts. Errors and
-        completion proof are read from the same stream.
-        """
+    def _populate_complete_stats(self) -> None:
+        with self._lock:
+            elapsed_s = max(0.0, time.monotonic() - self._run_started_monotonic)
+            mins, secs = divmod(int(elapsed_s), 60)
+            sym = self._status.get("run_symbol") or (self._selected[0] if self._selected else "")
+            cov = (
+                self._db_actual_bounds_str(sym)
+                if sym and "," not in str(sym)
+                else self._status.get("run_coverage", "")
+            )
+            if cov and sym and "," not in str(sym):
+                self._status["run_coverage"] = cov
+            self._status["complete_status"] = "Download complete"
+            self._status["complete_rows"] = f"{self._committed_rows:,} new candle(s)"
+            self._status["complete_coverage"] = cov or "No candles in DB yet"
+            self._status["complete_duration"] = f"{mins:02d}:{secs:02d}"
+            self._status["complete_size"] = f"~{self._committed_rows * 64 / 1024:.1f} KB"
+
+    def _on_engine_event(self, event: dict[str, Any]) -> None:
+        """Consume structured facts emitted directly by the download engine."""
+        kind = str(event.get("type") or "")
+        with self._lock:
+            if kind == "market_open":
+                msg = str(event.get("message") or "Market is open — historical download disabled.")
+                self._market_open_msg = msg
+                self._last_error = msg
+                self._status["run_status"] = "Blocked (Market Open)"
+                self._status["progress_note"] = msg
+                return
+            self._has_structured_events = True
+            if kind == "broker_ready":
+                broker = str(event.get("broker") or "").strip().upper()
+                if broker:
+                    self._status["run_broker"] = broker
+            elif kind == "job_start":
+                broker = str(event.get("broker") or "").strip().upper()
+                if broker:
+                    self._status["run_broker"] = broker
+                sym = str(event.get("symbol") or "").strip()
+                if sym:
+                    self._status["run_symbol"] = sym
+                iv = str(event.get("interval") or "").strip()
+                if iv:
+                    self._status["run_interval"] = iv
+                from_d = str(event.get("from_date") or "")
+                to_d = str(event.get("to_date") or "")
+                reason = str(event.get("reason") or "")
+                suffix = f" ({reason})" if reason else ""
+                self._status["run_range"] = f"{from_d} → {to_d}{suffix}"
+                earliest = str(event.get("earliest") or "")
+                latest = str(event.get("latest") or "")
+                self._status["run_coverage"] = (
+                    f"{earliest} → {latest}" if (earliest and latest) else "No candles in DB yet"
+                )
+                self._status["run_status"] = "Downloading"
+            elif kind == "chunk_start":
+                sym = str(event.get("symbol") or self._status.get("run_symbol") or "")
+                iv = str(event.get("interval") or self._status.get("run_interval") or "")
+                n = int(event.get("chunk") or 1)
+                tot = max(1, int(event.get("total_chunks") or 1))
+                from_d = str(event.get("from_date") or "")
+                to_d = str(event.get("to_date") or "")
+                if sym:
+                    self._status["run_symbol"] = sym
+                if iv:
+                    self._status["run_interval"] = iv
+                self._status["run_status"] = "Downloading"
+                self._status["run_chunk"] = f"{n:02d}/{tot:02d} · {from_d} → {to_d}"
+                self._status["progress_note"] = (
+                    f"Requesting {sym} [{iv}] chunk {n:02d}/{tot:02d} ({from_d} → {to_d})"
+                )
+            elif kind == "waiting_retry":
+                retry_at = str(event.get("retry_at") or "").strip()
+                retry_after = event.get("retry_after_s")
+                msg = str(event.get("message") or "").strip()
+                if retry_at:
+                    status_txt = f"Waiting to retry ({retry_at})"
+                elif retry_after is not None:
+                    status_txt = f"Waiting to retry (in {retry_after}s)"
+                else:
+                    status_txt = "Waiting to retry"
+                self._status["run_status"] = status_txt
+                self._status["progress_note"] = msg or status_txt
+            elif kind == "chunk_done":
+                new_rows = int(event.get("new_rows") or 0)
+                self._committed_rows += new_rows
+                self._status["run_status"] = "Downloading"
+                self._status["run_rows"] = f"{self._committed_rows:,}"
+                earliest = str(event.get("earliest") or "")
+                latest = str(event.get("latest") or "")
+                self._status["run_coverage"] = (
+                    f"{earliest} → {latest}" if (earliest and latest) else "No candles in DB yet"
+                )
+                pct = float(event.get("pct") or 0.0)
+                self._status["progress_pct"] = min(99.0, pct)
+                elapsed_s = max(0.001, time.monotonic() - self._run_started_monotonic)
+                mins, secs = divmod(int(elapsed_s), 60)
+                self._status["perf_elapsed"] = f"{mins:02d}:{secs:02d}"
+                self._status["perf_rows"] = f"{self._committed_rows / elapsed_s:.1f}"
+                self._status["perf_size"] = f"~{self._committed_rows * 64 / 1024:.1f} KB"
+            elif kind == "chunk_aborted":
+                msg = str(event.get("message") or event.get("reason") or "Request failed")
+                self._last_error = msg
+                self._status["run_status"] = (
+                    "Cancelling…" if event.get("reason") == "aborted" else "Failed"
+                )
+                self._status["progress_note"] = msg
+            elif kind == "symbol_done":
+                earliest = str(event.get("earliest") or "")
+                latest = str(event.get("latest") or "")
+                if earliest and latest:
+                    self._status["run_coverage"] = f"{earliest} → {latest}"
+            elif kind == "error":
+                msg = str(event.get("message") or "Download error")
+                self._last_error = msg
+                self._status["progress_note"] = msg
+            elif kind == "complete":
+                self._all_complete = True
+
+    def _on_engine_log(self, line: str) -> None:
+        """Capture engine log/print lines and handle legacy text-only progress."""
         lowered = line.lower()
         with self._lock:
             self._log.append(line)
-            self._status["progress_note"] = line
+            if not self._has_structured_events:
+                self._status["progress_note"] = line
+            if "market is open" in lowered and "disabled" in lowered and not self._market_open_msg:
+                self._market_open_msg = line.strip()
             if any(
                 marker in lowered
-                for marker in ("token expired", "[fetch]", "rate limit", "rejected", "error")
+                for marker in (
+                    "token expired",
+                    "[fetch]",
+                    "rate limit",
+                    "rejected",
+                    "error",
+                    "symbol resolution failed",
+                )
             ):
                 self._last_error = line.strip()
             if (
                 "All symbols DOWNLOAD_COMPLETE" in line
+                or "No download jobs — all historical ranges covered" in line
                 or "No download jobs - all historical ranges covered" in line
             ):
                 self._all_complete = True
 
-            pair = re.search(r"(\d+)\s*/\s*(\d+)", line)
-            rows = re.search(r"\+\s*([\d,]+)\s*rows", line)
-            db_total = re.search(r"DB=([\d,]+)", line)
-            pct = re.search(r"([\d]+\.[\d]+)\s*%", line)
-            symbol = re.search(r"\[([A-Z0-9][A-Z0-9._-]*)\]", line)
-            if symbol:
-                self._status["run_symbol"] = symbol.group(1)
-            if pair:
-                self._chunks = int(pair.group(2))
-                self._status["run_chunk"] = f"{pair.group(1)}/{pair.group(2)}"
-            elif "chunk" in lowered and rows:
-                self._chunks += 1
-                self._status["run_chunk"] = str(self._chunks)
-            if pct:
-                self._status["progress_pct"] = min(99.0, float(pct.group(1)))
-            elif pair:
-                done, total = int(pair.group(1)), max(1, int(pair.group(2)))
-                self._status["progress_pct"] = min(99.0, done * 100.0 / total)
-            if db_total:
-                self._status["run_rows"] = db_total.group(1)
-            elif rows:
-                self._status["run_rows"] = rows.group(1)
-            dates = re.findall(r"\d{4}-\d{2}-\d{2}", line)
-            if len(dates) >= 2:
-                self._status["run_coverage"] = f"{dates[0]} to {dates[1]}"
+            if not self._has_structured_events:
+                pair = re.search(r"(\d+)\s*/\s*(\d+)", line)
+                chunk_num = re.search(r"\bchunk\s+(\d+)\b", lowered)
+                rows = re.search(r"\+\s*([\d,]+)\s*rows", line)
+                pct = re.search(r"([\d]+\.[\d]+)\s*%", line)
+                symbol_match = re.search(r"\[([A-Z0-9][A-Z0-9._&-]*)\]", line)
+                if symbol_match:
+                    candidate = symbol_match.group(1).upper()
+                    if candidate in self._known_symbols or candidate not in _ENGINE_LOG_TAGS:
+                        self._status["run_symbol"] = candidate
+                        self._status["run_coverage"] = self._db_actual_bounds_str(candidate)
+                if pair:
+                    self._chunks = int(pair.group(2))
+                    self._status["run_chunk"] = f"{pair.group(1)}/{pair.group(2)}"
+                elif chunk_num and rows:
+                    self._chunks += 1
+                    self._status["run_chunk"] = chunk_num.group(1)
+                if pct:
+                    self._status["progress_pct"] = min(99.0, float(pct.group(1)))
+                elif pair:
+                    done, total = int(pair.group(1)), max(1, int(pair.group(2)))
+                    self._status["progress_pct"] = min(99.0, done * 100.0 / total)
+                if rows:
+                    chunk_key_idx = (
+                        str(int(pair.group(1)))
+                        if pair
+                        else (chunk_num.group(1) if chunk_num else str(self._chunks))
+                    )
+                    sym_key = str(self._status.get("run_symbol") or "")
+                    self._text_chunk_rows[(sym_key, chunk_key_idx)] = int(
+                        rows.group(1).replace(",", "")
+                    )
+                    self._committed_rows = sum(self._text_chunk_rows.values())
+                    self._status["run_rows"] = f"{self._committed_rows:,}"
         if self._progress is not None:
             self._progress({"kind": "log", "line": line})
 
@@ -569,6 +812,7 @@ class HistoricalDownloadService:
     def _empty_status() -> dict[str, Any]:
         return {
             "mode": "idle",
+            "run_broker": "",
             "run_status": "",
             "run_symbol": "",
             "run_interval": "",
@@ -605,8 +849,11 @@ class HistoricalDownloadService:
             missing = [symbol for symbol in universe if symbol not in set(with_candles)]
             source = self._universe_source
             catalog_error = self._universe_error
+            active_job = bool(self._busy) or status.get("mode") in ("pending", "running")
             if not universe:
                 error = catalog_error or "NSE instrument master unavailable"
+            elif active_job:
+                error = self._broker_block or ""
             else:
                 error = self._broker_block or ("" if selected else "Select at least one stock.")
             universe_text = (

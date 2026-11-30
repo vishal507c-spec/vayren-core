@@ -75,13 +75,22 @@ class CallClass(StrEnum):
 class CircuitOpenError(RuntimeError):
     """The governor refused a call while its circuit is open."""
 
-    def __init__(self, method_name: str, call_class: CallClass = CallClass.READ) -> None:
+    def __init__(
+        self,
+        method_name: str,
+        call_class: CallClass = CallClass.READ,
+        *,
+        retry_after_s: float | None = None,
+        retry_at: float | None = None,
+    ) -> None:
         super().__init__(
             f"venue circuit open — {method_name} blocked "
             f"({call_class.value} circuit OPEN, request not sent)"
         )
         self.method_name = method_name
         self.call_class = call_class
+        self.retry_after_s = retry_after_s
+        self.retry_at = retry_at
         # Lets the shared error taxonomy classify this as a venue failure
         # instead of an unknown request error. The message deliberately
         # carries no timeout/network wording: nothing was sent, so the
@@ -236,6 +245,25 @@ class CircuitBreaker:
     @property
     def state(self) -> str:
         return self._state
+
+    def cooldown_info(self, now: float | None = None) -> tuple[float, float]:
+        """Return ``(remaining_seconds, retry_at_epoch)`` while OPEN, else ``(0.0, 0.0)``."""
+        with self._lock:
+            if self._state != CircuitBreakerState.OPEN:
+                return 0.0, 0.0
+            ts = time.time() if now is None else now
+            retry_at = self._opened_at + self._recovery_timeout
+            return max(0.0, retry_at - ts), retry_at
+
+    def remaining_cooldown_s(self, now: float | None = None) -> float:
+        """Return seconds left before an OPEN circuit transitions to HALF_OPEN."""
+        remaining, _ = self.cooldown_info(now=now)
+        return remaining
+
+    def retry_at_epoch(self, now: float | None = None) -> float:
+        """Return epoch timestamp when an OPEN circuit probes HALF_OPEN (0.0 if not OPEN)."""
+        _, retry_at = self.cooldown_info(now=now)
+        return retry_at
 
     def is_open(self) -> bool:
         """True while calls must be blocked; transitions OPEN -> HALF_OPEN."""
@@ -464,6 +492,21 @@ class APIGovernor:
             return True
         return call_class is CallClass.ENTRY and self.order_circuit.is_open()
 
+    def _blocked_retry_window(self, call_class: CallClass) -> tuple[float | None, float | None]:
+        """Return ``(retry_after_s, retry_at)`` from the blocking breaker when OPEN."""
+        breakers = [self.read_circuit]
+        if call_class is CallClass.ENTRY:
+            breakers.append(self.order_circuit)
+        best_rem = 0.0
+        best_at = 0.0
+        for breaker in breakers:
+            rem, at = breaker.cooldown_info()
+            if at > 0.0 and rem >= best_rem:
+                best_rem, best_at = rem, at
+        if best_at <= 0.0:
+            return None, None
+        return best_rem, best_at
+
     def call(
         self,
         method_name: str,
@@ -483,7 +526,13 @@ class APIGovernor:
         """
         if not bypass_circuit and self.is_blocked(call_class):
             self.metrics.record_error(method_name)
-            raise CircuitOpenError(method_name, call_class)
+            retry_after_s, retry_at = self._blocked_retry_window(call_class)
+            raise CircuitOpenError(
+                method_name,
+                call_class,
+                retry_after_s=retry_after_s,
+                retry_at=retry_at,
+            )
         self.bucket.acquire()
         # Kept from the reference: every governed call counts as a throttle
         # wait, not only calls that actually slept.
@@ -509,20 +558,29 @@ class APIGovernor:
 
     @staticmethod
     def is_validation_error(exc: Exception) -> bool:
-        """Client-side validation errors (HTTP 400 / bad request / rejected payload).
+        """Client-side validation errors (HTTP 400 / 422 / bad request / rejected payload).
 
         These indicate a rejected parameter or malformed payload, NOT a venue
         infrastructure outage or network disruption. They must never trip the
         venue circuit.
         """
-        if getattr(exc, "http_status", None) == 400 or getattr(exc, "status_code", None) == 400:
+        status = getattr(exc, "http_status", None)
+        if status is None:
+            status = getattr(exc, "status_code", None)
+        if status in (400, 422):
             return True
         code = getattr(exc, "code", None)
         code_str = str(code or "").upper()
         if "INVALID_REQUEST" in code_str or "INVALID_SYMBOL" in code_str:
             return True
         msg = str(exc)
-        return "HTTP 400" in msg or "400 Bad Request" in msg or "limitPrice does not match" in msg
+        return (
+            "HTTP 400" in msg
+            or "400 Bad Request" in msg
+            or "HTTP 422" in msg
+            or "422 Unprocessable" in msg
+            or "limitPrice does not match" in msg
+        )
 
     def _record_failure(self, call_class: CallClass) -> None:
         if call_class is CallClass.READ:

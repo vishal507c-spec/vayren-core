@@ -27,6 +27,7 @@ pub struct PlanView {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StatusViewFacts {
     pub mode: String, // idle|running|complete|failed|coverage
+    pub broker: String,
     pub status: String,
     pub symbol: String,
     pub interval: String,
@@ -400,6 +401,10 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
     // counter used to render "0" while three checkboxes were visibly checked.
     let mut plan = state.plan.clone();
     plan.stocks = state.selected.len().to_string();
+    let active_job = state.busy || matches!(state.status.mode.as_str(), "pending" | "running");
+    if active_job && plan.error == "Select at least one stock." {
+        plan.error.clear();
+    }
     if plan.universe.is_empty() {
         let with_candles = state
             .symbols
@@ -574,6 +579,7 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
     if let Some(st) = value.get("status") {
         let s = &mut state.status;
         s.mode = dl_str(st, "mode");
+        s.broker = dl_str(st, "run_broker");
         s.status = dl_str(st, "run_status");
         s.symbol = dl_str(st, "run_symbol");
         s.interval = dl_str(st, "run_interval");
@@ -803,5 +809,24 @@ mod tests {
             view.plan.universe,
             "2 available · 1 with candles · 1 need download"
         );
+    }
+
+    #[test]
+    fn active_job_projects_broker_and_hides_empty_selection_warning() {
+        let mut st = DownloadState::default();
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"busy":true,"interval_items":["1m","5m","15m","30m","1h"],"interval_index":2,
+               "universe":["AAATECH"],"selected":[],
+               "plan":{"stocks":"0","interval":"15m","range":"x","days":"","rows":"","error":"Select at least one stock."},
+               "status":{"mode":"running","run_broker":"FYERS","run_status":"Waiting to retry (16:15:00 IST)","run_symbol":"AAATECH","run_interval":"15m","run_chunk":"01/04 · 2024-01-01 → 2024-04-01","run_rows":"0","run_coverage":"No candles in DB yet"}}"#,
+        )
+        .unwrap();
+        apply_download_snapshot(&mut st, &value);
+        assert_eq!(st.status.broker, "FYERS");
+        assert!(st.status.status.contains("Waiting to retry"));
+        assert!(st.status.chunk.contains("01/04"));
+        let view = project_download(&st);
+        assert_eq!(view.plan.error, "");
+        assert_eq!(view.status.broker, "FYERS");
     }
 }

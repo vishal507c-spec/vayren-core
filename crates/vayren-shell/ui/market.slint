@@ -150,6 +150,7 @@ export struct DlPlan {
 
 export struct DlStatus {
     mode: string,
+    broker: string,
     status: string,
     symbol: string,
     interval: string,
@@ -1480,7 +1481,7 @@ component DownloadDock inherits Rectangle {
                 }
                 DlKVRow { caption: "Est. Trading Days"; value: root.plan.days; }
                 DlKVRow { caption: "Est. Data Rows"; value: root.plan.rows; }
-                if root.plan.error != "": Text {
+                if root.plan.error != "" && !(root.busy && root.plan.error == "Select at least one stock."): Text {
                     text: root.plan.error;
                     color: VayrenPalette.neg;
                     font-size: VayrenDesign.fs-label;
@@ -1519,13 +1520,14 @@ component DownloadDock inherits Rectangle {
                 if root.status.mode == "running": VerticalLayout {
                     spacing: 3px;
                     DlSection { label: "Download Status"; }
-                    DlKVRow { caption: "Status"; value: root.status.status; }
+                    DlKVRow { caption: "Broker"; value: root.status.broker; }
+                    DlKVRow { caption: "Status"; value: root.status.status; wrap: true; }
                     DlKVRow { caption: "Current Symbol"; value: root.status.symbol; }
                     DlKVRow { caption: "Interval"; value: root.status.interval; }
                     DlKVRow { caption: "Current Range"; value: root.status.range; wrap: true; }
-                    DlKVRow { caption: "Current Chunk"; value: root.status.chunk; }
+                    DlKVRow { caption: "Requested Chunk"; value: root.status.chunk; wrap: true; }
                     DlKVRow { caption: "Rows Downloaded"; value: root.status.rows; }
-                    DlKVRow { caption: "Coverage"; value: root.status.coverage; }
+                    DlKVRow { caption: "Coverage"; value: root.status.coverage; wrap: true; }
                     Rectangle {
                         height: 8px;
                         border-radius: 2px;
