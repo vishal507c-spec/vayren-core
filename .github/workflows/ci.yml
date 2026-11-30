@@ -265,7 +265,8 @@ jobs:
       - run: cargo build --release -p vayren-core --manifest-path Cargo.toml
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || steps.native.outputs.changed == 'true'
       - run: >-
-          python -m pytest tools/tests/test_authority.py
+          python -m pytest tools/tests/test_ai_memory_budget.py
+          tools/tests/test_authority.py
           tools/tests/test_build_rust.py tools/tests/test_context.py
           tools/tests/test_context_packet.py tools/tests/test_execute_surface.py
           tools/tests/test_gate_coverage.py tools/tests/test_gate_workflow.py

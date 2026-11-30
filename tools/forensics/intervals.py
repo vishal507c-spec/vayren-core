@@ -9,6 +9,7 @@ them as AI_TOOL_WAIT or HUMAN_IDLE.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -80,6 +81,9 @@ def build_intervals(
     always empty in the current model; kept for auditability.
     """
     ordered = _sort(events)
+    # Parse each timestamp exactly once. The previous model re-parsed the full
+    # event list for every anchor (O(N²), ~5 min for a 17k-event session).
+    parsed = [parse_iso(event["ts"]) for event in ordered]
     start, task_end = task_window(ordered)
     if window_end is not None:
         end = window_end
@@ -123,8 +127,12 @@ def build_intervals(
                     )
                 )
                 anchor_ts = pair_ts
-        between = [event for event in ordered if anchor_ts < parse_iso(event["ts"]) < span_end]
-        points = [anchor_ts, *[parse_iso(event["ts"]) for event in between], span_end]
+        # Only the events strictly inside this anchor's span; bisect over the
+        # pre-parsed timestamps instead of rescanning every anchor.
+        lo = bisect_right(parsed, anchor_ts)
+        hi = bisect_left(parsed, span_end)
+        between = ordered[lo:hi]
+        points = [anchor_ts, *parsed[lo:hi], span_end]
         for a, b in zip(points, points[1:], strict=False):
             gap_ms = int((b - a).total_seconds() * 1000)
             if gap_ms > idle_threshold_ms:

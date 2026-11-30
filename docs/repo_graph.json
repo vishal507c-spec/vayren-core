@@ -1308,7 +1308,7 @@
       "to": "src/core/native"
     }
   ],
-  "entity_count": 7153,
+  "entity_count": 7158,
   "files": [
     {
       "domain": "CORE",
@@ -7007,6 +7007,16 @@
       "module": "tools",
       "owner": "tools",
       "owner_source": "synthetic",
+      "path": "tools/tests/test_ai_memory_budget.py",
+      "retention_state": null
+    },
+    {
+      "domain": "TOOLING",
+      "is_test": true,
+      "language": "PYTHON",
+      "module": "tools",
+      "owner": "tools",
+      "owner_source": "synthetic",
       "path": "tools/tests/test_authority.py",
       "retention_state": null
     },
@@ -8523,6 +8533,7 @@
         "tools/route.py",
         "tools/run_tests.py",
         "tools/run_validators.py",
+        "tools/tests/test_ai_memory_budget.py",
         "tools/tests/test_authority.py",
         "tools/tests/test_build_rust.py",
         "tools/tests/test_context.py",
@@ -112097,7 +112108,7 @@
       "file": "tools/forensics/intervals.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 38,
+      "line": 39,
       "module": "tools",
       "name": "Interval",
       "public": true,
@@ -112114,7 +112125,7 @@
       "file": "tools/forensics/intervals.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 137,
+      "line": 145,
       "module": "tools",
       "name": "_matching_run_end",
       "public": false,
@@ -112131,7 +112142,7 @@
       "file": "tools/forensics/intervals.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 50,
+      "line": 51,
       "module": "tools",
       "name": "_sort",
       "public": false,
@@ -112151,7 +112162,7 @@
       "file": "tools/forensics/intervals.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 68,
+      "line": 69,
       "module": "tools",
       "name": "build_intervals",
       "public": true,
@@ -112168,7 +112179,7 @@
       "file": "tools/forensics/intervals.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 54,
+      "line": 55,
       "module": "tools",
       "name": "task_window",
       "public": true,
@@ -116750,6 +116761,51 @@
       "name": "run_all",
       "public": true,
       "qualified": "tools.run_validators:run_all",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_ai_memory_budget.test_active_memory_points_to_full_archive",
+      "file": "tools/tests/test_ai_memory_budget.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 21,
+      "module": "tools",
+      "name": "test_active_memory_points_to_full_archive",
+      "public": true,
+      "qualified": "tools.tests.test_ai_memory_budget:test_active_memory_points_to_full_archive",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_ai_memory_budget.test_active_memory_stays_compact",
+      "file": "tools/tests/test_ai_memory_budget.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 14,
+      "module": "tools",
+      "name": "test_active_memory_stays_compact",
+      "public": true,
+      "qualified": "tools.tests.test_ai_memory_budget:test_active_memory_stays_compact",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_ai_memory_budget.test_rotated_history_is_preserved",
+      "file": "tools/tests/test_ai_memory_budget.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 27,
+      "module": "tools",
+      "name": "test_rotated_history_is_preserved",
+      "public": true,
+      "qualified": "tools.tests.test_ai_memory_budget:test_rotated_history_is_preserved",
       "tests": []
     },
     {
@@ -127077,6 +127133,12 @@
       "granularity": "module",
       "module": "tools",
       "path": "tools/forensics/tests/test_forensics.py",
+      "targets": []
+    },
+    {
+      "granularity": "module",
+      "module": "tools",
+      "path": "tools/tests/test_ai_memory_budget.py",
       "targets": []
     },
     {
