@@ -592,7 +592,16 @@ pub unsafe extern "C" fn vy_exec_ledger_apply_fill(
             pnl -= commission * (closing / fill_qty);
         }
         let realized = pos_realized_pnl + pnl;
-        let avg = if new_qty.abs() > 0.0 { fill_price } else { 0.0 };
+        // Match `execution::Position::apply_fill`: a partial reduce keeps the
+        // original entry basis, a full close zeroes it, and only a reversal
+        // through flat opens the remainder at the fill price.
+        let avg = if new_qty == 0.0 {
+            0.0
+        } else if (new_qty > 0.0) == (pos_qty > 0.0) {
+            pos_avg_price
+        } else {
+            fill_price
+        };
         (new_qty, avg, realized, pnl)
     };
 
