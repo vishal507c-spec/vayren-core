@@ -214,18 +214,7 @@ def _remote_snapshot_broker() -> tuple[str, str]:
             if mtype == "snapshot":
                 snap = payload.get("snapshot") or {}
                 bs = snap.get("broker_session") or {}
-                bid = str(bs.get("broker_id") or "").strip().lower()
-                state = str(bs.get("state") or "").strip().upper()
-                auth_valid = bs.get("auth_valid")
-                if (
-                    bid
-                    and bid != "paper"
-                    and (state == "CONNECTED" or (state == "DEGRADED" and auth_valid is True))
-                ):
-                    return bid, ""
-                return "", (
-                    f"Connect broker in SYSTEM — EC2 {bid or 'broker'} is {state or 'disconnected'}"
-                )
+                return _session_verdict(bs)
     return "", "Timed out reading EC2 broker status"
 
 
@@ -370,11 +359,80 @@ def _remote_rpc(op: str, **params: Any) -> dict[str, Any]:
 
 
 _REMOTE_STATUS_CACHE: tuple[float, str, str] | None = None
+_SYNCED_SESSION: dict[str, Any] = {}
+_SYNCED_INSTANCE_ID: str = ""
+_SYNCED_VERSIONS: dict[str, int] = {}
+_SYNCED_AT: float = 0.0
+
+
+def update_authoritative_broker_session(
+    session: dict[str, Any] | None, *, gateway_instance_id: str = ""
+) -> bool:
+    """Record the latest verified gateway broker_session for local panels.
+
+    Rejects older out-of-order session versions within the same gateway
+    instance so stale async responses cannot overwrite a connected session.
+    """
+    global _SYNCED_SESSION, _SYNCED_INSTANCE_ID, _SYNCED_AT, _REMOTE_STATUS_CACHE
+    if session is None:
+        _SYNCED_SESSION = {}
+        _SYNCED_INSTANCE_ID = ""
+        _SYNCED_VERSIONS.clear()
+        _SYNCED_AT = 0.0
+        _REMOTE_STATUS_CACHE = None
+        return True
+    if not isinstance(session, dict) or not session:
+        return False
+    inst = str(gateway_instance_id or "").strip()
+    if inst and inst != _SYNCED_INSTANCE_ID:
+        _SYNCED_INSTANCE_ID = inst
+        _SYNCED_VERSIONS.clear()
+    bid = str(session.get("broker_id") or "").strip().lower()
+    version = int(session.get("version") or 0)
+    if bid and version > 0:
+        prev = _SYNCED_VERSIONS.get(bid, 0)
+        if version < prev:
+            return False
+        _SYNCED_VERSIONS[bid] = version
+    _SYNCED_SESSION = dict(session)
+    _SYNCED_AT = time.monotonic()
+    _REMOTE_STATUS_CACHE = None
+    return True
+
+
+def _session_verdict(bs: dict[str, Any]) -> tuple[str, str]:
+    bid = str(bs.get("broker_id") or "").strip().lower()
+    state = str(bs.get("state") or "").strip().upper()
+    auth_valid = bs.get("auth_valid")
+    last_verified = str(bs.get("last_verified") or "").strip()
+    if (
+        bid
+        and bid != "paper"
+        and (state == "CONNECTED" or (state == "DEGRADED" and auth_valid is True))
+    ):
+        return bid, ""
+    if state in (
+        "CHECKING",
+        "VERIFYING",
+        "CONNECTING",
+        "RECONNECTING",
+        "AUTHENTICATING",
+        "CONFIGURING",
+    ):
+        suffix = f" (last verified: {last_verified})" if last_verified else ""
+        return "", f"Checking broker session ({bid or 'broker'} is {state}){suffix}"
+    return "", (f"Connect broker in SYSTEM — EC2 {bid or 'broker'} is {state or 'disconnected'}")
 
 
 def remote_broker_status(*, max_age_s: float = 2.0) -> tuple[str, str]:
     """Return ``(broker_id, error)`` from EC2's connected broker."""
     global _REMOTE_STATUS_CACHE
+    if _SUSPEND_REMOTE_PROXY.get():
+        return "", ""
+    # Prefer the live UI-synced authoritative gateway session whenever fresh so
+    # Historical Download reads the exact verified session SYSTEM displays.
+    if _SYNCED_SESSION and (time.monotonic() - _SYNCED_AT) <= 30.0:
+        return _session_verdict(_SYNCED_SESSION)
     if _remote_credentials() is None:
         return "", ""
     now = time.monotonic()

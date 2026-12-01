@@ -1369,6 +1369,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let silent_health_inflight = Rc::new(RefCell::new(false));
     let auth_stuck_since: Rc<RefCell<Option<(String, Instant, Option<Instant>)>>> =
         Rc::new(RefCell::new(None));
+    let broker_session_guard = Rc::new(RefCell::new(
+        vayren_shell::remote_live::BrokerSessionVersionGuard::default(),
+    ));
+    let last_synced_broker_key: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     shell::wire(&ui);
     shell::wire_zoom(&ui, zoom.clone());
     shell::wire_lab(
@@ -1569,6 +1573,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let init_health_timer = initial_health_requested.clone();
         let silent_health_timer = silent_health_inflight.clone();
         let auth_stuck_timer = auth_stuck_since.clone();
+        let broker_guard_timer = broker_session_guard.clone();
+        let synced_broker_timer = last_synced_broker_key.clone();
+        let dl_seq_timer = Arc::clone(&download_seq);
         fetch_timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(15),
@@ -1588,8 +1595,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 } else {
+                    let was_phase = restart_sm_timer.borrow().phase;
                     let directive = restart_sm_timer.borrow_mut().tick(Instant::now());
-                    sync_restart_sm_ui(&ui, &restart_sm_timer.borrow());
+                    let sm_now = restart_sm_timer.borrow();
+                    if sm_now.is_busy() || sm_now.phase != was_phase {
+                        sync_restart_sm_ui(&ui, &sm_now);
+                    }
                     if matches!(
                         directive,
                         vayren_shell::restart_state::RestartDirective::SendHealthVerify
@@ -1653,6 +1664,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         apply_remote_sections, apply_remote_snapshot_outcome, mark_link,
                         push_remote_event, RemoteUiUpdate,
                     };
+                    let sync_broker_view = |secs: &mut serde_json::Value,
+                                                prev: Option<&serde_json::Value>| {
+                        sync_remote_broker_to_local(
+                            secs,
+                            prev,
+                            &broker_guard_timer,
+                            &synced_broker_timer,
+                            |inst_id, bs| {
+                                let id = dl_seq_timer.fetch_add(1, Ordering::SeqCst) + 1;
+                                spawn_fetch(
+                                    &backend,
+                                    &tx,
+                                    BackendCommand::SyncBrokerSession {
+                                        gateway_instance_id: inst_id,
+                                        session: bs,
+                                    },
+                                    move |data| FetchResult::Download(id, data),
+                                );
+                            },
+                        );
+                    };
                     let mut dirty = false;
                     for update in rx.try_iter() {
                         match update {
@@ -1674,7 +1706,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                             RemoteUiUpdate::Snapshot {
-                                sections,
+                                mut sections,
                                 resync,
                                 stale,
                                 stale_reason,
@@ -1682,6 +1714,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } => {
                                 if resync {
                                     println!("Remote resync: replacing state with fresh snapshot");
+                                }
+                                if !stale {
+                                    let prev_sec = latest_sec_timer.borrow().clone();
+                                    sync_broker_view(&mut sections, prev_sec.as_ref());
                                 }
                                 *latest_sec_timer.borrow_mut() = Some(sections.clone());
                                 apply_remote_snapshot_header_ui(
@@ -1712,10 +1748,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &ui,
                                     command_tx,
                                 );
+                                let prev_phase = restart_sm_timer.borrow().phase;
                                 let directive = restart_sm_timer
                                     .borrow_mut()
                                     .on_fresh_snapshot(&sections, stale, Instant::now());
-                                if restart_sm_timer.borrow().is_busy() {
+                                if restart_sm_timer.borrow().is_busy()
+                                    || restart_sm_timer.borrow().phase != prev_phase
+                                {
                                     sync_restart_sm_ui(&ui, &restart_sm_timer.borrow());
                                 }
                                 if matches!(
@@ -1739,7 +1778,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 dirty = true;
                             }
-                            RemoteUiUpdate::StateUpdate { sections } => {
+                            RemoteUiUpdate::StateUpdate { mut sections } => {
+                                let prev_sec = latest_sec_timer.borrow().clone();
+                                sync_broker_view(&mut sections, prev_sec.as_ref());
                                 *latest_sec_timer.borrow_mut() = Some(sections.clone());
                                 apply_remote_snapshot_header_ui(
                                     &ui,
@@ -1898,29 +1939,87 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let mut sm = restart_sm_timer.borrow_mut();
                                         sm.on_restart_ack(ok, &detail, &payload, Instant::now());
                                         sync_restart_sm_ui(&ui, &sm);
-                                    } else if op == "health" && restart_sm_timer.borrow().is_busy() {
-                                        if let Ok(mut lock) = server_op_timer_pending.lock() {
-                                            *lock = None;
-                                        }
-                                        if ok {
-                                            apply_health_payload_ui(&ui, &payload, false);
-                                        }
-                                        let mut sm = restart_sm_timer.borrow_mut();
-                                        sm.on_health_result(ok, &detail, &payload, Instant::now());
-                                        sync_restart_sm_ui(&ui, &sm);
-                                    } else if op == "health" && *silent_health_timer.borrow() {
-                                        *silent_health_timer.borrow_mut() = false;
-                                        if let Ok(mut lock) = server_op_timer_pending.lock() {
-                                            *lock = None;
-                                        }
-                                        ui.set_server_op_busy(false);
-                                        if ok {
-                                            apply_health_payload_ui(&ui, &payload, false);
+                                    } else if op == "health" {
+                                        let was_silent = *silent_health_timer.borrow();
+                                        let sm_busy = restart_sm_timer.borrow().is_busy();
+                                        let recoverable_timeout = matches!(
+                                            restart_sm_timer.borrow().phase,
+                                            vayren_shell::restart_state::RestartPhase::RestartTimedOut
+                                                | vayren_shell::restart_state::RestartPhase::RestartFailed
+                                        );
+                                        if sm_busy || (ok && recoverable_timeout) {
+                                            if let Ok(mut lock) = server_op_timer_pending.lock() {
+                                                *lock = None;
+                                            }
+                                            if ok {
+                                                apply_health_payload_ui(&ui, &payload, false);
+                                            }
+                                            let mut sm = restart_sm_timer.borrow_mut();
+                                            sm.on_health_result(ok, &detail, &payload, Instant::now());
+                                            sync_restart_sm_ui(&ui, &sm);
+                                        } else if was_silent {
+                                            *silent_health_timer.borrow_mut() = false;
+                                            if let Ok(mut lock) = server_op_timer_pending.lock() {
+                                                *lock = None;
+                                            }
+                                            ui.set_server_op_busy(false);
+                                            if ok {
+                                                let prev_fb = ui.get_server_op_feedback().to_string();
+                                                let had_old_timeout = prev_fb.contains("Gateway silent")
+                                                    || prev_fb.contains("timed out");
+                                                if had_old_timeout {
+                                                    restart_sm_timer
+                                                        .borrow_mut()
+                                                        .acknowledge_healthy_gateway(
+                                                            &payload,
+                                                            Instant::now(),
+                                                        );
+                                                    ui.set_server_op_history(
+                                                        slint::SharedString::from(prev_fb),
+                                                    );
+                                                }
+                                                apply_health_payload_ui(
+                                                    &ui,
+                                                    &payload,
+                                                    had_old_timeout,
+                                                );
+                                            }
+                                        } else {
+                                            *silent_health_timer.borrow_mut() = false;
+                                            if ok {
+                                                let prev_fb = ui.get_server_op_feedback().to_string();
+                                                let had_old_timeout = prev_fb.contains("Gateway silent")
+                                                    || prev_fb.contains("timed out");
+                                                restart_sm_timer
+                                                    .borrow_mut()
+                                                    .acknowledge_healthy_gateway(
+                                                        &payload,
+                                                        Instant::now(),
+                                                    );
+                                                if had_old_timeout {
+                                                    ui.set_server_op_history(
+                                                        slint::SharedString::from(prev_fb),
+                                                    );
+                                                } else {
+                                                    ui.set_server_op_history(
+                                                        slint::SharedString::from(
+                                                            restart_sm_timer
+                                                                .borrow()
+                                                                .history
+                                                                .as_str(),
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            apply_server_op_ack(
+                                                &ui,
+                                                ok,
+                                                &detail,
+                                                &payload,
+                                                &server_op_timer_pending,
+                                            );
                                         }
                                     } else {
-                                        if op == "health" {
-                                            *silent_health_timer.borrow_mut() = false;
-                                        }
                                         apply_server_op_ack(
                                             &ui,
                                             ok,
@@ -1957,12 +2056,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     // authoritative broker sections; repaint the
                                     // SYSTEM panel from it (a broker_status
                                     // refresh must actually refresh).
-                                    if let Some(snapshot) = payload.get("snapshot") {
+                                    if let Some(mut snapshot) = payload.get("snapshot").cloned() {
                                         if snapshot.is_object() {
+                                            let prev_sec = latest_sec_timer.borrow().clone();
+                                            sync_broker_view(&mut snapshot, prev_sec.as_ref());
                                             *latest_sec_timer.borrow_mut() = Some(snapshot.clone());
                                             sync_broker_ui_selected(
                                                 &ui,
-                                                snapshot,
+                                                &snapshot,
                                                 &timer_broker_form,
                                                 sel_remote_timer.borrow().as_deref(),
                                                 false,
@@ -3469,6 +3570,44 @@ fn mark_remote_broker_link_state(ui: &vayren_shell::AppWindow, label: &str) {
     }
 }
 
+fn sync_remote_broker_to_local(
+    sections: &mut serde_json::Value,
+    prev_sections: Option<&serde_json::Value>,
+    guard: &Rc<RefCell<vayren_shell::remote_live::BrokerSessionVersionGuard>>,
+    last_key: &Rc<RefCell<String>>,
+    dispatch: impl FnOnce(String, serde_json::Value),
+) {
+    let inst_id = sections
+        .get("system")
+        .and_then(|s| s.get("gateway_instance_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if let Some(bs) = sections.get("broker_session").cloned() {
+        if !guard.borrow_mut().should_accept(&inst_id, &bs) {
+            if let Some(prev_bs) = prev_sections.and_then(|p| p.get("broker_session")).cloned() {
+                if let Some(obj) = sections.as_object_mut() {
+                    obj.insert("broker_session".to_string(), prev_bs);
+                }
+            }
+            return;
+        }
+        let bid = bs.get("broker_id").and_then(|v| v.as_str()).unwrap_or("");
+        let st = bs.get("state").and_then(|v| v.as_str()).unwrap_or("");
+        let av = bs
+            .get("auth_valid")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ver = bs.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+        let key = format!("{inst_id}|{bid}|{st}|{av}|{ver}");
+        let mut slot = last_key.borrow_mut();
+        if *slot != key {
+            *slot = key;
+            dispatch(inst_id, bs);
+        }
+    }
+}
+
 fn sync_restart_sm_ui(
     ui: &vayren_shell::AppWindow,
     sm: &vayren_shell::restart_state::RestartStateMachine,
@@ -3477,6 +3616,7 @@ fn sync_restart_sm_ui(
     ui.set_server_op_busy(sm.is_busy());
     ui.set_server_op_tone(sm.tone);
     ui.set_server_op_feedback(slint::SharedString::from(sm.feedback.as_str()));
+    ui.set_server_op_history(slint::SharedString::from(sm.history.as_str()));
 }
 
 fn observe_auth_watchdog(

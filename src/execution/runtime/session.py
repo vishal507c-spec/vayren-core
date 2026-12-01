@@ -13,6 +13,7 @@ registration, isolated state, shared deterministic clock sequence.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from broker.error_taxonomy import classify_exception
+from broker.order_tag import from_broker_tag
 from execution.adaptive.attention import AttentionConfig, AttentionFilter
 from execution.adaptive.confidence import ConfidenceInput, ConfidencePolicy
 from execution.adaptive.memory import Incident, LongTermMemory, WorkingMemory
@@ -231,6 +233,51 @@ def _reconciled_order_state(status: str) -> str:
     return OrderState.ACKNOWLEDGED.value
 
 
+def _normalize_product(raw: Any) -> str:
+    """Normalize venue product strings into comparable tokens (empty if absent)."""
+    text = str(raw or "").strip().upper()
+    if text in ("MIS", "INTRADAY", "INTRA"):
+        return "INTRADAY"
+    if text in ("CNC", "DELIVERY"):
+        return "CNC"
+    if text in ("NRML", "MARGIN"):
+        return "MARGIN"
+    return text
+
+
+def _row_matches_scope(
+    row: dict[str, Any],
+    *,
+    session_account: str,
+    session_product: str,
+) -> bool:
+    """True when a broker row matches non-empty account and product scopes."""
+    row_acct = str(row.get("account_id") or row.get("fy_id") or row.get("clientId") or "").strip()
+    if session_account and row_acct and row_acct != session_account:
+        return False
+    row_prod = _normalize_product(row.get("product") or row.get("productType"))
+    return not (session_product and row_prod and row_prod != session_product)
+
+
+def _build_broker_fill_id(row: dict[str, Any], *, source: str) -> str:
+    """Construct a stable broker fill identifier for idempotent reconciliation."""
+    if source == "trade":
+        trade_id = str(row.get("trade_id") or row.get("tradeNumber") or "").strip()
+        if trade_id:
+            return f"trade:{trade_id}"
+        bid = str(row.get("broker_order_id") or row.get("orderNumber") or "").strip()
+        ts = str(row.get("timestamp") or row.get("orderDateTime") or "").strip()
+        qty = float(row.get("quantity", 0.0) or 0.0)
+        if bid:
+            return f"trade:{bid}:{ts}:{qty:g}"
+        return ""
+    bid = str(row.get("broker_order_id") or "").strip()
+    cid = str(row.get("client_order_id") or "").strip()
+    qty = float(row.get("filled_qty", row.get("filled_quantity", 0.0)) or 0.0)
+    ident = bid or cid
+    return f"order:{ident}:{qty:g}" if ident and qty > 0.0 else ""
+
+
 @dataclass
 class StrategyRegistration:
     definition_id: str
@@ -254,6 +301,8 @@ class SessionConfig:
     market_holidays: tuple[str, ...] = ()
     adapter_name: str = ""  # sandbox/live venue key for resolve_broker; "" = none
     shared_account_symbols: tuple[str, ...] = ()  # sibling sessions' symbols on shared broker
+    account_id: str = ""
+    product: str = ""
 
 
 @dataclass(frozen=True)
@@ -414,6 +463,10 @@ class LiveSession:
         # two genuine same-size partial prints at the same price fold
         # separately while a retransmitted message folds once.
         self._seen_fills: set[tuple[str, float, float, float, str]] = set()
+        self._recorded_fill_ids: set[str] = set()
+        self._uncertain_orders: dict[str, dict[str, str]] = {}
+        self._account_id: str = str(config.account_id or "").strip()
+        self._product: str = _normalize_product(config.product)
         # Per-strategy initialization failures (see register_strategy): a
         # failed strategy is excluded from ticking, never from reporting.
         self._init_blockers: dict[str, str] = {}
@@ -1606,10 +1659,11 @@ class LiveSession:
             return ("ORDER_BLOCKED", f"duplicate intent: {intent.intent_id}")
         for open_order in self._engine.open_orders():
             if open_order.state == OrderState.UNKNOWN:
+                detail = f": {open_order.reason}" if open_order.reason else ""
                 return (
                     "ORDER_BLOCKED",
-                    f"unresolved UNKNOWN order {open_order.client_order_id} "
-                    "requires reconciliation",
+                    f"ऑर्डर की पुष्टि बाकी — unresolved UNKNOWN order {open_order.client_order_id} "
+                    f"requires reconciliation{detail}",
                 )
             if open_order.intent_id.startswith("sl:"):
                 continue  # protective stops never block strategy orders
@@ -1752,6 +1806,14 @@ class LiveSession:
                     self._engine.transition(
                         tracked.client_order_id, OrderState.UNKNOWN, reason=safe_reason
                     )
+                    self._uncertain_orders[client_order_id] = {
+                        "client_order_id": client_order_id,
+                        "symbol": plan.symbol,
+                        "side": plan.side,
+                        "quantity": f"{plan.quantity:g}",
+                        "reason": safe_reason,
+                        "message": f"ऑर्डर की पुष्टि बाकी — {safe_reason}",
+                    }
                     self._journal.record(
                         "ORDER_UNKNOWN", client_order_id=client_order_id, reason=safe_reason
                     )
@@ -1782,16 +1844,26 @@ class LiveSession:
         self._orders_today += 1
         self._last_order_epoch = now_epoch
 
-    def _apply_fill(self, tracked: BrokerOrder, fill: Fill) -> None:
+    def _apply_fill(self, tracked: BrokerOrder, fill: Fill, *, fill_id: str = "") -> None:
         # Venue retransmissions must never double a position. Two guards:
         # (1) the delta's implied cumulative can never exceed the order's
         # own quantity — a frame that claims more than the order could hold
         # is a replay of a stale delta (retransmissions re-compute against
         # a venue PRE-state the engine has already advanced past), and
         # (2) exact-message identity keyed with the order's pre-fill
-        # cumulative: two genuine same-size partial prints on one order
-        # carry different cumulatives, so a delta-only key (the old key)
-        # silently dropped legitimate fills.
+        # cumulative + broker fill id: two genuine same-size partial prints
+        # carry different cumulatives, while retransmitted trade ids fold once.
+        dedup_fill_id = str(fill_id or getattr(fill, "fill_id", "") or "").strip()
+        if dedup_fill_id and (
+            dedup_fill_id in self._recorded_fill_ids
+            or dedup_fill_id in self._ledger.export_seen_fill_ids()
+        ):
+            self._journal.record(
+                "FILL_DUPLICATE_IGNORED",
+                client_order_id=fill.client_order_id,
+                fill_id=dedup_fill_id,
+            )
+            return
         order_quantity = float(tracked.quantity or 0.0)
         implied_total = float(tracked.filled_qty or 0.0) + float(fill.fill_qty)
         if fill.fill_qty < 0.0 or (order_quantity > 0.0 and implied_total > order_quantity + 1e-9):
@@ -1829,7 +1901,10 @@ class LiveSession:
             tracked.symbol or str(getattr(fill, "symbol", "") or "")
         )
         normalized_fill = _normalize_fill_symbol(fill, canonical_symbol)
-        position = self._ledger.apply_fill(normalized_fill)
+        position = self._ledger.apply_fill(normalized_fill, fill_id=dedup_fill_id)
+        if dedup_fill_id:
+            self._recorded_fill_ids.add(dedup_fill_id)
+        self._uncertain_orders.pop(tracked.client_order_id, None)
         # The tracker record needs the strategy's OWN stop as soon as the
         # entry exists: a later SL placement failure must surface as
         # PROTECTION_FAILED / SL_ATTENTION in the safety snapshot (never a
@@ -1871,6 +1946,7 @@ class LiveSession:
             "FILL",
             client_order_id=fill.client_order_id,
             broker_order_id=fill.broker_order_id,
+            fill_id=dedup_fill_id,
             intent_id=tracked.intent_id,
             symbol=canonical_symbol,
             fill_qty=fill.fill_qty,
@@ -2609,6 +2685,12 @@ class LiveSession:
             "eod_done": sorted(self._eod_done),
             "eod_attempts": dict(self._eod_attempts),
             "eod_exit_order": dict(self._eod_exit_order),
+            "recorded_fill_ids": sorted(
+                self._recorded_fill_ids | set(self._ledger.export_seen_fill_ids())
+            ),
+            "realized_by_symbol": self._ledger.export_pnl_state()[0],
+            "day_pnl": self._ledger.export_pnl_state()[1],
+            "uncertain_orders": dict(self._uncertain_orders),
         }
 
     def recover(self, checkpoint: dict[str, Any]) -> None:
@@ -2765,6 +2847,59 @@ class LiveSession:
                 unknown_orders=unknowns,
                 reconcile_required=bool(restored),
             )
+        if is_same_day:
+            raw_fill_ids = checkpoint.get("recorded_fill_ids", ())
+            if isinstance(raw_fill_ids, (list, tuple, set)):
+                for fid in raw_fill_ids:
+                    text = str(fid or "").strip()
+                    if text:
+                        self._recorded_fill_ids.add(text)
+            for entry in self._journal.entries:
+                fid = str(entry.payload.get("fill_id") or "").strip()
+                if entry.kind in ("FILL", "MANUAL_BROKER_EXIT_RECORDED") and fid:
+                    self._recorded_fill_ids.add(fid)
+            jpath = getattr(self._journal, "_path", None)
+            if jpath is not None and Path(jpath).is_file():
+                with suppress(Exception):
+                    for line in Path(jpath).read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        if not isinstance(row, dict):
+                            continue
+                        ts = str(row.get("ts") or "")
+                        if ts and today_date_str not in ts:
+                            # Convert UTC ISO ts to IST date if possible before skipping old days
+                            with suppress(Exception):
+                                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                                if dt.astimezone(VENUE_TZ).strftime("%Y-%m-%d") != today_date_str:
+                                    continue
+                        fid = str(row.get("fill_id") or "").strip()
+                        if row.get("kind") in ("FILL", "MANUAL_BROKER_EXIT_RECORDED") and fid:
+                            self._recorded_fill_ids.add(fid)
+            self._ledger.restore_seen_fill_ids(self._recorded_fill_ids)
+            self._ledger.restore_pnl_state(
+                checkpoint.get("realized_by_symbol"), checkpoint.get("day_pnl")
+            )
+            raw_uncertain = checkpoint.get("uncertain_orders", {})
+            if isinstance(raw_uncertain, dict):
+                for cid, info in raw_uncertain.items():
+                    if isinstance(info, dict):
+                        self._uncertain_orders[str(cid)] = {str(k): str(v) for k, v in info.items()}
+            for open_ord in self._engine.open_orders():
+                if open_ord.state == OrderState.UNKNOWN:
+                    reason_text = open_ord.reason or "restored UNKNOWN order"
+                    self._uncertain_orders.setdefault(
+                        open_ord.client_order_id,
+                        {
+                            "client_order_id": open_ord.client_order_id,
+                            "symbol": open_ord.symbol,
+                            "side": open_ord.side,
+                            "quantity": f"{open_ord.quantity:g}",
+                            "reason": reason_text,
+                            "message": f"ऑर्डर की पुष्टि बाकी — {reason_text}",
+                        },
+                    )
         # Ends at RECOVERING; start() moves RECOVERING -> VALIDATING explicitly.
 
     def catchup_session_candles(
@@ -3042,6 +3177,7 @@ class LiveSession:
             "pnl": snapshot.day_pnl,
             "journal": kinds,
             "reconciliation": {"blocks_live": self._reconciliation.blocks_live},
+            "uncertain_orders": list(self._uncertain_orders.values()),
             "order_stream": stream_health,
             "stop_protection": {
                 symbol: {
@@ -3143,6 +3279,466 @@ class LiveSession:
     def reconciliation(self) -> ReconciliationState:
         return self._reconciliation
 
+    @property
+    def uncertain_orders(self) -> dict[str, dict[str, str]]:
+        """Copy of unresolved UNKNOWN orders awaiting broker confirmation."""
+        return {k: dict(v) for k, v in self._uncertain_orders.items()}
+
+    def _resolve_session_account_id(self) -> str:
+        if self._account_id:
+            return self._account_id
+        acct = str(getattr(self._broker, "account_id", "") or "").strip()
+        if acct:
+            self._account_id = acct
+        return self._account_id
+
+    def _find_matching_order_row(
+        self, tracked: BrokerOrder, rows: Sequence[dict[str, Any]], known_cids: Sequence[str]
+    ) -> dict[str, Any] | None:
+        cid = tracked.client_order_id
+        bid = str(tracked.broker_order_id or "").strip()
+        for row in rows:
+            row_cid = str(row.get("client_order_id", "") or "").strip()
+            if not row_cid and row.get("order_tag"):
+                row_cid = from_broker_tag(row.get("order_tag"), known_cids)
+            row_bid = str(row.get("broker_order_id", "") or "").strip()
+            if row_cid == cid or (bid and row_bid == bid):
+                return row
+        return None
+
+    def _matching_trades_for_order(
+        self, tracked: BrokerOrder, trades: Sequence[dict[str, Any]], known_cids: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        cid = tracked.client_order_id
+        bid = str(tracked.broker_order_id or "").strip()
+        matched: list[dict[str, Any]] = []
+        for tr in trades:
+            tr_cid = str(tr.get("client_order_id", "") or "").strip()
+            if not tr_cid and tr.get("order_tag"):
+                tr_cid = from_broker_tag(tr.get("order_tag"), known_cids)
+            tr_bid = str(tr.get("broker_order_id", "") or "").strip()
+            if tr_cid == cid or (bid and tr_bid == bid):
+                matched.append(tr)
+        return matched
+
+    def _update_sl_after_unknown(
+        self,
+        sl_sym: str,
+        target_status: str,
+        raw_o: dict[str, Any],
+        cid: str,
+        updated_ord: BrokerOrder,
+    ) -> None:
+        if target_status == OrderState.ACKNOWLEDGED.value:
+            prot = self._stop_protection.get(sl_sym)
+            if prot is not None:
+                prot["state"] = "WORKING"
+                bid = str(raw_o.get("broker_order_id", "") or "")
+                if bid:
+                    prot["broker_order_id"] = bid
+            self._sl_attention.discard(sl_sym)
+            eid = self._entry_intents.get(sl_sym, "")
+            if eid:
+                with suppress(Exception):
+                    broker_sl_id = str(
+                        raw_o.get("broker_order_id") or updated_ord.broker_order_id or cid
+                    )
+                    self._sl_tracker.confirm_sl(eid, broker_sl_id)
+        elif target_status in (
+            OrderState.REJECTED.value,
+            OrderState.CANCELLED.value,
+            OrderState.EXPIRED.value,
+        ):
+            prot = self._stop_protection.get(sl_sym)
+            if prot is not None:
+                prot["state"] = "FAILED"
+            self._sl_attention.add(sl_sym)
+            eid = self._entry_intents.get(sl_sym, "")
+            if eid:
+                with suppress(Exception):
+                    self._sl_tracker.mark_protection_failed(
+                        eid, reason=f"SL {target_status.lower()} on broker"
+                    )
+
+    def _reconcile_unknown_orders(
+        self,
+        scoped_orders_raw: Sequence[dict[str, Any]],
+        scoped_trades_raw: Sequence[dict[str, Any]],
+    ) -> None:
+        """Resolve UNKNOWN orders against both order book and trade book."""
+        unknown_orders = [o for o in self._engine.open_orders() if o.state == OrderState.UNKNOWN]
+        if not unknown_orders:
+            self._uncertain_orders.clear()
+            return
+        known_cids = tuple(self._engine._orders.keys())
+        for tracked in unknown_orders:
+            cid = tracked.client_order_id
+            raw_o = self._find_matching_order_row(tracked, scoped_orders_raw, known_cids)
+            matching_trades = self._matching_trades_for_order(
+                tracked, scoped_trades_raw, known_cids
+            )
+            if raw_o is None and not matching_trades:
+                reason = (
+                    tracked.reason or "broker order book and trade book show no confirmed match"
+                )
+                self._uncertain_orders[cid] = {
+                    "client_order_id": cid,
+                    "symbol": tracked.symbol,
+                    "side": tracked.side,
+                    "quantity": f"{tracked.quantity:g}",
+                    "reason": reason,
+                    "message": (
+                        f"ऑर्डर की पुष्टि बाकी — {cid}: broker order book व trade book "
+                        f"दोनों में पहचान पक्की नहीं हुई ({reason})"
+                    ),
+                }
+                self._journal.record(
+                    "ORDER_UNCERTAIN_UNRESOLVED", client_order_id=cid, reason=reason
+                )
+                continue
+            status = (
+                str(raw_o.get("status", "ACKNOWLEDGED")).upper() if raw_o is not None else "FILLED"
+            )
+            target_status = _reconciled_order_state(status)
+            if matching_trades or (
+                target_status == OrderState.FILLED.value
+                and raw_o is not None
+                and float(raw_o.get("traded_price", 0.0) or 0.0) > 0.0
+                and float(raw_o.get("filled_quantity", raw_o.get("filled_qty", 0.0)) or 0.0) > 0.0
+            ):
+                with suppress(Exception):
+                    ack_ord = self._engine.reconcile(
+                        cid,
+                        OrderState.ACKNOWLEDGED.value,
+                        reason="proven on broker order/trade book",
+                    )
+                    if matching_trades:
+                        for tr in matching_trades:
+                            fid = _build_broker_fill_id(tr, source="trade")
+                            qty = float(tr.get("quantity", 0.0) or 0.0)
+                            price = float(tr.get("price", 0.0) or 0.0)
+                            if qty <= 0.0 or price <= 0.0:
+                                continue
+                            latest = self._engine.get(cid) or ack_ord
+                            if latest.state in TERMINAL_STATES:
+                                break
+                            fill_obj = Fill(
+                                client_order_id=cid,
+                                broker_order_id=str(
+                                    tr.get("broker_order_id") or ack_ord.broker_order_id or ""
+                                )
+                                or None,
+                                symbol=str(tr.get("symbol") or tracked.symbol),
+                                side=str(tr.get("side") or tracked.side),
+                                fill_qty=qty,
+                                fill_price=price,
+                                commission=0.0,
+                                timestamp=str(tr.get("timestamp") or ""),
+                                partial=(latest.filled_qty + qty) < float(latest.quantity or 0.0),
+                            )
+                            self._apply_fill(latest, fill_obj, fill_id=fid)
+                    elif raw_o is not None:
+                        fid = _build_broker_fill_id(raw_o, source="order")
+                        qty = float(
+                            raw_o.get("filled_quantity", raw_o.get("filled_qty", 0.0)) or 0.0
+                        )
+                        price = float(raw_o.get("traded_price", 0.0) or 0.0)
+                        latest = self._engine.get(cid) or ack_ord
+                        if latest.state not in TERMINAL_STATES and qty > 0.0 and price > 0.0:
+                            fill_obj = Fill(
+                                client_order_id=cid,
+                                broker_order_id=str(raw_o.get("broker_order_id") or "") or None,
+                                symbol=self._canonical_symbol(
+                                    str(raw_o.get("symbol") or tracked.symbol)
+                                ),
+                                side=tracked.side,
+                                fill_qty=qty,
+                                fill_price=price,
+                                commission=0.0,
+                                timestamp=str(raw_o.get("order_date_time") or ""),
+                                partial=qty < float(latest.quantity or 0.0),
+                            )
+                            self._apply_fill(latest, fill_obj, fill_id=fid)
+                    if target_status in (
+                        OrderState.CANCELLED.value,
+                        OrderState.REJECTED.value,
+                        OrderState.EXPIRED.value,
+                    ):
+                        latest = self._engine.get(cid)
+                        if latest is not None and latest.state not in TERMINAL_STATES:
+                            self._engine.reconcile(
+                                cid,
+                                target_status,
+                                reason=f"reconciled terminal {target_status.lower()}",
+                            )
+                    self._uncertain_orders.pop(cid, None)
+                    if cid.startswith("sl:") and raw_o is not None:
+                        latest = self._engine.get(cid) or ack_ord
+                        self._update_sl_after_unknown(
+                            self._canonical_symbol(tracked.symbol),
+                            latest.state.value,
+                            raw_o,
+                            cid,
+                            latest,
+                        )
+                continue
+            with suppress(Exception):
+                assert raw_o is not None
+                updated_ord = self._engine.reconcile(
+                    cid,
+                    target_status,
+                    broker_filled_qty=float(
+                        raw_o.get("filled_quantity", raw_o.get("filled_qty", 0.0)) or 0.0
+                    ),
+                    reason="reconciled from broker open orders",
+                )
+                self._uncertain_orders.pop(cid, None)
+                if cid.startswith("sl:"):
+                    self._update_sl_after_unknown(
+                        self._canonical_symbol(tracked.symbol),
+                        target_status,
+                        raw_o,
+                        cid,
+                        updated_ord,
+                    )
+
+    def _reconcile_tracked_tradebook_fills(
+        self, scoped_trades_raw: Sequence[dict[str, Any]]
+    ) -> None:
+        """Apply missed tradebook fills for tracked open orders exactly once."""
+        if not scoped_trades_raw:
+            return
+        known_cids = tuple(self._engine._orders.keys())
+        by_bid = {
+            str(o.broker_order_id).strip(): o
+            for o in self._engine._orders.values()
+            if o.broker_order_id
+        }
+        seen_ids = self._recorded_fill_ids | set(self._ledger.export_seen_fill_ids())
+        for tr in scoped_trades_raw:
+            fid = _build_broker_fill_id(tr, source="trade")
+            if not fid or fid in seen_ids or fid in self._recorded_fill_ids:
+                continue
+            cid = str(tr.get("client_order_id", "") or "").strip()
+            if not cid and tr.get("order_tag"):
+                cid = from_broker_tag(tr.get("order_tag"), known_cids)
+            bid = str(tr.get("broker_order_id", "") or "").strip()
+            tracked = self._engine.get(cid) if cid else None
+            if tracked is None and bid:
+                tracked = by_bid.get(bid)
+            if (
+                tracked is None
+                or tracked.state in TERMINAL_STATES
+                or tracked.state == OrderState.UNKNOWN
+            ):
+                continue
+            qty = float(tr.get("quantity", 0.0) or 0.0)
+            price = float(tr.get("price", 0.0) or 0.0)
+            if qty <= 0.0 or price <= 0.0:
+                continue
+            if tracked.filled_qty + qty > float(tracked.quantity or 0.0) + 1e-9:
+                continue
+            fill_obj = Fill(
+                client_order_id=tracked.client_order_id,
+                broker_order_id=bid or tracked.broker_order_id,
+                symbol=str(tr.get("symbol") or tracked.symbol),
+                side=str(tr.get("side") or tracked.side),
+                fill_qty=qty,
+                fill_price=price,
+                commission=0.0,
+                timestamp=str(tr.get("timestamp") or ""),
+                partial=(tracked.filled_qty + qty) < float(tracked.quantity or 0.0),
+            )
+            self._apply_fill(tracked, fill_obj, fill_id=fid)
+            seen_ids.add(fid)
+
+    def _reconcile_manual_exits(
+        self,
+        scoped_positions: Sequence[dict[str, Any]],
+        scoped_orders_raw: Sequence[dict[str, Any]],
+        scoped_trades_raw: Sequence[dict[str, Any]],
+    ) -> None:
+        """Fold confirmed external/manual exit fills once by broker fill identity."""
+        broker_qty_by_sym: dict[str, float] = {}
+        for pos in scoped_positions:
+            sym = self._canonical_symbol(str(pos.get("symbol", "") or ""))
+            if sym:
+                broker_qty_by_sym[sym] = broker_qty_by_sym.get(sym, 0.0) + float(
+                    pos.get("quantity", 0.0) or 0.0
+                )
+
+        known_cids = set(self._engine._orders.keys())
+        known_bids = {
+            str(o.broker_order_id).strip()
+            for o in self._engine._orders.values()
+            if o.broker_order_id
+        }
+        seen_ids = self._recorded_fill_ids | set(self._ledger.export_seen_fill_ids())
+
+        candidates: list[tuple[str, dict[str, Any], Fill]] = []
+        if scoped_trades_raw:
+            for tr in scoped_trades_raw:
+                cid = str(tr.get("client_order_id", "") or "").strip()
+                if not cid and tr.get("order_tag"):
+                    cid = from_broker_tag(tr.get("order_tag"), known_cids)
+                bid = str(tr.get("broker_order_id", "") or "").strip()
+                if (cid and cid in known_cids) or (bid and bid in known_bids):
+                    continue
+                qty = float(tr.get("quantity", 0.0) or 0.0)
+                price = float(tr.get("price", 0.0) or 0.0)
+                if qty <= 0.0 or price <= 0.0:
+                    continue
+                fid = _build_broker_fill_id(tr, source="trade")
+                if not fid or fid in seen_ids:
+                    continue
+                sym = self._canonical_symbol(str(tr.get("symbol", "") or ""))
+                side = str(tr.get("side", "") or "").upper()
+                if not sym or side not in ("BUY", "SELL"):
+                    continue
+                candidates.append(
+                    (
+                        fid,
+                        tr,
+                        Fill(
+                            client_order_id=cid or str(tr.get("order_tag") or bid or fid),
+                            broker_order_id=bid or None,
+                            symbol=sym,
+                            side=side,
+                            fill_qty=qty,
+                            fill_price=price,
+                            commission=0.0,
+                            timestamp=str(tr.get("timestamp") or ""),
+                            partial=False,
+                        ),
+                    )
+                )
+        else:
+            for row in scoped_orders_raw:
+                status = str(row.get("status", "") or "").upper()
+                if status not in ("FILLED", "TRADED", "COMPLETE"):
+                    continue
+                cid = str(row.get("client_order_id", "") or "").strip()
+                if not cid and row.get("order_tag"):
+                    cid = from_broker_tag(row.get("order_tag"), known_cids)
+                bid = str(row.get("broker_order_id", "") or "").strip()
+                if (cid and cid in known_cids) or (bid and bid in known_bids):
+                    continue
+                qty = float(row.get("filled_quantity", row.get("filled_qty", 0.0)) or 0.0)
+                price = float(row.get("traded_price", 0.0) or 0.0)
+                if qty <= 0.0 or price <= 0.0:
+                    continue
+                fid = _build_broker_fill_id(row, source="order")
+                if not fid or fid in seen_ids:
+                    continue
+                sym = self._canonical_symbol(str(row.get("symbol", "") or ""))
+                raw_side = row.get("side")
+                is_buy = raw_side == 1 or str(raw_side or "").upper() in ("1", "BUY")
+                side = "BUY" if is_buy else "SELL"
+                if not sym:
+                    continue
+                candidates.append(
+                    (
+                        fid,
+                        row,
+                        Fill(
+                            client_order_id=cid or str(row.get("order_tag") or bid or fid),
+                            broker_order_id=bid or None,
+                            symbol=sym,
+                            side=side,
+                            fill_qty=qty,
+                            fill_price=price,
+                            commission=0.0,
+                            timestamp=str(row.get("order_date_time") or ""),
+                            partial=False,
+                        ),
+                    )
+                )
+
+        for fid, row, ext_fill in candidates:
+            if fid in self._recorded_fill_ids or fid in self._ledger.export_seen_fill_ids():
+                continue
+            sym = ext_fill.symbol
+            local_pos = self._ledger.position(sym)
+            if local_pos.flat:
+                continue
+            delta = ext_fill.fill_qty if ext_fill.side == "BUY" else -ext_fill.fill_qty
+            if (local_pos.quantity > 0 and delta >= 0) or (local_pos.quantity < 0 and delta <= 0):
+                continue
+            if ext_fill.fill_qty > abs(local_pos.quantity) + 1e-9:
+                continue
+            broker_qty = broker_qty_by_sym.get(sym, 0.0)
+            if (
+                abs((local_pos.quantity + delta) - broker_qty)
+                > abs(local_pos.quantity - broker_qty) + 1e-9
+            ):
+                continue
+            new_pos = self._ledger.apply_fill(ext_fill, fill_id=fid)
+            self._recorded_fill_ids.add(fid)
+            qty, side_str, entry = self._ledger.strategy_state_for(sym)
+            self._working_memory.position_qty = qty
+            if side_str is None:
+                for ctx in self._contexts.values():
+                    ctx.state = StrategyState()
+                self._reconcile_flat_sl_cleanup(sym, scoped_orders_raw)
+            else:
+                target_strategy = self._strategy_of_intent(self._entry_intents.get(sym, ""))
+                for ctx in self._contexts.values():
+                    if not target_strategy or ctx.strategy_id == target_strategy:
+                        ctx.state = StrategyState.open(side_str, entry or 0.0, 0)
+            self._journal.record(
+                "MANUAL_BROKER_EXIT_RECORDED",
+                symbol=sym,
+                fill_id=fid,
+                broker_order_id=ext_fill.broker_order_id or "",
+                order_tag=str(row.get("order_tag") or ""),
+                side=ext_fill.side,
+                fill_qty=ext_fill.fill_qty,
+                fill_price=ext_fill.fill_price,
+                product=_normalize_product(row.get("product") or row.get("productType")),
+                account_id=str(row.get("account_id") or self._resolve_session_account_id() or ""),
+                realized_pnl=new_pos.realized_pnl,
+                new_quantity=new_pos.quantity,
+            )
+
+    def _reconcile_flat_sl_cleanup(
+        self, symbol: str, scoped_orders_raw: Sequence[dict[str, Any]]
+    ) -> None:
+        """Clear local SL state once flat unless a live SL order stays open at broker."""
+        has_open_broker_sl = any(
+            _symbols_equivalent(str(r.get("symbol", "") or ""), symbol)
+            and str(r.get("status", "") or "").upper() not in _BROKER_CLOSED_STATUSES
+            and (
+                str(r.get("client_order_id", "") or "").startswith("sl:")
+                or (
+                    symbol in self._stop_protection
+                    and str(r.get("broker_order_id", "") or "")
+                    == str(self._stop_protection[symbol].get("broker_order_id") or "")
+                )
+            )
+            for r in scoped_orders_raw
+            if isinstance(r, dict)
+        )
+        if has_open_broker_sl:
+            self._clear_stop_protection(symbol, "manual broker exit reconciled")
+            return
+        for open_ord in tuple(self._engine.open_orders()):
+            if open_ord.intent_id.startswith("sl:") and _symbols_equivalent(
+                open_ord.symbol, symbol
+            ):
+                with suppress(Exception):
+                    self._engine.reconcile(
+                        open_ord.client_order_id,
+                        OrderState.CANCELLED.value,
+                        reason="manual broker exit flattened position; SL cleared",
+                    )
+        self._stop_protection.pop(symbol, None)
+        entry_intent = self._entry_intents.pop(symbol, None)
+        if entry_intent:
+            with suppress(Exception):
+                self._sl_tracker.close_position(entry_intent)
+        self._sl_attention.discard(symbol)
+        self._journal.record("SL_CLEARED", symbol=symbol, reason="manual broker exit reconciled")
+
     def update_broker(self, broker: BrokerAdapter) -> None:
         """Update the underlying broker adapter (e.g. after venue re-authentication)."""
         self._broker = broker
@@ -3188,16 +3784,23 @@ class LiveSession:
             # reads positions/open orders once instead of once per symbol
             # (an unthrottled burst is answered with HTTP 429). Adapters
             # without the optional surface keep the direct-read behaviour.
+            broker_trades_raw: list[dict[str, Any]] = []
             snapshot_reader = getattr(self._broker, "reconciliation_snapshot", None)
             if callable(snapshot_reader):
-                read_snapshot = cast(
-                    Callable[
-                        [],
+                raw_snap = snapshot_reader()
+                if isinstance(raw_snap, tuple) and len(raw_snap) >= 3:
+                    broker_positions, broker_orders_raw, raw_trades = (
+                        raw_snap[0],
+                        raw_snap[1],
+                        raw_snap[2],
+                    )
+                    if isinstance(raw_trades, list):
+                        broker_trades_raw = raw_trades
+                else:
+                    broker_positions, broker_orders_raw = cast(
                         tuple[list[dict[str, Any]], list[dict[str, Any]]],
-                    ],
-                    snapshot_reader,
-                )
-                broker_positions, broker_orders_raw = read_snapshot()
+                        raw_snap,
+                    )
             else:
                 broker_positions = self._broker.positions()
                 broker_orders_raw = self._broker.open_orders()
@@ -3231,6 +3834,8 @@ class LiveSession:
             for s in self._config.shared_account_symbols
             if not any(_symbols_equivalent(s, owned) for owned in owned_symbols)
         }
+        session_account = self._resolve_session_account_id()
+        session_product = self._product
 
         def _is_sibling_symbol(candidate_sym: str) -> bool:
             if not candidate_sym or not sibling_symbols:
@@ -3246,6 +3851,10 @@ class LiveSession:
             raw_sym = str(raw_p.get("symbol", "") or "")
             if _is_sibling_symbol(raw_sym):
                 continue
+            if not _row_matches_scope(
+                raw_p, session_account=session_account, session_product=session_product
+            ):
+                continue
             qty_val = _extract_broker_qty(raw_p)
             canon = self._canonical_symbol(raw_sym)
             # Ignore flat broker rows for unrelated equity history (e.g.
@@ -3257,6 +3866,37 @@ class LiveSession:
                 continue
             scoped_positions.append({"symbol": canon, "quantity": qty_val})
 
+        if not broker_trades_raw:
+            prelim_positions = reconcile_positions(
+                tuple(self._ledger.all_positions()), scoped_positions
+            )
+            needs_trades = bool(prelim_positions.mismatches) or bool(self._engine.open_orders())
+            if needs_trades:
+                trades_fn = getattr(self._broker, "trades", None)
+                if callable(trades_fn):
+                    try:
+                        fetched_trades = trades_fn()
+                        if isinstance(fetched_trades, list):
+                            broker_trades_raw = fetched_trades
+                    except NotImplementedError:
+                        broker_trades_raw = []
+                    except Exception as exc:
+                        self._journal.record("RECONCILE_ERROR", reason=str(exc))
+                        if self._mode == ExecutionMode.LIVE:
+                            orders = ReconciliationReport(
+                                matched=False,
+                                mismatches=(
+                                    ReconciliationMismatch(
+                                        kind="orders",
+                                        symbol_or_id="all",
+                                        local="transport_error",
+                                        broker=f"reconcile transport error: {exc}",
+                                    ),
+                                ),
+                            )
+                            self._reconciliation = ReconciliationState(orders=orders)
+                        return self._reconciliation
+
         scoped_orders_raw: list[dict[str, Any]] = []
         broker_open: list[str] = []
         for raw_o in broker_orders_raw:
@@ -3265,63 +3905,41 @@ class LiveSession:
             order_sym = str(raw_o.get("symbol", "") or "")
             if _is_sibling_symbol(order_sym):
                 continue
+            if not _row_matches_scope(
+                raw_o, session_account=session_account, session_product=session_product
+            ):
+                continue
             scoped_orders_raw.append(raw_o)
             cid = str(raw_o.get("client_order_id", "") or "")
             if cid and str(raw_o.get("status", "")).upper() not in _BROKER_CLOSED_STATUSES:
                 broker_open.append(cid)
 
-        # Reconcile any UNKNOWN local orders against confirmed broker open/closed orders
-        for raw_o in scoped_orders_raw:
-            cid = str(raw_o.get("client_order_id", "") or "")
-            if not cid:
+        scoped_trades_raw: list[dict[str, Any]] = []
+        for raw_t in broker_trades_raw:
+            if not isinstance(raw_t, dict):
                 continue
-            tracked = self._engine.get(cid)
-            if tracked is not None and tracked.state == OrderState.UNKNOWN:
-                status = str(raw_o.get("status", "ACKNOWLEDGED")).upper()
-                target_status = _reconciled_order_state(status)
-                with suppress(Exception):
-                    updated_ord = self._engine.reconcile(
-                        cid,
-                        target_status,
-                        broker_filled_qty=float(
-                            raw_o.get("filled_quantity", raw_o.get("filled_qty", 0.0))
-                        ),
-                        reason="reconciled from broker open orders",
-                    )
-                    if cid.startswith("sl:"):
-                        sl_sym = self._canonical_symbol(tracked.symbol)
-                        if target_status == OrderState.ACKNOWLEDGED.value:
-                            prot = self._stop_protection.get(sl_sym)
-                            if prot is not None:
-                                prot["state"] = "WORKING"
-                                bid = str(raw_o.get("broker_order_id", "") or "")
-                                if bid:
-                                    prot["broker_order_id"] = bid
-                            self._sl_attention.discard(sl_sym)
-                            eid = self._entry_intents.get(sl_sym, "")
-                            if eid:
-                                with suppress(Exception):
-                                    broker_sl_id = str(
-                                        raw_o.get("broker_order_id")
-                                        or updated_ord.broker_order_id
-                                        or cid
-                                    )
-                                    self._sl_tracker.confirm_sl(eid, broker_sl_id)
-                        elif target_status in (
-                            OrderState.REJECTED.value,
-                            OrderState.CANCELLED.value,
-                            OrderState.EXPIRED.value,
-                        ):
-                            prot = self._stop_protection.get(sl_sym)
-                            if prot is not None:
-                                prot["state"] = "FAILED"
-                            self._sl_attention.add(sl_sym)
-                            eid = self._entry_intents.get(sl_sym, "")
-                            if eid:
-                                with suppress(Exception):
-                                    self._sl_tracker.mark_protection_failed(
-                                        eid, reason=f"SL {target_status.lower()} on broker"
-                                    )
+            trade_sym = str(raw_t.get("symbol", "") or "")
+            if _is_sibling_symbol(trade_sym):
+                continue
+            if not _row_matches_scope(
+                raw_t, session_account=session_account, session_product=session_product
+            ):
+                continue
+            scoped_trades_raw.append(raw_t)
+
+        # Reconcile any UNKNOWN local orders against both broker orderBook and tradebook
+        self._reconcile_unknown_orders(scoped_orders_raw, scoped_trades_raw)
+        # Fold any confirmed tradebook fills on tracked open orders missed by stream
+        self._reconcile_tracked_tradebook_fills(scoped_trades_raw)
+        # Reconcile confirmed external/manual exit fills once by broker fill identity
+        self._reconcile_manual_exits(scoped_positions, scoped_orders_raw, scoped_trades_raw)
+        # Clean up lingering flat SL markers once no working broker SL remains
+        for sym in list(self._stop_protection.keys()):
+            if self._ledger.position(sym).flat:
+                self._reconcile_flat_sl_cleanup(sym, scoped_orders_raw)
+        for attn_sym in tuple(self._sl_attention):
+            if self._ledger.position(attn_sym).flat and attn_sym not in self._stop_protection:
+                self._sl_attention.discard(attn_sym)
 
         # Cross-check tracked active SL orders against broker order statuses:
         # a dropped WS reject/cancel/expiry must not leave SL looking WORKING.

@@ -23,9 +23,13 @@ class PositionLedger:
         self._positions: dict[str, Position] = {}
         self._realized: dict[str, float] = {}
         self._day_pnl = 0.0
+        self._seen_fill_ids: set[str] = set()
 
-    def apply_fill(self, fill: Fill) -> Position:
-        """Fold a fill into the ledger; returns the updated position."""
+    def apply_fill(self, fill: Fill, *, fill_id: str = "") -> Position:
+        """Fold a fill into the ledger once per ``fill_id``; returns the updated position."""
+        dedup_key = str(fill_id or getattr(fill, "fill_id", "") or "").strip()
+        if dedup_key and dedup_key in self._seen_fill_ids:
+            return self.position(fill.symbol)
         pos = self._positions.get(fill.symbol, Position(symbol=fill.symbol))
         new_qty, avg_price, realized_pnl, pnl_delta = native_ledger_apply_fill(
             pos.quantity,
@@ -36,6 +40,8 @@ class PositionLedger:
             fill.fill_price,
             fill.commission,
         )
+        if dedup_key:
+            self._seen_fill_ids.add(dedup_key)
         if pnl_delta != 0.0:
             self._realized[fill.symbol] = self._realized.get(fill.symbol, 0.0) + pnl_delta
             self._day_pnl += pnl_delta
@@ -50,6 +56,37 @@ class PositionLedger:
         else:
             self._positions[fill.symbol] = updated
         return self._positions.get(fill.symbol, updated)
+
+    def export_seen_fill_ids(self) -> tuple[str, ...]:
+        """Return persisted broker fill identifiers already applied to the ledger."""
+        return tuple(sorted(self._seen_fill_ids))
+
+    def restore_seen_fill_ids(self, fill_ids: Any) -> None:
+        """Restore persisted broker fill identifiers after restart/recovery."""
+        if not isinstance(fill_ids, (list, tuple, set)):
+            return
+        for item in fill_ids:
+            text = str(item or "").strip()
+            if text:
+                self._seen_fill_ids.add(text)
+
+    def export_pnl_state(self) -> tuple[dict[str, float], float]:
+        """Export per-symbol realized PnL and day PnL for same-day recovery."""
+        return (dict(self._realized), float(self._day_pnl))
+
+    def restore_pnl_state(self, realized_by_symbol: Any, day_pnl: Any) -> None:
+        """Restore same-day realized PnL counters without altering fill dedup."""
+        if isinstance(realized_by_symbol, dict):
+            self._realized = {
+                str(k): float(v)
+                for k, v in realized_by_symbol.items()
+                if k and isinstance(v, (int, float))
+            }
+        try:
+            if day_pnl is not None:
+                self._day_pnl = float(day_pnl)
+        except (TypeError, ValueError):
+            pass
 
     def position(self, symbol: str) -> Position:
         return self._positions.get(symbol, Position(symbol=symbol))

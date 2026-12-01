@@ -1386,7 +1386,23 @@ pub fn wire_market(
             });
         }};
     }
-    dl_act!(on_market_dl_toggle, mdownload::DownloadAction::Toggle);
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
+        ui.on_market_dl_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            strong
+                .borrow_mut()
+                .interact_download(mdownload::DownloadAction::Toggle);
+            let now_open = strong.borrow().download.open;
+            flush_download_wires(&strong, &dispatch);
+            if now_open {
+                dispatch("dl:refresh".to_string());
+            }
+            refresh(&ui, &strong);
+        });
+    }
     dl_act!(
         on_market_dl_select_all,
         mdownload::DownloadAction::SelectAll

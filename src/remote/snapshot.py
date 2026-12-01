@@ -91,7 +91,10 @@ def _strategy_status(live: dict[str, Any]) -> dict[str, Any]:
     blockers = list(live.get("start_blockers", []) or [])
     recon = live.get("reconciliation") or {}
     kill = live.get("kill") or {}
+    worker_dead = bool(live.get("worker_started")) and live.get("worker_alive") is False
     if status == "RUNNING":
+        if worker_dead:
+            return {"status": "ERROR", "reason": "worker not confirmed running"}
         if bool(kill.get("halted")):
             return {"status": "ERROR", "reason": "kill switch halted"}
         if bool(recon.get("blocks_live")):
@@ -122,13 +125,48 @@ def _recon_status(live: dict[str, Any]) -> dict[str, Any]:
     """Map backend reconciliation facts to SYNCED / REQUIRED / ERROR."""
     recon = live.get("reconciliation") or {}
     raw = str(recon.get("status", "") or "").upper()
+    mismatches = list(recon.get("mismatches") or ())
+    uncertain = list(recon.get("uncertain_orders") or ())
+    detail = "; ".join(str(m) for m in mismatches[:5] if str(m).strip()) or raw
     if bool(recon.get("blocks_live")):
-        return {"status": "REQUIRED", "detail": raw or "reconciliation blocks live"}
+        return {
+            "status": "REQUIRED",
+            "detail": detail or "reconciliation blocks live",
+            "mismatches": mismatches[:20],
+            "uncertain_orders": uncertain[:20],
+            "positions": int(recon.get("positions", 0) or 0),
+            "orders": int(recon.get("orders", 0) or 0),
+            "last_check": str(recon.get("last_check", "") or ""),
+        }
     if "ERROR" in raw or "MISMATCH" in raw:
-        return {"status": "ERROR", "detail": raw}
-    if "SYNC" in raw or "RECONCILED" in raw or "OK" in raw:
-        return {"status": "SYNCED", "detail": raw}
-    return {"status": raw or "NOT REPORTED", "detail": raw}
+        return {
+            "status": "ERROR",
+            "detail": detail or raw,
+            "mismatches": mismatches[:20],
+            "uncertain_orders": uncertain[:20],
+            "positions": int(recon.get("positions", 0) or 0),
+            "orders": int(recon.get("orders", 0) or 0),
+            "last_check": str(recon.get("last_check", "") or ""),
+        }
+    if "SYNC" in raw or "RECONCILED" in raw or "OK" in raw or "SAFE" in raw or "CLEAN" in raw:
+        return {
+            "status": "SYNCED",
+            "detail": detail or raw,
+            "mismatches": [],
+            "uncertain_orders": [],
+            "positions": int(recon.get("positions", 0) or 0),
+            "orders": int(recon.get("orders", 0) or 0),
+            "last_check": str(recon.get("last_check", "") or ""),
+        }
+    return {
+        "status": raw or "NOT REPORTED",
+        "detail": detail or raw,
+        "mismatches": mismatches[:20],
+        "uncertain_orders": uncertain[:20],
+        "positions": int(recon.get("positions", 0) or 0),
+        "orders": int(recon.get("orders", 0) or 0),
+        "last_check": str(recon.get("last_check", "") or ""),
+    }
 
 
 def _stop_state(live: dict[str, Any]) -> dict[str, Any]:
@@ -352,8 +390,20 @@ def build_snapshot(live: dict[str, Any]) -> dict[str, Any]:
             "source": "session reconciliation verdict",
         },
         "worker": {
-            "status": str(live.get("session_status", "STOPPED") or "STOPPED").upper(),
-            "running": str(live.get("session_status", "") or "").upper() == "RUNNING",
+            "status": (
+                "ERROR"
+                if (
+                    str(live.get("session_status", "STOPPED") or "STOPPED").upper() == "RUNNING"
+                    and bool(live.get("worker_started"))
+                    and live.get("worker_alive") is False
+                )
+                else str(live.get("session_status", "STOPPED") or "STOPPED").upper()
+            ),
+            "running": (
+                str(strategy.get("status", "") or live.get("session_status", "") or "").upper()
+                == "RUNNING"
+                and not (bool(live.get("worker_started")) and live.get("worker_alive") is False)
+            ),
             "alive": bool(live.get("worker_alive", False)),
             "desired_status": str(live.get("desired_status", "") or ""),
             # These live under `session_timing`, not at the top level. Read

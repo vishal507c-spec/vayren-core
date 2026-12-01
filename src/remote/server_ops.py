@@ -713,12 +713,19 @@ def op_restart_gateway(
 def record_audit_log(data_dir: str, op_name: str, caller: str, outcome: dict[str, Any]) -> None:
     """Record an audit trail entry for every administrative operation."""
     audit_file = Path(data_dir) / "audit_ops.log"
+    resolved_status = (
+        outcome.get("status")
+        or outcome.get("gateway_status")
+        or outcome.get("ec2_status")
+        or outcome.get("error")
+        or ("OK" if outcome.get("ok") else "UNKNOWN")
+    )
     entry = {
         "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
         "caller": caller,
         "operation": op_name,
         "ok": outcome.get("ok", False),
-        "status": outcome.get("status") or outcome.get("error", "UNKNOWN"),
+        "status": resolved_status,
     }
     try:
         with open(audit_file, "a", encoding="utf-8") as f:

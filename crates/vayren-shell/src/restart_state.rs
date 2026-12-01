@@ -74,8 +74,12 @@ pub struct RestartStateMachine {
     pub phase: RestartPhase,
     pub feedback: String,
     pub tone: i32,
+    /// Separated previous restart/gateway timeout note so an old timeout never
+    /// shadows a healthy connected gateway banner once recovery succeeds.
+    pub history: String,
     started_at: Option<Instant>,
     phase_entered_at: Option<Instant>,
+    last_click_at: Option<Instant>,
     pre_restart_instance_id: Option<String>,
     pre_restart_pid: Option<u64>,
     current_instance_id: Option<String>,
@@ -99,8 +103,10 @@ impl RestartStateMachine {
             phase: RestartPhase::Idle,
             feedback: String::new(),
             tone: 0,
+            history: String::new(),
             started_at: None,
             phase_entered_at: None,
+            last_click_at: None,
             pre_restart_instance_id: None,
             pre_restart_pid: None,
             current_instance_id: None,
@@ -116,18 +122,23 @@ impl RestartStateMachine {
     /// Record the latest gateway identity seen on `welcome`, `pong`, or `snapshot`.
     pub fn observe_gateway_identity(&mut self, instance_id: &str, pid: u64, now: Instant) {
         let trimmed = instance_id.trim();
+        let active_or_timed_out = self.phase.is_active()
+            || matches!(
+                self.phase,
+                RestartPhase::RestartTimedOut | RestartPhase::RestartFailed
+            );
         if !trimmed.is_empty() {
             let changed = self
                 .current_instance_id
                 .as_deref()
                 .is_some_and(|prev| prev != trimmed);
-            if changed && self.phase.is_active() {
+            if changed && active_or_timed_out {
                 self.saw_disconnect = true;
             }
             self.current_instance_id = Some(trimmed.to_string());
         }
         if pid > 0 {
-            if self.current_pid.is_some_and(|prev| prev != pid) && self.phase.is_active() {
+            if self.current_pid.is_some_and(|prev| prev != pid) && active_or_timed_out {
                 self.saw_disconnect = true;
             }
             self.current_pid = Some(pid);
@@ -139,16 +150,38 @@ impl RestartStateMachine {
         self.phase.is_active()
     }
 
-    /// Start a restart sequence; returns Err if one is already running.
+    fn archive_previous_issue(&mut self, note: &str) {
+        let trimmed = note.trim();
+        if !trimmed.is_empty() {
+            self.history = trimmed.to_string();
+        }
+    }
+
+    /// Start a restart sequence; returns Err if one is already running or just triggered.
     pub fn begin_restart(&mut self, now: Instant) -> Result<(), &'static str> {
         if self.phase.is_active() {
             return Err("Gateway restart already in progress — please wait.");
+        }
+        if matches!(self.phase, RestartPhase::RestartSuccess)
+            && self.last_click_at.is_some_and(|prev| {
+                now.saturating_duration_since(prev) < Duration::from_millis(800)
+            })
+        {
+            return Err("Gateway restart just completed — wait a moment before restarting again.");
+        }
+        if matches!(
+            self.phase,
+            RestartPhase::RestartTimedOut | RestartPhase::RestartFailed
+        ) {
+            let prev = self.feedback.clone();
+            self.archive_previous_issue(&prev);
         }
         self.phase = RestartPhase::RestartRequested;
         self.tone = 2;
         self.feedback = "● Requesting EC2 gateway restart…".to_string();
         self.started_at = Some(now);
         self.phase_entered_at = Some(now);
+        self.last_click_at = Some(now);
         self.pre_restart_instance_id = self.current_instance_id.clone();
         self.pre_restart_pid = self.current_pid;
         self.saw_disconnect = false;
@@ -288,7 +321,27 @@ impl RestartStateMachine {
             let pid = sys.get("gateway_pid").and_then(|v| v.as_u64()).unwrap_or(0);
             self.observe_gateway_identity(inst, pid, now);
         }
-        if !self.phase.is_active() || stale {
+        if stale {
+            return RestartDirective::None;
+        }
+        if matches!(
+            self.phase,
+            RestartPhase::RestartTimedOut | RestartPhase::RestartFailed
+        ) {
+            // Gateway recovered with a new instance/PID (or after disconnect) —
+            // archive the old timeout into separate history and verify health.
+            if self.has_new_process() && !self.is_proven_old_process() {
+                let prev = self.feedback.clone();
+                self.archive_previous_issue(&prev);
+                self.saw_fresh_snapshot = true;
+                self.health_sent_post_reconnect = false;
+                self.health_attempts = 0;
+                self.started_at = Some(now);
+                return self.enter_verifying(now);
+            }
+            return RestartDirective::None;
+        }
+        if !self.phase.is_active() {
             return RestartDirective::None;
         }
         if self.is_proven_old_process() {
@@ -317,6 +370,29 @@ impl RestartStateMachine {
         RestartDirective::None
     }
 
+    /// Move any prior restart timeout/failure note into separate history when a
+    /// live manual or background health check confirms a healthy connected gateway.
+    pub fn acknowledge_healthy_gateway(&mut self, payload: &serde_json::Value, now: Instant) {
+        if let Some(inst) = payload.get("gateway_instance_id").and_then(|v| v.as_str()) {
+            let pid = payload
+                .get("gateway_pid")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            self.observe_gateway_identity(inst, pid, now);
+        }
+        if matches!(
+            self.phase,
+            RestartPhase::RestartTimedOut | RestartPhase::RestartFailed
+        ) {
+            let prev = self.feedback.clone();
+            self.archive_previous_issue(&prev);
+            self.phase = RestartPhase::Idle;
+            self.tone = 1;
+            self.feedback.clear();
+            self.phase_entered_at = Some(now);
+        }
+    }
+
     pub fn on_health_result(
         &mut self,
         ok: bool,
@@ -324,19 +400,25 @@ impl RestartStateMachine {
         payload: &serde_json::Value,
         now: Instant,
     ) {
-        if !self.phase.is_active() {
-            return;
-        }
-        if self.phase != RestartPhase::VerifyingHealth {
-            // Health response from BEFORE disconnect/reconnect cannot prove restart.
-            return;
-        }
         if let Some(inst) = payload.get("gateway_instance_id").and_then(|v| v.as_str()) {
             let pid = payload
                 .get("gateway_pid")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             self.observe_gateway_identity(inst, pid, now);
+        }
+        let recovering_from_timeout = matches!(
+            self.phase,
+            RestartPhase::RestartTimedOut | RestartPhase::RestartFailed
+        ) && ok
+            && !self.is_proven_old_process()
+            && self.has_new_process();
+        if recovering_from_timeout {
+            let prev = self.feedback.clone();
+            self.archive_previous_issue(&prev);
+        } else if !self.phase.is_active() || self.phase != RestartPhase::VerifyingHealth {
+            // Health response from BEFORE disconnect/reconnect cannot prove restart.
+            return;
         }
         if self.is_proven_old_process() {
             return;
@@ -393,9 +475,14 @@ impl RestartStateMachine {
 
         self.phase = RestartPhase::RestartSuccess;
         self.tone = 1;
-        let short_code = code_status
+        let raw_code = code_status
             .strip_prefix("SERVER CODE: ")
             .unwrap_or(code_status);
+        let short_code = if raw_code.eq_ignore_ascii_case("UNKNOWN") || raw_code.trim().is_empty() {
+            "Unknown"
+        } else {
+            raw_code
+        };
         self.feedback = format!(
             "✓ Gateway restarted (PID {gw_pid}) · Worker {worker_status} · Code {short_code}"
         );
@@ -659,5 +746,53 @@ mod tests {
             t0 + Duration::from_secs(7),
         );
         assert_eq!(sm.phase, RestartPhase::RestartSuccess);
+    }
+
+    #[test]
+    fn timeout_moves_to_history_and_clears_when_new_gateway_recovers_healthy() {
+        let mut sm = RestartStateMachine::new();
+        let t0 = Instant::now();
+        sm.observe_gateway_identity("inst-1", 100, t0);
+        sm.begin_restart(t0).unwrap();
+        sm.on_restart_ack(
+            true,
+            "",
+            &json!({"op": "restart"}),
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(
+            sm.tick(t0 + Duration::from_secs(46)),
+            RestartDirective::None
+        );
+        assert_eq!(sm.phase, RestartPhase::RestartTimedOut);
+        let timeout_msg = sm.feedback.clone();
+        assert!(timeout_msg.contains("timed out") || timeout_msg.contains("recycle"));
+
+        // Gateway finishes rebooting onto a new instance and emits a fresh snapshot.
+        let d = sm.on_fresh_snapshot(
+            &json!({"system": {"gateway_instance_id": "inst-2", "gateway_pid": 202}}),
+            false,
+            t0 + Duration::from_secs(52),
+        );
+        assert_eq!(d, RestartDirective::SendHealthVerify);
+        assert_eq!(sm.phase, RestartPhase::VerifyingHealth);
+        assert_eq!(sm.history, timeout_msg);
+
+        sm.on_health_result(
+            true,
+            "",
+            &json!({
+                "gateway_status": "ACTIVE",
+                "gateway_pid": 202,
+                "gateway_instance_id": "inst-2",
+                "trading_worker_status": "STOPPED",
+                "server_code": {"status": "SERVER CODE: UNKNOWN"}
+            }),
+            t0 + Duration::from_secs(53),
+        );
+        assert_eq!(sm.phase, RestartPhase::RestartSuccess);
+        assert_eq!(sm.tone, 1);
+        assert!(sm.feedback.contains("Code Unknown"));
+        assert_eq!(sm.history, timeout_msg);
     }
 }

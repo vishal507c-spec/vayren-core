@@ -2533,6 +2533,19 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                     if not _emit(result):
                         break
 
+                elif cmd_type == "sync_broker_session":
+                    from broker.common.remote_history import update_authoritative_broker_session
+
+                    session_obj = command.get("session")
+                    inst_id = str(command.get("gateway_instance_id") or "")
+                    if isinstance(session_obj, dict):
+                        update_authoritative_broker_session(
+                            session_obj, gateway_instance_id=inst_id
+                        )
+                    result = {"type": "download_snapshot", "data": _download_snapshot()}
+                    if not _emit(result):
+                        break
+
                 elif cmd_type == "download_action":
                     payload = _download_action(command)
                     result = {"type": "download_snapshot", "data": payload["snapshot"]}

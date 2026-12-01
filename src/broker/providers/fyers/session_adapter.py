@@ -307,6 +307,7 @@ class FyersSessionAdapter:
         self._last_poll_epoch = 0.0
         self._last_orders: dict[str, dict[str, Any]] = {}
         self._seen_client_ids: dict[str, str] = {}
+        self._account_id: str = ""
         #: broker order id -> "protective" | "entry". The intent of every order
         #: this adapter placed, so a later cancel/modify of a KNOWN order can
         #: be recognised as risk-reducing. An unknown id stays ambiguous and
@@ -403,6 +404,11 @@ class FyersSessionAdapter:
         return self._connected
 
     @property
+    def account_id(self) -> str:
+        """Connected venue account identifier when verified, else empty."""
+        return self._account_id
+
+    @property
     def governor(self) -> APIGovernor:
         """The one API governor shared by every session using this adapter."""
         return self._governor
@@ -425,6 +431,15 @@ class FyersSessionAdapter:
         body = self._get("profile")
         if isinstance(body, dict) and body.get("s") == "ok":
             self._profile_cache = (now, body)
+            data = body.get("data")
+            if isinstance(data, dict):
+                identity = (
+                    str(data.get("fy_id", "") or "")
+                    or str(data.get("client_id", "") or "")
+                    or str(data.get("id", "") or "")
+                )
+                if identity:
+                    self._account_id = identity
         return body
 
     def connect(self) -> None:
@@ -1088,6 +1103,7 @@ class FyersSessionAdapter:
         )
         if not identity:
             raise AuthError("venue returned no account identity", code="AUTH")
+        self._account_id = identity
         return {
             "account_id": identity,
             "user_id": identity,
@@ -1243,6 +1259,16 @@ class FyersSessionAdapter:
         venue still works are "open".
         """
         return [row for row in self._read_orders() if row["status"] == STATUS_OPEN]
+
+    def trades(self, *, bypass_circuit: bool = False) -> list[dict[str, Any]]:
+        """Normalized executed fills from FYERS `/tradebook` (empty when none)."""
+        body = self._get("tradebook", bypass_circuit=bypass_circuit)
+        if body.get("s") == "no_data":
+            return []
+        if body.get("s") == "ok" and "tradeBook" not in body:
+            return []
+        rows = self._required_rows(body, "tradeBook", "tradebook")
+        return [self._normalized_trade(row) for row in rows if isinstance(row, dict)]
 
     def fno_underlyings(self, symbols: tuple[str, ...]) -> set[str] | None:
         """FYERS-native F&O classification (original v5.3.0 FNOUniverseEngine).
@@ -1435,6 +1461,12 @@ class FyersSessionAdapter:
                     if key in item and item[key] is not None:
                         item["quantity"] = item[key]
                         break
+            product = str(item.get("product") or item.get("productType") or "").upper()
+            if product:
+                item["product"] = product
+            acct = str(item.get("account_id") or item.get("fy_id") or item.get("clientId") or "")
+            if acct:
+                item["account_id"] = acct
             out.append(item)
         return out
 
@@ -1450,10 +1482,10 @@ class FyersSessionAdapter:
     def _normalized_order(self, row: dict[str, Any]) -> dict[str, Any]:
         """One venue order row in the broker-neutral shape."""
         venue_status = row.get("status")
+        order_tag = str(row.get("orderTag") or row.get("ordertag") or "")
         return {
-            "client_order_id": _client_order_id(
-                row.get("orderTag") or row.get("ordertag") or "", self._tag_candidates()
-            ),
+            "client_order_id": _client_order_id(order_tag, self._tag_candidates()),
+            "order_tag": order_tag,
             "broker_order_id": str(row.get("id") or row.get("id_fyers") or ""),
             "status": _order_status(venue_status),
             "venue_status": venue_status,
@@ -1463,8 +1495,45 @@ class FyersSessionAdapter:
             "filled_qty": _safe_amount(row.get("filledQty")),
             "remaining_qty": row.get("remainingQuantity", 0),
             "traded_price": _safe_amount(row.get("tradedPrice")),
+            "product": str(row.get("productType") or row.get("product") or "").upper(),
             "order_date_time": str(row.get("orderDateTime", "")),
             "message": str(row.get("message", "") or ""),
+            "account_id": str(row.get("fy_id") or row.get("clientId") or self._account_id or ""),
+        }
+
+    def _normalized_trade(self, row: dict[str, Any]) -> dict[str, Any]:
+        """One executed tradebook fill in the broker-neutral shape."""
+        raw_tag = str(row.get("orderTag") or row.get("ordertag") or "")
+        cid = _client_order_id(raw_tag, self._tag_candidates())
+        raw_side = row.get("side")
+        if raw_side == 1 or str(raw_side or "").strip().upper() in ("1", "BUY"):
+            side = "BUY"
+        else:
+            side = "SELL"
+        qty_raw = row.get("tradedQty") if row.get("tradedQty") is not None else row.get("qty")
+        price_raw = (
+            row.get("tradePrice") if row.get("tradePrice") is not None else row.get("tradedPrice")
+        )
+        trade_id = str(
+            row.get("tradeNumber")
+            or row.get("trade_id")
+            or row.get("exchangeOrderNo")
+            or row.get("id")
+            or ""
+        )
+        broker_order_id = str(row.get("orderNumber") or row.get("id") or row.get("order_id") or "")
+        return {
+            "trade_id": trade_id,
+            "broker_order_id": broker_order_id,
+            "client_order_id": cid,
+            "order_tag": raw_tag,
+            "symbol": self._canonical_order_symbol(cid, str(row.get("symbol", "") or "")),
+            "side": side,
+            "quantity": _safe_amount(qty_raw),
+            "price": _safe_amount(price_raw),
+            "product": str(row.get("productType") or row.get("product") or "").upper(),
+            "timestamp": str(row.get("orderDateTime") or row.get("tradeTime") or ""),
+            "account_id": str(row.get("fy_id") or row.get("clientId") or self._account_id or ""),
         }
 
     # ── market data (read-only, /data base) ───────────────────────────
@@ -2349,17 +2418,44 @@ class FyersSessionAdapter:
             return self._order_symbols[client_order_id]
         return venue_symbol
 
+    def _find_in_tradebook(self, tag: str, *, bypass_circuit: bool = False) -> str | None:
+        """Check executed fills when the order book lacks an uncertain client tag."""
+        candidates = (*self._tag_candidates(), tag)
+        for trade in self.trades(bypass_circuit=bypass_circuit):
+            cid = trade["client_order_id"]
+            if cid != tag and trade.get("order_tag"):
+                cid = _client_order_id(trade["order_tag"], candidates)
+            if cid == tag:
+                found = trade["broker_order_id"] or trade["trade_id"]
+                if found:
+                    return found
+        return None
+
     def _resolve_unknown_tag(
         self, tag: str, cause: Exception, *, bypass_circuit: bool = False
     ) -> str | None:
-        name = type(cause).__name__
+        name = type(cause).__name__.lower()
         msg = str(cause).lower()
-        if "timeout" not in msg and "network" not in name.lower() and "oserror" not in name.lower():
+        is_uncertain = (
+            isinstance(cause, (TimeoutError, ConnectionError, OSError))
+            or any(
+                token in msg
+                for token in ("timeout", "timed out", "network", "unreachable", "connection")
+            )
+            or any(token in name for token in ("timeout", "network", "oserror", "connection"))
+        )
+        if not is_uncertain:
             return None
+        found: str | None = None
         try:
             found = self._find_by_tag(tag, bypass_circuit=bypass_circuit, terminal_ok=True)
         except Exception:
-            return None
+            found = None
+        if found is None:
+            try:
+                found = self._find_in_tradebook(tag, bypass_circuit=bypass_circuit)
+            except Exception:
+                return None
         if found is not None:
             self._seen_client_ids[tag] = found
         return found

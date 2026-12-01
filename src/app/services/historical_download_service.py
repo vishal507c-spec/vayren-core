@@ -446,27 +446,50 @@ class HistoricalDownloadService:
                 monitor.start()
                 try:
                     engine.run()
+                    self._invalidate_selection_coverage()
+                    cov = self._collect_selection_coverage() if self._selected else None
+                    total_db_rows = int((cov or {}).get("total_rows") or 0)
+
+                    def _stopped_msg(reason_text: str) -> str:
+                        if self._committed_rows <= 0:
+                            return reason_text
+                        return (
+                            f"{self._committed_rows:,} candle(s) saved "
+                            f"({total_db_rows:,} total in DB) · "
+                            f"remaining download stopped ({reason_text})."
+                        )
+
                     if self._broker_aborted:
-                        self._finish("failed", self._broker_block)
+                        reason = self._broker_block or "Broker session disconnected"
+                        self._finish("failed", _stopped_msg(reason))
                     elif self._market_open_msg:
                         self._finish("failed", self._market_open_msg)
                     elif self._cancel.is_set():
                         msg = (
                             f"Download cancelled by user — {self._committed_rows:,} "
-                            "committed candle(s) saved in DB."
+                            f"candle(s) saved ({total_db_rows:,} total in DB) · "
+                            "remaining download paused."
                         )
                         self._finish("failed", msg)
                     elif getattr(engine, "_abort", False):
                         reason = self._last_error or "Engine aborted before completion"
-                        self._finish("failed", reason)
+                        self._finish("failed", _stopped_msg(reason))
                     elif self._all_complete:
                         self._populate_complete_stats()
                         self._finish("complete", "Download complete")
                     else:
                         reason = self._last_error or "Engine finished without completion proof"
-                        self._finish("failed", reason)
+                        self._finish("failed", _stopped_msg(reason))
                 except Exception as exc:  # engine already logs its own failure
-                    self._finish("failed", str(exc))
+                    self._invalidate_selection_coverage()
+                    if self._committed_rows > 0:
+                        self._finish(
+                            "failed",
+                            f"{self._committed_rows:,} candle(s) saved · "
+                            f"remaining download stopped ({exc}).",
+                        )
+                    else:
+                        self._finish("failed", str(exc))
                 finally:
                     self._monitor_stop.set()
                     engine_mod: Any = engine_module
@@ -687,9 +710,15 @@ class HistoricalDownloadService:
         if self._progress is not None:
             self._progress({"kind": "log", "line": line})
 
+    def _invalidate_selection_coverage(self) -> None:
+        with self._lock:
+            for sym in self._selected:
+                self._coverage_cache.pop(sym, None)
+
     def _finish(self, mode: str, note: str) -> None:
         with self._lock:
             self._busy = False
+            self._coverage_cache.clear()
             self._status["mode"] = mode
             self._status["progress_pct"] = (
                 100.0 if mode == "complete" else self._status.get("progress_pct", 0.0)
@@ -698,6 +727,18 @@ class HistoricalDownloadService:
             self._status["run_status"] = note
             if mode == "failed":
                 self._status["error_line"] = note
+                detail_lines = [
+                    line
+                    for line in (
+                        self._last_error,
+                        f"DB coverage: {self._db_actual_bounds_str(self._selected[0])}"
+                        if len(self._selected) == 1
+                        else "",
+                        "Next: Click Retry to re-read local DB and resume only missing ranges.",
+                    )
+                    if line
+                ]
+                self._status["error_detail"] = " | ".join(detail_lines)
                 if self._broker_aborted:
                     self._broker_block = note
             if self._capture is not None:
@@ -724,26 +765,53 @@ class HistoricalDownloadService:
             return self.start()
         if wire == "dl:cancel":
             return self.cancel()
+        if wire == "dl:refresh":
+            self.refresh_universe_from_catalog()
+            self.refresh_broker_state()
+            with self._lock:
+                if (
+                    not self._busy
+                    and self._status.get("mode") in ("idle", "coverage")
+                    and self._selected
+                ):
+                    self._populate_coverage_status()
+            return {"ok": True}
         if wire == "dl:log-clear":
             with self._lock:
                 self._log.clear()
             return {"ok": True}
         with self._lock:
             if wire.startswith("dl:select:"):
-                symbol = wire.split(":", 2)[-1]
+                symbol = wire.split(":", 2)[-1].strip().upper()
                 if symbol in self._selected:
                     self._selected.remove(symbol)
-                elif symbol in self._universe:
+                elif symbol in self._universe or (
+                    symbol
+                    and self._verified_db_path(symbol)
+                    and os.path.isfile(self._verified_db_path(symbol))
+                ):
                     self._selected.append(symbol)
                 self._selected.sort()
+                if not self._busy and self._status.get("mode") in ("idle", "coverage"):
+                    self._populate_coverage_status()
             elif wire == "dl:select-all":
                 self._selected = list(self._universe)
+                if not self._busy and self._status.get("mode") in ("idle", "coverage"):
+                    self._populate_coverage_status()
             elif wire == "dl:clear-all":
                 self._selected = []
+                if not self._busy and self._status.get("mode") in ("idle", "coverage"):
+                    self._populate_coverage_status()
             elif wire.startswith("dl:interval:"):
                 try:
                     index = int(wire.rsplit(":", 1)[-1])
                     self._interval = self._interval_items[index]
+                    if (
+                        not self._busy
+                        and self._status.get("mode") in ("idle", "coverage")
+                        and self._selected
+                    ):
+                        self._populate_coverage_status()
                 except (ValueError, IndexError):
                     pass
             elif wire.startswith("dl:quick:"):

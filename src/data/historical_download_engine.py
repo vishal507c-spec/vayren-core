@@ -59,6 +59,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, cast
 
+
 # ── Broker boundary (the ONLY changed area of this file) ───────────────────
 # The original file performed its own Zerodha Selenium auto-login here. That
 # is the single behaviour changed by this integration: authentication now
@@ -90,46 +91,46 @@ class KiteConnect(Protocol):
 # see AuthEngine below (the only behavioural change to this engine).
 DATA_FOLDER = "D:\\ZerodhaTradingData"
 
-LOCK_FILE   = os.path.join(DATA_FOLDER, "hist_engine.lock")
+LOCK_FILE = os.path.join(DATA_FOLDER, "hist_engine.lock")
 
-SCRIPT_DIR    = os.path.dirname(os.path.abspath(__file__))
-SYMBOLS_CSV   = os.path.join(SCRIPT_DIR, "symbols.csv")
-LOGS_DIR      = os.path.join(SCRIPT_DIR, "logs")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SYMBOLS_CSV = os.path.join(SCRIPT_DIR, "symbols.csv")
+LOGS_DIR = os.path.join(SCRIPT_DIR, "logs")
 
-CHUNK_DAYS        = 200
+CHUNK_DAYS = 200
 MAX_HISTORY_YEARS = 10
-MAX_RETRIES       = 5
-RETRY_DELAY_S     = 5
+MAX_RETRIES = 5
+RETRY_DELAY_S = 5
 
-CHUNK_DELAY_MIN  = 1.0
-CHUNK_DELAY_MAX  = 2.0
+CHUNK_DELAY_MIN = 1.0
+CHUNK_DELAY_MAX = 2.0
 SYMBOL_DELAY_MIN = 2.0
 SYMBOL_DELAY_MAX = 4.0
 
 MAX_CONSECUTIVE_429 = 3
 
-MARKET_OPEN_H,  MARKET_OPEN_M  = 9,  15
+MARKET_OPEN_H, MARKET_OPEN_M = 9, 15
 MARKET_CLOSE_H, MARKET_CLOSE_M = 15, 40
 IST = timezone(timedelta(hours=5, minutes=30))
 
 MIN_INTER_CALL_SECONDS = 0.5
 
-TAIL_LAG_TOLERANCE_DAYS     = 5
+TAIL_LAG_TOLERANCE_DAYS = 5
 HEAD_TOLERANCE_TRADING_DAYS = 5
 
 LOCK_STALE_SECONDS = 120
 
 INTERVAL_LABEL: Dict[str, str] = {
-    "minute":   "1m",
-    "5minute":  "5m",
+    "minute": "1m",
+    "5minute": "5m",
     "15minute": "15m",
     "30minute": "30m",
     "60minute": "60m",
 }
 
 INTERVAL_MINUTES: Dict[str, int] = {
-    "minute":   1,
-    "5minute":  5,
+    "minute": 1,
+    "5minute": 5,
     "15minute": 15,
     "30minute": 30,
     "60minute": 60,
@@ -137,26 +138,68 @@ INTERVAL_MINUTES: Dict[str, int] = {
 
 NSE_HOLIDAYS: Set[str] = {
     # 2024
-    "2024-01-22","2024-01-26","2024-03-08","2024-03-25","2024-03-29",
-    "2024-04-11","2024-04-14","2024-04-17","2024-04-21","2024-05-01",
-    "2024-05-23","2024-06-17","2024-07-17","2024-08-15","2024-10-02",
-    "2024-10-12","2024-10-14","2024-11-01","2024-11-15","2024-11-20",
+    "2024-01-22",
+    "2024-01-26",
+    "2024-03-08",
+    "2024-03-25",
+    "2024-03-29",
+    "2024-04-11",
+    "2024-04-14",
+    "2024-04-17",
+    "2024-04-21",
+    "2024-05-01",
+    "2024-05-23",
+    "2024-06-17",
+    "2024-07-17",
+    "2024-08-15",
+    "2024-10-02",
+    "2024-10-12",
+    "2024-10-14",
+    "2024-11-01",
+    "2024-11-15",
+    "2024-11-20",
     "2024-12-25",
     # 2025
-    "2025-01-26","2025-02-26","2025-03-14","2025-03-31","2025-04-10",
-    "2025-04-14","2025-04-18","2025-04-21","2025-05-01","2025-06-07",
-    "2025-07-06","2025-08-15","2025-08-27","2025-10-02","2025-10-20",
-    "2025-10-23","2025-11-05","2025-12-25",
+    "2025-01-26",
+    "2025-02-26",
+    "2025-03-14",
+    "2025-03-31",
+    "2025-04-10",
+    "2025-04-14",
+    "2025-04-18",
+    "2025-04-21",
+    "2025-05-01",
+    "2025-06-07",
+    "2025-07-06",
+    "2025-08-15",
+    "2025-08-27",
+    "2025-10-02",
+    "2025-10-20",
+    "2025-10-23",
+    "2025-11-05",
+    "2025-12-25",
     # 2026
-    "2026-01-26","2026-03-03","2026-03-20","2026-04-02","2026-04-03",
-    "2026-04-14","2026-05-01","2026-06-26","2026-07-25","2026-08-15",
-    "2026-09-16","2026-10-02","2026-11-09","2026-11-14","2026-12-25",
+    "2026-01-26",
+    "2026-03-03",
+    "2026-03-20",
+    "2026-04-02",
+    "2026-04-03",
+    "2026-04-14",
+    "2026-05-01",
+    "2026-06-26",
+    "2026-07-25",
+    "2026-08-15",
+    "2026-09-16",
+    "2026-10-02",
+    "2026-11-09",
+    "2026-11-14",
+    "2026-12-25",
 }
 
 _TOKEN_EXPIRED = object()
-_RATE_LIMITED  = object()
-_FETCH_FAILED  = object()
-_ABORTED       = object()
+_RATE_LIMITED = object()
+_FETCH_FAILED = object()
+_ABORTED = object()
 
 W = 65  # console width
 
@@ -165,12 +208,10 @@ W = 65  # console width
 #  LOGGING
 # =============================================================================
 
+
 def _setup_logger() -> logging.Logger:
     os.makedirs(LOGS_DIR, exist_ok=True)
-    log_file = os.path.join(
-        LOGS_DIR,
-        datetime.now().strftime("%Y-%m-%d") + "_hist_download.log"
-    )
+    log_file = os.path.join(LOGS_DIR, datetime.now().strftime("%Y-%m-%d") + "_hist_download.log")
     logger = logging.getLogger("HistDownloadEngine")
     logger.setLevel(logging.DEBUG)
     if logger.handlers:
@@ -179,11 +220,13 @@ def _setup_logger() -> logging.Logger:
     fh.setLevel(logging.DEBUG)
     ch = logging.StreamHandler(sys.stdout)
     ch.setLevel(logging.WARNING)
-    fmt = logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s",
-                            "%Y-%m-%d %H:%M:%S")
-    fh.setFormatter(fmt); ch.setFormatter(fmt)
-    logger.addHandler(fh);  logger.addHandler(ch)
+    fmt = logging.Formatter("%(asctime)s  %(levelname)-8s  %(message)s", "%Y-%m-%d %H:%M:%S")
+    fh.setFormatter(fmt)
+    ch.setFormatter(fmt)
+    logger.addHandler(fh)
+    logger.addHandler(ch)
     return logger
+
 
 log = _setup_logger()
 
@@ -191,6 +234,7 @@ log = _setup_logger()
 # =============================================================================
 #  GLOBAL API THROTTLE
 # =============================================================================
+
 
 def _sleep_interruptible(
     seconds: float,
@@ -219,6 +263,7 @@ class _Throttle:
         self._last = time.monotonic()
         return True
 
+
 _throttle = _Throttle()
 
 
@@ -226,29 +271,36 @@ _throttle = _Throttle()
 #  TIME / CALENDAR HELPERS
 # =============================================================================
 
+
 def ist_now() -> datetime:
     return datetime.now(tz=IST)
+
 
 def is_market_open() -> bool:
     n = ist_now()
     if n.weekday() >= 5:
         return False
-    mo = n.replace(hour=MARKET_OPEN_H,  minute=MARKET_OPEN_M,  second=0, microsecond=0)
+    mo = n.replace(hour=MARKET_OPEN_H, minute=MARKET_OPEN_M, second=0, microsecond=0)
     mc = n.replace(hour=MARKET_CLOSE_H, minute=MARKET_CLOSE_M, second=0, microsecond=0)
     return mo <= n <= mc
+
 
 def is_trading_day(d: datetime) -> bool:
     return d.weekday() < 5 and d.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
 
+
 def target_start_dt(min_history_dt: Optional[datetime] = None) -> datetime:
-    base = (datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-            - timedelta(days=MAX_HISTORY_YEARS * 365))
+    base = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(
+        days=MAX_HISTORY_YEARS * 365
+    )
     if min_history_dt is not None and min_history_dt > base:
         return min_history_dt
     return base
 
+
 def today_end_dt() -> datetime:
     return datetime.now().replace(hour=23, minute=59, second=59, microsecond=0)
+
 
 def count_trading_days(d1: datetime, d2: datetime) -> int:
     count, cur = 0, d1
@@ -258,6 +310,7 @@ def count_trading_days(d1: datetime, d2: datetime) -> int:
         cur += timedelta(days=1)
     return count
 
+
 def dt_str(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -266,6 +319,7 @@ def dt_str(dt: datetime) -> str:
 #  TIMESTAMP NORMALISATION
 # =============================================================================
 
+
 def normalise_ts_str(raw: str) -> str:
     s = raw[:19]
     s = s.replace("T", " ")
@@ -273,8 +327,10 @@ def normalise_ts_str(raw: str) -> str:
         s = s[:17] + "00"
     return s
 
+
 def normalise_ts_dt(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:00")
+
 
 def parse_dt(s: Optional[str]) -> Optional[datetime]:
     if not s:
@@ -285,9 +341,10 @@ def parse_dt(s: Optional[str]) -> Optional[datetime]:
     except Exception:
         return None
 
+
 def db_path(symbol: str, interval: str) -> str:
     label = INTERVAL_LABEL.get(interval, interval)
-    safe  = re.sub(r"[^A-Za-z0-9_]", "", symbol)
+    safe = re.sub(r"[^A-Za-z0-9_]", "", symbol)
     return os.path.join(DATA_FOLDER, f"{safe}.db")
 
 
@@ -295,52 +352,56 @@ def db_path(symbol: str, interval: str) -> str:
 #  DOWNLOAD STATE  —  DERIVED ONLY, NEVER STORED
 # =============================================================================
 
+
 class DLState(Enum):
     """
     Download-only states. Derived from candle DB scan every run.
     No audit / repair / verification states here — those belong to gap_repair_engine.
     """
-    NOT_STARTED       = 1   # No .db file or file is empty
-    PARTIAL_DOWNLOAD  = 2   # Head or tail coverage missing
-    DOWNLOAD_COMPLETE = 3   # Full historical range present
+
+    NOT_STARTED = 1  # No .db file or file is empty
+    PARTIAL_DOWNLOAD = 2  # Head or tail coverage missing
+    DOWNLOAD_COMPLETE = 3  # Full historical range present
 
 
 @dataclass
 class SymbolInfo:
-    symbol:       str
-    interval:     str
-    state:        DLState
-    earliest:     Optional[datetime]
-    latest:       Optional[datetime]
-    row_count:    int
+    symbol: str
+    interval: str
+    state: DLState
+    earliest: Optional[datetime]
+    latest: Optional[datetime]
+    row_count: int
     trading_days: int
     missing_head: bool = False
     missing_tail: bool = False
     coverage_pct: float = 0.0
-    listing_start_verified: bool = False   # True when LISTING_START boundary confirmed
+    listing_start_verified: bool = False  # True when LISTING_START boundary confirmed
 
 
 # =============================================================================
 #  ENGINE LOCK
 # =============================================================================
 
+
 class EngineLock:
     def __init__(self, path: str = LOCK_FILE):
         self._path = path
-        self._pid  = os.getpid()
+        self._pid = os.getpid()
 
     def try_acquire(self) -> bool:
         existing = self._read()
         if existing:
-            other_pid  = existing.get("pid", 0)
+            other_pid = existing.get("pid", 0)
             other_host = existing.get("hostname", "")
-            hb_str     = existing.get("heartbeat", "")
+            hb_str = existing.get("heartbeat", "")
 
             if other_pid == self._pid and other_host == platform.node():
-                self._write(); return True
+                self._write()
+                return True
 
             try:
-                hb_dt   = datetime.fromisoformat(hb_str)
+                hb_dt = datetime.fromisoformat(hb_str)
                 age_sec = (datetime.now() - hb_dt).total_seconds()
             except Exception:
                 age_sec = LOCK_STALE_SECONDS + 1
@@ -411,6 +472,7 @@ def _pid_alive(pid: int) -> bool:
     try:
         if platform.system() == "Windows":
             import ctypes
+
             h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
             if h:
                 ctypes.windll.kernel32.CloseHandle(h)
@@ -487,8 +549,7 @@ class CandleDB:
         self._conn.commit()
 
     def _migrate_non_trading_schema(self):
-        cols = {row[1] for row in
-                self._conn.execute("PRAGMA table_info(non_trading)").fetchall()}
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(non_trading)").fetchall()}
         if "interval" not in cols:
             try:
                 self._conn.execute(
@@ -516,17 +577,16 @@ class CandleDB:
                     FROM non_trading
                 """)
                 self._conn.execute("DROP TABLE IF EXISTS non_trading")
-                self._conn.execute(
-                    "ALTER TABLE non_trading_v9 RENAME TO non_trading"
-                )
+                self._conn.execute("ALTER TABLE non_trading_v9 RENAME TO non_trading")
                 self._conn.commit()
                 return
             except Exception as exc:
                 log.warning(f"[CandleDB] non_trading V9 migration: {exc}")
-            cols = {row[1] for row in
-                    self._conn.execute("PRAGMA table_info(non_trading)").fetchall()}
+            cols = {
+                row[1] for row in self._conn.execute("PRAGMA table_info(non_trading)").fetchall()
+            }
         for col, ddl in [
-            ("before_count",   "ALTER TABLE non_trading ADD COLUMN before_count   INTEGER"),
+            ("before_count", "ALTER TABLE non_trading ADD COLUMN before_count   INTEGER"),
             ("expected_count", "ALTER TABLE non_trading ADD COLUMN expected_count INTEGER"),
         ]:
             if col not in cols:
@@ -543,7 +603,7 @@ class CandleDB:
         r = self._conn.execute(
             "SELECT boundary_date, verified, verified_at "
             "FROM history_boundaries WHERE boundary_type = ?",
-            (boundary_type,)
+            (boundary_type,),
         ).fetchone()
         if r is None:
             return None
@@ -581,9 +641,7 @@ class CandleDB:
         return self._conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
 
     def trading_day_count(self) -> int:
-        r = self._conn.execute(
-            "SELECT COUNT(DISTINCT DATE(candle_time)) FROM ohlcv"
-        ).fetchone()
+        r = self._conn.execute("SELECT COUNT(DISTINCT DATE(candle_time)) FROM ohlcv").fetchone()
         return r[0] if r and r[0] else 0
 
     def corruption_count(self) -> int:
@@ -613,8 +671,16 @@ class CandleDB:
                     vol = _SQLITE_INT_MAX
                 elif vol < 0:
                     vol = 0
-                rows.append((ts, float(c["open"]), float(c["high"]),
-                             float(c["low"]), float(c["close"]), vol))
+                rows.append(
+                    (
+                        ts,
+                        float(c["open"]),
+                        float(c["high"]),
+                        float(c["low"]),
+                        float(c["close"]),
+                        vol,
+                    )
+                )
             except Exception as e:
                 log.warning(f"Bad candle skipped: {e}")
         if not rows:
@@ -674,10 +740,10 @@ class CandleDB:
         try:
             self._conn.execute("BEGIN")
             replaced = 0
-            for (normalised, raw_ts) in updates:
+            for normalised, raw_ts in updates:
                 row = self._conn.execute(
-                    "SELECT open, high, low, close, volume FROM ohlcv "
-                    "WHERE candle_time = ?", (raw_ts,)
+                    "SELECT open, high, low, close, volume FROM ohlcv WHERE candle_time = ?",
+                    (raw_ts,),
                 ).fetchone()
                 if row is None:
                     continue
@@ -685,12 +751,9 @@ class CandleDB:
                     "INSERT OR IGNORE INTO ohlcv "
                     "(candle_time, open, high, low, close, volume) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (normalised, row["open"], row["high"], row["low"],
-                     row["close"], row["volume"])
+                    (normalised, row["open"], row["high"], row["low"], row["close"], row["volume"]),
                 )
-                self._conn.execute(
-                    "DELETE FROM ohlcv WHERE candle_time = ?", (raw_ts,)
-                )
+                self._conn.execute("DELETE FROM ohlcv WHERE candle_time = ?", (raw_ts,))
                 replaced += 1
             self._conn.execute("COMMIT")
         except Exception as exc:
@@ -705,6 +768,7 @@ class CandleDB:
 # =============================================================================
 #  DATABASE SCANNER  —  DOWNLOAD STATE ONLY
 # =============================================================================
+
 
 class DatabaseScanner:
     """
@@ -739,19 +803,22 @@ class DatabaseScanner:
 
         if not os.path.isfile(path):
             return SymbolInfo(
-                symbol=symbol, interval=interval,
+                symbol=symbol,
+                interval=interval,
                 state=DLState.NOT_STARTED,
-                earliest=None, latest=None,
-                row_count=0, trading_days=0,
+                earliest=None,
+                latest=None,
+                row_count=0,
+                trading_days=0,
             )
 
         cdb = CandleDB(path)
         cdb.connect()
-        earliest     = cdb.earliest()
-        latest       = cdb.latest()
-        row_count    = cdb.count()
+        earliest = cdb.earliest()
+        latest = cdb.latest()
+        row_count = cdb.count()
         trading_days = cdb.trading_day_count()
-        corrupt      = cdb.corruption_count()
+        corrupt = cdb.corruption_count()
 
         # Load LISTING_START boundary (if any)
         listing_boundary = cdb.get_boundary("LISTING_START")
@@ -760,18 +827,21 @@ class DatabaseScanner:
 
         if earliest is None or latest is None or row_count == 0:
             return SymbolInfo(
-                symbol=symbol, interval=interval,
+                symbol=symbol,
+                interval=interval,
                 state=DLState.NOT_STARTED,
-                earliest=None, latest=None,
-                row_count=row_count, trading_days=0,
+                earliest=None,
+                latest=None,
+                row_count=row_count,
+                trading_days=0,
             )
 
-        target    = target_start_dt(min_history_dt)
+        target = target_start_dt(min_history_dt)
         today_end = today_end_dt()
         target_td = MAX_HISTORY_YEARS * 252
-        cov_pct   = min(100.0, trading_days / target_td * 100) if target_td else 0.0
+        cov_pct = min(100.0, trading_days / target_td * 100) if target_td else 0.0
 
-        head_td_gap  = count_trading_days(target, earliest)
+        head_td_gap = count_trading_days(target, earliest)
         missing_head = head_td_gap > HEAD_TOLERANCE_TRADING_DAYS
 
         # ── Listing-boundary check ────────────────────────────────────────────
@@ -794,7 +864,7 @@ class DatabaseScanner:
                 and boundary_dt is not None
                 and boundary_dt <= earliest.date()
             ):
-                missing_head           = False
+                missing_head = False
                 listing_start_verified = True
                 _log_key = f"{symbol}/{interval}"
                 if _log_key not in self._logged_listing_starts:
@@ -807,7 +877,7 @@ class DatabaseScanner:
                     )
         # ─────────────────────────────────────────────────────────────────────
 
-        days_tail    = (today_end.date() - latest.date()).days
+        days_tail = (today_end.date() - latest.date()).days
         missing_tail = days_tail > TAIL_LAG_TOLERANCE_DAYS
 
         if missing_head or missing_tail or corrupt > 0:
@@ -816,11 +886,15 @@ class DatabaseScanner:
             state = DLState.DOWNLOAD_COMPLETE
 
         return SymbolInfo(
-            symbol=symbol, interval=interval,
+            symbol=symbol,
+            interval=interval,
             state=state,
-            earliest=earliest, latest=latest,
-            row_count=row_count, trading_days=trading_days,
-            missing_head=missing_head, missing_tail=missing_tail,
+            earliest=earliest,
+            latest=latest,
+            row_count=row_count,
+            trading_days=trading_days,
+            missing_head=missing_head,
+            missing_tail=missing_tail,
             coverage_pct=cov_pct,
             listing_start_verified=listing_start_verified,
         )
@@ -830,13 +904,14 @@ class DatabaseScanner:
 #  IN-MEMORY DOWNLOAD QUEUE
 # =============================================================================
 
+
 @dataclass
 class DownloadJob:
-    symbol:   str
+    symbol: str
     interval: str
-    from_dt:  datetime
-    to_dt:    datetime
-    reason:   str
+    from_dt: datetime
+    to_dt: datetime
+    reason: str
 
     @property
     def key(self) -> str:
@@ -869,7 +944,7 @@ class DownloadQueue:
         # Priority: PARTIAL first, then NOT_STARTED, skip DOWNLOAD_COMPLETE
         priority_map = {
             DLState.PARTIAL_DOWNLOAD: 1,
-            DLState.NOT_STARTED:      2,
+            DLState.NOT_STARTED: 2,
             DLState.DOWNLOAD_COMPLETE: 3,
         }
         sorted_infos = sorted(infos, key=lambda si: priority_map.get(si.state, 9))
@@ -883,51 +958,67 @@ class DownloadQueue:
                 log.warning(f"[Queue] {si.symbol} not in NSE instrument map — skip.")
                 continue
 
-            target = target_start_dt(
-                min_history_fn(si.interval) if min_history_fn else None
-            )
+            target = target_start_dt(min_history_fn(si.interval) if min_history_fn else None)
 
             if si.state == DLState.NOT_STARTED:
                 # Full historical range
-                self._jobs.append(DownloadJob(
-                    symbol=si.symbol, interval=si.interval,
-                    from_dt=target, to_dt=today_end,
-                    reason="NOT_STARTED: full history",
-                ))
+                self._jobs.append(
+                    DownloadJob(
+                        symbol=si.symbol,
+                        interval=si.interval,
+                        from_dt=target,
+                        to_dt=today_end,
+                        reason="NOT_STARTED: full history",
+                    )
+                )
 
             elif si.state == DLState.PARTIAL_DOWNLOAD:
                 # Head gap: target_start → earliest DB candle
                 # Skip entirely when LISTING_START boundary already verified.
                 if si.missing_head and not si.listing_start_verified:
                     if si.earliest:
-                        self._jobs.append(DownloadJob(
-                            symbol=si.symbol, interval=si.interval,
-                            from_dt=target,
-                            to_dt=si.earliest - timedelta(minutes=1),
-                            reason="PARTIAL: missing head coverage",
-                        ))
+                        self._jobs.append(
+                            DownloadJob(
+                                symbol=si.symbol,
+                                interval=si.interval,
+                                from_dt=target,
+                                to_dt=si.earliest - timedelta(minutes=1),
+                                reason="PARTIAL: missing head coverage",
+                            )
+                        )
                     else:
-                        self._jobs.append(DownloadJob(
-                            symbol=si.symbol, interval=si.interval,
-                            from_dt=target, to_dt=today_end,
-                            reason="PARTIAL: missing head (no earliest)",
-                        ))
+                        self._jobs.append(
+                            DownloadJob(
+                                symbol=si.symbol,
+                                interval=si.interval,
+                                from_dt=target,
+                                to_dt=today_end,
+                                reason="PARTIAL: missing head (no earliest)",
+                            )
+                        )
 
                 # Tail gap: latest DB candle → today
                 if si.missing_tail:
                     if si.latest:
-                        self._jobs.append(DownloadJob(
-                            symbol=si.symbol, interval=si.interval,
-                            from_dt=si.latest + timedelta(minutes=1),
-                            to_dt=today_end,
-                            reason="PARTIAL: missing tail coverage",
-                        ))
+                        self._jobs.append(
+                            DownloadJob(
+                                symbol=si.symbol,
+                                interval=si.interval,
+                                from_dt=si.latest + timedelta(minutes=1),
+                                to_dt=today_end,
+                                reason="PARTIAL: missing tail coverage",
+                            )
+                        )
                     else:
-                        self._jobs.append(DownloadJob(
-                            symbol=si.symbol, interval=si.interval,
-                            from_dt=target, to_dt=today_end,
-                            reason="PARTIAL: missing tail (no latest)",
-                        ))
+                        self._jobs.append(
+                            DownloadJob(
+                                symbol=si.symbol,
+                                interval=si.interval,
+                                from_dt=target,
+                                to_dt=today_end,
+                                reason="PARTIAL: missing tail (no latest)",
+                            )
+                        )
 
         log.info(f"[DownloadQueue] Built {len(self._jobs)} job(s) from scan.")
 
@@ -940,8 +1031,7 @@ class DownloadQueue:
         return seen
 
     def jobs_for(self, symbol: str, interval: str) -> List[DownloadJob]:
-        return [j for j in self._jobs
-                if j.symbol == symbol and j.interval == interval]
+        return [j for j in self._jobs if j.symbol == symbol and j.interval == interval]
 
     def total(self) -> int:
         return len(self._jobs)
@@ -951,15 +1041,15 @@ class DownloadQueue:
 #  FETCH ENGINE
 # =============================================================================
 
-class FetchEngine:
 
+class FetchEngine:
     def __init__(
         self,
         kite: KiteConnect,
         should_abort: Optional[Callable[[], bool]] = None,
         event_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
-        self._kite       = kite
+        self._kite = kite
         self._consec_429 = 0
         self._should_abort = should_abort or (lambda: False)
         self._event_cb = event_cb
@@ -973,8 +1063,9 @@ class FetchEngine:
             except Exception:
                 pass
 
-    def fetch(self, token: int, interval: str,
-              from_dt: datetime, to_dt: datetime, chunk_num: int = 0):
+    def fetch(
+        self, token: int, interval: str, from_dt: datetime, to_dt: datetime, chunk_num: int = 0
+    ):
         for attempt in range(1, MAX_RETRIES + 1):
             if self._should_abort():
                 self.last_failure_reason = "aborted"
@@ -987,8 +1078,11 @@ class FetchEngine:
                     return _ABORTED
                 data = self._kite.historical_data(
                     instrument_token=token,
-                    from_date=from_dt, to_date=to_dt,
-                    interval=interval, continuous=False, oi=False,
+                    from_date=from_dt,
+                    to_date=to_dt,
+                    interval=interval,
+                    continuous=False,
+                    oi=False,
                 )
                 self._consec_429 = 0
                 self.last_failure_reason = ""
@@ -1008,8 +1102,17 @@ class FetchEngine:
                     if attempt >= MAX_RETRIES:
                         self.last_failure_reason = "circuit_open"
                         self.last_failure_message = msg
-                        log.error(f"[Fetch] Circuit OPEN retries exhausted chunk={chunk_num}: {exc}")
-                        self._emit({"type": "chunk_failed", "reason": "circuit_open", "chunk": chunk_num, "message": msg})
+                        log.error(
+                            f"[Fetch] Circuit OPEN retries exhausted chunk={chunk_num}: {exc}"
+                        )
+                        self._emit(
+                            {
+                                "type": "chunk_failed",
+                                "reason": "circuit_open",
+                                "chunk": chunk_num,
+                                "message": msg,
+                            }
+                        )
                         return _FETCH_FAILED
                     retry_after_s = getattr(exc, "retry_after_s", None)
                     retry_at_epoch = getattr(exc, "retry_at", None)
@@ -1019,21 +1122,23 @@ class FetchEngine:
                         else float(RETRY_DELAY_S * attempt)
                     )
                     retry_at_ts = (
-                        float(retry_at_epoch) + 0.25
-                        if retry_at_epoch
-                        else (time.time() + wait_s)
+                        float(retry_at_epoch) + 0.25 if retry_at_epoch else (time.time() + wait_s)
                     )
-                    retry_at_str = datetime.fromtimestamp(retry_at_ts, tz=IST).strftime("%H:%M:%S IST")
+                    retry_at_str = datetime.fromtimestamp(retry_at_ts, tz=IST).strftime(
+                        "%H:%M:%S IST"
+                    )
                     wait_msg = f"Waiting to retry at {retry_at_str} — venue circuit OPEN (request not sent)"
                     log.warning(f"[Fetch] chunk={chunk_num}: {wait_msg} ({wait_s:.1f}s)")
-                    self._emit({
-                        "type": "waiting_retry",
-                        "reason": "circuit_open",
-                        "chunk": chunk_num,
-                        "retry_after_s": round(wait_s, 1),
-                        "retry_at": retry_at_str,
-                        "message": wait_msg,
-                    })
+                    self._emit(
+                        {
+                            "type": "waiting_retry",
+                            "reason": "circuit_open",
+                            "chunk": chunk_num,
+                            "retry_after_s": round(wait_s, 1),
+                            "retry_at": retry_at_str,
+                            "message": wait_msg,
+                        }
+                    )
                     if not _sleep_interruptible(wait_s, self._should_abort):
                         self.last_failure_reason = "aborted"
                         self.last_failure_message = "Aborted"
@@ -1044,7 +1149,14 @@ class FetchEngine:
                     self.last_failure_reason = "validation_error"
                     self.last_failure_message = msg
                     log.error(f"[Fetch] Validation rejected chunk={chunk_num}: {exc}")
-                    self._emit({"type": "chunk_failed", "reason": "validation_error", "chunk": chunk_num, "message": msg})
+                    self._emit(
+                        {
+                            "type": "chunk_failed",
+                            "reason": "validation_error",
+                            "chunk": chunk_num,
+                            "message": msg,
+                        }
+                    )
                     return _FETCH_FAILED
                 if (
                     "TokenException" in msg
@@ -1057,28 +1169,48 @@ class FetchEngine:
                     self.last_failure_reason = "token_expired"
                     self.last_failure_message = msg
                     log.error(f"[Fetch] Token expired chunk={chunk_num}: {exc}")
-                    self._emit({"type": "chunk_failed", "reason": "token_expired", "chunk": chunk_num, "message": msg})
+                    self._emit(
+                        {
+                            "type": "chunk_failed",
+                            "reason": "token_expired",
+                            "chunk": chunk_num,
+                            "message": msg,
+                        }
+                    )
                     return _TOKEN_EXPIRED
                 if status == 429 or "429" in msg or "rate" in lowered:
                     self._consec_429 += 1
                     if self._consec_429 >= MAX_CONSECUTIVE_429:
                         self.last_failure_reason = "rate_limited"
                         self.last_failure_message = f"{self._consec_429} consecutive 429 errors"
-                        _print_box("⚠  RATE LIMIT — SYNC STOPPED",
-                                   f"{self._consec_429} consecutive 429 errors.",
-                                   "Wait a few minutes, then re-run.")
-                        self._emit({"type": "chunk_failed", "reason": "rate_limited", "chunk": chunk_num, "message": self.last_failure_message})
+                        _print_box(
+                            "⚠  RATE LIMIT — SYNC STOPPED",
+                            f"{self._consec_429} consecutive 429 errors.",
+                            "Wait a few minutes, then re-run.",
+                        )
+                        self._emit(
+                            {
+                                "type": "chunk_failed",
+                                "reason": "rate_limited",
+                                "chunk": chunk_num,
+                                "message": self.last_failure_message,
+                            }
+                        )
                         return _RATE_LIMITED
-                    wait_s = float(RETRY_DELAY_S * (2 ** attempt))
-                    retry_at_str = datetime.fromtimestamp(time.time() + wait_s, tz=IST).strftime("%H:%M:%S IST")
-                    self._emit({
-                        "type": "waiting_retry",
-                        "reason": "rate_limit",
-                        "chunk": chunk_num,
-                        "retry_after_s": round(wait_s, 1),
-                        "retry_at": retry_at_str,
-                        "message": f"Waiting to retry at {retry_at_str} — rate limited (429)",
-                    })
+                    wait_s = float(RETRY_DELAY_S * (2**attempt))
+                    retry_at_str = datetime.fromtimestamp(time.time() + wait_s, tz=IST).strftime(
+                        "%H:%M:%S IST"
+                    )
+                    self._emit(
+                        {
+                            "type": "waiting_retry",
+                            "reason": "rate_limit",
+                            "chunk": chunk_num,
+                            "retry_after_s": round(wait_s, 1),
+                            "retry_at": retry_at_str,
+                            "message": f"Waiting to retry at {retry_at_str} — rate limited (429)",
+                        }
+                    )
                     if not _sleep_interruptible(wait_s, self._should_abort):
                         self.last_failure_reason = "aborted"
                         self.last_failure_message = "Aborted"
@@ -1088,15 +1220,19 @@ class FetchEngine:
                 wait = float(RETRY_DELAY_S * attempt)
                 log.warning(f"[Fetch] attempt={attempt}: {exc} — retry in {wait:.0f}s")
                 if attempt < MAX_RETRIES:
-                    retry_at_str = datetime.fromtimestamp(time.time() + wait, tz=IST).strftime("%H:%M:%S IST")
-                    self._emit({
-                        "type": "waiting_retry",
-                        "reason": "error",
-                        "chunk": chunk_num,
-                        "retry_after_s": round(wait, 1),
-                        "retry_at": retry_at_str,
-                        "message": f"Waiting to retry at {retry_at_str} — {exc}",
-                    })
+                    retry_at_str = datetime.fromtimestamp(time.time() + wait, tz=IST).strftime(
+                        "%H:%M:%S IST"
+                    )
+                    self._emit(
+                        {
+                            "type": "waiting_retry",
+                            "reason": "error",
+                            "chunk": chunk_num,
+                            "retry_after_s": round(wait, 1),
+                            "retry_at": retry_at_str,
+                            "message": f"Waiting to retry at {retry_at_str} — {exc}",
+                        }
+                    )
                     if not _sleep_interruptible(wait, self._should_abort):
                         self.last_failure_reason = "aborted"
                         self.last_failure_message = "Aborted"
@@ -1105,7 +1241,14 @@ class FetchEngine:
                     self.last_failure_reason = "fetch_failed"
                     self.last_failure_message = msg
                     log.error(f"[Fetch] All retries exhausted chunk={chunk_num}: {exc}")
-                    self._emit({"type": "chunk_failed", "reason": "fetch_failed", "chunk": chunk_num, "message": msg})
+                    self._emit(
+                        {
+                            "type": "chunk_failed",
+                            "reason": "fetch_failed",
+                            "chunk": chunk_num,
+                            "message": msg,
+                        }
+                    )
                     return _FETCH_FAILED
         self.last_failure_reason = "fetch_failed"
         self.last_failure_message = "Exhausted retries"
@@ -1115,6 +1258,7 @@ class FetchEngine:
 # =============================================================================
 #  FORWARD SWEEP  —  CHUNKED DOWNLOAD HELPER
 # =============================================================================
+
 
 def forward_sweep(
     fetcher: FetchEngine,
@@ -1158,7 +1302,7 @@ def forward_sweep(
 
     lbl = INTERVAL_LABEL.get(interval, interval)
     total_new = 0
-    n         = 0
+    n = 0
 
     def _emit(payload: Dict[str, Any]) -> None:
         if on_event is not None:
@@ -1170,18 +1314,20 @@ def forward_sweep(
     for idx, (chunk, end) in enumerate(chunks):
         if should_abort is not None and should_abort():
             return False, total_new, False
-        n     += 1
+        n += 1
         req_from = chunk.strftime("%Y-%m-%d")
         req_to = end.strftime("%Y-%m-%d")
-        _emit({
-            "type": "chunk_start",
-            "symbol": symbol,
-            "interval": lbl,
-            "chunk": n,
-            "total_chunks": total_chunks,
-            "from_date": req_from,
-            "to_date": req_to,
-        })
+        _emit(
+            {
+                "type": "chunk_start",
+                "symbol": symbol,
+                "interval": lbl,
+                "chunk": n,
+                "total_chunks": total_chunks,
+                "from_date": req_from,
+                "to_date": req_to,
+            }
+        )
         result = fetcher.fetch(token, interval, chunk, end, n)
 
         if (
@@ -1190,17 +1336,19 @@ def forward_sweep(
             or result is _FETCH_FAILED
             or result is _ABORTED
         ):
-            _emit({
-                "type": "chunk_aborted",
-                "symbol": symbol,
-                "interval": lbl,
-                "chunk": n,
-                "total_chunks": total_chunks,
-                "from_date": req_from,
-                "to_date": req_to,
-                "reason": getattr(fetcher, "last_failure_reason", "failed"),
-                "message": getattr(fetcher, "last_failure_message", ""),
-            })
+            _emit(
+                {
+                    "type": "chunk_aborted",
+                    "symbol": symbol,
+                    "interval": lbl,
+                    "chunk": n,
+                    "total_chunks": total_chunks,
+                    "from_date": req_from,
+                    "to_date": req_to,
+                    "reason": getattr(fetcher, "last_failure_reason", "failed"),
+                    "message": getattr(fetcher, "last_failure_message", ""),
+                }
+            )
             return False, total_new, False
 
         new = 0
@@ -1212,27 +1360,33 @@ def forward_sweep(
         db_total = candle_db.count()
         e_now = candle_db.earliest()
         l_now = candle_db.latest()
-        pct      = n / total_chunks * 100
-        _emit({
-            "type": "chunk_done",
-            "symbol": symbol,
-            "interval": lbl,
-            "chunk": n,
-            "total_chunks": total_chunks,
-            "from_date": req_from,
-            "to_date": req_to,
-            "new_rows": new,
-            "db_total": db_total,
-            "earliest": e_now.strftime("%Y-%m-%d %H:%M") if e_now else "",
-            "latest": l_now.strftime("%Y-%m-%d %H:%M") if l_now else "",
-            "pct": round(pct, 1),
-        })
-        print(f"  {n:02d}/{total_chunks:02d} │ "
-              f"{chunk.strftime('%Y-%m-%d')}→{end.strftime('%Y-%m-%d')} │ "
-              f"+{new:<6} │ DB={db_total:,} │ {pct:.1f}%",
-              flush=True)
+        pct = n / total_chunks * 100
+        _emit(
+            {
+                "type": "chunk_done",
+                "symbol": symbol,
+                "interval": lbl,
+                "chunk": n,
+                "total_chunks": total_chunks,
+                "from_date": req_from,
+                "to_date": req_to,
+                "new_rows": new,
+                "db_total": db_total,
+                "earliest": e_now.strftime("%Y-%m-%d %H:%M") if e_now else "",
+                "latest": l_now.strftime("%Y-%m-%d %H:%M") if l_now else "",
+                "pct": round(pct, 1),
+            }
+        )
+        print(
+            f"  {n:02d}/{total_chunks:02d} │ "
+            f"{chunk.strftime('%Y-%m-%d')}→{end.strftime('%Y-%m-%d')} │ "
+            f"+{new:<6} │ DB={db_total:,} │ {pct:.1f}%",
+            flush=True,
+        )
 
-        if idx < len(chunks) - 1 and not _jitter_sleep(CHUNK_DELAY_MIN, CHUNK_DELAY_MAX, should_abort=should_abort):
+        if idx < len(chunks) - 1 and not _jitter_sleep(
+            CHUNK_DELAY_MIN, CHUNK_DELAY_MAX, should_abort=should_abort
+        ):
             return False, total_new, False
 
     # Determine whether the entire head sweep yielded nothing
@@ -1259,8 +1413,8 @@ def forward_sweep(
 #  INSTRUMENT RESOLVER
 # =============================================================================
 
-class InstrumentResolver:
 
+class InstrumentResolver:
     def __init__(self, kite: KiteConnect):
         self._kite = kite
         self._map: Dict[str, int] = {}
@@ -1283,6 +1437,7 @@ class InstrumentResolver:
 #  SYMBOLS CSV LOADER
 # =============================================================================
 
+
 def load_symbols() -> List[Dict]:
     if not os.path.exists(SYMBOLS_CSV):
         log.error(f"symbols.csv not found: {SYMBOLS_CSV}")
@@ -1291,8 +1446,8 @@ def load_symbols() -> List[Dict]:
     with open(SYMBOLS_CSV, newline="", encoding="utf-8") as f:
         for row in _csv.DictReader(f):
             row = {k.strip(): v.strip() for k, v in row.items()}
-            ts  = row.get("trading_symbol", "").strip()
-            iv  = row.get("interval", "minute").strip()
+            ts = row.get("trading_symbol", "").strip()
+            iv = row.get("interval", "minute").strip()
             if ts:
                 symbols.append({"trading_symbol": ts, "interval": iv})
     if not symbols:
@@ -1346,15 +1501,18 @@ class AuthEngine:
                 "requires the broker CONNECTED in the SYSTEM UI."
             )
         from data.download_broker_adapter import build_selected_broker_shim
+
         broker_manager, data_dir = _broker_context
         kite = build_selected_broker_shim(broker_manager, data_dir, symbols=symbols)
         log.info("[Auth] ✅ Using broker CONNECTED in VAYREN SYSTEM UI.")
         self._kite = kite
         return kite
 
+
 # =============================================================================
 #  CONSOLE HELPERS
 # =============================================================================
+
 
 def _print_box(*lines: str):
     print(f"\n{'=' * W}")
@@ -1362,12 +1520,14 @@ def _print_box(*lines: str):
         print(f"  {line}")
     print(f"{'=' * W}\n")
 
+
 def _jitter_sleep(
     lo: float,
     hi: float,
     should_abort: Optional[Callable[[], bool]] = None,
 ) -> bool:
     return _sleep_interruptible(random.uniform(lo, hi), should_abort)
+
 
 def _print_current_symbol_header(symbol: str, interval: str):
     lbl = INTERVAL_LABEL.get(interval, interval)
@@ -1381,12 +1541,13 @@ def _print_current_symbol_header(symbol: str, interval: str):
     print("═══════════════════════════════════════════════════════")
     print()
 
+
 def _print_download_status(infos: List[SymbolInfo]):
-    total    = len(infos)
+    total = len(infos)
     complete = sum(1 for si in infos if si.state == DLState.DOWNLOAD_COMPLETE)
-    partial  = sum(1 for si in infos if si.state == DLState.PARTIAL_DOWNLOAD)
-    pending  = sum(1 for si in infos if si.state == DLState.NOT_STARTED)
-    total_c  = sum(si.row_count for si in infos)
+    partial = sum(1 for si in infos if si.state == DLState.PARTIAL_DOWNLOAD)
+    pending = sum(1 for si in infos if si.state == DLState.NOT_STARTED)
+    total_c = sum(si.row_count for si in infos)
     target_td = MAX_HISTORY_YEARS * 252
 
     print()
@@ -1408,25 +1569,25 @@ def _print_download_status(infos: List[SymbolInfo]):
         print(f"  [PENDING DOWNLOAD] {len(pending_list)}/{total}")
         print()
         for si in sorted(pending_list, key=lambda x: x.symbol):
-            lbl    = INTERVAL_LABEL.get(si.interval, si.interval)
-            td     = si.trading_days
-            miss   = max(0, target_td - td)
+            lbl = INTERVAL_LABEL.get(si.interval, si.interval)
+            td = si.trading_days
+            miss = max(0, target_td - td)
             if si.listing_start_verified:
                 head_s = "HEAD VERIFIED (LISTING START) "
             else:
                 head_s = "HEAD_GAP " if si.missing_head else ""
-            tail_s = "TAIL_GAP"  if si.missing_tail else ""
-            flags  = (head_s + tail_s).strip() or "FULL_DOWNLOAD"
-            print(f"  {si.symbol:<12} [{lbl}] │ TD={td}/{target_td} │ "
-                  f"Missing={miss} TD │ {flags}")
+            tail_s = "TAIL_GAP" if si.missing_tail else ""
+            flags = (head_s + tail_s).strip() or "FULL_DOWNLOAD"
+            print(f"  {si.symbol:<12} [{lbl}] │ TD={td}/{target_td} │ Missing={miss} TD │ {flags}")
         print()
 
+
 def _print_live_download_summary(infos: List[SymbolInfo]):
-    total    = len(infos)
+    total = len(infos)
     complete = sum(1 for si in infos if si.state == DLState.DOWNLOAD_COMPLETE)
-    partial  = sum(1 for si in infos if si.state == DLState.PARTIAL_DOWNLOAD)
-    pending  = sum(1 for si in infos if si.state == DLState.NOT_STARTED)
-    total_c  = sum(si.row_count for si in infos)
+    partial = sum(1 for si in infos if si.state == DLState.PARTIAL_DOWNLOAD)
+    pending = sum(1 for si in infos if si.state == DLState.NOT_STARTED)
+    total_c = sum(si.row_count for si in infos)
 
     print()
     print("═══════════════════════════════════════════════════════")
@@ -1446,6 +1607,7 @@ def _print_live_download_summary(infos: List[SymbolInfo]):
 #  DB HOUSEKEEPING
 # =============================================================================
 
+
 def cleanup_candle_dbs(infos: List[SymbolInfo]):
     """
     Per-startup housekeeping:
@@ -1464,14 +1626,22 @@ def cleanup_candle_dbs(infos: List[SymbolInfo]):
         d = cdb.remove_duplicates()
         c = cdb.remove_corruption()
         cdb.close()
-        total_m += m; total_d += d; total_c += c
-        if m: log.info(f"[Cleanup] {si.symbol}: normalised {m} timestamp(s).")
-        if d: log.info(f"[Cleanup] {si.symbol}: removed {d} duplicates.")
-        if c: log.info(f"[Cleanup] {si.symbol}: removed {c} corrupted rows.")
+        total_m += m
+        total_d += d
+        total_c += c
+        if m:
+            log.info(f"[Cleanup] {si.symbol}: normalised {m} timestamp(s).")
+        if d:
+            log.info(f"[Cleanup] {si.symbol}: removed {d} duplicates.")
+        if c:
+            log.info(f"[Cleanup] {si.symbol}: removed {c} corrupted rows.")
     parts = []
-    if total_m: parts.append(f"{total_m} timestamp(s) normalised")
-    if total_d: parts.append(f"{total_d} duplicate(s) removed")
-    if total_c: parts.append(f"{total_c} corrupted row(s) removed")
+    if total_m:
+        parts.append(f"{total_m} timestamp(s) normalised")
+    if total_d:
+        parts.append(f"{total_d} duplicate(s) removed")
+    if total_c:
+        parts.append(f"{total_c} corrupted row(s) removed")
     if parts:
         print(f"  Startup cleanup: {', '.join(parts)}.\n")
 
@@ -1479,6 +1649,7 @@ def cleanup_candle_dbs(infos: List[SymbolInfo]):
 # =============================================================================
 #  HISTORICAL DOWNLOAD ENGINE  —  MAIN ORCHESTRATOR
 # =============================================================================
+
 
 class HistoricalDownloadEngine:
     """
@@ -1500,19 +1671,17 @@ class HistoricalDownloadEngine:
     MAX_PASSES = 5
 
     def __init__(self):
-        self._auth:     AuthEngine             = AuthEngine()
-        self._lock:     EngineLock             = EngineLock()
-        self._scanner:  DatabaseScanner        = DatabaseScanner()
-        self._kite:     Optional[KiteConnect]  = None
-        self._fetcher:  Optional[FetchEngine]  = None
+        self._auth: AuthEngine = AuthEngine()
+        self._lock: EngineLock = EngineLock()
+        self._scanner: DatabaseScanner = DatabaseScanner()
+        self._kite: Optional[KiteConnect] = None
+        self._fetcher: Optional[FetchEngine] = None
         self._resolver: Optional[InstrumentResolver] = None
-        self._abort     = False
+        self._abort = False
         self._symbols_ref: List[Dict] = []
         self._event_cb: Optional[Callable[[Dict[str, Any]], None]] = None
 
-    def set_event_callback(
-        self, callback: Optional[Callable[[Dict[str, Any]], None]]
-    ) -> None:
+    def set_event_callback(self, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
         """Register structured progress callback for service/UI consumers."""
         self._event_cb = callback
 
@@ -1563,15 +1732,17 @@ class HistoricalDownloadEngine:
                 f"Current IST : {now.strftime('%Y-%m-%d %H:%M:%S %Z')}",
                 f"Re-run after {MARKET_CLOSE_H:02d}:{MARKET_CLOSE_M:02d} IST.",
             )
-            self._emit_event({
-                "type": "market_open",
-                "message": (
-                    f"Market is open ({now.strftime('%H:%M:%S IST')}) — "
-                    f"historical download blocked until {MARKET_CLOSE_H:02d}:{MARKET_CLOSE_M:02d} IST."
-                ),
-            })
+            self._emit_event(
+                {
+                    "type": "market_open",
+                    "message": (
+                        f"Market is open ({now.strftime('%H:%M:%S IST')}) — "
+                        f"historical download blocked until {MARKET_CLOSE_H:02d}:{MARKET_CLOSE_M:02d} IST."
+                    ),
+                }
+            )
             try:
-                _syms  = load_symbols()
+                _syms = load_symbols()
                 _infos = self._scanner.scan(_syms)
                 _print_download_status(_infos)
             except Exception:
@@ -1588,12 +1759,8 @@ class HistoricalDownloadEngine:
         )
         symbols = load_symbols()
         self._symbols_ref = symbols
-        requested_syms = [
-            str(s.get("trading_symbol", "")).strip()
-            for s in symbols
-            if s.get("trading_symbol")
-        ]
-        infos = self._scanner.scan(symbols)
+        infos = self._scanner.scan(symbols, min_history_fn=self._min_history_for)
+        cleanup_candle_dbs(infos)
 
         TARGET_TRADING_DAYS = MAX_HISTORY_YEARS * 252
 
@@ -1609,17 +1776,13 @@ class HistoricalDownloadEngine:
         total_candles = 0
 
         for si in infos:
-
             if si.row_count <= 0:
                 continue
 
             db_count += 1
             total_candles += si.row_count
 
-            pct = min(
-                100.0,
-                (si.trading_days / TARGET_TRADING_DAYS) * 100
-            )
+            pct = min(100.0, (si.trading_days / TARGET_TRADING_DAYS) * 100)
 
             bar_width = 25
             filled = int((pct / 100.0) * bar_width)
@@ -1644,6 +1807,20 @@ class HistoricalDownloadEngine:
         print("═" * 100)
         print()
 
+        # DB-first guarantee: if all selected symbols are already covered in local
+        # SQLite stores, skip broker auth, instrument resolution, and candle fetch.
+        initial_remaining = [si for si in infos if si.state != DLState.DOWNLOAD_COMPLETE]
+        if not initial_remaining:
+            print()
+            print("  ✔  All symbols DOWNLOAD_COMPLETE (covered in local DB — 0 broker requests).")
+            print("     Run gap_repair_engine.py to audit and repair gaps.")
+            print()
+            log.info("[HistDL] All symbols DOWNLOAD_COMPLETE (local DB covered).")
+            self._emit_event({"type": "complete", "message": "Download complete"})
+            return
+
+        requested_syms = [si.symbol for si in initial_remaining if si.symbol]
+
         print("  Authenticating …", end="", flush=True)
         self._kite = self._auth.get_kite(symbols=requested_syms)
         broker_id = str(getattr(self._kite, "broker_id", "") or "").upper()
@@ -1660,22 +1837,19 @@ class HistoricalDownloadEngine:
             should_abort=lambda: self._abort,
             event_cb=self._emit_event,
         )
-        symbols       = load_symbols()
-        self._symbols_ref = symbols
-        token_map     = self._resolver.map()
+        token_map = self._resolver.map()
 
         for pass_num in range(1, self.MAX_PASSES + 1):
             log.info(f"[HistDL] === PASS {pass_num}/{self.MAX_PASSES} ===")
 
-            print(f"  Scanning candle databases (pass {pass_num}) …", flush=True)
-            infos = self._scanner.scan(symbols, min_history_fn=self._min_history_for)
-
-            cleanup_candle_dbs(infos)
+            if pass_num > 1:
+                print(f"  Scanning candle databases (pass {pass_num}) …", flush=True)
+                infos = self._scanner.scan(symbols, min_history_fn=self._min_history_for)
+                cleanup_candle_dbs(infos)
 
             _print_download_status(infos)
 
-            remaining = [si for si in infos
-                         if si.state != DLState.DOWNLOAD_COMPLETE]
+            remaining = [si for si in infos if si.state != DLState.DOWNLOAD_COMPLETE]
             if not remaining:
                 print()
                 print("  ✔  All symbols DOWNLOAD_COMPLETE.")
@@ -1708,7 +1882,9 @@ class HistoricalDownloadEngine:
             self._execute_queue(queue, infos, token_map)
 
             if self._abort:
-                print("\n  ⚠  Engine aborted (rate-limit, error, cancel or broker state). Re-run to continue.")
+                print(
+                    "\n  ⚠  Engine aborted (rate-limit, error, cancel or broker state). Re-run to continue."
+                )
                 break
 
         # Final scan
@@ -1717,8 +1893,8 @@ class HistoricalDownloadEngine:
 
     def _execute_queue(
         self,
-        queue:     DownloadQueue,
-        infos:     List[SymbolInfo],
+        queue: DownloadQueue,
+        infos: List[SymbolInfo],
         token_map: Dict[str, int],
     ):
         ordered = queue.symbols_in_order()
@@ -1764,10 +1940,10 @@ class HistoricalDownloadEngine:
 
     def _process_symbol(
         self,
-        symbol:   str,
+        symbol: str,
         interval: str,
-        token:    int,
-        queue:    DownloadQueue,
+        token: int,
+        queue: DownloadQueue,
     ) -> bool:
         """
         Download all missing ranges for one symbol.
@@ -1792,23 +1968,27 @@ class HistoricalDownloadEngine:
                 if self._abort:
                     return False
                 print(f"  Reason : {job.reason}")
-                print(f"  Range  : {job.from_dt.strftime('%Y-%m-%d')} → "
-                      f"{job.to_dt.strftime('%Y-%m-%d')}")
+                print(
+                    f"  Range  : {job.from_dt.strftime('%Y-%m-%d')} → "
+                    f"{job.to_dt.strftime('%Y-%m-%d')}"
+                )
                 print()
 
                 e_cur = cdb.earliest()
                 l_cur = cdb.latest()
-                self._emit_event({
-                    "type": "job_start",
-                    "broker": broker_id,
-                    "symbol": symbol,
-                    "interval": lbl,
-                    "from_date": job.from_dt.strftime("%Y-%m-%d"),
-                    "to_date": job.to_dt.strftime("%Y-%m-%d"),
-                    "reason": job.reason,
-                    "earliest": e_cur.strftime("%Y-%m-%d %H:%M") if e_cur else "",
-                    "latest": l_cur.strftime("%Y-%m-%d %H:%M") if l_cur else "",
-                })
+                self._emit_event(
+                    {
+                        "type": "job_start",
+                        "broker": broker_id,
+                        "symbol": symbol,
+                        "interval": lbl,
+                        "from_date": job.from_dt.strftime("%Y-%m-%d"),
+                        "to_date": job.to_dt.strftime("%Y-%m-%d"),
+                        "reason": job.reason,
+                        "earliest": e_cur.strftime("%Y-%m-%d %H:%M") if e_cur else "",
+                        "latest": l_cur.strftime("%Y-%m-%d %H:%M") if l_cur else "",
+                    }
+                )
 
                 # Detect head-gap and full-history jobs so both sweep newest-to-oldest;
                 # only head-gap jobs write LISTING_START when all chunks return 0.
@@ -1816,8 +1996,13 @@ class HistoricalDownloadEngine:
                 is_full = "full history" in job.reason.lower()
 
                 ok, new_rows, all_chunks_zero = forward_sweep(
-                    self._fetcher, cdb, token, symbol, interval,
-                    job.from_dt, job.to_dt,
+                    self._fetcher,
+                    cdb,
+                    token,
+                    symbol,
+                    interval,
+                    job.from_dt,
+                    job.to_dt,
                     is_head_sweep=is_head,
                     chunk_days=chunk_days,
                     should_abort=lambda: self._abort,
@@ -1845,31 +2030,35 @@ class HistoricalDownloadEngine:
                         log.info(
                             f"[HistDL] {symbol}/{interval}: LISTING_START={boundary_date} stored."
                         )
-                        self._emit_event({
-                            "type": "boundary_written",
-                            "symbol": symbol,
-                            "interval": lbl,
-                            "boundary_date": boundary_date,
-                        })
+                        self._emit_event(
+                            {
+                                "type": "boundary_written",
+                                "symbol": symbol,
+                                "interval": lbl,
+                                "boundary_date": boundary_date,
+                            }
+                        )
                 # ────────────────────────────────────────────────────────────────
 
             # Symbol summary
-            td     = cdb.trading_day_count()
+            td = cdb.trading_day_count()
             total_c = cdb.count()
             target_td = MAX_HISTORY_YEARS * 252
             e_end = cdb.earliest()
             l_end = cdb.latest()
-            self._emit_event({
-                "type": "symbol_done",
-                "broker": broker_id,
-                "symbol": symbol,
-                "interval": lbl,
-                "new_rows": total_new,
-                "db_total": total_c,
-                "trading_days": td,
-                "earliest": e_end.strftime("%Y-%m-%d %H:%M") if e_end else "",
-                "latest": l_end.strftime("%Y-%m-%d %H:%M") if l_end else "",
-            })
+            self._emit_event(
+                {
+                    "type": "symbol_done",
+                    "broker": broker_id,
+                    "symbol": symbol,
+                    "interval": lbl,
+                    "new_rows": total_new,
+                    "db_total": total_c,
+                    "trading_days": td,
+                    "earliest": e_end.strftime("%Y-%m-%d %H:%M") if e_end else "",
+                    "latest": l_end.strftime("%Y-%m-%d %H:%M") if l_end else "",
+                }
+            )
             print()
             print(f"[{symbol}][{lbl}]")
             print()
@@ -1890,8 +2079,8 @@ class HistoricalDownloadEngine:
                 for s in self._symbols_ref
                 if s.get("trading_symbol")
             ]
-            new_kite      = self._auth.renew(symbols=requested_syms)
-            self._kite    = new_kite
+            new_kite = self._auth.renew(symbols=requested_syms)
+            self._kite = new_kite
             self._fetcher = FetchEngine(
                 new_kite,
                 should_abort=lambda: self._abort,
@@ -1905,6 +2094,7 @@ class HistoricalDownloadEngine:
 
     def _start_heartbeat(self):
         import threading
+
         def _beat():
             while True:
                 time.sleep(30)
@@ -1912,19 +2102,23 @@ class HistoricalDownloadEngine:
                     self._lock.heartbeat()
                 except Exception:
                     pass
+
         threading.Thread(target=_beat, daemon=True).start()
+
 
 # =============================================================================
 #  MAIN
 # =============================================================================
 
+
 def main():
     os.makedirs(DATA_FOLDER, exist_ok=True)
-    os.makedirs(LOGS_DIR,    exist_ok=True)
+    os.makedirs(LOGS_DIR, exist_ok=True)
 
     def _sigint(sig, frame):
         print("\n\n  Interrupted. Re-run to resume from DB state.\n")
         sys.exit(0)
+
     try:
         signal.signal(signal.SIGINT, _sigint)
     except Exception:

@@ -367,6 +367,7 @@ export component AppWindow inherits Window {
     in-out property <string> server-metrics: "RAM: — · Disk: — · Up: —";
     in-out property <string> server-host-label: "";
     in-out property <string> server-op-feedback: "";
+    in-out property <string> server-op-history: "";
     in-out property <int> server-op-tone: 0;
     in-out property <bool> server-op-busy: false;
     in-out property <bool> server-restart-active: false;
@@ -956,6 +957,7 @@ export component AppWindow inherits Window {
                     server-metrics: root.server-metrics;
                     server-host-label: root.server-host-label;
                     server-op-feedback: root.server-op-feedback;
+                    server-op-history: root.server-op-history;
                     server-op-tone: root.server-op-tone;
                     server-op-busy: root.server-op-busy;
                     server-restart-active: root.server-restart-active;

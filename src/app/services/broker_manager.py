@@ -1589,6 +1589,7 @@ class BrokerManager:
         return True
 
     def _job_login(self, spec: BrokerSpec) -> None:
+        generation = self._generation(spec.broker_id)
         config = self._config_values(spec)
         if not config:
             self._set_status(spec.broker_id, BrokerStatus.NOT_CONFIGURED, "no configuration saved")
@@ -1619,12 +1620,45 @@ class BrokerManager:
             session_store,
             **login_kwargs,
         )
+        if (
+            generation != self._generation(spec.broker_id)
+            or self._desired_state(spec.broker_id) != "CONNECTED"
+        ):
+            self._audit.record(
+                broker_id=spec.broker_id,
+                action="LOGIN discarded",
+                result="stale-generation",
+                reason="superseded or disconnected during login",
+            )
+            return
         self._note(spec.broker_id, message)
         if not ok:
-            self._set_status(spec.broker_id, BrokerStatus.LOGIN_REQUIRED, message)
+            kind, safe = self._classify_validate_reason(message)
+            safe_text = redact(safe)
+            if kind in ("NETWORK", "TIMEOUT"):
+                self._set_status(spec.broker_id, BrokerStatus.DISCONNECTED, safe_text)
+                self._touch_error(spec.broker_id, kind, safe_text)
+            elif kind == "RATE_LIMITED":
+                delay = self._arm_rate_limit(spec.broker_id, safe_text)
+                self._set_status(
+                    spec.broker_id,
+                    BrokerStatus.ERROR,
+                    f"rate limited by venue — retry in {delay:.0f}s",
+                )
+                self._touch_error(spec.broker_id, kind, safe_text)
+            else:
+                self._set_status(spec.broker_id, BrokerStatus.LOGIN_REQUIRED, safe_text)
+                self._touch_error(spec.broker_id, "AUTH_EXPIRED", safe_text)
+            self._bump_version(spec.broker_id)
             return
         stored = session_store.load_token() or {}
-        self._activate(spec, config, stored.get("access_token", ""), message)
+        self._activate(
+            spec,
+            config,
+            stored.get("access_token", ""),
+            message,
+            generation=generation,
+        )
 
     def _job_health(self, spec: BrokerSpec) -> None:
         """Serialize the read-only health probe against START verification."""

@@ -1,0 +1,379 @@
+"""End-to-end reliability scenario tests across SYSTEM, Download, and LIVE."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from app.services.historical_download_service import HistoricalDownloadService
+from app.services.live_trading_service import LiveTradingService
+from broker.common import remote_history
+from execution.modes import ExecutionMode
+from execution.runtime.session import ist_session_date
+from remote.server_ops import record_audit_log
+from remote.snapshot import build_snapshot
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _write_local_ohlcv(db_file: Path, rows: list[tuple[str, float]]) -> None:
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ohlcv ("
+            "candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
+            "low REAL, close REAL, volume INTEGER)"
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO ohlcv (candle_time, open, high, low, close, volume) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(ts, px, px + 1.0, px - 1.0, px, 100) for ts, px in rows],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_local_db_first_coverage_offline_and_zero_duplicate_resume(tmp_path: Path) -> None:
+    base_ts = datetime(2026, 11, 20, 9, 15, tzinfo=IST)
+    sample_rows = [
+        ((base_ts + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S"), 100.0 + i)
+        for i in range(40)
+    ]
+    _write_local_ohlcv(tmp_path / "ADANIENT.db", sample_rows)
+
+    mgr = SimpleNamespace(
+        snapshot=lambda: {"active_broker": "fyers"},
+        is_connected=lambda _b: False,
+        state=lambda _b: {"status": "DISCONNECTED", "reason": "not logged in"},
+        get_session_snapshot=lambda _b: {
+            "state": "DISCONNECTED",
+            "auth_valid": False,
+            "version": 1,
+        },
+        read_only_adapter=lambda _b: None,
+    )
+    svc = HistoricalDownloadService(str(tmp_path), mgr)
+    svc.refresh_universe(["ADANIENT"])
+
+    t0 = time.perf_counter()
+    svc.handle_wire("dl:select:ADANIENT")
+    snap = svc.snapshot()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Immediate offline local DB coverage check without broker login (<250ms)
+    assert elapsed_ms < 250.0
+    assert snap["plan"]["rows"] == "40 saved"
+    assert "40 saved rows" in snap["status"]["cov_rows"]
+    assert "2026-11-20 09:15:00" in snap["status"]["cov_coverage"]
+
+    # Coverage check works offline with zero errors or LOGIN_REQUIRED
+    svc.handle_wire("dl:check-coverage")
+    cov_snap = svc.snapshot()
+    assert cov_snap["status"]["mode"] == "coverage"
+    assert "LOGIN_REQUIRED" not in cov_snap["plan"]["error"]
+
+    # Partial batch commit + cancel/abort survival + zero-duplicate retry resume
+    from data.historical_download_engine import CandleDB
+
+    db = CandleDB(str(tmp_path / "ADANIENT.db"))
+    db.connect()
+    try:
+        extra_batch = [
+            {
+                "date": "2026-11-20 09:55:00",
+                "open": 150.0,
+                "high": 151.0,
+                "low": 149.0,
+                "close": 150.5,
+                "volume": 100,
+            },
+            {
+                "date": "2026-11-20 09:56:00",
+                "open": 151.0,
+                "high": 152.0,
+                "low": 150.0,
+                "close": 151.5,
+                "volume": 100,
+            },
+            {
+                "date": "2026-11-20 09:57:00",
+                "open": 152.0,
+                "high": 153.0,
+                "low": 151.0,
+                "close": 152.5,
+                "volume": 100,
+            },
+        ]
+        # First chunk committed before cancel/drop
+        inserted_1 = db.upsert(extra_batch[:2])
+        assert inserted_1 == 2
+        # Simulate app reopen / fresh CandleDB + retry inserting overlapping + remaining rows
+        db_reopened = CandleDB(str(tmp_path / "ADANIENT.db"))
+        db_reopened.connect()
+        try:
+            inserted_retry = db_reopened.upsert(extra_batch)
+            assert inserted_retry == 1  # Only the missing tail row; 0 duplicates!
+            assert db_reopened.count() == 43
+        finally:
+            db_reopened.close()
+    finally:
+        db.close()
+
+    svc._committed_rows = 2
+    svc._finish("failed", "2 candle(s) saved · remaining download stopped.")
+    err_snap = svc.snapshot()
+    assert err_snap["status"]["mode"] == "failed"
+    assert "2 candle(s) saved" in err_snap["status"]["error_line"]
+    assert "Retry" in err_snap["status"]["error_detail"]
+
+
+def test_vikran_mismatch_blocks_banner_positions_footer_until_manual_exit_healed(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    candles_dir = data_dir / "candles"
+    base_dt = datetime(2026, 11, 20, 9, 15, tzinfo=IST)
+    vikran_rows = [
+        ((base_dt + timedelta(minutes=30 * i)).strftime("%Y-%m-%d %H:%M:%S"), 100.0 + (i % 5))
+        for i in range(130)
+    ]
+    _write_local_ohlcv(candles_dir / "VIKRAN.db", vikran_rows)
+    strat_dir = data_dir / "strategies"
+    strat_dir.mkdir(parents=True, exist_ok=True)
+
+    class _FakeLiveBroker:
+        name = "fyers"
+        account_id = "XV29244"
+        capabilities = ("orders.market", "account.positions", "account.open_orders")
+        fills: tuple[Any, ...] = ()
+
+        def __init__(self) -> None:
+            self.positions_rows: list[dict[str, Any]] = []
+            self.orders_rows: list[dict[str, Any]] = []
+            self.trade_rows: list[dict[str, Any]] = []
+            self.connected = True
+
+        def connect(self) -> None:
+            self.connected = True
+
+        def disconnect(self) -> None:
+            self.connected = False
+
+        def health(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def cached_health(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def account(self) -> dict[str, Any]:
+            return {"account_id": "XV29244", "name": "Test"}
+
+        def funds(self) -> dict[str, Any]:
+            return {"equity": 100000.0, "available": 100000.0}
+
+        def positions(self) -> list[dict[str, Any]]:
+            return list(self.positions_rows)
+
+        def open_orders(self) -> list[dict[str, Any]]:
+            return list(self.orders_rows)
+
+        def trades(self) -> list[dict[str, Any]]:
+            return list(self.trade_rows)
+
+        def reconciliation_snapshot(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            return list(self.positions_rows), list(self.orders_rows)
+
+        def place_order(self, *_a: Any, **_kw: Any) -> str:
+            raise AssertionError("Reconciliation must NEVER place counter BUY/SELL orders")
+
+        def cancel_order(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def modify_order(self, *_a: Any, **_kw: Any) -> bool:
+            return True
+
+        def stream_events(self) -> tuple[dict[str, Any], ...]:
+            return ()
+
+    fake_broker = _FakeLiveBroker()
+    monkeypatch.setattr(
+        "execution.runtime.session.resolve_broker",
+        lambda *_a, **_kw: (fake_broker, ExecutionMode.LIVE, ()),
+    )
+
+    live_dir = data_dir / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    today_date = ist_session_date()
+    (live_dir / "live_session.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "strategy_name": "OBR C1C4",
+                    "symbols": ["NSE:VIKRAN"],
+                    "timeframe": "30m",
+                    "mode": "LIVE",
+                    "quantity": 1.0,
+                    "capital": 100000.0,
+                    "account_confirmed": True,
+                    "confirmed_account_id": "XV29244",
+                },
+                "checkpoints": {
+                    "NSE:VIKRAN": {
+                        "session_date": today_date,
+                        "positions": [
+                            {
+                                "symbol": "NSE:VIKRAN",
+                                "quantity": -3.0,
+                                "avg_price": 100.0,
+                                "realized_pnl": 0.0,
+                            }
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _BrokerMgr:
+        def snapshot(self) -> dict[str, Any]:
+            return {"active_broker": "fyers", "fyers": {"connected": True, "status": "CONNECTED"}}
+
+        def state(self, _name: str) -> dict[str, Any]:
+            return {"status": "CONNECTED"}
+
+        def is_connected(self, _name: str) -> bool:
+            return True
+
+        def get_session_snapshot(self, _name: str) -> dict[str, Any]:
+            return {
+                "state": "CONNECTED",
+                "auth_valid": True,
+                "version": 2,
+                "account_id": "XV29244",
+                "funds": {"available": 100000.0},
+            }
+
+        def read_only_adapter(self, _name: str) -> Any:
+            return fake_broker
+
+    probe_result = {
+        "account": {"account_id": "XV29244"},
+        "funds": {"equity": 100000.0},
+        "md_faces": {},
+    }
+
+    svc = LiveTradingService(data_dir, strategy_dir=strat_dir)
+    svc._universes.save("OBR C1C4", ("NSE:VIKRAN",))
+    svc._config.symbols = ("NSE:VIKRAN",)
+    svc._broker_manager = _BrokerMgr()
+    svc._live_venue_id = "fyers"
+    monkeypatch.setattr(svc, "_resolve_live_venue_id", lambda *_a: "fyers")
+    monkeypatch.setattr(svc, "_probe_live_venue", lambda *_a: probe_result)
+
+    # 1. Pre-start snapshot with open checkpoint position NEVER shows SYNCED
+    pre_snap = svc.snapshot()
+    assert pre_snap["reconciliation"]["status"] != "SYNCED"
+    assert pre_snap["reconciliation"]["blocks_live"] is True
+    assert len(pre_snap["positions"]) == 1
+    assert pre_snap["positions"][0]["symbol"] == "NSE:VIKRAN"
+
+    # 2. Failed START (no exit fill on FYERS) keeps footer, positions, gates, START banner aligned!
+    ok, reasons = svc.start(confirmed=True)
+    assert ok is False
+    assert any("reconcil" in r.lower() or "local=-3.0" in r for r in reasons)
+    fail_snap = svc.snapshot()
+    assert fail_snap["reconciliation"]["status"] == "BLOCKED"
+    assert fail_snap["reconciliation"]["blocks_live"] is True
+    assert len(fail_snap["positions"]) == 1
+    assert any("reconcil" in b.lower() for b in fail_snap["start_blockers"])
+    remote_proj = build_snapshot(fail_snap)
+    assert remote_proj["reconciliation"]["status"] == "REQUIRED"
+    assert remote_proj["worker"]["running"] is False
+
+    # 3. Restart service from persisted JSON -> STILL not SYNCED!
+    restarted_svc = LiveTradingService(data_dir, strategy_dir=strat_dir)
+    restarted_svc._broker_manager = _BrokerMgr()
+    restarted_svc._live_venue_id = "fyers"
+    monkeypatch.setattr(restarted_svc, "_resolve_live_venue_id", lambda *_a: "fyers")
+    monkeypatch.setattr(restarted_svc, "_probe_live_venue", lambda *_a: probe_result)
+    restarted_snap = restarted_svc.snapshot()
+    assert restarted_snap["reconciliation"]["status"] != "SYNCED"
+    assert restarted_snap["reconciliation"]["blocks_live"] is True
+
+    # 4. Now FYERS provides manual exit fill (`BUY 3 @ 98.0`, `trade_id="FT-VIKRAN-HEAL"`)
+    fake_broker.trade_rows = [
+        {
+            "trade_id": "FT-VIKRAN-HEAL",
+            "broker_order_id": "SCT-HEAL-1",
+            "symbol": "NSE:VIKRAN",
+            "side": "BUY",
+            "quantity": 3.0,
+            "price": 98.0,
+            "product": "INTRADAY",
+            "account_id": "XV29244",
+            "order_tag": "SCT",
+        }
+    ]
+    healed_ok, healed_reasons = restarted_svc.start(confirmed=True)
+    assert healed_ok is True, healed_reasons
+    healed_snap = restarted_svc.snapshot()
+    assert healed_snap["reconciliation"]["status"] == "SYNCED"
+    assert healed_snap["reconciliation"]["blocks_live"] is False
+    assert healed_snap["positions"] == []
+    assert healed_snap["session_status"] == "RUNNING"
+    assert healed_snap["worker_alive"] is True
+    restarted_svc.stop()
+
+
+def test_running_never_shown_when_worker_dead() -> None:
+    snap = build_snapshot(
+        {
+            "mode": "LIVE",
+            "session_status": "RUNNING",
+            "worker_started": True,
+            "worker_alive": False,
+            "start_blockers": [],
+            "reconciliation": {"status": "SYNCED", "blocks_live": False},
+        }
+    )
+    assert snap["strategy"]["status"] == "ERROR"
+    assert snap["worker"]["running"] is False
+    assert snap["worker"]["status"] == "ERROR"
+
+
+def test_broker_session_stale_version_rejected_and_audit_status_non_unknown(
+    tmp_path: Path,
+) -> None:
+    remote_history.update_authoritative_broker_session(None)
+    try:
+        accepted_new = remote_history.update_authoritative_broker_session(
+            {"broker_id": "fyers", "state": "CONNECTED", "auth_valid": True, "version": 10},
+            gateway_instance_id="gw-1",
+        )
+        rejected_old = remote_history.update_authoritative_broker_session(
+            {"broker_id": "fyers", "state": "LOGIN_REQUIRED", "auth_valid": False, "version": 5},
+            gateway_instance_id="gw-1",
+        )
+        assert accepted_new is True
+        assert rejected_old is False
+    finally:
+        remote_history.update_authoritative_broker_session(None)
+
+    record_audit_log(
+        str(tmp_path),
+        "health",
+        "win",
+        {"ok": True, "gateway_status": "HEALTHY", "gateway_instance_id": "gw-1"},
+    )
+    log_path = tmp_path / "audit_ops.log"
+    entry = json.loads(log_path.read_text(encoding="utf-8").strip())
+    assert entry["status"] == "HEALTHY"
+    assert entry["status"] != "UNKNOWN"

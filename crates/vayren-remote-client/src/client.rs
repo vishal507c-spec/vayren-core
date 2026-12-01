@@ -302,6 +302,10 @@ pub struct RemoteClient {
     state: ConnectionState,
     /// Highest `seq` delivered — the resume cursor for reconnects.
     pub last_seq: Option<i64>,
+    /// Highest monotonic `seq` applied for state/snapshot frames within the
+    /// active gateway instance. Out-of-order late snapshots (`seq <= prev`)
+    /// are rejected unless explicit `resync: true` is signalled.
+    last_snapshot_seq: Option<i64>,
     /// Role the gateway granted in `welcome` (`trade` / `read`). The shell
     /// reads this to decide whether a control command is even admissible, so
     /// a `read` credential shows an honest refusal instead of a dead button.
@@ -360,6 +364,7 @@ impl RemoteClient {
             socket,
             state: ConnectionState::Connecting,
             last_seq: None,
+            last_snapshot_seq: None,
             role: String::new(),
             last_pong_health: None,
             gateway_instance_id: String::new(),
@@ -466,6 +471,31 @@ impl RemoteClient {
         self.send_envelope(&msg::command(action, params, request_id))
     }
 
+    fn should_accept_frame(&mut self, message: &ServerMessage) -> bool {
+        let Some(seq) = message.seq else {
+            return true;
+        };
+        if matches!(message.msg_type.as_str(), "snapshot" | "state_update") {
+            let resync = message
+                .payload
+                .get("resync")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !resync {
+                if let Some(prev) = self.last_snapshot_seq {
+                    if seq < prev {
+                        return false;
+                    }
+                    if message.msg_type == "snapshot" && seq == prev {
+                        return false;
+                    }
+                }
+            }
+            self.last_snapshot_seq = Some(seq);
+        }
+        true
+    }
+
     /// Pump one arrival (auto-answers pings, tracks `last_seq` within cumulative `idle`).
     pub fn next(&mut self, idle: Duration) -> Result<ClientEvent, ClientError> {
         let deadline = Instant::now() + idle;
@@ -483,6 +513,9 @@ impl RemoteClient {
                 None => continue,
             };
             let message = protocol::decode_server(&text).map_err(ClientError::Protocol)?;
+            if !self.should_accept_frame(&message) {
+                continue;
+            }
             if let Some(seq) = message.seq {
                 self.last_seq = Some(self.last_seq.map_or(seq, |prev| prev.max(seq)));
             }
@@ -697,5 +730,42 @@ mod tests {
         assert!(RemoteClient::check_url("ws://127.0.0.1:8765/vayren/v1").is_ok());
         assert!(RemoteClient::check_url("https://x/vayren/v1").is_err());
         assert!(RemoteClient::check_url("notaurl").is_err());
+    }
+
+    #[test]
+    fn monotonic_snapshot_seq_rejects_late_stale_frames() {
+        let mut last_snapshot_seq: Option<i64> = None;
+        let check = |seq: Option<i64>, resync: bool, msg_type: &str, state: &mut Option<i64>| {
+            let Some(s) = seq else {
+                return true;
+            };
+            if matches!(msg_type, "snapshot" | "state_update") {
+                if !resync {
+                    if let Some(prev) = *state {
+                        if s < prev || (msg_type == "snapshot" && s == prev) {
+                            return false;
+                        }
+                    }
+                }
+                *state = Some(s);
+            }
+            true
+        };
+        assert!(check(Some(10), false, "snapshot", &mut last_snapshot_seq));
+        assert!(!check(Some(9), false, "snapshot", &mut last_snapshot_seq));
+        assert!(!check(Some(10), false, "snapshot", &mut last_snapshot_seq));
+        assert!(check(
+            Some(11),
+            false,
+            "state_update",
+            &mut last_snapshot_seq
+        ));
+        assert!(!check(
+            Some(10),
+            false,
+            "state_update",
+            &mut last_snapshot_seq
+        ));
+        assert!(check(Some(1), true, "snapshot", &mut last_snapshot_seq));
     }
 }

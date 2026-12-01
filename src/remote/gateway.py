@@ -212,15 +212,20 @@ class HeadlessGateway(BackendGateway):
         if name == "broker_history":
             return self._apply_broker_history(act)
         if name == "download_action":
-            # The preserved engine runs HERE, against the broker CONNECTED in
-            # the gateway's authoritative manager (never a second session).
+            wire = str(act.get("wire", "") or "").strip()
+            if wire in ("dl:download", "dl:retry"):
+                return {
+                    "ok": False,
+                    "reason": (
+                        "Historical download writes only to local PC candle DBs "
+                        "(D:\\ZerodhaTradingData) — EC2 candle DB writes are disabled."
+                    ),
+                }
+            # Read-only download inspection only (never writes EC2 candle DBs).
             from app.headless import _download_action, _ensure_download_service
 
             _ensure_download_service(self._data_dir, self._ensure_manager())
-            result = _download_action({"action": act.get("wire", "")})
-            # Return the download section directly so `_command_result` can
-            # carry it back on the command response as well as on the next
-            # periodic snapshot.
+            result = _download_action({"action": wire})
             return {
                 "download": result["snapshot"],
                 "ok": bool(result.get("outcome", {}).get("ok", True)),

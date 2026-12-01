@@ -124,6 +124,8 @@ export component BrokerConnectionWorkspace inherits Rectangle {
     in property <string> server-metrics: "RAM: — · Disk: — · Up: —";
     in property <string> server-host-label: "";
     in property <string> server-op-feedback: "";
+    in property <string> server-op-history: "";
+    in-out property <bool> server-op-details-open: false;
     in property <int> server-op-tone: 0;
     in property <bool> server-op-busy: false;
     in property <bool> server-restart-active: false;
@@ -513,14 +515,51 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                         }
                     }
 
-                    if root.server-op-feedback != "": Text {
-                        text: root.server-op-feedback;
-                        color: root.server-op-tone == 3 ? VayrenPalette.neg
-                            : root.server-op-tone == 1 ? VayrenPalette.pos
-                            : root.server-op-tone == 2 ? VayrenPalette.amber
-                            : VayrenPalette.accent;
-                        font-size: VayrenDesign.fs-label;
-                        wrap: word-wrap;
+                    if root.server-op-feedback != "": VerticalLayout {
+                        spacing: 3px;
+                        Text {
+                            text: root.server-op-feedback;
+                            color: root.server-op-tone == 3 ? VayrenPalette.neg
+                                : root.server-op-tone == 1 ? VayrenPalette.pos
+                                : root.server-op-tone == 2 ? VayrenPalette.amber
+                                : VayrenPalette.accent;
+                            font-size: VayrenDesign.fs-label;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.server-op-history != "": VerticalLayout {
+                        spacing: 3px;
+                        Rectangle {
+                            height: 18px;
+                            background: transparent;
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.server-op-details-open = !root.server-op-details-open; }
+                            }
+                            Text {
+                                text: root.server-op-details-open ? "▾ Hide details (previous timeout/history)" : "▸ View details (previous timeout/history)";
+                                color: VayrenPalette.muted;
+                                font-size: 10px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.server-op-details-open: Rectangle {
+                            border-radius: 4px;
+                            background: VayrenPalette.bg1;
+                            border-width: 1px;
+                            border-color: VayrenPalette.hairline;
+                            VerticalLayout {
+                                padding: 6px;
+                                Text {
+                                    text: root.server-op-history;
+                                    color: VayrenPalette.muted;
+                                    font-size: 10px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
                     }
 
                     Rectangle { height: 2px; background: transparent; }

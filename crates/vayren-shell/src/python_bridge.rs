@@ -131,6 +131,12 @@ pub enum BackendCommand {
         limit: Option<i64>,
     },
     GetDownloadSnapshot,
+    /// Forward SYSTEM's verified remote broker session to the local worker so
+    /// Historical Download reads the exact same verified broker state/version.
+    SyncBrokerSession {
+        gateway_instance_id: String,
+        session: serde_json::Value,
+    },
     /// One Historical-Download console wire (`dl:*`), applied by the
     /// composition service that owns the preserved Python engine.
     DownloadAction {

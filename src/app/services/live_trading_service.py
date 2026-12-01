@@ -395,6 +395,9 @@ class LiveTradingService:
         self._recovery_attempts = 0
         self._recovery_last_error = ""
         self._recovery_reconciliation = "NOT_RUN"
+        self._last_reconciliation: dict[str, Any] = {}
+        self._last_reconciled_positions: list[dict[str, Any]] = []
+        self._last_reconciled_orders: list[dict[str, Any]] = []
         self._market_fanouts: list[MarketDataFanout] = []
         # True only after this process actually started the interval worker.
         # A manually-set RUNNING status in diagnostics/tests must not be
@@ -1429,6 +1432,8 @@ class LiveTradingService:
             # invalidates explicitly) or any other writer. Fingerprints are
             # cheap stats, never re-reads.
             self._store_fingerprints(),
+            bool(self._last_reconciliation.get("blocks_live", False)),
+            str(self._last_reconciliation.get("last_check", "")),
         )
         if key == self._validate_key and self._validate_cache is not None:
             return self._validate_cache
@@ -1707,6 +1712,13 @@ class LiveTradingService:
                     "insufficient broker capital (₹0.00 reported) — "
                     "live sizing requires positive available funds"
                 )
+        recon_state = self._effective_reconciliation_state()[0]
+        if bool(recon_state.get("blocks_live")):
+            mismatches = list(recon_state.get("mismatches") or ())
+            detail = "; ".join(str(m) for m in mismatches[:3] if str(m).strip())
+            if not detail:
+                detail = str(recon_state.get("status") or "mismatch unresolved")
+            blockers.append(f"reconciliation blocked: {detail}")
         return blockers
 
     def _verify_live_session_fresh(self) -> tuple[str, ...]:
@@ -1901,23 +1913,30 @@ class LiveTradingService:
         if self._lifecycle_cancelled(cancel_event, gen):
             return self._abort_start_as_stopped()
         blockers = self.validate()
+        # A prior failed reconciliation must surface on START blockers & footer,
+        # but clicking START again must still be allowed to run fresh broker
+        # reconciliation so resolved exits or repaired books clear the blocker.
+        prestart_blockers = tuple(
+            b for b in blockers if not b.lower().startswith("reconciliation blocked:")
+        )
         if self._config.mode == "LIVE":
             if confirmed or self.is_live_confirmed():
                 # A confirmed start SATISFIES the consent requirement — the
                 # validate() consent line must not block the start.
-                blockers = tuple(
+                prestart_blockers = tuple(
                     b
-                    for b in blockers
+                    for b in prestart_blockers
                     if "confirmation" not in b.lower()
                     and "consent" not in b.lower()
                     and "arming" not in b.lower()
                     and "disarmed" not in b.lower()
                 )
-            elif not any("confirmation" in b or "consent" in b for b in blockers):
-                blockers = (
-                    *blockers,
+            elif not any("confirmation" in b or "consent" in b for b in prestart_blockers):
+                prestart_blockers = (
+                    *prestart_blockers,
                     "live confirmation required (explicit operator consent)",
                 )
+        blockers = prestart_blockers
         if blockers:
             self._status = "STOPPED"
             self._status_reason = "; ".join(blockers)
@@ -1975,7 +1994,11 @@ class LiveTradingService:
             self._teardown_sessions()
             self._status = "ERROR"
             self._status_reason = str(exc)
-            self._blocked_start_reason = ""
+            if self._last_reconciliation.get("blocks_live"):
+                self._blocked_start_reason = str(exc)
+                self._recovery_reconciliation = "BLOCKED"
+            else:
+                self._blocked_start_reason = ""
             if was_pending or self._desired_status == "RUNNING":
                 self._begin_resume_attempt()
                 self._desired_status = "RUNNING"
@@ -1986,19 +2009,27 @@ class LiveTradingService:
                     _RECOVERY_PHASE_FAILED,
                     code=_RECOVERY_CODE_BLOCKED,
                     reasons=(str(exc),),
-                    reconciliation="ERROR",
+                    reconciliation="BLOCKED"
+                    if self._last_reconciliation.get("blocks_live")
+                    else "ERROR",
                     error=str(exc),
                 )
                 self._confirmed_live_at = ""
                 self.invalidate_validation_cache()
-                self._persist()
+            else:
+                self.invalidate_validation_cache()
+            self._persist()
             self.state_changed.emit()
             return False, (str(exc),)
         except Exception as exc:  # noqa: BLE001 - fail closed, never crash START
             self._teardown_sessions()
             self._status = "ERROR"
             self._status_reason = f"session build failed: {exc}"
-            self._blocked_start_reason = ""
+            if self._last_reconciliation.get("blocks_live"):
+                self._blocked_start_reason = str(exc)
+                self._recovery_reconciliation = "BLOCKED"
+            else:
+                self._blocked_start_reason = ""
             if was_pending:
                 self._begin_resume_attempt()
                 self._desired_status = "RUNNING"
@@ -2019,7 +2050,9 @@ class LiveTradingService:
                 self._desired_armed = False
                 self._set_recovery(
                     _RECOVERY_PHASE_NOT_REQUIRED,
-                    reconciliation="NOT_RUN",
+                    reconciliation="BLOCKED"
+                    if self._last_reconciliation.get("blocks_live")
+                    else "NOT_RUN",
                 )
             self._persist()
             self.state_changed.emit()
@@ -2038,17 +2071,28 @@ class LiveTradingService:
         self._session_stop_epoch = None
         self._elapsed_seconds = 0
         self._signals_generated = 0
+        # Confirm worker timer starts BEFORE claiming RUNNING on any snapshot.
+        self._timer.start()
+        self._worker_started = True
+        if hasattr(self._timer, "is_running") and not bool(self._timer.is_running):
+            with contextlib.suppress(Exception):
+                self._timer.stop(timeout=1.0)
+            self._worker_started = False
+            self._teardown_sessions()
+            self._status = "ERROR"
+            self._status_reason = "live worker failed to start"
+            self._persist()
+            self.state_changed.emit()
+            return False, ("live worker failed to start",)
         with self._state_lock:
-            # Atomic commit vs STOP: STOP bumps the gen under this same
-            # lock, so either STOP landed before this block (abort) or this
-            # START owns the transition. The timer starts only after the
-            # lock; the post-start re-check below catches a STOP that
-            # landed in between.
             cancelled = gen != self._lifecycle_gen
             if not cancelled:
                 self._status = "RUNNING"
                 self._status_reason = ""
         if cancelled:
+            with contextlib.suppress(Exception):
+                self._timer.stop(timeout=1.0)
+            self._worker_started = False
             return self._abort_start_as_stopped()
         self._blocked_start_reason = ""
         self._desired_status = "RUNNING"
@@ -2070,11 +2114,8 @@ class LiveTradingService:
                 _RECOVERY_PHASE_NOT_REQUIRED,
                 reconciliation="SAFE",
             )
-        self._timer.start()
-        self._worker_started = True
         # Final post-commit check: a STOP that landed between the lock and
-        # timer.start() has already disarmed and torn down; this START must
-        # not leave a RUNNING timer behind.
+        # completion has already disarmed and torn down; never leave worker running.
         if self._lifecycle_cancelled(cancel_event, gen):
             with contextlib.suppress(Exception):
                 self._timer.stop(timeout=1.0)
@@ -2169,6 +2210,15 @@ class LiveTradingService:
             self._timer.stop(timeout=1.0)
         self._worker_started = False
         self._emit_progress(progress_cb, "teardown", "stopping sessions and releasing feeds")
+        with self._state_lock:
+            stopping_sessions = dict(self._sessions)
+        if stopping_sessions:
+            recon, pos_list, ord_list, _attn, _prot, _f, _r, _u, _w, _l = (
+                self._collect_session_recon_and_state(stopping_sessions)
+            )
+            self._last_reconciliation = recon
+            self._last_reconciled_positions = pos_list
+            self._last_reconciled_orders = ord_list
         # Single teardown pass: _teardown_sessions stops each session
         # ONCE (disarm is idempotent, so the explicit pass above costs
         # nothing). The old stop() stopped every session here AND again
@@ -2344,6 +2394,373 @@ class LiveTradingService:
             pass
         return facts
 
+    def _persist_session_checkpoints(self, sessions_map: dict[str, LiveSession]) -> None:
+        """Persist latest session checkpoints (e.g. after partial reconciliation)."""
+        if not sessions_map:
+            return
+        with contextlib.suppress(Exception):
+            data = self._store.load()
+            checkpoints = dict(data.get("checkpoints") or {})
+            for sym, session in sessions_map.items():
+                with contextlib.suppress(Exception):
+                    checkpoints[sym] = session.checkpoint()
+            data["checkpoints"] = checkpoints
+            self._store.save(data)
+
+    def _collect_session_recon_and_state(
+        self,
+        sessions_map: dict[str, LiveSession],
+        *,
+        error: str = "",
+    ) -> tuple[
+        dict[str, Any],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[str],
+        dict[str, Any],
+        list[dict[str, Any]],
+        float,
+        float,
+        int,
+        int,
+    ]:
+        """Collect ONE unified reconciliation + position + order view from sessions."""
+        broker_name = self.broker_name()
+        positions: list[dict[str, Any]] = []
+        orders: list[dict[str, Any]] = []
+        fills: list[dict[str, Any]] = []
+        sl_attention: list[str] = []
+        sl_protection: dict[str, Any] = {}
+        recon_mismatches: list[str] = []
+        uncertain_orders: list[dict[str, str]] = []
+        recon_status = "NOT CONFIGURED"
+        recon_blocks = False
+        open_count = 0
+        realized = 0.0
+        unrealized = 0.0
+        wins = 0
+        losses = 0
+
+        for symbol, session in sessions_map.items():
+            mark = self._marks.get(symbol, 0.0)
+            with contextlib.suppress(Exception):
+                for pos in session.ledger.all_positions():
+                    px = mark or pos.avg_price
+                    pnl = pos.unrealized(px) if mark else 0.0
+                    unrealized += pnl
+                    realized += pos.realized_pnl
+                    if pnl > 0:
+                        wins += 1
+                    elif pnl < 0:
+                        losses += 1
+                    entry = pos.avg_price or 0.0
+                    basis = abs(pos.quantity) * abs(entry)
+                    row_pnl = pnl + pos.realized_pnl
+                    pnl_pct = (100.0 * row_pnl / basis) if basis > 0 else None
+                    positions.append(
+                        {
+                            "symbol": pos.symbol,
+                            "side": "LONG" if pos.quantity > 0 else "SHORT",
+                            "quantity": abs(pos.quantity),
+                            "entry_price": pos.avg_price,
+                            "current_price": px,
+                            "pnl": row_pnl,
+                            "pnl_pct": round(pnl_pct, 2) if pnl_pct is not None else None,
+                            "status": "OPEN",
+                            "entry_time": self._open_since.get(symbol, ""),
+                        }
+                    )
+            with contextlib.suppress(Exception):
+                snap = session.engine.snapshot()
+                for item in snap.get("orders", ()):
+                    broker_oid = str(
+                        item.get("broker_order_id", "") or item.get("broker_id", "") or ""
+                    )
+                    state_str = str(item.get("state", ""))
+                    reason_str = str(item.get("reason", "") or "")
+                    if state_str == "UNKNOWN" and "ऑर्डर की पुष्टि बाकी" not in reason_str:
+                        reason_str = (
+                            f"ऑर्डर की पुष्टि बाकी — {reason_str}"
+                            if reason_str
+                            else "ऑर्डर की पुष्टि बाकी"
+                        )
+                    order_row = {
+                        "order_id": str(item.get("client_order_id", "")),
+                        "broker_order_id": broker_oid,
+                        "strategy": self._config.strategy_name,
+                        "symbol": str(item.get("symbol", "")),
+                        "side": str(item.get("side", "")),
+                        "quantity": float(item.get("quantity", 0.0) or 0.0),
+                        "type": str(item.get("order_type", "")),
+                        "price": float(item.get("avg_fill_price") or 0.0),
+                        "limit_price": float(item.get("limit_price") or 0.0),
+                        "intent_id": str(item.get("intent_id", "") or ""),
+                        "status": state_str,
+                        "broker": broker_name,
+                        "reason": reason_str,
+                        "filled_qty": float(item.get("filled_qty", 0.0) or 0.0),
+                    }
+                    order_row["remaining_qty"] = max(
+                        0.0, float(order_row["quantity"]) - float(order_row["filled_qty"])
+                    )
+                    facts = self._order_facts(item)
+                    order_row.update(facts)
+                    history = item.get("history")
+                    if isinstance(history, (list, tuple)):
+                        order_row["history"] = [str(stage) for stage, _ts in history if str(stage)]
+                    orders.append(order_row)
+                open_count += len(session.engine.open_orders())
+            with contextlib.suppress(Exception):
+                broker = getattr(session, "_broker", None)
+                for fill in tuple(getattr(broker, "fills", ()) or ()):
+                    fills.append(
+                        {
+                            "time": str(getattr(fill, "timestamp", "")),
+                            "symbol": str(getattr(fill, "symbol", "")),
+                            "side": str(getattr(fill, "side", "")),
+                            "quantity": float(getattr(fill, "fill_qty", 0.0) or 0.0),
+                            "price": float(getattr(fill, "fill_price", 0.0) or 0.0),
+                            "order_id": str(getattr(fill, "client_order_id", "")),
+                            "strategy": self._config.strategy_name,
+                            "slippage": 0.0,
+                        }
+                    )
+            with contextlib.suppress(Exception):
+                verdict = session.reconciliation.verdict()
+                verdict_status = verdict.status.value
+                verdict_blocks = bool(session.reconciliation.blocks_live)
+                if (
+                    recon_status == "NOT CONFIGURED"
+                    or verdict_blocks
+                    or (not recon_blocks and verdict_status != "SYNCED")
+                ):
+                    recon_status = verdict_status
+                recon_blocks = recon_blocks or verdict_blocks
+                for reason in getattr(verdict, "reasons", ()) or ():
+                    line = f"{symbol}: {reason}"
+                    if line not in recon_mismatches:
+                        recon_mismatches.append(line)
+                for mismatch in getattr(verdict, "mismatches", ()) or ():
+                    line = f"{symbol}: {mismatch}"
+                    if line not in recon_mismatches:
+                        recon_mismatches.append(line)
+            with contextlib.suppress(Exception):
+                unc_map = getattr(session, "uncertain_orders", None)
+                if isinstance(unc_map, dict):
+                    for info in unc_map.values():
+                        if isinstance(info, dict):
+                            uncertain_orders.append({str(k): str(v) for k, v in info.items()})
+                            msg = str(info.get("message") or info.get("reason") or "")
+                            if msg and msg not in recon_mismatches:
+                                recon_mismatches.append(msg)
+            with contextlib.suppress(Exception):
+                for attn_sym in getattr(session, "_sl_attention", ()) or ():
+                    attn_text = str(attn_sym)
+                    if attn_text and attn_text not in sl_attention:
+                        sl_attention.append(attn_text)
+                prot_map = getattr(session, "_stop_protection", None)
+                if isinstance(prot_map, dict):
+                    for prot_sym, prot_info in prot_map.items():
+                        if isinstance(prot_info, dict):
+                            sl_protection[str(prot_sym)] = dict(prot_info)
+
+        if uncertain_orders:
+            recon_blocks = True
+            if recon_status in ("NOT CONFIGURED", "SAFE", "CLEAN", "SYNCED"):
+                recon_status = "BLOCKED"
+        if error:
+            err_low = error.lower()
+            if (
+                recon_blocks
+                or "reconcil" in err_low
+                or "mismatch" in err_low
+                or "unknown order" in err_low
+                or "not_live_ready" in err_low
+            ):
+                recon_blocks = True
+                recon_status = "BLOCKED"
+                if error not in recon_mismatches:
+                    recon_mismatches.append(error)
+        if not recon_blocks and recon_status in ("SAFE", "CLEAN", "SYNCED"):
+            recon_status = "SYNCED"
+
+        recon_summary = {
+            "status": recon_status,
+            "positions": len(positions),
+            "orders": open_count,
+            "last_check": _utcnow_iso(),
+            "mismatches": recon_mismatches[:20],
+            "blocks_live": bool(recon_blocks),
+            "uncertain_orders": uncertain_orders[:20],
+        }
+        return (
+            recon_summary,
+            positions,
+            orders,
+            sl_attention,
+            sl_protection,
+            fills,
+            realized,
+            unrealized,
+            wins,
+            losses,
+        )
+
+    def _checkpoint_reconciliation_fallback(
+        self,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]] | None:
+        """Inspect same-day checkpoints when sessions are idle so open state stays visible."""
+        with contextlib.suppress(Exception):
+            data = self._store.load()
+            checkpoints = data.get("checkpoints", {})
+            if not isinstance(checkpoints, dict) or not checkpoints:
+                return None
+            today_str = datetime.now(_VENUE_TZ).strftime("%Y-%m-%d")
+            positions: list[dict[str, Any]] = []
+            orders: list[dict[str, Any]] = []
+            mismatches: list[str] = []
+            uncertain_orders: list[dict[str, str]] = []
+            for sym, cp in checkpoints.items():
+                if not isinstance(cp, dict):
+                    continue
+                if str(cp.get("session_date") or "") != today_str:
+                    continue
+                for raw_p in cp.get("positions", ()) or ():
+                    if not isinstance(raw_p, dict):
+                        continue
+                    qty = float(raw_p.get("quantity", 0.0) or 0.0)
+                    if abs(qty) <= 1e-9:
+                        continue
+                    psym = str(raw_p.get("symbol") or sym)
+                    avg = float(raw_p.get("avg_price", 0.0) or 0.0)
+                    real_pnl = float(raw_p.get("realized_pnl", 0.0) or 0.0)
+                    mark = self._marks.get(psym, 0.0) or avg
+                    unreal = (mark - avg) * qty if avg > 0 else 0.0
+                    row_pnl = unreal + real_pnl
+                    basis = abs(qty) * abs(avg)
+                    positions.append(
+                        {
+                            "symbol": psym,
+                            "side": "LONG" if qty > 0 else "SHORT",
+                            "quantity": abs(qty),
+                            "entry_price": avg,
+                            "current_price": mark,
+                            "pnl": row_pnl,
+                            "pnl_pct": round(100.0 * row_pnl / basis, 2) if basis > 0 else None,
+                            "status": "OPEN",
+                            "entry_time": self._open_since.get(psym, ""),
+                        }
+                    )
+                    mismatches.append(
+                        f"{psym}: local checkpoint holds {qty:g} open qty — reconciliation required"
+                    )
+                eng = cp.get("engine") or {}
+                for item in eng.get("orders", ()) or ():
+                    if not isinstance(item, dict):
+                        continue
+                    state_str = str(item.get("state", ""))
+                    cid = str(item.get("client_order_id", ""))
+                    if state_str in ("UNKNOWN", "SUBMITTED", "ACKNOWLEDGED", "PARTIALLY_FILLED"):
+                        reason_str = str(item.get("reason", "") or "")
+                        if state_str == "UNKNOWN":
+                            detail_msg = reason_str or "broker confirmation pending"
+                            msg = f"ऑर्डर की पुष्टि बाकी — {cid}: {detail_msg}"
+                            uncertain_orders.append(
+                                {
+                                    "client_order_id": cid,
+                                    "symbol": str(item.get("symbol") or sym),
+                                    "side": str(item.get("side") or ""),
+                                    "quantity": str(item.get("quantity") or ""),
+                                    "reason": reason_str,
+                                    "message": msg,
+                                }
+                            )
+                            mismatches.append(msg)
+                        orders.append(
+                            {
+                                "order_id": cid,
+                                "broker_order_id": str(item.get("broker_order_id") or ""),
+                                "strategy": self._config.strategy_name,
+                                "symbol": str(item.get("symbol") or sym),
+                                "side": str(item.get("side") or ""),
+                                "quantity": float(item.get("quantity", 0.0) or 0.0),
+                                "type": str(item.get("order_type", "")),
+                                "price": float(item.get("avg_fill_price") or 0.0),
+                                "limit_price": float(item.get("limit_price") or 0.0),
+                                "intent_id": str(item.get("intent_id") or ""),
+                                "status": state_str,
+                                "broker": self.broker_name(),
+                                "reason": reason_str,
+                                "filled_qty": float(item.get("filled_qty", 0.0) or 0.0),
+                            }
+                        )
+            if positions or uncertain_orders:
+                recon = {
+                    "status": "BLOCKED",
+                    "positions": len(positions),
+                    "orders": len(orders),
+                    "last_check": "",
+                    "mismatches": mismatches[:20],
+                    "blocks_live": True,
+                    "uncertain_orders": uncertain_orders[:20],
+                }
+                return recon, positions, orders
+        return None
+
+    def _effective_reconciliation_state(
+        self,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Authoritative reconciliation state across live sessions, errors, and checkpoints."""
+        with self._state_lock:
+            sessions_map = dict(self._sessions)
+        if sessions_map:
+            recon, pos_list, ord_list, _attn, _prot, _f, _r, _u, _w, _l = (
+                self._collect_session_recon_and_state(sessions_map)
+            )
+            self._last_reconciliation = dict(recon)
+            self._last_reconciled_positions = list(pos_list)
+            self._last_reconciled_orders = list(ord_list)
+            return recon, pos_list, ord_list
+        if self._last_reconciliation:
+            return (
+                dict(self._last_reconciliation),
+                list(self._last_reconciled_positions),
+                list(self._last_reconciled_orders),
+            )
+        cp_fallback = self._checkpoint_reconciliation_fallback()
+        if cp_fallback is not None:
+            return cp_fallback
+        if self._recovery_reconciliation in ("BLOCKED", "ERROR") or (
+            "reconcil" in f"{self._blocked_start_reason} {self._status_reason}".lower()
+        ):
+            reason = self._blocked_start_reason or self._status_reason or "reconciliation blocked"
+            return (
+                {
+                    "status": "BLOCKED",
+                    "positions": 0,
+                    "orders": 0,
+                    "last_check": "",
+                    "mismatches": [reason],
+                    "blocks_live": True,
+                    "uncertain_orders": [],
+                },
+                [],
+                [],
+            )
+        return (
+            {
+                "status": "SYNCED",
+                "positions": 0,
+                "orders": 0,
+                "last_check": "",
+                "mismatches": [],
+                "blocks_live": False,
+                "uncertain_orders": [],
+            },
+            [],
+            [],
+        )
+
     def snapshot(self) -> dict[str, Any]:
         # Snapshots must stay strictly read-only and non-blocking: never drain
         # queued timer ticks inline on gateway/UI reader threads (the main runner
@@ -2379,8 +2796,8 @@ class LiveTradingService:
         # thread while the poll thread snapshots — iterating a mutating
         # dict would raise RuntimeError mid-read.
         with self._state_lock:
-            sessions_snapshot: list[str] = list(self._sessions.keys())
-            sessions_first = self._sessions[next(iter(self._sessions))] if self._sessions else None
+            sessions_map = dict(self._sessions)
+            sessions_first = sessions_map[next(iter(sessions_map))] if sessions_map else None
         if sessions_first is not None:
             first = sessions_first
             with contextlib.suppress(Exception):
@@ -2395,121 +2812,26 @@ class LiveTradingService:
                 kill_halted = bool(first._risk.kill_switch.is_halted())
             with contextlib.suppress(Exception):
                 lifecycle = first._lifecycle.state.value
-            for symbol in sessions_snapshot:
-                with self._state_lock:
-                    session = self._sessions.get(symbol)
-                if session is None:
-                    continue
-                mark = self._marks.get(symbol, 0.0)
-                with contextlib.suppress(Exception):
-                    for pos in session.ledger.all_positions():
-                        px = mark or pos.avg_price
-                        pnl = pos.unrealized(px) if mark else 0.0
-                        unrealized += pnl
-                        realized += pos.realized_pnl
-                        if pnl > 0:
-                            wins += 1
-                        elif pnl < 0:
-                            losses += 1
-                        entry = pos.avg_price or 0.0
-                        basis = abs(pos.quantity) * abs(entry)
-                        row_pnl = pnl + pos.realized_pnl
-                        pnl_pct = (100.0 * row_pnl / basis) if basis > 0 else None
-                        positions.append(
-                            {
-                                "symbol": pos.symbol,
-                                "side": "LONG" if pos.quantity > 0 else "SHORT",
-                                "quantity": abs(pos.quantity),
-                                "entry_price": pos.avg_price,
-                                "current_price": px,
-                                "pnl": row_pnl,
-                                "pnl_pct": round(pnl_pct, 2) if pnl_pct is not None else None,
-                                "status": "OPEN",
-                                "entry_time": self._open_since.get(symbol, ""),
-                            }
-                        )
-                with contextlib.suppress(Exception):
-                    snap = session.engine.snapshot()
-                    for item in snap.get("orders", ()):
-                        # `reason` and `history` are REAL engine facts (the
-                        # reject text and the full legal transition sequence).
-                        # They were dropped here, so the LIVE tab had to invent
-                        # an order pipeline and could not show why an order
-                        # failed. Forwarding both lets the UI render the
-                        # backend's own lifecycle instead of a guess.
-                        broker_oid = str(
-                            item.get("broker_order_id", "") or item.get("broker_id", "") or ""
-                        )
-                        order_row = {
-                            "order_id": str(item.get("client_order_id", "")),
-                            "broker_order_id": broker_oid,
-                            "strategy": self._config.strategy_name,
-                            "symbol": str(item.get("symbol", "")),
-                            "side": str(item.get("side", "")),
-                            "quantity": float(item.get("quantity", 0.0) or 0.0),
-                            "type": str(item.get("order_type", "")),
-                            "price": float(item.get("avg_fill_price") or 0.0),
-                            "limit_price": float(item.get("limit_price") or 0.0),
-                            "intent_id": str(item.get("intent_id", "") or ""),
-                            "status": str(item.get("state", "")),
-                            "broker": broker_name,
-                            "reason": str(item.get("reason", "") or ""),
-                            "filled_qty": float(item.get("filled_qty", 0.0) or 0.0),
-                        }
-                        order_row["remaining_qty"] = max(
-                            0.0, float(order_row["quantity"]) - float(order_row["filled_qty"])
-                        )
-                        # Real recorded timestamps only. A missing timestamp is
-                        # reported as such by the UI — never back-filled from a
-                        # wall clock or the engine's 1970 placeholder.
-                        facts = self._order_facts(item)
-                        order_row.update(facts)
-                        history = item.get("history")
-                        if isinstance(history, (list, tuple)):
-                            order_row["history"] = [
-                                str(stage) for stage, _ts in history if str(stage)
-                            ]
-                        orders.append(order_row)
-                    open_count += len(session.engine.open_orders())
-                with contextlib.suppress(Exception):
-                    broker = getattr(session, "_broker", None)
-                    for fill in tuple(getattr(broker, "fills", ()) or ()):
-                        fill_count += 1
-                        fills.append(
-                            {
-                                "time": str(getattr(fill, "timestamp", "")),
-                                "symbol": str(getattr(fill, "symbol", "")),
-                                "side": str(getattr(fill, "side", "")),
-                                "quantity": float(getattr(fill, "fill_qty", 0.0) or 0.0),
-                                "price": float(getattr(fill, "fill_price", 0.0) or 0.0),
-                                "order_id": str(getattr(fill, "client_order_id", "")),
-                                "strategy": self._config.strategy_name,
-                                "slippage": 0.0,
-                            }
-                        )
-                with contextlib.suppress(Exception):
-                    verdict = session.reconciliation.verdict()
-                    verdict_status = verdict.status.value
-                    verdict_blocks = bool(session.reconciliation.blocks_live)
-                    if (
-                        recon_status == "NOT CONFIGURED"
-                        or verdict_blocks
-                        or (not recon_blocks and verdict_status != "SYNCED")
-                    ):
-                        recon_status = verdict_status
-                    recon_blocks = recon_blocks or verdict_blocks
-                    for mismatch in getattr(verdict, "mismatches", ()) or ():
-                        recon_mismatches.append(f"{symbol}: {mismatch}")
-                with contextlib.suppress(Exception):
-                    for attn_sym in getattr(session, "_sl_attention", ()) or ():
-                        attn_text = str(attn_sym)
-                        if attn_text and attn_text not in sl_attention:
-                            sl_attention.append(attn_text)
-                    prot_map = getattr(session, "_stop_protection", None)
-                    if isinstance(prot_map, dict):
-                        for prot_sym, prot_info in prot_map.items():
-                            if isinstance(prot_info, dict):
-                                sl_protection[str(prot_sym)] = dict(prot_info)
+            (
+                recon_summary,
+                positions,
+                orders,
+                sl_attention,
+                sl_protection,
+                fills,
+                realized,
+                unrealized,
+                wins,
+                losses,
+            ) = self._collect_session_recon_and_state(sessions_map)
+            self._last_reconciliation = dict(recon_summary)
+            self._last_reconciled_positions = list(positions)
+            self._last_reconciled_orders = list(orders)
+            recon_status = str(recon_summary["status"])
+            recon_blocks = bool(recon_summary["blocks_live"])
+            recon_mismatches = list(recon_summary["mismatches"])
+            open_count = int(recon_summary["orders"])
+            fill_count = len(fills)
             strategy_state = {
                 "id": self._config.strategy_name,
                 "version": self._strategy_version,
@@ -2526,6 +2848,13 @@ class LiveTradingService:
                 **self._registry_strategy_facts(self._config.strategy_name),
             }
             self._track_open_since()
+        else:
+            recon_summary, positions, orders = self._effective_reconciliation_state()
+            recon_status = str(recon_summary["status"])
+            recon_blocks = bool(recon_summary["blocks_live"])
+            recon_mismatches = list(recon_summary["mismatches"])
+            open_count = int(recon_summary["orders"])
+            realized = sum(float(p.get("pnl", 0.0) or 0.0) for p in positions)
         if strategy_state is None:
             # No hidden/default strategy (Phase 1): an unselected strategy
             # renders empty — id "", no symbols, NOT READY downstream — never
@@ -2819,6 +3148,7 @@ class LiveTradingService:
             "mode": self._config.mode,
             "session_status": self._status,
             "desired_status": self._desired_status,
+            "worker_started": bool(self._worker_started),
             "worker_alive": bool(self._worker_started and self._timer.is_running),
             "recovery": self.recovery_status(),
             "status_reason": self._status_reason,
@@ -2947,14 +3277,13 @@ class LiveTradingService:
                 "decisions": [],
             },
             "reconciliation": {
-                "status": recon_status
-                if running
-                else ("SYNCED" if not recon_blocks else recon_status),
+                "status": recon_status,
                 "positions": len(positions),
                 "orders": open_count,
-                "last_check": "",
+                "last_check": str(recon_summary.get("last_check", "")),
                 "mismatches": recon_mismatches[:20],
-                "blocks_live": recon_blocks if running else False,
+                "blocks_live": bool(recon_blocks),
+                "uncertain_orders": list(recon_summary.get("uncertain_orders", ()))[:20],
             },
             "kill": {"halted": kill_halted, "level": ""},
             "account": account,
@@ -3189,6 +3518,8 @@ class LiveTradingService:
         except Exception:
             market_holidays = ()
         sessions: dict[str, LiveSession] = {}
+        attempted_sessions: dict[str, LiveSession] = {}
+        attempted_lock = threading.Lock()
         try:
             has_local_store = bool(self._repository.list_symbols())
             trading_face: Any = None
@@ -3310,6 +3641,9 @@ class LiveTradingService:
                         risk_limits_valid=risk_valid,
                         kill_switch_off=kill_off,
                     )
+                session_account = str(
+                    self._confirmed_account_id or self._broker_view().get("account_id") or ""
+                )
                 session = LiveSession(
                     SessionConfig(
                         mode=mode,
@@ -3324,12 +3658,16 @@ class LiveTradingService:
                         shared_account_symbols=tuple(
                             s for s in self._config.symbols if s != symbol
                         ),
+                        account_id=session_account,
+                        product="INTRADAY",
                     ),
                     provider,
                     policy,
                     request_id=f"live-{symbol}",
                     order_gate=self._session_order_gate(),
                 )
+                with attempted_lock:
+                    attempted_sessions[symbol] = session
                 with contextlib.suppress(Exception):
                     session.set_fno_classification(fno_symbols)
                 contract = session.register_strategy(
@@ -3391,13 +3729,31 @@ class LiveTradingService:
                     self._emit_progress(
                         progress_cb, "sessions", f"building session {sym}", done_count, total
                     )
-        except Exception:
-            for session in sessions.values():
+        except Exception as exc:
+            with attempted_lock:
+                capture_map = dict(attempted_sessions)
+                capture_map.update(sessions)
+            if capture_map:
+                recon, pos_list, ord_list, _attn, _prot, _f, _r, _u, _w, _l = (
+                    self._collect_session_recon_and_state(capture_map, error=str(exc))
+                )
+                self._last_reconciliation = recon
+                self._last_reconciled_positions = pos_list
+                self._last_reconciled_orders = ord_list
+                self._persist_session_checkpoints(capture_map)
+            for session in capture_map.values():
                 with contextlib.suppress(Exception):
                     session.stop()
             raise
         with self._state_lock:
             self._sessions = sessions
+        recon, pos_list, ord_list, _attn, _prot, _f, _r, _u, _w, _l = (
+            self._collect_session_recon_and_state(sessions)
+        )
+        self._last_reconciliation = recon
+        self._last_reconciled_positions = pos_list
+        self._last_reconciled_orders = ord_list
+        self._blocked_start_reason = ""
         # Fast-drain: the market-data fanout now pumps the upstream face
         # continuously while sessions also poll on their own cadence. This
         # is the MARKET_QUEUE_OVERFLOW fix — bursts during long per-tick
@@ -5129,8 +5485,21 @@ class LiveTradingService:
                 if self._status != "HALTED":
                     timing["start_epoch"] = None
             store_dirty = True
+        stored_recon = data.get("reconciliation")
+        if isinstance(stored_recon, dict) and stored_recon:
+            self._last_reconciliation = dict(stored_recon)
+        raw_rpos = data.get("reconciled_positions")
+        if isinstance(raw_rpos, list):
+            self._last_reconciled_positions = [dict(p) for p in raw_rpos if isinstance(p, dict)]
+        raw_rord = data.get("reconciled_orders")
+        if isinstance(raw_rord, list):
+            self._last_reconciled_orders = [dict(o) for o in raw_rord if isinstance(o, dict)]
         data["desired_state"] = self._desired_state_dict()
         data["recovery"] = self.recovery_status()
+        if self._last_reconciliation:
+            data["reconciliation"] = dict(self._last_reconciliation)
+            data["reconciled_positions"] = list(self._last_reconciled_positions)
+            data["reconciled_orders"] = list(self._last_reconciled_orders)
         # Never rewrite the whole session file through _persist() here: it
         # would replace the checkpoints with the (empty) in-memory sessions.
         if store_dirty:
@@ -5211,6 +5580,10 @@ class LiveTradingService:
         }
         data["desired_state"] = self._desired_state_dict()
         data["recovery"] = self.recovery_status()
+        if self._last_reconciliation:
+            data["reconciliation"] = dict(self._last_reconciliation)
+            data["reconciled_positions"] = list(self._last_reconciled_positions)
+            data["reconciled_orders"] = list(self._last_reconciled_orders)
         try:
             self._store.save(data)
         except Exception as exc:  # noqa: BLE001

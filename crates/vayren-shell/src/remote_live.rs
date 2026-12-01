@@ -258,10 +258,53 @@ fn schema_rows(row: &serde_json::Value) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
-/// Resolve the authoritative session from a gateway snapshot. Prefers the
-/// top-level `broker_session` (present on every snapshot from a current
-/// gateway), then the matching `brokers[]` row `session`. Returns `None`
-/// when neither exists so callers fall back to the legacy section.
+/// Monotonic guard preventing late/out-of-order older `broker_session`
+/// responses from overwriting newer verified state within the same gateway instance.
+#[derive(Debug, Clone, Default)]
+pub struct BrokerSessionVersionGuard {
+    gateway_instance_id: String,
+    versions: std::collections::HashMap<String, u64>,
+}
+
+impl BrokerSessionVersionGuard {
+    pub fn should_accept(
+        &mut self,
+        gateway_instance_id: &str,
+        session: &serde_json::Value,
+    ) -> bool {
+        let Some(obj) = session.as_object() else {
+            return true;
+        };
+        let inst = gateway_instance_id.trim();
+        if !inst.is_empty() && inst != self.gateway_instance_id {
+            self.gateway_instance_id = inst.to_string();
+            self.versions.clear();
+        }
+        let bid = obj
+            .get("broker_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if bid.is_empty() {
+            return true;
+        }
+        let version = obj.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+        if version == 0 {
+            return true;
+        }
+        if let Some(&prev) = self.versions.get(&bid) {
+            if version < prev {
+                return false;
+            }
+        }
+        self.versions.insert(bid, version);
+        true
+    }
+}
+
+/// Read the authoritative broker object that matches the active broker session
+/// (or explicit operator selection in SYSTEM), ignoring any stale fallback row.
 pub fn authoritative_broker(sections: &serde_json::Value) -> Option<BrokerAuthority> {
     authoritative_broker_for(sections, None)
 }
@@ -471,6 +514,7 @@ pub fn session_verdict(authority: &BrokerAuthority) -> BrokerVerdict {
     let reason = session_text(session, "reason");
     let next_action = session_text(session, "next_action");
     let account_id = session_text(session, "account_id");
+    let last_verified = session_text(session, "last_verified");
     let venue = if authority.display_name.is_empty() {
         authority.broker_id.to_uppercase()
     } else {
@@ -498,10 +542,14 @@ pub fn session_verdict(authority: &BrokerAuthority) -> BrokerVerdict {
             } else {
                 format!("Connection verified: {reason}")
             },
-            description: if account_id.is_empty() {
+            description: if account_id.is_empty() && last_verified.is_empty() {
                 "Account connected and verified. Ready to trade.".to_string()
-            } else {
+            } else if account_id.is_empty() {
+                format!("Connected & verified · Last verified: {last_verified}")
+            } else if last_verified.is_empty() {
                 format!("Connected: authenticated as {account_id}")
+            } else {
+                format!("Connected: authenticated as {account_id} · Last verified: {last_verified}")
             },
         },
         "DEGRADED" => BrokerVerdict {
@@ -548,12 +596,17 @@ pub fn session_verdict(authority: &BrokerAuthority) -> BrokerVerdict {
         "CHECKING" | "CONNECTING" | "VERIFYING" | "RECONNECTING" | "AUTHENTICATING"
         | "CONFIGURING" | "CHECKING SESSION" => {
             let msg = {
-                let m = status_or("Authentication in progress…");
+                let m = status_or("Checking broker session (जाँच जारी है)…");
                 if m.to_lowercase().contains("all checks passed") {
-                    "Authenticating with broker API…".to_string()
+                    "Checking broker session (जाँच जारी है)…".to_string()
                 } else {
                     m
                 }
+            };
+            let verified_note = if last_verified.is_empty() {
+                format!("Checking {venue} — no prior verified check yet")
+            } else {
+                format!("Checking {venue} (जाँच जारी है) · Last verified: {last_verified}")
             };
             BrokerVerdict {
                 connected: false,
@@ -564,9 +617,11 @@ pub fn session_verdict(authority: &BrokerAuthority) -> BrokerVerdict {
                 pill_tone: 2,
                 status_message: msg,
                 description: if next_action.is_empty() {
-                    format!("Waiting on {venue}…")
-                } else {
+                    verified_note
+                } else if last_verified.is_empty() {
                     next_action.clone()
+                } else {
+                    format!("{next_action} · Last verified: {last_verified}")
                 },
             }
         }
@@ -682,11 +737,19 @@ pub fn apply_remote_sections(state: &mut LiveState, sections: &serde_json::Value
     }
     let strategy_status = text_at(sections, "strategy", "status").to_uppercase();
     if !strategy_status.is_empty() {
+        let worker_dead = sections
+            .get("worker")
+            .and_then(|w| w.as_object())
+            .is_some_and(|w| {
+                w.get("alive").and_then(|v| v.as_bool()) == Some(false)
+                    || w.get("running").and_then(|v| v.as_bool()) == Some(false)
+            });
         // Gateway vocabulary (RUNNING/STOPPED/BLOCKED/ERROR) → session
         // lifecycle. BLOCKED is a stopped session with a reason, never a
-        // hidden running state.
+        // hidden running state; RUNNING also requires worker confirmation.
         let session = match strategy_status.as_str() {
-            "RUNNING" => "RUNNING",
+            "RUNNING" if !worker_dead => "RUNNING",
+            "RUNNING" => "STOPPED",
             "STARTING" => "STARTING",
             "STOPPING" => "STOPPING",
             "ERROR" => "ERROR",
@@ -3121,5 +3184,29 @@ mod tests {
         let exp_verdict = session_verdict(&expired);
         assert_eq!(exp_verdict.pill_label, "Session Expired");
         assert_eq!(exp_verdict.pill_tone, 2);
+    }
+
+    #[test]
+    fn broker_session_guard_rejects_older_version_same_instance_only() {
+        let mut guard = BrokerSessionVersionGuard::default();
+        assert!(guard.should_accept(
+            "inst-1",
+            &json!({"broker_id": "fyers", "state": "CONNECTED", "version": 5})
+        ));
+        // Late/out-of-order response for same instance with older version must lose.
+        assert!(!guard.should_accept(
+            "inst-1",
+            &json!({"broker_id": "fyers", "state": "LOGIN_REQUIRED", "version": 4})
+        ));
+        // Newer version passes.
+        assert!(guard.should_accept(
+            "inst-1",
+            &json!({"broker_id": "fyers", "state": "LOGIN_REQUIRED", "version": 6})
+        ));
+        // New gateway instance resets version floor.
+        assert!(guard.should_accept(
+            "inst-2",
+            &json!({"broker_id": "fyers", "state": "CONNECTED", "version": 1})
+        ));
     }
 }
