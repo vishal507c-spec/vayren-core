@@ -61,6 +61,7 @@ class Quote:
     change_pct: float | None
     as_of: str = ""
     prev_close: float | None = None
+    trend: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -740,7 +741,13 @@ class MarketDataService:
                     change_pct = item.get("change_pct")
                     prev_close = item.get("prev_close")
                     as_of = str(item.get("as_of") or "")
-                    if isinstance(mtime, (int, float)):
+                    raw_trend = item.get("trend")
+                    if isinstance(mtime, (int, float)) and isinstance(raw_trend, list):
+                        trend = tuple(
+                            float(x)
+                            for x in raw_trend
+                            if isinstance(x, (int, float)) and math.isfinite(float(x))
+                        )
                         self._quote_cache[sym] = (
                             float(mtime),
                             Quote(
@@ -753,6 +760,7 @@ class MarketDataService:
                                 prev_close=float(prev_close)
                                 if isinstance(prev_close, (int, float))
                                 else None,
+                                trend=trend,
                             ),
                         )
         except Exception:
@@ -769,6 +777,7 @@ class MarketDataService:
                     "change_pct": q.change_pct,
                     "as_of": q.as_of,
                     "prev_close": q.prev_close,
+                    "trend": list(q.trend),
                 }
             tmp = cache_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(to_save), encoding="utf-8")
@@ -835,7 +844,7 @@ class MarketDataService:
         if cached is not None and cached[0] == mtime:
             return cached[1]
         try:
-            tail = self._read_tail(symbol, 2)
+            tail = self._read_tail(symbol, 16)
         except MarketDataError:
             return None
         if not tail:
@@ -850,6 +859,7 @@ class MarketDataService:
             # Single-day fallback for test fixtures where only 1 date exists
             change = 100.0 * (last - tail[-2][1]) / abs(tail[-2][1])
             prev_close = tail[-2][1]
+        trend = tuple(round(float(close), 4) for _, close in tail)
         # as_of is the store's own candle stamp: the ONLY honest label for
         # this price. It is a candle close, not a live venue tick.
         quote = Quote(
@@ -858,6 +868,7 @@ class MarketDataService:
             change_pct=change,
             as_of=last_stamp,
             prev_close=prev_close,
+            trend=trend,
         )
         self._quote_cache[symbol] = (mtime, quote)
         if len(self._quote_cache) > 2048:

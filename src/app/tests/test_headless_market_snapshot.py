@@ -85,3 +85,15 @@ def test_every_market_snapshot_path_reports_the_strategies(store: Path, library:
         assert "OBR" in snapshot["strategies"]
     assert _empty_market_snapshot("No symbols discovered", ["OBR"])["strategies"] == ["OBR"]
     assert _empty_market_snapshot()["strategies"] == []
+
+
+def test_market_snapshot_carries_trend_and_strategy_stocks_readonly(
+    store: Path, library: Path
+) -> None:
+    service = MarketDataService(store)
+    snapshot = _market_snapshot(service, {}, str(library))
+    assert snapshot["symbols"][0]["trend"] == [10.0, 11.0]
+    by_name = {row["name"]: row["symbols"] for row in snapshot["strategy_stocks"]}
+    assert "OBR C1C4" in by_name
+    assert "KAYNES" in by_name["OBR C1C4"]
+    assert not (store / "live" / "strategy_universes.json").exists()

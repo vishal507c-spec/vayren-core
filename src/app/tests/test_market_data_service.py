@@ -157,6 +157,8 @@ def test_quotes_and_ranges(store: Path) -> None:
     quotes = {q.symbol: q for q in service.get_quotes(["AAA", "BBB", "ZZZ"])}
     assert quotes["AAA"].price == 13.0
     assert quotes["AAA"].change_pct == pytest.approx(100.0 * (13.0 - 12.0) / 12.0)
+    assert quotes["AAA"].trend == (10.0, 11.0, 12.0, 13.0)
     assert isinstance(quotes["ZZZ"], Quote)
     assert quotes["ZZZ"].price is None
+    assert quotes["ZZZ"].trend == ()
     assert service.date_range("AAA") == ("2026-01-05", "2026-01-05")

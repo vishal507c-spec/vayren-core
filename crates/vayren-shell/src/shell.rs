@@ -24,13 +24,14 @@ use crate::{
     LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow, LiveEventRow,
     LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder,
     LivePipelineStep, LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat,
-    LiveSymbolRow, LiveWatchlistRow, LiveWebSocket, MarketCandle, MarketIndicator, MarketMarker,
-    MarketPlotSeg, MarketPopupRow, MarketRayLevel, MarketSettingsRow, MarketTick, MarketTimeframe,
-    MarketTradeContext, MarketWatchRow, PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi,
-    PortfolioOrder, PortfolioPosition, PortfolioRisk, ProgressStepView, RankWindow,
-    ResearchCompareRow, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy,
-    ResearchExperimentRow, ResearchField, ResearchKv, ResearchKvGroup, ResearchMetric,
-    ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
+    LiveSymbolRow, LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle,
+    MarketIndicator, MarketMarker, MarketPlotSeg, MarketPopupRow, MarketRayLevel,
+    MarketSettingsRow, MarketTick, MarketTimeframe, MarketTradeContext, MarketWatchRow,
+    PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition,
+    PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup,
+    ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv,
+    ResearchKvGroup, ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow,
+    ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -378,6 +379,10 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
                 change: w.change.into(),
                 tone: w.tone.cell(),
                 selected: w.selected,
+                trend_path: w.trend_path.into(),
+                trend_tone: w.trend_tone.cell(),
+                pinned: w.pinned,
+                removable: w.removable,
             })
             .collect(),
     ));
@@ -387,7 +392,48 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
             .map(slint::SharedString::from)
             .collect::<Vec<_>>(),
     ));
+    ui.set_market_custom_watchlists(market_model(
+        view.custom_watchlists
+            .into_iter()
+            .map(slint::SharedString::from)
+            .collect::<Vec<_>>(),
+    ));
     ui.set_market_watchlist_name(view.watchlist_name.into());
+    ui.set_market_is_all_symbols(view.is_all_symbols);
+    ui.set_market_new_list_open(view.new_list_open);
+    ui.set_market_new_list_name(view.new_list_name.into());
+    ui.set_market_watchlist_feedback(view.watchlist_feedback.into());
+    ui.set_market_add_popup_open(view.add_popup_open);
+    ui.set_market_add_popup_mode(view.add_popup_mode.into());
+    ui.set_market_add_popup_target(view.add_popup_target.into());
+    ui.set_market_add_popup_creating_list(view.add_popup_creating_list);
+    ui.set_market_add_popup_new_list_name(view.add_popup_new_list_name.into());
+    ui.set_market_add_popup_search(view.add_popup_search.into());
+    ui.set_market_add_popup_strategies(market_model(
+        view.add_popup_strategies
+            .into_iter()
+            .map(slint::SharedString::from)
+            .collect::<Vec<_>>(),
+    ));
+    ui.set_market_add_popup_strategy(view.add_popup_strategy.into());
+    ui.set_market_add_popup_rows(market_model(
+        view.add_popup_rows
+            .into_iter()
+            .map(|r| MarketAddStockRow {
+                symbol: r.symbol.into(),
+                price: r.price.into(),
+                change: r.change.into(),
+                tone: r.tone.cell(),
+                already_added: r.already_added,
+                checked: r.checked,
+            })
+            .collect(),
+    ));
+    ui.set_market_add_popup_selected_count(view.add_popup_selected_count);
+    ui.set_market_add_popup_all_selected(view.add_popup_all_selected);
+    ui.set_market_add_popup_selectable_count(view.add_popup_selectable_count);
+    ui.set_market_add_popup_primary_label(view.add_popup_primary_label.into());
+    ui.set_market_add_popup_can_submit(view.add_popup_can_submit);
     ui.set_market_filter(view.filter.into());
     ui.set_market_sort_ascending(view.sort_ascending);
     let tf = |rows: Vec<market::TimeframeRow>| {
@@ -730,6 +776,33 @@ fn apply_flags_props(ui: &AppWindow, scale_mode: i32, scale_label: &str, cross: 
     ui.set_market_cross_visible(cross);
 }
 
+/// Persist MARKET watchlist, active list, selected symbol, and pins without
+/// clobbering `chart_timeframe` or unrecognized user settings keys.
+pub fn persist_market_settings(state: &market::MarketState) {
+    let path = ui_settings::default_settings_path();
+    let mut settings = ui_settings::UiSettings::load(&path);
+    let (watchlists, active_watchlist, selected_symbol, pinned_symbols) =
+        state.export_watchlist_settings();
+    settings.watchlists = watchlists
+        .into_iter()
+        .map(|(name, symbols)| ui_settings::SavedWatchlist { name, symbols })
+        .collect();
+    settings.active_watchlist = if active_watchlist.trim().is_empty() {
+        None
+    } else {
+        Some(active_watchlist)
+    };
+    settings.selected_symbol = if selected_symbol.trim().is_empty() {
+        None
+    } else {
+        Some(selected_symbol)
+    };
+    settings.pinned_symbols = pinned_symbols;
+    if let Err(err) = settings.save_atomic(&path) {
+        eprintln!("Failed to persist market watchlist settings: {err}");
+    }
+}
+
 pub fn wire_market(
     ui: &AppWindow,
     state: Rc<RefCell<market::MarketState>>,
@@ -853,16 +926,166 @@ pub fn wire_market(
     }
     act!(on_market_sort_asc, "sort", market::MarketAction::SortAsc);
     act!(on_market_sort_desc, "sort", market::MarketAction::SortDesc);
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_add_watchlist(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("watchlist:add", market::MarketAction::AddWatchlist)
+            {
+                persist_market_settings(&strong.borrow());
+            }
+            refresh(&ui, &strong);
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_remove_watchlist(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("watchlist:remove", market::MarketAction::RemoveWatchlist)
+            {
+                persist_market_settings(&strong.borrow());
+            }
+            refresh(&ui, &strong);
+        });
+    }
     act!(
-        on_market_add_watchlist,
-        "watchlist:add",
-        market::MarketAction::AddWatchlist
+        on_market_open_new_watchlist,
+        "",
+        market::MarketAction::OpenNewWatchlist
     );
     act!(
-        on_market_remove_watchlist,
-        "watchlist:remove",
-        market::MarketAction::RemoveWatchlist
+        on_market_cancel_new_watchlist,
+        "",
+        market::MarketAction::CancelNewWatchlist
     );
+    act_str!(on_market_new_list_name_changed, |s| (
+        String::new(),
+        market::MarketAction::SetNewWatchlistName(s)
+    ));
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_create_watchlist(move |name: slint::SharedString| {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("", market::MarketAction::CreateWatchlist(name.to_string()))
+            {
+                persist_market_settings(&strong.borrow());
+            }
+            refresh(&ui, &strong);
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_toggle_pin_symbol(move |sym: slint::SharedString| {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("", market::MarketAction::TogglePinSymbol(sym.to_string()))
+            {
+                persist_market_settings(&strong.borrow());
+            }
+            refresh(&ui, &strong);
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_remove_watchlist_symbol(move |sym: slint::SharedString| {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong.borrow_mut().interact(
+                "",
+                market::MarketAction::RemoveSymbolFromWatchlist(sym.to_string()),
+            ) {
+                persist_market_settings(&strong.borrow());
+            }
+            refresh(&ui, &strong);
+        });
+    }
+    act!(
+        on_market_clear_watchlist_feedback,
+        "",
+        market::MarketAction::ClearWatchlistFeedback
+    );
+    act!(
+        on_market_open_add_stocks,
+        "",
+        market::MarketAction::OpenAddStocks
+    );
+    act!(
+        on_market_close_add_stocks,
+        "",
+        market::MarketAction::CloseAddStocks
+    );
+    act_str!(on_market_set_add_stocks_mode, |s| (
+        String::new(),
+        market::MarketAction::SetAddStocksMode(s)
+    ));
+    act_str!(on_market_set_add_stocks_target, |s| (
+        String::new(),
+        market::MarketAction::SetAddStocksTarget(s)
+    ));
+    act_bool!(on_market_set_add_stocks_creating_list, |b| (
+        String::new(),
+        market::MarketAction::SetAddStocksCreatingList(b)
+    ));
+    act_str!(on_market_set_add_stocks_new_list_name, |s| (
+        String::new(),
+        market::MarketAction::SetAddStocksNewListName(s)
+    ));
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_create_add_stocks_target(move |name: slint::SharedString| {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong.borrow_mut().interact(
+                "",
+                market::MarketAction::CreateAddStocksTarget(name.to_string()),
+            ) {
+                persist_market_settings(&strong.borrow());
+            }
+            refresh(&ui, &strong);
+        });
+    }
+    act_str!(on_market_set_add_stocks_search, |s| (
+        String::new(),
+        market::MarketAction::SetAddStocksSearch(s)
+    ));
+    act_str!(on_market_select_add_stocks_strategy, |s| (
+        String::new(),
+        market::MarketAction::SelectAddStocksStrategy(s)
+    ));
+    act_str!(on_market_toggle_add_stocks_symbol, |s| (
+        String::new(),
+        market::MarketAction::ToggleAddStocksSymbol(s)
+    ));
+    act!(
+        on_market_toggle_add_stocks_select_all,
+        "",
+        market::MarketAction::ToggleAddStocksSelectAll
+    );
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_commit_add_stocks(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("", market::MarketAction::CommitAddStocks)
+            {
+                persist_market_settings(&strong.borrow());
+            }
+            refresh(&ui, &strong);
+        });
+    }
     act_vp!(
         on_market_reset_view,
         "reset",
@@ -925,10 +1148,21 @@ pub fn wire_market(
         String::new(),
         market::MarketAction::SetFilter(s)
     ));
-    act_str!(on_market_select_watchlist, |s| (
-        format!("watchlist:select:{s}"),
-        market::MarketAction::SelectWatchlist(s)
-    ));
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_select_watchlist(move |name: slint::SharedString| {
+            let Some(ui) = weak.upgrade() else { return };
+            let name_str = name.to_string();
+            if strong.borrow_mut().interact(
+                &format!("watchlist:select:{name_str}"),
+                market::MarketAction::SelectWatchlist(name_str),
+            ) {
+                persist_market_settings(&strong.borrow());
+            }
+            refresh(&ui, &strong);
+        });
+    }
     act_str!(on_market_add_indicator, |s| (
         format!("indicator:add:{s}"),
         market::MarketAction::AddIndicator(s)
@@ -997,6 +1231,7 @@ pub fn wire_market(
                 &format!("symbol:select:{name}"),
                 market::MarketAction::SelectSymbol(name.to_string()),
             );
+            persist_market_settings(&strong.borrow());
             refresh(&ui, &strong);
             fetch(Some(name.to_string()), Some(timeframe));
         });
@@ -1017,10 +1252,10 @@ pub fn wire_market(
             // client side). Atomic temp-file + rename; validated against the
             // supported set — anything else is never written.
             if let Some(valid) = ui_settings::UiSettings::validate_chart_timeframe(&timeframe) {
-                let settings = ui_settings::UiSettings {
-                    chart_timeframe: Some(valid),
-                };
-                if let Err(err) = settings.save_atomic(&ui_settings::default_settings_path()) {
+                let path = ui_settings::default_settings_path();
+                let mut settings = ui_settings::UiSettings::load(&path);
+                settings.chart_timeframe = Some(valid);
+                if let Err(err) = settings.save_atomic(&path) {
                     eprintln!("Failed to persist chart timeframe: {err}");
                 }
             }

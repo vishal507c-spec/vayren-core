@@ -162,7 +162,71 @@ def _market_repository(data_dir: str | Path) -> Any | None:
         return None
 
 
-def _empty_market_snapshot(notice: str = "", strategies: list[str] | None = None) -> dict:
+def _normalize_watch_symbol(raw: object) -> str:
+    """Strip exchange prefix (e.g. NSE:KAYNES -> KAYNES) for Market watchlist matching."""
+    text = str(raw or "").strip().upper()
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1].strip()
+    if text.endswith("-EQ"):
+        text = text[:-3]
+    return text
+
+
+def _strategy_stock_lists(strategy_dir: str, data_dir: str | Path | None) -> list[dict[str, Any]]:
+    """Read-only configured symbols per strategy for Market's 'From strategy' popup."""
+    try:
+        rows = _lab_library_rows(strategy_dir)
+    except Exception:  # noqa: BLE001
+        return []
+    universe_service = None
+    if data_dir:
+        try:
+            from app.services.lab_universe_service import LabUniverseService
+
+            universe_service = LabUniverseService(data_dir)
+        except Exception:  # noqa: BLE001
+            universe_service = None
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        raw_symbols: list[str] = []
+        if universe_service is not None:
+            try:
+                saved = universe_service.saved_universe(name)
+                if saved is not None and saved.symbols:
+                    raw_symbols = [str(s) for s in saved.symbols]
+            except Exception:  # noqa: BLE001
+                raw_symbols = []
+        if not raw_symbols:
+            raw_symbols = [str(s) for s in (row.get("configured_symbols") or ())]
+        seen: set[str] = set()
+        symbols: list[str] = []
+        for sym in raw_symbols:
+            clean = _normalize_watch_symbol(sym)
+            if clean and clean not in seen:
+                seen.add(clean)
+                symbols.append(clean)
+        out.append({"name": name, "symbols": symbols})
+    return out
+
+
+def _quote_to_dict(quote: Any) -> dict[str, Any]:
+    """Serialize one Quote with optional local SQLite trend points."""
+    return {
+        "symbol": quote.symbol,
+        "price": quote.price,
+        "change_pct": quote.change_pct,
+        "trend": list(getattr(quote, "trend", ()) or ()),
+    }
+
+
+def _empty_market_snapshot(
+    notice: str = "",
+    strategies: list[str] | None = None,
+    strategy_stocks: list[dict[str, Any]] | None = None,
+) -> dict:
     """Honest-empty market snapshot (never invented bars)."""
     return {
         "symbols": [],
@@ -172,11 +236,17 @@ def _empty_market_snapshot(notice: str = "", strategies: list[str] | None = None
         "exchange": "",
         "bars": [],
         "strategies": list(strategies or []),
+        "strategy_stocks": list(strategy_stocks or []),
         "notice": notice,
     }
 
 
-def _market_snapshot(repository: Any, command: dict, strategy_dir: str) -> dict:
+def _market_snapshot(
+    repository: Any,
+    command: dict,
+    strategy_dir: str,
+    data_dir: str | Path | None = None,
+) -> dict:
     """Build the native Market snapshot from real SQLite data.
 
     Single round-trip feeding Rust ``apply_snapshot_json``: watchlist rows
@@ -186,16 +256,22 @@ def _market_snapshot(repository: Any, command: dict, strategy_dir: str) -> dict:
     an actionable ``notice`` when the store has nothing — never invented bars.
     """
     strategies = _strategy_names(strategy_dir)
+    resolved_data_dir = data_dir or getattr(repository, "_data_dir", None)
+    strategy_stocks = _strategy_stock_lists(strategy_dir, resolved_data_dir)
     if repository is None:
-        return _empty_market_snapshot("Data directory not found or unreadable", strategies)
+        return _empty_market_snapshot(
+            "Data directory not found or unreadable", strategies, strategy_stocks
+        )
     symbols = repository.list_symbols()
     if not symbols:
-        return _empty_market_snapshot("No symbols discovered", strategies)
+        return _empty_market_snapshot("No symbols discovered", strategies, strategy_stocks)
     requested = (command.get("symbol") or "").strip().upper()
     if requested and requested not in symbols:
+        quotes = repository.get_quotes(symbols)
         notice = f"Unknown symbol {requested} ({len(symbols)} symbols available)"
         return {
-            **_empty_market_snapshot(notice, strategies),
+            **_empty_market_snapshot(notice, strategies, strategy_stocks),
+            "symbols": [_quote_to_dict(q) for q in quotes],
             "selected_symbol": requested,
         }
     symbol = requested or symbols[0]
@@ -211,7 +287,7 @@ def _market_snapshot(repository: Any, command: dict, strategy_dir: str) -> dict:
         timeframes = list(repository.available_timeframes(symbol))
     except Exception as exc:  # noqa: BLE001
         return {
-            **_empty_market_snapshot(str(exc)),
+            **_empty_market_snapshot(str(exc), strategies, strategy_stocks),
             "selected_symbol": symbol,
         }
     timeframe = (command.get("timeframe") or "").strip() or repository.base_timeframe(symbol)
@@ -221,15 +297,14 @@ def _market_snapshot(repository: Any, command: dict, strategy_dir: str) -> dict:
         )
         quotes = repository.get_quotes(symbols)
         return {
-            "symbols": [
-                {"symbol": q.symbol, "price": q.price, "change_pct": q.change_pct} for q in quotes
-            ],
+            "symbols": [_quote_to_dict(q) for q in quotes],
             "selected_symbol": symbol,
             "timeframes": timeframes,
             "timeframe": timeframe,
             "exchange": "",
             "bars": [],
             "strategies": strategies,
+            "strategy_stocks": strategy_stocks,
             "notice": notice,
         }
     quotes = repository.get_quotes(symbols)
@@ -237,27 +312,25 @@ def _market_snapshot(repository: Any, command: dict, strategy_dir: str) -> dict:
         bars = repository.get_bars(symbol, timeframe, limit)
     except Exception as exc:  # noqa: BLE001
         return {
-            "symbols": [
-                {"symbol": q.symbol, "price": q.price, "change_pct": q.change_pct} for q in quotes
-            ],
+            "symbols": [_quote_to_dict(q) for q in quotes],
             "selected_symbol": symbol,
             "timeframes": timeframes,
             "timeframe": timeframe,
             "exchange": "",
             "bars": [],
             "strategies": strategies,
+            "strategy_stocks": strategy_stocks,
             "notice": str(exc),
         }
     return {
-        "symbols": [
-            {"symbol": q.symbol, "price": q.price, "change_pct": q.change_pct} for q in quotes
-        ],
+        "symbols": [_quote_to_dict(q) for q in quotes],
         "selected_symbol": symbol,
         "timeframes": timeframes,
         "timeframe": timeframe,
         "exchange": "",
         "bars": [_bar_to_dict(bar) for bar in bars],
         "strategies": strategies,
+        "strategy_stocks": strategy_stocks,
         "notice": "",
     }
 
@@ -2447,7 +2520,9 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                         break
 
                 elif cmd_type == "get_market_snapshot":
-                    snapshot = _market_snapshot(repository, command, str(strategy_dir))
+                    snapshot = _market_snapshot(
+                        repository, command, str(strategy_dir), data_dir=str(data_dir)
+                    )
                     snapshot["download"] = _download_snapshot()
                     result = {"type": "market_snapshot", "data": snapshot}
                     if not _emit(result):

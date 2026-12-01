@@ -40,19 +40,20 @@ export component MarketPreview inherits Window {
         has-data: true;
         header-ohlc: "O 1,155.87  H 1,157.81  L 1,154.20  C 1,155.05";
         watch-rows: [
-            { symbol: "360ONE", price: "1,155.05", change: "+1.24%", tone: 1, selected: true },
-            { symbol: "RELIANCE", price: "2,451.10", change: "-0.42%", tone: 3, selected: false },
-            { symbol: "TCS", price: "3,802.55", change: "+0.61%", tone: 1, selected: false },
-            { symbol: "HDFCBANK", price: "1,689.30", change: "+0.18%", tone: 1, selected: false },
-            { symbol: "ICICIBANK", price: "1,124.75", change: "-0.35%", tone: 3, selected: false },
-            { symbol: "INFY", price: "1,516.40", change: "+0.92%", tone: 1, selected: false },
-            { symbol: "SBIN", price: "812.65", change: "+2.05%", tone: 1, selected: false },
-            { symbol: "LT", price: "3,641.20", change: "-0.74%", tone: 3, selected: false },
-            { symbol: "ITC", price: "438.90", change: "+0.11%", tone: 1, selected: false },
-            { symbol: "AXISBANK", price: "1,178.55", change: "-1.12%", tone: 3, selected: false },
+            { symbol: "360ONE", price: "1,155.05", change: "+1.24%", tone: 1, selected: true, trend-path: "M 1.0 11.0 L 12.0 8.0 L 24.0 5.0 L 35.0 2.0", trend-tone: 1, pinned: true, removable: false },
+            { symbol: "RELIANCE", price: "2,451.10", change: "-0.42%", tone: 3, selected: false, trend-path: "M 1.0 3.0 L 12.0 6.0 L 24.0 9.0 L 35.0 11.5", trend-tone: 3, pinned: false, removable: false },
+            { symbol: "TCS", price: "3,802.55", change: "+0.61%", tone: 1, selected: false, trend-path: "M 1.0 10.0 L 12.0 9.0 L 24.0 6.0 L 35.0 3.5", trend-tone: 1, pinned: false, removable: false },
+            { symbol: "HDFCBANK", price: "1,689.30", change: "+0.18%", tone: 1, selected: false, trend-path: "M 1.0 8.5 L 12.0 7.0 L 24.0 7.5 L 35.0 5.5", trend-tone: 1, pinned: false, removable: false },
+            { symbol: "ICICIBANK", price: "1,124.75", change: "-0.35%", tone: 3, selected: false, trend-path: "M 1.0 4.0 L 12.0 6.5 L 24.0 8.0 L 35.0 10.5", trend-tone: 3, pinned: false, removable: false },
+            { symbol: "INFY", price: "1,516.40", change: "+0.92%", tone: 1, selected: false, trend-path: "M 1.0 11.0 L 12.0 7.0 L 24.0 5.0 L 35.0 3.0", trend-tone: 1, pinned: false, removable: false },
+            { symbol: "SBIN", price: "812.65", change: "+2.05%", tone: 1, selected: false, trend-path: "M 1.0 12.0 L 12.0 8.5 L 24.0 4.5 L 35.0 2.0", trend-tone: 1, pinned: false, removable: false },
+            { symbol: "LT", price: "3,641.20", change: "-0.74%", tone: 3, selected: false, trend-path: "M 1.0 3.0 L 12.0 5.0 L 24.0 9.0 L 35.0 11.5", trend-tone: 3, pinned: false, removable: false },
+            { symbol: "ITC", price: "438.90", change: "+0.11%", tone: 1, selected: false, trend-path: "M 1.0 7.5 L 12.0 6.5 L 24.0 7.0 L 35.0 6.0", trend-tone: 1, pinned: false, removable: false },
+            { symbol: "AXISBANK", price: "1,178.55", change: "-1.12%", tone: 3, selected: false, trend-path: "M 1.0 2.5 L 12.0 6.0 L 24.0 9.5 L 35.0 12.0", trend-tone: 3, pinned: false, removable: false },
         ];
-        watchlists: ["All Stocks", "F&O", "Watchlist 1"];
-        watchlist-name: "All Stocks";
+        watchlists: ["All Symbols", "F&O", "Watchlist 1"];
+        custom-watchlists: ["F&O", "Watchlist 1"];
+        watchlist-name: "All Symbols";
         filter: "";
         sort-ascending: true;
         timeframes-visible: [

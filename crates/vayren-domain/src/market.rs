@@ -30,12 +30,44 @@ pub struct MarketBar {
     pub volume: f64,
 }
 
-/// One watchlist row: identity plus optional quote (absent = `N/A`, honest).
+pub const ALL_SYMBOLS_WATCHLIST: &str = "All Symbols";
+
+pub fn normalize_watchlist_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("All Stocks")
+        || trimmed.eq_ignore_ascii_case(ALL_SYMBOLS_WATCHLIST)
+    {
+        ALL_SYMBOLS_WATCHLIST.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn normalize_watch_symbol(raw: &str) -> String {
+    let mut text = raw.trim().to_ascii_uppercase();
+    if let Some((_, rhs)) = text.rsplit_once(':') {
+        text = rhs.trim().to_string();
+    }
+    if let Some(stripped) = text.strip_suffix("-EQ") {
+        text = stripped.to_string();
+    }
+    text
+}
+
+/// One watchlist row: identity, optional quote (absent = `N/A`), and local trend closes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchEntry {
     pub symbol: String,
     pub price: Option<f64>,
     pub change_pct: Option<f64>,
+    pub trend: Vec<f64>,
+}
+
+/// Read-only configured stock universe for a strategy (for "From strategy" popup).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategyWatchlist {
+    pub name: String,
+    pub symbols: Vec<String>,
 }
 
 /// A dynamically ADDED indicator (floating visibility bar row). Mirrors the
@@ -224,6 +256,25 @@ pub enum MarketAction {
     AddWatchlist,
     RemoveWatchlist,
     SelectWatchlist(String),
+    OpenNewWatchlist,
+    CancelNewWatchlist,
+    SetNewWatchlistName(String),
+    CreateWatchlist(String),
+    TogglePinSymbol(String),
+    RemoveSymbolFromWatchlist(String),
+    ClearWatchlistFeedback,
+    OpenAddStocks,
+    CloseAddStocks,
+    SetAddStocksMode(String),
+    SetAddStocksTarget(String),
+    SetAddStocksCreatingList(bool),
+    SetAddStocksNewListName(String),
+    CreateAddStocksTarget(String),
+    SetAddStocksSearch(String),
+    SelectAddStocksStrategy(String),
+    ToggleAddStocksSymbol(String),
+    ToggleAddStocksSelectAll,
+    CommitAddStocks,
     ResetView,
     /// Pointer moved over the canvas (fractions of the plot rect).
     HoverMoved(f32, f32),
@@ -382,6 +433,20 @@ pub struct MarketState {
     pub selected_symbol: String,
     pub watchlists: Vec<String>,
     pub active_watchlist: String,
+    pub watchlist_symbols: std::collections::HashMap<String, Vec<String>>,
+    pub pinned_symbols: Vec<String>,
+    pub strategy_stocks: Vec<StrategyWatchlist>,
+    pub new_list_open: bool,
+    pub new_list_name: String,
+    pub watchlist_feedback: String,
+    pub add_popup_open: bool,
+    pub add_popup_mode: String,
+    pub add_popup_target: String,
+    pub add_popup_creating_list: bool,
+    pub add_popup_new_list_name: String,
+    pub add_popup_search: String,
+    pub add_popup_strategy: String,
+    pub add_popup_checked: Vec<String>,
     pub filter: String,
     pub sort_ascending: bool,
     pub panel_visible: bool,
@@ -481,8 +546,22 @@ impl Default for MarketState {
         Self {
             symbols: Vec::new(),
             selected_symbol: String::new(),
-            watchlists: vec!["All Stocks".to_string()],
-            active_watchlist: "All Stocks".to_string(),
+            watchlists: vec![ALL_SYMBOLS_WATCHLIST.to_string()],
+            active_watchlist: ALL_SYMBOLS_WATCHLIST.to_string(),
+            watchlist_symbols: std::collections::HashMap::new(),
+            pinned_symbols: Vec::new(),
+            strategy_stocks: Vec::new(),
+            new_list_open: false,
+            new_list_name: String::new(),
+            watchlist_feedback: String::new(),
+            add_popup_open: false,
+            add_popup_mode: "search".to_string(),
+            add_popup_target: String::new(),
+            add_popup_creating_list: false,
+            add_popup_new_list_name: String::new(),
+            add_popup_search: String::new(),
+            add_popup_strategy: String::new(),
+            add_popup_checked: Vec::new(),
             filter: String::new(),
             sort_ascending: true,
             panel_visible: true,
@@ -859,6 +938,7 @@ impl MarketState {
                 true
             }
             MarketAction::AddWatchlist => {
+                self.ensure_all_symbols_first();
                 let mut n = 1;
                 let name = loop {
                     let candidate = format!("Watchlist {n}");
@@ -868,24 +948,267 @@ impl MarketState {
                     n += 1;
                 };
                 self.watchlists.push(name.clone());
+                self.watchlist_symbols.entry(name.clone()).or_default();
                 self.active_watchlist = name;
+                self.watchlist_feedback.clear();
                 true
             }
             MarketAction::RemoveWatchlist => {
-                if self.active_watchlist == "All Stocks" {
+                if self.active_watchlist == ALL_SYMBOLS_WATCHLIST {
                     return false;
                 }
-                self.watchlists.retain(|w| w != &self.active_watchlist);
-                self.active_watchlist = "All Stocks".to_string();
+                let removed = self.active_watchlist.clone();
+                self.watchlists.retain(|w| w != &removed);
+                self.watchlist_symbols.remove(&removed);
+                self.active_watchlist = ALL_SYMBOLS_WATCHLIST.to_string();
+                self.ensure_all_symbols_first();
+                self.watchlist_feedback.clear();
                 true
             }
             MarketAction::SelectWatchlist(name) => {
-                if self.watchlists.iter().any(|w| w == &name) {
-                    self.active_watchlist = name;
+                let norm = normalize_watchlist_name(&name);
+                if self.watchlists.iter().any(|w| w == &norm) {
+                    self.active_watchlist = norm;
+                    self.new_list_open = false;
+                    self.watchlist_feedback.clear();
                     true
                 } else {
                     false
                 }
+            }
+            MarketAction::OpenNewWatchlist => {
+                self.new_list_open = true;
+                self.new_list_name.clear();
+                self.watchlist_feedback.clear();
+                true
+            }
+            MarketAction::CancelNewWatchlist => {
+                self.new_list_open = false;
+                self.new_list_name.clear();
+                true
+            }
+            MarketAction::SetNewWatchlistName(text) => {
+                self.new_list_name = text;
+                true
+            }
+            MarketAction::CreateWatchlist(raw_name) => {
+                let name = normalize_watchlist_name(&raw_name);
+                if name.is_empty() || name == ALL_SYMBOLS_WATCHLIST {
+                    self.watchlist_feedback = "Enter a custom list name.".to_string();
+                    return true;
+                }
+                self.ensure_custom_watchlist(&name);
+                self.active_watchlist = name.clone();
+                self.new_list_open = false;
+                self.new_list_name.clear();
+                self.watchlist_feedback = format!("List \"{name}\" ready");
+                true
+            }
+            MarketAction::TogglePinSymbol(symbol) => {
+                let sym = normalize_watch_symbol(&symbol);
+                if sym.is_empty() {
+                    return false;
+                }
+                if let Some(pos) = self.pinned_symbols.iter().position(|s| s == &sym) {
+                    self.pinned_symbols.remove(pos);
+                } else {
+                    self.pinned_symbols.push(sym);
+                }
+                true
+            }
+            MarketAction::RemoveSymbolFromWatchlist(symbol) => {
+                if self.active_watchlist == ALL_SYMBOLS_WATCHLIST {
+                    return false;
+                }
+                let sym = normalize_watch_symbol(&symbol);
+                if sym.is_empty() {
+                    return false;
+                }
+                if let Some(items) = self.watchlist_symbols.get_mut(&self.active_watchlist) {
+                    let before = items.len();
+                    items.retain(|s| s != &sym);
+                    if items.len() != before {
+                        self.watchlist_feedback =
+                            format!("{sym} removed from {}", self.active_watchlist);
+                        return true;
+                    }
+                }
+                false
+            }
+            MarketAction::ClearWatchlistFeedback => {
+                self.watchlist_feedback.clear();
+                true
+            }
+            MarketAction::OpenAddStocks => {
+                self.ensure_all_symbols_first();
+                self.add_popup_open = true;
+                self.add_popup_mode = "search".to_string();
+                self.add_popup_search.clear();
+                self.add_popup_checked.clear();
+                self.add_popup_new_list_name.clear();
+                if self.add_popup_strategy.is_empty()
+                    || !self
+                        .strategy_stocks
+                        .iter()
+                        .any(|s| s.name == self.add_popup_strategy)
+                {
+                    self.add_popup_strategy = self.default_strategy_name();
+                }
+                if self.active_watchlist != ALL_SYMBOLS_WATCHLIST
+                    && self.watchlists.iter().any(|w| w == &self.active_watchlist)
+                {
+                    self.add_popup_target = self.active_watchlist.clone();
+                    self.add_popup_creating_list = false;
+                } else if let Some(first_custom) = self.custom_watchlists().into_iter().next() {
+                    self.add_popup_target = first_custom;
+                    self.add_popup_creating_list = false;
+                } else {
+                    self.add_popup_target.clear();
+                    self.add_popup_creating_list = true;
+                }
+                true
+            }
+            MarketAction::CloseAddStocks => {
+                self.add_popup_open = false;
+                self.add_popup_checked.clear();
+                self.add_popup_creating_list = false;
+                self.add_popup_new_list_name.clear();
+                true
+            }
+            MarketAction::SetAddStocksMode(mode) => {
+                self.add_popup_mode = if mode == "strategy" {
+                    "strategy".to_string()
+                } else {
+                    "search".to_string()
+                };
+                if self.add_popup_mode == "strategy"
+                    && (self.add_popup_strategy.is_empty()
+                        || !self
+                            .strategy_stocks
+                            .iter()
+                            .any(|s| s.name == self.add_popup_strategy))
+                {
+                    self.add_popup_strategy = self.default_strategy_name();
+                }
+                true
+            }
+            MarketAction::SetAddStocksTarget(name) => {
+                let norm = normalize_watchlist_name(&name);
+                if norm != ALL_SYMBOLS_WATCHLIST && self.watchlists.iter().any(|w| w == &norm) {
+                    self.add_popup_target = norm;
+                    self.add_popup_creating_list = false;
+                    self.prune_add_popup_checked();
+                    true
+                } else {
+                    false
+                }
+            }
+            MarketAction::SetAddStocksCreatingList(creating) => {
+                self.add_popup_creating_list = creating;
+                if creating {
+                    self.add_popup_new_list_name.clear();
+                }
+                true
+            }
+            MarketAction::SetAddStocksNewListName(name) => {
+                self.add_popup_new_list_name = name;
+                true
+            }
+            MarketAction::CreateAddStocksTarget(raw_name) => {
+                let name = normalize_watchlist_name(&raw_name);
+                if name.is_empty() || name == ALL_SYMBOLS_WATCHLIST {
+                    return false;
+                }
+                self.ensure_custom_watchlist(&name);
+                self.add_popup_target = name;
+                self.add_popup_creating_list = false;
+                self.add_popup_new_list_name.clear();
+                self.prune_add_popup_checked();
+                true
+            }
+            MarketAction::SetAddStocksSearch(query) => {
+                self.add_popup_search = query;
+                true
+            }
+            MarketAction::SelectAddStocksStrategy(strategy) => {
+                if self.strategy_stocks.iter().any(|s| s.name == strategy) {
+                    self.add_popup_strategy = strategy;
+                    true
+                } else {
+                    false
+                }
+            }
+            MarketAction::ToggleAddStocksSymbol(symbol) => {
+                let sym = normalize_watch_symbol(&symbol);
+                if sym.is_empty() {
+                    return false;
+                }
+                let target = self.effective_add_target();
+                if !target.is_empty() && self.is_in_list(&target, &sym) {
+                    self.add_popup_checked.retain(|s| s != &sym);
+                    return false;
+                }
+                if let Some(pos) = self.add_popup_checked.iter().position(|s| s == &sym) {
+                    self.add_popup_checked.remove(pos);
+                } else {
+                    self.add_popup_checked.push(sym);
+                }
+                true
+            }
+            MarketAction::ToggleAddStocksSelectAll => {
+                let candidates = self.add_popup_candidates();
+                let selectable: Vec<String> = candidates
+                    .into_iter()
+                    .filter(|r| !r.already_added)
+                    .map(|r| r.symbol)
+                    .collect();
+                if selectable.is_empty() {
+                    return false;
+                }
+                let all_checked = selectable
+                    .iter()
+                    .all(|sym| self.add_popup_checked.iter().any(|c| c == sym));
+                if all_checked {
+                    self.add_popup_checked
+                        .retain(|c| !selectable.iter().any(|s| s == c));
+                } else {
+                    for sym in selectable {
+                        if !self.add_popup_checked.iter().any(|c| c == &sym) {
+                            self.add_popup_checked.push(sym);
+                        }
+                    }
+                }
+                true
+            }
+            MarketAction::CommitAddStocks => {
+                let target = self.effective_add_target();
+                if target.is_empty() || target == ALL_SYMBOLS_WATCHLIST {
+                    self.watchlist_feedback = "Select or create a list first.".to_string();
+                    return false;
+                }
+                self.ensure_custom_watchlist(&target);
+                let mut added = 0usize;
+                let members = self.watchlist_symbols.entry(target.clone()).or_default();
+                for raw in std::mem::take(&mut self.add_popup_checked) {
+                    let sym = normalize_watch_symbol(&raw);
+                    if !sym.is_empty() && !members.iter().any(|existing| existing == &sym) {
+                        members.push(sym);
+                        added += 1;
+                    }
+                }
+                self.active_watchlist = target.clone();
+                self.add_popup_open = false;
+                self.add_popup_creating_list = false;
+                self.add_popup_new_list_name.clear();
+                self.add_popup_search.clear();
+                self.watchlist_feedback = if added == 0 {
+                    format!("Selected stocks are already in {target}")
+                } else if added == 1 {
+                    format!("1 stock added to {target}")
+                } else {
+                    format!("{added} stocks added to {target}")
+                };
+                true
             }
             MarketAction::ResetView => {
                 if self.bars.is_empty() {
@@ -1337,20 +1660,275 @@ impl MarketState {
         }
     }
 
-    /// Filtered + sorted watchlist rows (filter matches symbol substring,
-    /// case-insensitive; sort by symbol per direction — legacy `_refresh_list`).
-    pub fn listed_symbols(&self) -> Vec<&WatchEntry> {
-        let needle = self.filter.to_lowercase();
-        let mut rows: Vec<&WatchEntry> = self
+    pub fn ensure_all_symbols_first(&mut self) {
+        let mut custom = Vec::new();
+        for w in std::mem::take(&mut self.watchlists) {
+            let norm = normalize_watchlist_name(&w);
+            if !norm.is_empty()
+                && norm != ALL_SYMBOLS_WATCHLIST
+                && !custom
+                    .iter()
+                    .any(|c: &String| c.eq_ignore_ascii_case(&norm))
+            {
+                custom.push(norm);
+            }
+        }
+        let mut ordered = vec![ALL_SYMBOLS_WATCHLIST.to_string()];
+        ordered.extend(custom);
+        self.watchlists = ordered;
+        let active_norm = normalize_watchlist_name(&self.active_watchlist);
+        if self.watchlists.iter().any(|w| w == &active_norm) {
+            self.active_watchlist = active_norm;
+        } else {
+            self.active_watchlist = ALL_SYMBOLS_WATCHLIST.to_string();
+        }
+    }
+
+    fn ensure_custom_watchlist(&mut self, name: &str) {
+        self.ensure_all_symbols_first();
+        if !self.watchlists.iter().any(|w| w == name) {
+            self.watchlists.push(name.to_string());
+        }
+        self.watchlist_symbols.entry(name.to_string()).or_default();
+    }
+
+    pub fn custom_watchlists(&self) -> Vec<String> {
+        self.watchlists
+            .iter()
+            .filter(|w| w.as_str() != ALL_SYMBOLS_WATCHLIST)
+            .cloned()
+            .collect()
+    }
+
+    fn default_strategy_name(&self) -> String {
+        self.strategy_stocks
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case("OBR C1C4"))
+            .or_else(|| self.strategy_stocks.first())
+            .map(|s| s.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn effective_add_target(&self) -> String {
+        let typed = normalize_watchlist_name(&self.add_popup_new_list_name);
+        if self.add_popup_creating_list && !typed.is_empty() && typed != ALL_SYMBOLS_WATCHLIST {
+            return typed;
+        }
+        let target = normalize_watchlist_name(&self.add_popup_target);
+        if target.is_empty() || target == ALL_SYMBOLS_WATCHLIST {
+            String::new()
+        } else {
+            target
+        }
+    }
+
+    pub fn is_in_list(&self, list_name: &str, sym: &str) -> bool {
+        let norm_sym = normalize_watch_symbol(sym);
+        if list_name == ALL_SYMBOLS_WATCHLIST {
+            return self
+                .symbols
+                .iter()
+                .any(|s| normalize_watch_symbol(&s.symbol) == norm_sym);
+        }
+        self.watchlist_symbols
+            .get(list_name)
+            .is_some_and(|items| items.iter().any(|s| s == &norm_sym))
+    }
+
+    fn prune_add_popup_checked(&mut self) {
+        let target = self.effective_add_target();
+        if target.is_empty() {
+            return;
+        }
+        if let Some(items) = self.watchlist_symbols.get(&target) {
+            self.add_popup_checked
+                .retain(|s| !items.iter().any(|existing| existing == s));
+        }
+    }
+
+    /// Restore persisted watchlists, active list, selected symbol, and pins from UiSettings.
+    pub fn restore_watchlist_settings(
+        &mut self,
+        watchlists: Vec<(String, Vec<String>)>,
+        active_watchlist: Option<String>,
+        selected_symbol: Option<String>,
+        pinned_symbols: Vec<String>,
+    ) {
+        self.watchlist_symbols.clear();
+        let mut names = vec![ALL_SYMBOLS_WATCHLIST.to_string()];
+        for (raw_name, raw_symbols) in watchlists {
+            let name = normalize_watchlist_name(&raw_name);
+            if name.is_empty() || name == ALL_SYMBOLS_WATCHLIST {
+                continue;
+            }
+            if !names.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+                names.push(name.clone());
+            }
+            let entry = self.watchlist_symbols.entry(name).or_default();
+            for raw_sym in raw_symbols {
+                let sym = normalize_watch_symbol(&raw_sym);
+                if !sym.is_empty() && !entry.iter().any(|s| s == &sym) {
+                    entry.push(sym);
+                }
+            }
+        }
+        self.watchlists = names;
+
+        let mut clean_pins = Vec::new();
+        for raw_pin in pinned_symbols {
+            let sym = normalize_watch_symbol(&raw_pin);
+            if !sym.is_empty() && !clean_pins.iter().any(|p| p == &sym) {
+                clean_pins.push(sym);
+            }
+        }
+        self.pinned_symbols = clean_pins;
+
+        if let Some(active) = active_watchlist {
+            let norm = normalize_watchlist_name(&active);
+            if self.watchlists.iter().any(|w| w == &norm) {
+                self.active_watchlist = norm;
+            } else {
+                self.active_watchlist = ALL_SYMBOLS_WATCHLIST.to_string();
+            }
+        } else {
+            self.active_watchlist = ALL_SYMBOLS_WATCHLIST.to_string();
+        }
+
+        if let Some(sym) = selected_symbol {
+            let clean = normalize_watch_symbol(&sym);
+            if !clean.is_empty() {
+                self.selected_symbol = clean;
+            }
+        }
+        self.ensure_all_symbols_first();
+    }
+
+    /// Export custom watchlists, active list, selected symbol, and pins for UiSettings.
+    pub fn export_watchlist_settings(
+        &self,
+    ) -> (Vec<(String, Vec<String>)>, String, String, Vec<String>) {
+        let mut custom = Vec::new();
+        for name in &self.watchlists {
+            if name == ALL_SYMBOLS_WATCHLIST {
+                continue;
+            }
+            let symbols = self
+                .watchlist_symbols
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+            custom.push((name.clone(), symbols));
+        }
+        (
+            custom,
+            self.active_watchlist.clone(),
+            self.selected_symbol.clone(),
+            self.pinned_symbols.clone(),
+        )
+    }
+
+    fn entry_for_symbol(&self, sym: &str) -> WatchEntry {
+        let norm = normalize_watch_symbol(sym);
+        if let Some(found) = self
+            .symbols
+            .iter()
+            .find(|s| normalize_watch_symbol(&s.symbol) == norm)
+        {
+            return found.clone();
+        }
+        WatchEntry {
+            symbol: norm,
+            price: None,
+            change_pct: None,
+            trend: Vec::new(),
+        }
+    }
+
+    pub fn add_popup_candidates(&self) -> Vec<AddStockRow> {
+        let target = self.effective_add_target();
+        let target_set: &[String] = self
+            .watchlist_symbols
+            .get(&target)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let make_row = |entry: WatchEntry| -> AddStockRow {
+            let sym = normalize_watch_symbol(&entry.symbol);
+            let already_added = !target.is_empty() && target_set.iter().any(|s| s == &sym);
+            let checked = !already_added && self.add_popup_checked.iter().any(|s| s == &sym);
+            AddStockRow {
+                symbol: sym,
+                price: entry
+                    .price
+                    .map(fmt_price)
+                    .unwrap_or_else(|| "N/A".to_string()),
+                change: fmt_signed_pct(entry.change_pct),
+                tone: tone_of_change(entry.change_pct),
+                already_added,
+                checked,
+            }
+        };
+
+        if self.add_popup_mode == "strategy" {
+            let strat_syms: &[String] = self
+                .strategy_stocks
+                .iter()
+                .find(|s| s.name == self.add_popup_strategy)
+                .map(|s| s.symbols.as_slice())
+                .unwrap_or(&[]);
+            return strat_syms
+                .iter()
+                .map(|sym| make_row(self.entry_for_symbol(sym)))
+                .collect();
+        }
+
+        let needle = self.add_popup_search.trim().to_lowercase();
+        let mut entries: Vec<&WatchEntry> = self
             .symbols
             .iter()
             .filter(|s| needle.is_empty() || s.symbol.to_lowercase().contains(&needle))
             .collect();
+        entries.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        entries.into_iter().cloned().map(make_row).collect()
+    }
+
+    /// Filtered + sorted watchlist rows for the active list (pins stay on top).
+    pub fn listed_symbols(&self) -> Vec<WatchEntry> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut rows: Vec<WatchEntry> = if self.active_watchlist == ALL_SYMBOLS_WATCHLIST {
+            self.symbols
+                .iter()
+                .filter(|s| needle.is_empty() || s.symbol.to_lowercase().contains(&needle))
+                .cloned()
+                .collect()
+        } else {
+            self.watchlist_symbols
+                .get(&self.active_watchlist)
+                .map(|syms| {
+                    syms.iter()
+                        .filter(|sym| needle.is_empty() || sym.to_lowercase().contains(&needle))
+                        .map(|sym| self.entry_for_symbol(sym))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         rows.sort_by(|a, b| {
-            if self.sort_ascending {
-                a.symbol.cmp(&b.symbol)
-            } else {
-                b.symbol.cmp(&a.symbol)
+            let a_pin = self
+                .pinned_symbols
+                .iter()
+                .any(|p| p == &normalize_watch_symbol(&a.symbol));
+            let b_pin = self
+                .pinned_symbols
+                .iter()
+                .any(|p| p == &normalize_watch_symbol(&b.symbol));
+            match b_pin.cmp(&a_pin) {
+                std::cmp::Ordering::Equal => {
+                    if self.sort_ascending {
+                        a.symbol.cmp(&b.symbol)
+                    } else {
+                        b.symbol.cmp(&a.symbol)
+                    }
+                }
+                other => other,
             }
         });
         rows
@@ -1815,7 +2393,43 @@ fn tone_of_bar(bar: &MarketBar) -> Tone {
 
 // ── projection: MarketState -> flat render view ─────────────────────────────
 
-/// One watchlist row, fully formatted for VCell rows.
+/// Build normalized SVG sparkline commands inside a 36x14 viewport.
+pub fn sparkline_path_and_tone(trend: &[f64], change_pct: Option<f64>) -> (String, Tone) {
+    let pts: Vec<f64> = trend.iter().copied().filter(|v| v.is_finite()).collect();
+    if pts.len() < 2 {
+        return (String::new(), Tone::Neutral);
+    }
+    let min = pts.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = pts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let first = pts[0];
+    let last = pts[pts.len() - 1];
+    let tone = if last > first + 1e-9 {
+        Tone::Positive
+    } else if last < first - 1e-9 {
+        Tone::Negative
+    } else {
+        tone_of_change(change_pct)
+    };
+    let span = max - min;
+    let n = pts.len();
+    let mut cmds = String::with_capacity(n * 14);
+    for (i, val) in pts.iter().enumerate() {
+        let x = 1.0 + (i as f64 / (n - 1) as f64) * 34.0;
+        let y = if span > 1e-9 {
+            1.5 + ((max - *val) / span) * 11.0
+        } else {
+            7.0
+        };
+        if i == 0 {
+            cmds.push_str(&format!("M {x:.1} {y:.1}"));
+        } else {
+            cmds.push_str(&format!(" L {x:.1} {y:.1}"));
+        }
+    }
+    (cmds, tone)
+}
+
+/// One watchlist row, fully formatted for single-line Watchlist rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchRow {
     pub symbol: String,
@@ -1823,6 +2437,21 @@ pub struct WatchRow {
     pub change: String,
     pub tone: Tone,
     pub selected: bool,
+    pub trend_path: String,
+    pub trend_tone: Tone,
+    pub pinned: bool,
+    pub removable: bool,
+}
+
+/// One selectable stock row inside the "Add stocks" popup.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddStockRow {
+    pub symbol: String,
+    pub price: String,
+    pub change: String,
+    pub tone: Tone,
+    pub already_added: bool,
+    pub checked: bool,
 }
 
 /// One timeframe button.
@@ -1942,7 +2571,26 @@ pub struct MarketView {
     pub header_ohlc: String,
     pub watch_rows: Vec<WatchRow>,
     pub watchlists: Vec<String>,
+    pub custom_watchlists: Vec<String>,
     pub watchlist_name: String,
+    pub is_all_symbols: bool,
+    pub new_list_open: bool,
+    pub new_list_name: String,
+    pub watchlist_feedback: String,
+    pub add_popup_open: bool,
+    pub add_popup_mode: String,
+    pub add_popup_target: String,
+    pub add_popup_creating_list: bool,
+    pub add_popup_new_list_name: String,
+    pub add_popup_search: String,
+    pub add_popup_strategies: Vec<String>,
+    pub add_popup_strategy: String,
+    pub add_popup_rows: Vec<AddStockRow>,
+    pub add_popup_selected_count: i32,
+    pub add_popup_all_selected: bool,
+    pub add_popup_selectable_count: i32,
+    pub add_popup_primary_label: String,
+    pub add_popup_can_submit: bool,
     pub filter: String,
     pub sort_ascending: bool,
     pub timeframes_visible: Vec<TimeframeRow>,
@@ -2505,21 +3153,74 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
 
     // Viewport fast path: list panels are never read by the viewport tier,
     // so skip their sort/format work (527 watch rows dominate here).
+    let is_custom_list = state.active_watchlist != ALL_SYMBOLS_WATCHLIST;
     let watch_rows: Vec<WatchRow> = if viewport_only {
         Vec::new()
     } else {
         state
             .listed_symbols()
             .into_iter()
-            .map(|s| WatchRow {
-                symbol: s.symbol.clone(),
-                price: s.price.map(fmt_price).unwrap_or_else(|| "N/A".to_string()),
-                change: fmt_signed_pct(s.change_pct),
-                tone: tone_of_change(s.change_pct),
-                selected: s.symbol == state.selected_symbol,
+            .map(|s| {
+                let norm = normalize_watch_symbol(&s.symbol);
+                let (trend_path, trend_tone) = sparkline_path_and_tone(&s.trend, s.change_pct);
+                let pinned = state.pinned_symbols.iter().any(|p| p == &norm);
+                WatchRow {
+                    symbol: s.symbol,
+                    price: s.price.map(fmt_price).unwrap_or_else(|| "N/A".to_string()),
+                    change: fmt_signed_pct(s.change_pct),
+                    tone: tone_of_change(s.change_pct),
+                    selected: norm == normalize_watch_symbol(&state.selected_symbol),
+                    trend_path,
+                    trend_tone,
+                    pinned,
+                    removable: is_custom_list,
+                }
             })
             .collect()
     };
+    let custom_watchlists = if viewport_only {
+        Vec::new()
+    } else {
+        state.custom_watchlists()
+    };
+    let add_popup_rows = if viewport_only || !state.add_popup_open {
+        Vec::new()
+    } else {
+        state.add_popup_candidates()
+    };
+    let add_popup_strategies: Vec<String> = if viewport_only {
+        Vec::new()
+    } else {
+        state
+            .strategy_stocks
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    };
+    let add_popup_effective_target = state.effective_add_target();
+    let add_popup_selectable_count = add_popup_rows.iter().filter(|r| !r.already_added).count();
+    let add_popup_all_selected = add_popup_selectable_count > 0
+        && add_popup_rows
+            .iter()
+            .filter(|r| !r.already_added)
+            .all(|r| r.checked);
+    let add_popup_selected_count = if add_popup_effective_target.is_empty() {
+        state.add_popup_checked.len()
+    } else {
+        state
+            .add_popup_checked
+            .iter()
+            .filter(|s| !state.is_in_list(&add_popup_effective_target, s))
+            .count()
+    };
+    let add_popup_primary_label = match add_popup_selected_count {
+        0 => "Add stocks".to_string(),
+        1 => "Add 1 stock".to_string(),
+        n => format!("Add {n} stocks"),
+    };
+    let add_popup_can_submit = !add_popup_effective_target.is_empty()
+        && add_popup_effective_target != ALL_SYMBOLS_WATCHLIST
+        && add_popup_selected_count > 0;
 
     let (timeframes_visible, timeframes_overflow): (Vec<TimeframeRow>, Vec<TimeframeRow>) =
         if viewport_only {
@@ -3261,7 +3962,26 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         header_ohlc,
         watch_rows,
         watchlists: state.watchlists.clone(),
+        custom_watchlists,
         watchlist_name: state.active_watchlist.clone(),
+        is_all_symbols: state.active_watchlist == ALL_SYMBOLS_WATCHLIST,
+        new_list_open: state.new_list_open,
+        new_list_name: state.new_list_name.clone(),
+        watchlist_feedback: state.watchlist_feedback.clone(),
+        add_popup_open: state.add_popup_open,
+        add_popup_mode: state.add_popup_mode.clone(),
+        add_popup_target: add_popup_effective_target,
+        add_popup_creating_list: state.add_popup_creating_list,
+        add_popup_new_list_name: state.add_popup_new_list_name.clone(),
+        add_popup_search: state.add_popup_search.clone(),
+        add_popup_strategies,
+        add_popup_strategy: state.add_popup_strategy.clone(),
+        add_popup_rows,
+        add_popup_selected_count: add_popup_selected_count as i32,
+        add_popup_all_selected,
+        add_popup_selectable_count: add_popup_selectable_count as i32,
+        add_popup_primary_label,
+        add_popup_can_submit,
         filter: state.filter.clone(),
         sort_ascending: state.sort_ascending,
         timeframes_visible,
@@ -3351,6 +4071,16 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                 symbol: snap_str(row, "symbol"),
                 price: snap_f64(row, "price"),
                 change_pct: snap_f64(row, "change_pct"),
+                trend: row
+                    .get("trend")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t.as_f64())
+                            .filter(|v| v.is_finite())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })
             .filter(|s| !s.symbol.is_empty())
             .collect();
@@ -3360,12 +4090,22 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
         state.selected_symbol = selected;
     }
     if let Some(lists) = snap_str_list(value, "watchlists") {
-        let kept: Vec<String> = lists.into_iter().filter(|w| !w.is_empty()).collect();
-        if !kept.is_empty() {
-            state.watchlists = kept;
+        for raw in lists {
+            let norm = normalize_watchlist_name(&raw);
+            if !norm.is_empty()
+                && norm != ALL_SYMBOLS_WATCHLIST
+                && !state
+                    .watchlists
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(&norm))
+            {
+                state.watchlists.push(norm.clone());
+                state.watchlist_symbols.entry(norm).or_default();
+            }
         }
     }
-    let active = snap_str(value, "active_watchlist");
+    state.ensure_all_symbols_first();
+    let active = normalize_watchlist_name(&snap_str(value, "active_watchlist"));
     if !active.is_empty() && state.watchlists.iter().any(|w| w == &active) {
         state.active_watchlist = active;
     }
@@ -3378,6 +4118,40 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
     }
     if let Some(strategies) = snap_str_list(value, "strategies") {
         state.strategies = strategies;
+    }
+    if let Some(raw_strategy_stocks) = value.get("strategy_stocks").and_then(|v| v.as_array()) {
+        let mut parsed = Vec::new();
+        for item in raw_strategy_stocks {
+            let name = snap_str(item, "name");
+            if name.trim().is_empty() {
+                continue;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut syms = Vec::new();
+            if let Some(arr) = item.get("symbols").and_then(|v| v.as_array()) {
+                for raw in arr {
+                    if let Some(s) = raw.as_str() {
+                        let norm = normalize_watch_symbol(s);
+                        if !norm.is_empty() && seen.insert(norm.clone()) {
+                            syms.push(norm);
+                        }
+                    }
+                }
+            }
+            parsed.push(StrategyWatchlist {
+                name: name.trim().to_string(),
+                symbols: syms,
+            });
+        }
+        state.strategy_stocks = parsed;
+        if state.add_popup_strategy.is_empty()
+            || !state
+                .strategy_stocks
+                .iter()
+                .any(|s| s.name == state.add_popup_strategy)
+        {
+            state.add_popup_strategy = state.default_strategy_name();
+        }
     }
     let exchange = snap_str(value, "exchange");
     if !exchange.is_empty() {
@@ -3968,6 +4742,7 @@ mod tests {
                 symbol: format!("SYM{i:03}"),
                 price: Some(1000.0 + i as f64),
                 change_pct: Some(i as f64 * 0.1),
+                trend: vec![100.0, 101.0, 102.0],
             })
             .collect();
         st.set_bars("TEST", "15m", "NSE", bars(3000));
@@ -4582,24 +5357,120 @@ mod tests {
                 symbol: "A".to_string(),
                 price: Some(1.0),
                 change_pct: Some(0.5),
+                trend: vec![1.0, 1.2],
             },
             WatchEntry {
                 symbol: "B".to_string(),
                 price: None,
                 change_pct: None,
+                trend: Vec::new(),
             },
         ];
+        assert_eq!(st.watchlists[0], ALL_SYMBOLS_WATCHLIST);
         assert!(st.apply(MarketAction::SortDesc));
         let v = project(&st);
         assert_eq!(v.watch_rows[0].symbol, "B");
         assert!(st.apply(MarketAction::AddWatchlist));
         assert!(st.apply(MarketAction::RemoveWatchlist));
-        assert_eq!(st.active_watchlist, "All Stocks");
+        assert_eq!(st.active_watchlist, ALL_SYMBOLS_WATCHLIST);
         assert!(!st.apply(MarketAction::RemoveWatchlist));
         assert!(st.apply(MarketAction::PanelToggle));
         assert!(!st.panel_visible);
         let v = project(&st);
         assert!(!v.panel_visible);
+    }
+
+    #[test]
+    fn watchlist_morning_desk_add_from_search_and_obr_c1c4_dedup_remove() {
+        let mut st = MarketState::default();
+        let snap = serde_json::json!({
+            "symbols": [
+                {"symbol": "RELIANCE", "price": 2451.10, "change_pct": 1.24, "trend": [2400.0, 2425.0, 2451.1]},
+                {"symbol": "KAYNES", "price": 3124.90, "change_pct": -0.45, "trend": [3150.0, 3130.0, 3124.9]},
+                {"symbol": "AVANTIFEED", "price": 1068.90, "change_pct": 0.80, "trend": [1050.0, 1060.0, 1068.9]},
+                {"symbol": "KEC", "price": 497.00, "change_pct": 0.15, "trend": [490.0, 495.0, 497.0]},
+                {"symbol": "TCS", "price": 3802.55, "change_pct": -0.32, "trend": [3820.0, 3810.0, 3802.55]}
+            ],
+            "selected_symbol": "RELIANCE",
+            "strategy_stocks": [
+                {"name": "OBR C1C4", "symbols": ["NSE:KAYNES", "NSE:AVANTIFEED", "NSE:KEC"]}
+            ],
+            "timeframes": ["15m", "45m"],
+            "timeframe": "45m",
+            "bars": [{"time": "2026-12-01 09:15:00", "open": 2440.0, "high": 2455.0, "low": 2435.0, "close": 2451.1, "volume": 1000}]
+        });
+        apply_snapshot_json(&mut st, &snap);
+        assert_eq!(st.watchlists, vec![ALL_SYMBOLS_WATCHLIST.to_string()]);
+        assert_eq!(st.active_watchlist, ALL_SYMBOLS_WATCHLIST);
+
+        // Open Add Stocks from All Symbols -> create "Morning Desk" -> add 1 stock via Search
+        assert!(st.apply(MarketAction::OpenAddStocks));
+        assert!(st.add_popup_creating_list);
+        assert!(st.apply(MarketAction::CreateAddStocksTarget(
+            "Morning Desk".to_string()
+        )));
+        assert_eq!(st.add_popup_target, "Morning Desk");
+        assert!(st.apply(MarketAction::SetAddStocksSearch("rel".to_string())));
+        let search_rows = project(&st).add_popup_rows;
+        assert_eq!(search_rows.len(), 1);
+        assert_eq!(search_rows[0].symbol, "RELIANCE");
+        assert!(st.apply(MarketAction::ToggleAddStocksSymbol("RELIANCE".to_string())));
+        assert_eq!(project(&st).add_popup_primary_label, "Add 1 stock");
+        assert!(st.apply(MarketAction::CommitAddStocks));
+        let v = project(&st);
+        assert_eq!(v.watchlist_name, "Morning Desk");
+        assert_eq!(v.watchlist_feedback, "1 stock added to Morning Desk");
+        assert_eq!(v.watch_rows.len(), 1);
+        assert_eq!(v.watch_rows[0].symbol, "RELIANCE");
+        assert!(!v.watch_rows[0].trend_path.is_empty());
+
+        // Re-open Add Stocks -> From strategy (OBR C1C4) -> Select all (3 stocks)
+        assert!(st.apply(MarketAction::OpenAddStocks));
+        assert!(st.apply(MarketAction::SetAddStocksMode("strategy".to_string())));
+        assert_eq!(st.add_popup_strategy, "OBR C1C4");
+        assert!(st.apply(MarketAction::ToggleAddStocksSelectAll));
+        assert_eq!(project(&st).add_popup_primary_label, "Add 3 stocks");
+        assert!(st.apply(MarketAction::CommitAddStocks));
+        let v = project(&st);
+        assert_eq!(v.watchlist_feedback, "3 stocks added to Morning Desk");
+        assert_eq!(v.watch_rows.len(), 4);
+
+        // Re-open Add Stocks -> OBR C1C4 rows show Already added and cannot be re-added
+        assert!(st.apply(MarketAction::OpenAddStocks));
+        assert!(st.apply(MarketAction::SetAddStocksMode("strategy".to_string())));
+        let strat_rows = project(&st).add_popup_rows;
+        assert_eq!(strat_rows.len(), 3);
+        assert!(strat_rows.iter().all(|r| r.already_added));
+        assert!(!st.apply(MarketAction::ToggleAddStocksSymbol("KAYNES".to_string())));
+        assert!(!st.apply(MarketAction::ToggleAddStocksSelectAll));
+        assert!(st.apply(MarketAction::CloseAddStocks));
+
+        // Removing a stock from custom list keeps it in All Symbols and OBR C1C4
+        assert!(st.apply(MarketAction::RemoveSymbolFromWatchlist(
+            "KAYNES".to_string()
+        )));
+        assert!(!st.is_in_list("Morning Desk", "KAYNES"));
+        assert!(st.is_in_list(ALL_SYMBOLS_WATCHLIST, "KAYNES"));
+        assert!(st.strategy_stocks[0]
+            .symbols
+            .contains(&"KAYNES".to_string()));
+
+        // Selection persists across list switch and search clear
+        assert!(st.apply(MarketAction::SelectSymbol("AVANTIFEED".to_string())));
+        assert!(st.apply(MarketAction::SetFilter("AVAN".to_string())));
+        assert!(st.apply(MarketAction::SetFilter(String::new())));
+        assert!(st.apply(MarketAction::SelectWatchlist(
+            ALL_SYMBOLS_WATCHLIST.to_string()
+        )));
+        assert_eq!(st.selected_symbol, "AVANTIFEED");
+        assert!(
+            project(&st)
+                .watch_rows
+                .iter()
+                .find(|r| r.symbol == "AVANTIFEED")
+                .unwrap()
+                .selected
+        );
     }
 
     #[test]

@@ -903,38 +903,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Market production wiring (SLICE 3): the real backend snapshot feeds
     // the native MarketState. The chart/UI mount arrives in SLICE 5 — here
     // the state must be real, complete and render-ready.
-    let snapshot_symbol = arg_value(&argv, "--symbol");
-    // Restore the user's last selected MARKET chart timeframe from the
-    // desktop settings BEFORE requesting chart data. `UiSettings::load`
-    // validates the saved value: an unsupported one falls back to `None`
-    // (backend default). An explicit `--timeframe` flag still wins; nothing
-    // is written here, so the backend default never gets persisted.
-    let saved_timeframe = vayren_shell::ui_settings::UiSettings::load(
+    let explicit_symbol = arg_value(&argv, "--symbol");
+    // Restore the user's last selected MARKET chart timeframe, symbol, watchlists,
+    // and pins from desktop settings BEFORE requesting chart data.
+    let saved_ui = vayren_shell::ui_settings::UiSettings::load(
         &vayren_shell::ui_settings::default_settings_path(),
-    )
-    .chart_timeframe;
-    let snapshot_timeframe = arg_value(&argv, "--timeframe").or(saved_timeframe);
+    );
+    let snapshot_symbol = explicit_symbol
+        .clone()
+        .or_else(|| saved_ui.selected_symbol.clone());
+    let snapshot_timeframe =
+        arg_value(&argv, "--timeframe").or_else(|| saved_ui.chart_timeframe.clone());
     println!("Requesting market snapshot...");
-    let market_state = match PythonBackend::lock_send(
+    let mut market_state = match PythonBackend::lock_send(
         &backend,
         BackendCommand::GetMarketSnapshot {
             symbol: snapshot_symbol,
-            timeframe: snapshot_timeframe,
+            timeframe: snapshot_timeframe.clone(),
             limit: snapshot_limit,
         },
     )? {
         BackendResponse::MarketSnapshot { data } => {
             let mut state = market::MarketState::default();
             market::apply_snapshot_json(&mut state, &data);
-            let view = market::project(&state);
-            println!(
-                "Market ready: {} {} ({} bars, {} watchlist rows) — {}",
-                state.selected_symbol,
-                state.timeframe,
-                state.bars.len(),
-                state.symbols.len(),
-                view.status_message
-            );
             state
         }
         BackendResponse::Error { data } => {
@@ -946,6 +937,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             market::MarketState::default()
         }
     };
+    market_state.restore_watchlist_settings(
+        saved_ui
+            .watchlists
+            .iter()
+            .map(|w| (w.name.clone(), w.symbols.clone()))
+            .collect(),
+        saved_ui.active_watchlist.clone(),
+        if market_state.selected_symbol.is_empty() {
+            saved_ui.selected_symbol.clone()
+        } else {
+            Some(market_state.selected_symbol.clone())
+        },
+        saved_ui.pinned_symbols.clone(),
+    );
+    // If a stale saved selected_symbol had no local DB bars, recover cleanly to
+    // the first available symbol in the active list (or universe).
+    if explicit_symbol.is_none() && market_state.bars.is_empty() && !market_state.symbols.is_empty()
+    {
+        let fallback = market_state
+            .listed_symbols()
+            .into_iter()
+            .find(|row| market_state.symbols.iter().any(|u| u.symbol == row.symbol))
+            .map(|row| row.symbol)
+            .unwrap_or_else(|| market_state.symbols[0].symbol.clone());
+        if !fallback.is_empty() && fallback != market_state.selected_symbol {
+            if let Ok(BackendResponse::MarketSnapshot { data }) = PythonBackend::lock_send(
+                &backend,
+                BackendCommand::GetMarketSnapshot {
+                    symbol: Some(fallback),
+                    timeframe: snapshot_timeframe,
+                    limit: snapshot_limit,
+                },
+            ) {
+                market::apply_snapshot_json(&mut market_state, &data);
+            }
+        }
+    }
+    let market_view = market::project(&market_state);
+    println!(
+        "Market ready: {} {} ({} bars, {} watchlist rows, list '{}') — {}",
+        market_state.selected_symbol,
+        market_state.timeframe,
+        market_state.bars.len(),
+        market_state.symbols.len(),
+        market_state.active_watchlist,
+        market_view.status_message
+    );
     // Initialize Slint UI
     println!("Initializing Slint UI...");
     let ui = vayren_shell::AppWindow::new()?;

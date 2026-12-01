@@ -9,6 +9,7 @@
 import {
     MarketScreen,
     MarketWatchRow,
+    MarketAddStockRow,
     MarketCandle,
     MarketTick,
     MarketTimeframe,
@@ -38,7 +39,26 @@ export component MarketHostWindow inherits Window {
     in-out property <string> header-ohlc;
     in-out property <[MarketWatchRow]> watch-rows;
     in-out property <[string]> watchlists;
+    in-out property <[string]> custom-watchlists;
     in-out property <string> watchlist-name;
+    in-out property <bool> is-all-symbols: true;
+    in-out property <bool> new-list-open: false;
+    in-out property <string> new-list-name;
+    in-out property <string> watchlist-feedback;
+    in-out property <bool> add-popup-open: false;
+    in-out property <string> add-popup-mode: "search";
+    in-out property <string> add-popup-target;
+    in-out property <bool> add-popup-creating-list: false;
+    in-out property <string> add-popup-new-list-name;
+    in-out property <string> add-popup-search;
+    in-out property <[string]> add-popup-strategies;
+    in-out property <string> add-popup-strategy;
+    in-out property <[MarketAddStockRow]> add-popup-rows;
+    in-out property <int> add-popup-selected-count: 0;
+    in-out property <bool> add-popup-all-selected: false;
+    in-out property <int> add-popup-selectable-count: 0;
+    in-out property <string> add-popup-primary-label: "Add stocks";
+    in-out property <bool> add-popup-can-submit: false;
     in-out property <string> filter;
     in-out property <bool> sort-ascending: true;
     in-out property <[MarketTimeframe]> timeframes-visible;
@@ -121,6 +141,25 @@ export component MarketHostWindow inherits Window {
     callback add-watchlist();
     callback remove-watchlist();
     callback select-watchlist(string);
+    callback open-new-watchlist();
+    callback cancel-new-watchlist();
+    callback new-list-name-changed(string);
+    callback create-watchlist(string);
+    callback toggle-pin-symbol(string);
+    callback remove-watchlist-symbol(string);
+    callback clear-watchlist-feedback();
+    callback open-add-stocks();
+    callback close-add-stocks();
+    callback set-add-stocks-mode(string);
+    callback set-add-stocks-target(string);
+    callback set-add-stocks-creating-list(bool);
+    callback set-add-stocks-new-list-name(string);
+    callback create-add-stocks-target(string);
+    callback set-add-stocks-search(string);
+    callback select-add-stocks-strategy(string);
+    callback toggle-add-stocks-symbol(string);
+    callback toggle-add-stocks-select-all();
+    callback commit-add-stocks();
     callback reset-view();
     callback hover-moved(float, float);
     callback hover-left();
@@ -159,7 +198,26 @@ export component MarketHostWindow inherits Window {
         header-ohlc: root.header-ohlc;
         watch-rows: root.watch-rows;
         watchlists: root.watchlists;
+        custom-watchlists: root.custom-watchlists;
         watchlist-name: root.watchlist-name;
+        is-all-symbols: root.is-all-symbols;
+        new-list-open: root.new-list-open;
+        new-list-name: root.new-list-name;
+        watchlist-feedback: root.watchlist-feedback;
+        add-popup-open: root.add-popup-open;
+        add-popup-mode: root.add-popup-mode;
+        add-popup-target: root.add-popup-target;
+        add-popup-creating-list: root.add-popup-creating-list;
+        add-popup-new-list-name: root.add-popup-new-list-name;
+        add-popup-search: root.add-popup-search;
+        add-popup-strategies: root.add-popup-strategies;
+        add-popup-strategy: root.add-popup-strategy;
+        add-popup-rows: root.add-popup-rows;
+        add-popup-selected-count: root.add-popup-selected-count;
+        add-popup-all-selected: root.add-popup-all-selected;
+        add-popup-selectable-count: root.add-popup-selectable-count;
+        add-popup-primary-label: root.add-popup-primary-label;
+        add-popup-can-submit: root.add-popup-can-submit;
         filter: root.filter;
         sort-ascending: root.sort-ascending;
         timeframes-visible: root.timeframes-visible;
@@ -198,6 +256,25 @@ export component MarketHostWindow inherits Window {
         add-watchlist() => { root.add-watchlist(); }
         remove-watchlist() => { root.remove-watchlist(); }
         select-watchlist(s) => { root.select-watchlist(s); }
+        open-new-watchlist() => { root.open-new-watchlist(); }
+        cancel-new-watchlist() => { root.cancel-new-watchlist(); }
+        new-list-name-changed(s) => { root.new-list-name-changed(s); }
+        create-watchlist(s) => { root.create-watchlist(s); }
+        toggle-pin-symbol(s) => { root.toggle-pin-symbol(s); }
+        remove-watchlist-symbol(s) => { root.remove-watchlist-symbol(s); }
+        clear-watchlist-feedback() => { root.clear-watchlist-feedback(); }
+        open-add-stocks() => { root.open-add-stocks(); }
+        close-add-stocks() => { root.close-add-stocks(); }
+        set-add-stocks-mode(s) => { root.set-add-stocks-mode(s); }
+        set-add-stocks-target(s) => { root.set-add-stocks-target(s); }
+        set-add-stocks-creating-list(b) => { root.set-add-stocks-creating-list(b); }
+        set-add-stocks-new-list-name(s) => { root.set-add-stocks-new-list-name(s); }
+        create-add-stocks-target(s) => { root.create-add-stocks-target(s); }
+        set-add-stocks-search(s) => { root.set-add-stocks-search(s); }
+        select-add-stocks-strategy(s) => { root.select-add-stocks-strategy(s); }
+        toggle-add-stocks-symbol(s) => { root.toggle-add-stocks-symbol(s); }
+        toggle-add-stocks-select-all() => { root.toggle-add-stocks-select-all(); }
+        commit-add-stocks() => { root.commit-add-stocks(); }
         reset-view() => { root.reset-view(); }
         hover-moved(x, y) => { root.hover-moved(x, y); }
         hover-left() => { root.hover-left(); }

@@ -5,6 +5,7 @@
 //! temp file and `fs::rename`d over the target, so a crash mid-save can
 //! never corrupt the previous settings file.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,11 +18,61 @@ use serde::{Deserialize, Serialize};
 pub const SUPPORTED_MARKET_TIMEFRAMES: [&str; 7] = ["15m", "30m", "45m", "1h", "2h", "4h", "1D"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWatchlist {
+    pub name: String,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiSettings {
     /// Saved MARKET chart timeframe (timeframe chip). `None` = never picked,
     /// backend default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chart_timeframe: Option<String>,
+    /// Saved custom MARKET watchlists (never includes the virtual "All Symbols").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watchlists: Vec<SavedWatchlist>,
+    /// Last active MARKET watchlist name ("All Symbols" or a custom list name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_watchlist: Option<String>,
+    /// Last selected MARKET chart symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_symbol: Option<String>,
+    /// Pinned MARKET symbols (shown at top of watchlists).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_symbols: Vec<String>,
+    /// Preserve any unrecognized or legacy fields on disk so saving never strips user data.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn normalize_symbol(raw: &str) -> String {
+    let mut text = raw.trim().to_ascii_uppercase();
+    if let Some((_, rhs)) = text.rsplit_once(':') {
+        text = rhs.trim().to_string();
+    }
+    if let Some(stripped) = text.strip_suffix("-EQ") {
+        text = stripped.to_string();
+    }
+    text
+}
+
+fn is_all_symbols_alias(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("All Symbols") || trimmed.eq_ignore_ascii_case("All Stocks")
+}
+
+fn dedupe_symbols(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in raw {
+        let sym = normalize_symbol(&s);
+        if !sym.is_empty() && seen.insert(sym.clone()) {
+            out.push(sym);
+        }
+    }
+    out
 }
 
 impl UiSettings {
@@ -39,6 +90,63 @@ impl UiSettings {
         }
     }
 
+    /// Normalize persisted watchlist/symbol/pin fields while preserving order and legacy data.
+    pub fn normalize(&mut self) {
+        self.chart_timeframe = self
+            .chart_timeframe
+            .as_deref()
+            .and_then(Self::validate_chart_timeframe);
+
+        let mut seen_lists = HashSet::new();
+        let mut clean_lists = Vec::new();
+        for wl in std::mem::take(&mut self.watchlists) {
+            let name = wl.name.trim().to_string();
+            if name.is_empty() || is_all_symbols_alias(&name) {
+                continue;
+            }
+            if seen_lists.insert(name.to_ascii_lowercase()) {
+                clean_lists.push(SavedWatchlist {
+                    name,
+                    symbols: dedupe_symbols(wl.symbols),
+                });
+            }
+        }
+        self.watchlists = clean_lists;
+
+        self.active_watchlist = self.active_watchlist.as_deref().and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if is_all_symbols_alias(trimmed) {
+                Some("All Symbols".to_string())
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+
+        self.selected_symbol = self.selected_symbol.as_deref().and_then(|raw| {
+            let sym = normalize_symbol(raw);
+            if sym.is_empty() {
+                None
+            } else {
+                Some(sym)
+            }
+        });
+
+        // Preserve any legacy `pins` / `pinned` arrays into `pinned_symbols` as well.
+        let mut pins = std::mem::take(&mut self.pinned_symbols);
+        for key in ["pins", "pinned"] {
+            if let Some(arr) = self.extra.get(key).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        pins.push(s.to_string());
+                    }
+                }
+            }
+        }
+        self.pinned_symbols = dedupe_symbols(pins);
+    }
+
     /// Load settings from `path`. Unreadable or corrupt files fall back to
     /// the default, and an unsupported saved timeframe is dropped to
     /// `None` — both cases keep the backend default.
@@ -49,10 +157,7 @@ impl UiSettings {
         let Ok(mut settings) = serde_json::from_str::<UiSettings>(&text) else {
             return UiSettings::default();
         };
-        settings.chart_timeframe = settings
-            .chart_timeframe
-            .as_deref()
-            .and_then(Self::validate_chart_timeframe);
+        settings.normalize();
         settings
     }
 
@@ -61,9 +166,11 @@ impl UiSettings {
     /// derived from the target so concurrent writers to different files
     /// cannot race on a shared name.
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        let mut clean = self.clone();
+        clean.normalize();
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(dir)?;
-        let body = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string());
+        let body = serde_json::to_string_pretty(&clean).unwrap_or_else(|_| "{}".to_string());
         let tmp = dir.join(format!(
             "{}.tmp",
             path.file_name()
@@ -81,11 +188,29 @@ impl UiSettings {
     }
 }
 
-/// The default settings path: `%USERPROFILE%\.vayren\ui_settings.json`.
+/// The default settings path: `%USERPROFILE%\.vayren\ui_settings.json`
+/// (overridable via `VAYREN_UI_SETTINGS`; isolated to temp under `cfg(test)`).
 pub fn default_settings_path() -> PathBuf {
-    home_dir().join(".vayren").join("ui_settings.json")
+    if let Ok(raw) = std::env::var("VAYREN_UI_SETTINGS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(test)]
+    {
+        return std::env::temp_dir().join(format!(
+            "vayren-test-ui-settings-{}.json",
+            std::process::id()
+        ));
+    }
+    #[cfg(not(test))]
+    {
+        home_dir().join(".vayren").join("ui_settings.json")
+    }
 }
 
+#[cfg(not(test))]
 fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -176,6 +301,50 @@ mod tests {
         assert_eq!(
             UiSettings::load(&path).chart_timeframe.as_deref(),
             Some("4h")
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn watchlists_pins_selected_symbol_and_extra_keys_roundtrip() {
+        let path = test_path("watchlists");
+        let _ = fs::remove_file(&path);
+        fs::write(
+            &path,
+            r#"{
+  "chart_timeframe": "45m",
+  "watchlists": [
+    { "name": "STOCK LIST OBR C1 C4", "symbols": ["NSE:KAYNES", "AVANTIFEED", "KAYNES"] }
+  ],
+  "active_watchlist": "All Stocks",
+  "selected_symbol": "avantifeed",
+  "pins": ["RELIANCE"],
+  "custom_flag": true
+}"#,
+        )
+        .unwrap();
+        let mut loaded = UiSettings::load(&path);
+        assert_eq!(loaded.chart_timeframe.as_deref(), Some("45m"));
+        assert_eq!(loaded.active_watchlist.as_deref(), Some("All Symbols"));
+        assert_eq!(loaded.selected_symbol.as_deref(), Some("AVANTIFEED"));
+        assert_eq!(loaded.pinned_symbols, vec!["RELIANCE".to_string()]);
+        assert_eq!(loaded.watchlists.len(), 1);
+        assert_eq!(loaded.watchlists[0].name, "STOCK LIST OBR C1 C4");
+        assert_eq!(
+            loaded.watchlists[0].symbols,
+            vec!["KAYNES".to_string(), "AVANTIFEED".to_string()]
+        );
+
+        loaded.watchlists.push(SavedWatchlist {
+            name: "Morning Desk".to_string(),
+            symbols: vec!["TCS".to_string()],
+        });
+        loaded.save_atomic(&path).unwrap();
+        let reloaded = UiSettings::load(&path);
+        assert_eq!(reloaded.watchlists.len(), 2);
+        assert_eq!(
+            reloaded.extra.get("custom_flag"),
+            Some(&serde_json::Value::Bool(true))
         );
         let _ = fs::remove_file(&path);
     }

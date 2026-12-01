@@ -7,7 +7,7 @@
 import { VayrenPalette, VayrenDesign } from "palette.slint";
 import { VBadge, VButton } from "components.slint";
 import { StrategyLabScreen, LabHeader, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabPoint, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow, LabPreset, RankWindow } from "lab.slint";
-import { MarketScreen, MarketWatchRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketTradeContext, DlPlan, DlStatus, DlCalDay, DlStock } from "market.slint";
+import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketTradeContext, DlPlan, DlStatus, DlCalDay, DlStock } from "market.slint";
 import { ResearchScreen, ResearchMetric, ResearchSignalRow, ResearchTradeRow, ResearchRobustRow, ResearchKv, ResearchCompareRow, ResearchStrategyRow, ResearchExperimentRow, ResearchField, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchKvGroup } from "research.slint";
 import { PortfolioKpi, PortfolioGate, PortfolioPosition, PortfolioAlloc, PortfolioOrder, PortfolioFill, PortfolioRisk } from "portfolio.slint";
 import { LiveScreen, LiveBar, LiveSetup, LiveMarket, LiveSymbolRow, LiveGate, LiveKv, LiveStat, LivePosition, LiveOrder, LiveFill, LiveEventRow, LiveTiers, LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveEligibility, LiveEligibilityRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway } from "live.slint";
@@ -208,6 +208,25 @@ export component AppWindow inherits Window {
     callback market-add-watchlist();
     callback market-remove-watchlist();
     callback market-select-watchlist(string);
+    callback market-open-new-watchlist();
+    callback market-cancel-new-watchlist();
+    callback market-new-list-name-changed(string);
+    callback market-create-watchlist(string);
+    callback market-toggle-pin-symbol(string);
+    callback market-remove-watchlist-symbol(string);
+    callback market-clear-watchlist-feedback();
+    callback market-open-add-stocks();
+    callback market-close-add-stocks();
+    callback market-set-add-stocks-mode(string);
+    callback market-set-add-stocks-target(string);
+    callback market-set-add-stocks-creating-list(bool);
+    callback market-set-add-stocks-new-list-name(string);
+    callback market-create-add-stocks-target(string);
+    callback market-set-add-stocks-search(string);
+    callback market-select-add-stocks-strategy(string);
+    callback market-toggle-add-stocks-symbol(string);
+    callback market-toggle-add-stocks-select-all();
+    callback market-commit-add-stocks();
     callback market-reset-view();
     callback market-hover-moved(float, float);
     callback market-hover-left();
@@ -362,7 +381,26 @@ export component AppWindow inherits Window {
     in-out property <string> market-header-ohlc: "";
     in-out property <[MarketWatchRow]> market-watch-rows;
     in-out property <[string]> market-watchlists;
+    in-out property <[string]> market-custom-watchlists;
     in-out property <string> market-watchlist-name: "";
+    in-out property <bool> market-is-all-symbols: true;
+    in-out property <bool> market-new-list-open: false;
+    in-out property <string> market-new-list-name: "";
+    in-out property <string> market-watchlist-feedback: "";
+    in-out property <bool> market-add-popup-open: false;
+    in-out property <string> market-add-popup-mode: "search";
+    in-out property <string> market-add-popup-target: "";
+    in-out property <bool> market-add-popup-creating-list: false;
+    in-out property <string> market-add-popup-new-list-name: "";
+    in-out property <string> market-add-popup-search: "";
+    in-out property <[string]> market-add-popup-strategies;
+    in-out property <string> market-add-popup-strategy: "";
+    in-out property <[MarketAddStockRow]> market-add-popup-rows;
+    in-out property <int> market-add-popup-selected-count: 0;
+    in-out property <bool> market-add-popup-all-selected: false;
+    in-out property <int> market-add-popup-selectable-count: 0;
+    in-out property <string> market-add-popup-primary-label: "Add stocks";
+    in-out property <bool> market-add-popup-can-submit: false;
     in-out property <string> market-filter: "";
     in-out property <bool> market-sort-ascending: true;
     in-out property <[MarketTimeframe]> market-timeframes-visible;
@@ -706,7 +744,26 @@ export component AppWindow inherits Window {
                     header-ohlc: root.market-header-ohlc;
                     watch-rows: root.market-watch-rows;
                     watchlists: root.market-watchlists;
+                    custom-watchlists: root.market-custom-watchlists;
                     watchlist-name: root.market-watchlist-name;
+                    is-all-symbols: root.market-is-all-symbols;
+                    new-list-open: root.market-new-list-open;
+                    new-list-name: root.market-new-list-name;
+                    watchlist-feedback: root.market-watchlist-feedback;
+                    add-popup-open: root.market-add-popup-open;
+                    add-popup-mode: root.market-add-popup-mode;
+                    add-popup-target: root.market-add-popup-target;
+                    add-popup-creating-list: root.market-add-popup-creating-list;
+                    add-popup-new-list-name: root.market-add-popup-new-list-name;
+                    add-popup-search: root.market-add-popup-search;
+                    add-popup-strategies: root.market-add-popup-strategies;
+                    add-popup-strategy: root.market-add-popup-strategy;
+                    add-popup-rows: root.market-add-popup-rows;
+                    add-popup-selected-count: root.market-add-popup-selected-count;
+                    add-popup-all-selected: root.market-add-popup-all-selected;
+                    add-popup-selectable-count: root.market-add-popup-selectable-count;
+                    add-popup-primary-label: root.market-add-popup-primary-label;
+                    add-popup-can-submit: root.market-add-popup-can-submit;
                     filter: root.market-filter;
                     sort-ascending: root.market-sort-ascending;
                     timeframes-visible: root.market-timeframes-visible;
@@ -781,6 +838,25 @@ export component AppWindow inherits Window {
                     add-watchlist() => { root.market-add-watchlist(); }
                     remove-watchlist() => { root.market-remove-watchlist(); }
                     select-watchlist(s) => { root.market-select-watchlist(s); }
+                    open-new-watchlist() => { root.market-open-new-watchlist(); }
+                    cancel-new-watchlist() => { root.market-cancel-new-watchlist(); }
+                    new-list-name-changed(s) => { root.market-new-list-name-changed(s); }
+                    create-watchlist(s) => { root.market-create-watchlist(s); }
+                    toggle-pin-symbol(s) => { root.market-toggle-pin-symbol(s); }
+                    remove-watchlist-symbol(s) => { root.market-remove-watchlist-symbol(s); }
+                    clear-watchlist-feedback() => { root.market-clear-watchlist-feedback(); }
+                    open-add-stocks() => { root.market-open-add-stocks(); }
+                    close-add-stocks() => { root.market-close-add-stocks(); }
+                    set-add-stocks-mode(s) => { root.market-set-add-stocks-mode(s); }
+                    set-add-stocks-target(s) => { root.market-set-add-stocks-target(s); }
+                    set-add-stocks-creating-list(b) => { root.market-set-add-stocks-creating-list(b); }
+                    set-add-stocks-new-list-name(s) => { root.market-set-add-stocks-new-list-name(s); }
+                    create-add-stocks-target(s) => { root.market-create-add-stocks-target(s); }
+                    set-add-stocks-search(s) => { root.market-set-add-stocks-search(s); }
+                    select-add-stocks-strategy(s) => { root.market-select-add-stocks-strategy(s); }
+                    toggle-add-stocks-symbol(s) => { root.market-toggle-add-stocks-symbol(s); }
+                    toggle-add-stocks-select-all() => { root.market-toggle-add-stocks-select-all(); }
+                    commit-add-stocks() => { root.market-commit-add-stocks(); }
                     reset-view() => { root.market-reset-view(); }
                     hover-moved(x, y) => { root.market-hover-moved(x, y); }
                     hover-left() => { root.market-hover-left(); }

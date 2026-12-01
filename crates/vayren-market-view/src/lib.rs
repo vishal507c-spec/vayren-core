@@ -98,6 +98,10 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
                 change: w.change.into(),
                 tone: w.tone.cell(),
                 selected: w.selected,
+                trend_path: w.trend_path.into(),
+                trend_tone: w.trend_tone.cell(),
+                pinned: w.pinned,
+                removable: w.removable,
             })
             .collect(),
     ));
@@ -107,7 +111,48 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
             .map(SharedString::from)
             .collect::<Vec<_>>(),
     ));
+    ui.set_custom_watchlists(model(
+        view.custom_watchlists
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ));
     ui.set_watchlist_name(view.watchlist_name.into());
+    ui.set_is_all_symbols(view.is_all_symbols);
+    ui.set_new_list_open(view.new_list_open);
+    ui.set_new_list_name(view.new_list_name.into());
+    ui.set_watchlist_feedback(view.watchlist_feedback.into());
+    ui.set_add_popup_open(view.add_popup_open);
+    ui.set_add_popup_mode(view.add_popup_mode.into());
+    ui.set_add_popup_target(view.add_popup_target.into());
+    ui.set_add_popup_creating_list(view.add_popup_creating_list);
+    ui.set_add_popup_new_list_name(view.add_popup_new_list_name.into());
+    ui.set_add_popup_search(view.add_popup_search.into());
+    ui.set_add_popup_strategies(model(
+        view.add_popup_strategies
+            .into_iter()
+            .map(SharedString::from)
+            .collect::<Vec<_>>(),
+    ));
+    ui.set_add_popup_strategy(view.add_popup_strategy.into());
+    ui.set_add_popup_rows(model(
+        view.add_popup_rows
+            .into_iter()
+            .map(|r| MarketAddStockRow {
+                symbol: r.symbol.into(),
+                price: r.price.into(),
+                change: r.change.into(),
+                tone: r.tone.cell(),
+                already_added: r.already_added,
+                checked: r.checked,
+            })
+            .collect(),
+    ));
+    ui.set_add_popup_selected_count(view.add_popup_selected_count);
+    ui.set_add_popup_all_selected(view.add_popup_all_selected);
+    ui.set_add_popup_selectable_count(view.add_popup_selectable_count);
+    ui.set_add_popup_primary_label(view.add_popup_primary_label.into());
+    ui.set_add_popup_can_submit(view.add_popup_can_submit);
     ui.set_filter(view.filter.into());
     ui.set_sort_ascending(view.sort_ascending);
     let tf = |rows: Vec<market::TimeframeRow>| {
@@ -476,6 +521,82 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         format!("watchlist:select:{s}"),
         MarketAction::SelectWatchlist(s)
     ));
+    bind!(on_open_new_watchlist, "", MarketAction::OpenNewWatchlist);
+    bind!(
+        on_cancel_new_watchlist,
+        "",
+        MarketAction::CancelNewWatchlist
+    );
+    bind_str!(on_new_list_name_changed, |s| (
+        String::new(),
+        MarketAction::SetNewWatchlistName(s)
+    ));
+    bind_str!(on_create_watchlist, |s| (
+        String::new(),
+        MarketAction::CreateWatchlist(s)
+    ));
+    bind_str!(on_toggle_pin_symbol, |s| (
+        String::new(),
+        MarketAction::TogglePinSymbol(s)
+    ));
+    bind_str!(on_remove_watchlist_symbol, |s| (
+        String::new(),
+        MarketAction::RemoveSymbolFromWatchlist(s)
+    ));
+    bind!(
+        on_clear_watchlist_feedback,
+        "",
+        MarketAction::ClearWatchlistFeedback
+    );
+    bind!(on_open_add_stocks, "", MarketAction::OpenAddStocks);
+    bind!(on_close_add_stocks, "", MarketAction::CloseAddStocks);
+    bind_str!(on_set_add_stocks_mode, |s| (
+        String::new(),
+        MarketAction::SetAddStocksMode(s)
+    ));
+    bind_str!(on_set_add_stocks_target, |s| (
+        String::new(),
+        MarketAction::SetAddStocksTarget(s)
+    ));
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_set_add_stocks_creating_list(move |creating: bool| {
+            let Some(ui) = weak.upgrade() else { return };
+            report(
+                &ui,
+                &strong,
+                "",
+                MarketAction::SetAddStocksCreatingList(creating),
+            );
+        });
+    }
+    bind_str!(on_set_add_stocks_new_list_name, |s| (
+        String::new(),
+        MarketAction::SetAddStocksNewListName(s)
+    ));
+    bind_str!(on_create_add_stocks_target, |s| (
+        String::new(),
+        MarketAction::CreateAddStocksTarget(s)
+    ));
+    bind_str!(on_set_add_stocks_search, |s| (
+        String::new(),
+        MarketAction::SetAddStocksSearch(s)
+    ));
+    bind_str!(on_select_add_stocks_strategy, |s| (
+        String::new(),
+        MarketAction::SelectAddStocksStrategy(s)
+    ));
+    bind_str!(on_toggle_add_stocks_symbol, |s| (
+        String::new(),
+        MarketAction::ToggleAddStocksSymbol(s)
+    ));
+    bind!(
+        on_toggle_add_stocks_select_all,
+        "",
+        MarketAction::ToggleAddStocksSelectAll
+    );
+    bind!(on_commit_add_stocks, "", MarketAction::CommitAddStocks);
     bind_str!(on_add_indicator, |s| (
         format!("indicator:add:{s}"),
         MarketAction::AddIndicator(s)
