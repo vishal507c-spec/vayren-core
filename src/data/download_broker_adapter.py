@@ -17,6 +17,12 @@ from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
+from broker.common.remote_history import (
+    RemoteBrokerError,
+    RemoteBrokerHistoryAdapter,
+    remote_broker_status,
+)
+
 # Kite interval ids used by the historical engine -> canonical VAYREN intervals.
 _KITE_TO_CANONICAL: dict[str, str] = {
     "minute": "1m",
@@ -235,11 +241,24 @@ def build_selected_broker_shim(
     symbols: Iterable[str] | None = None,
 ) -> SelectedBrokerKite:
     """Build the Kite-shaped seam exclusively from the UI's active verified session."""
-    broker_id = _selected_broker(broker_manager)
     symbols_csv = os.path.join(
         str(data_dir or os.path.dirname(os.path.abspath(__file__))), "symbols.csv"
     )
-    adapter = broker_manager.read_only_adapter(broker_id)
+    try:
+        broker_id = _selected_broker(broker_manager)
+        adapter = broker_manager.read_only_adapter(broker_id)
+    except Exception:
+        remote_id, remote_err = remote_broker_status(max_age_s=0.0)
+        if not remote_id:
+            if remote_err:
+                raise RuntimeError(remote_err) from None
+            raise
+        return SelectedBrokerKite(
+            remote_id,
+            symbols_csv,
+            fyers=RemoteBrokerHistoryAdapter(),
+            symbols=symbols,
+        )
     if adapter is None or (
         not hasattr(adapter, "fetch_candles") and not hasattr(adapter, "historical_data")
     ):
@@ -255,4 +274,11 @@ def build_selected_broker_shim(
     )
 
 
-__all__ = ["BrokerValidationError", "SelectedBrokerKite", "build_selected_broker_shim"]
+__all__ = [
+    "BrokerValidationError",
+    "RemoteBrokerError",
+    "RemoteBrokerHistoryAdapter",
+    "SelectedBrokerKite",
+    "build_selected_broker_shim",
+    "remote_broker_status",
+]

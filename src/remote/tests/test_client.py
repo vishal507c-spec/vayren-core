@@ -283,3 +283,69 @@ def test_token_hygiene(live_server: Any, caplog: Any) -> None:
     assert "wrong-token-0123456789abcdef" not in caplog.text
     assert repr(bad) == f"RemoteClient(127.0.0.1:{server.port} token=REDACTED)"
     assert "wrong-token-0123456789abcdef" not in repr(bad)
+
+
+def test_remote_history_stdlib_ws_round_trip(live_server: Any, monkeypatch: Any) -> None:
+    """Stdlib WS client in broker.common.remote_history works end-to-end with RemoteServer."""
+    from datetime import datetime
+
+    from broker.common.remote_history import (
+        RemoteBrokerHistoryAdapter,
+        remote_broker_status,
+    )
+
+    server, gateway = live_server
+    gateway.live["broker_session"] = {
+        "broker_id": "fyers",
+        "state": "CONNECTED",
+        "auth_valid": True,
+    }
+    orig_apply = gateway.apply_command
+
+    def _apply(action: dict[str, Any]) -> dict[str, Any]:
+        if action.get("action") == "broker_history":
+            if action.get("op") == "resolve_nse_symbols":
+                return {
+                    **gateway.live,
+                    "ok": True,
+                    "broker_id": "fyers",
+                    "rows": [{"tradingsymbol": "ACUTAAS", "instrument_token": 777}],
+                }
+            if action.get("op") == "fetch_candles":
+                return {
+                    **gateway.live,
+                    "ok": True,
+                    "broker_id": "fyers",
+                    "candles": [
+                        {
+                            "date": "2026-11-30T15:15:00",
+                            "open": 100.0,
+                            "high": 102.0,
+                            "low": 99.0,
+                            "close": 101.0,
+                            "volume": 500,
+                        }
+                    ],
+                }
+        return orig_apply(action)
+
+    monkeypatch.setattr(gateway, "apply_command", _apply)
+    monkeypatch.setenv("VAYREN_REMOTE_URL", f"ws://127.0.0.1:{server.port}/vayren/v1")
+    monkeypatch.setenv("VAYREN_REMOTE_TOKEN", TRADE_TOKEN)
+
+    bid, err = remote_broker_status(max_age_s=0.0)
+    assert (bid, err) == ("fyers", "")
+
+    adapter = RemoteBrokerHistoryAdapter()
+    rows = adapter.resolve_nse_symbols(["ACUTAAS"])
+    assert rows == [{"tradingsymbol": "ACUTAAS", "instrument_token": 777}]
+
+    candles = adapter.fetch_candles(
+        "ACUTAAS",
+        "15m",
+        datetime(2026, 11, 30, 9, 15),
+        datetime(2026, 11, 30, 15, 15),
+    )
+    assert len(candles) == 1
+    assert candles[0]["close"] == 101.0
+    assert candles[0]["volume"] == 500

@@ -209,6 +209,8 @@ class HeadlessGateway(BackendGateway):
             "safe_disconnect",
         ):
             return self._apply_broker_command(act)
+        if name == "broker_history":
+            return self._apply_broker_history(act)
         if name == "download_action":
             # The preserved engine runs HERE, against the broker CONNECTED in
             # the gateway's authoritative manager (never a second session).
@@ -230,6 +232,86 @@ class HeadlessGateway(BackendGateway):
             act,
             self._ensure_manager(),
         )
+
+    def _apply_broker_history(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Read-only broker symbol/candle proxy for local desktop downloads.
+
+        Never reads or writes any EC2 candle DB.
+        """
+        from datetime import datetime
+
+        from data.download_broker_adapter import _selected_broker
+
+        manager = self._ensure_manager()
+        if manager is None:
+            return {"ok": False, "error": "broker backend unavailable"}
+        try:
+            broker_id = _selected_broker(manager)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+        op = str(action.get("op") or "").strip()
+        if op == "status":
+            return {"ok": True, "broker_id": broker_id}
+
+        adapter = manager.read_only_adapter(broker_id)
+        if adapter is None:
+            return {"ok": False, "error": f"No authenticated session for {broker_id!r}"}
+
+        try:
+            if op == "resolve_nse_symbols":
+                symbols = [
+                    str(s).strip().upper() for s in (action.get("symbols") or []) if str(s).strip()
+                ]
+                if hasattr(adapter, "resolve_nse_symbols") and symbols:
+                    rows = list(adapter.resolve_nse_symbols(symbols))
+                elif hasattr(adapter, "nse_instruments"):
+                    rows = list(adapter.nse_instruments())
+                else:
+                    rows = list(adapter.instruments("NSE"))
+                if symbols:
+                    wanted = set(symbols)
+                    rows = [
+                        r
+                        for r in rows
+                        if str(r.get("tradingsymbol") or "").strip().upper() in wanted
+                    ]
+                return {"ok": True, "broker_id": broker_id, "rows": rows}
+
+            if op == "fetch_candles":
+                symbol = str(action.get("symbol") or "").strip().upper()
+                interval = str(action.get("interval") or "").strip()
+                start_dt = datetime.fromisoformat(str(action.get("start_iso") or ""))
+                end_dt = datetime.fromisoformat(str(action.get("end_iso") or ""))
+                if hasattr(adapter, "fetch_candles"):
+                    raw_rows = list(adapter.fetch_candles(symbol, interval, start_dt, end_dt))
+                else:
+                    raw_rows = list(adapter.historical_data(0, start_dt, end_dt, interval))
+                candles: list[dict[str, Any]] = []
+                for row in raw_rows:
+                    d = row.get("date")
+                    date_str = d.isoformat() if isinstance(d, datetime) else str(d or "")
+                    candles.append(
+                        {
+                            "date": date_str,
+                            "open": float(row.get("open", 0.0)),
+                            "high": float(row.get("high", 0.0)),
+                            "low": float(row.get("low", 0.0)),
+                            "close": float(row.get("close", 0.0)),
+                            "volume": int(row.get("volume", 0)),
+                        }
+                    )
+                return {"ok": True, "broker_id": broker_id, "candles": candles}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "broker_id": broker_id,
+                "http_status": getattr(exc, "http_status", None),
+                "error": str(exc),
+                "retry_after_s": getattr(exc, "retry_after_s", None),
+                "retry_at": getattr(exc, "retry_at", None),
+            }
+        return {"ok": False, "error": f"unknown broker_history op: {op!r}"}
 
     def _apply_broker_command(self, action: dict[str, Any]) -> dict[str, Any]:
         """Broker connect/disconnect/status via the shared manager."""

@@ -538,6 +538,14 @@
     },
     {
       "from": "src/data",
+      "kind": "actual",
+      "sources": [
+        "src/data/download_broker_adapter.py"
+      ],
+      "to": "src/broker/common"
+    },
+    {
+      "from": "src/data",
       "kind": "declared",
       "sources": [
         "DOMAIN_DEPS:data",
@@ -776,9 +784,25 @@
       "from": "src/remote",
       "kind": "actual",
       "sources": [
+        "src/remote/server.py"
+      ],
+      "to": "src/broker/common"
+    },
+    {
+      "from": "src/remote",
+      "kind": "actual",
+      "sources": [
         "src/remote/gateway.py"
       ],
       "to": "src/broker/providers"
+    },
+    {
+      "from": "src/remote",
+      "kind": "actual",
+      "sources": [
+        "src/remote/gateway.py"
+      ],
+      "to": "src/data"
     },
     {
       "from": "src/risk",
@@ -1196,6 +1220,11 @@
     },
     {
       "from": "src/data",
+      "kind": "actual-without-declared",
+      "to": "src/broker/common"
+    },
+    {
+      "from": "src/data",
       "kind": "declared-without-actual",
       "to": "src/core"
     },
@@ -1267,7 +1296,17 @@
     {
       "from": "src/remote",
       "kind": "actual-without-declared",
+      "to": "src/broker/common"
+    },
+    {
+      "from": "src/remote",
+      "kind": "actual-without-declared",
       "to": "src/broker/providers"
+    },
+    {
+      "from": "src/remote",
+      "kind": "actual-without-declared",
+      "to": "src/data"
     },
     {
       "from": "src/risk",
@@ -1295,7 +1334,7 @@
       "to": "src/core/native"
     }
   ],
-  "entity_count": 7234,
+  "entity_count": 7248,
   "files": [
     {
       "domain": "CORE",
@@ -3495,6 +3534,16 @@
       "owner": "PROVIDER_SDK",
       "owner_source": "policy",
       "path": "src/broker/common/manager.py",
+      "retention_state": null
+    },
+    {
+      "domain": "PROVIDER_BOUNDARY",
+      "is_test": false,
+      "language": "PYTHON",
+      "module": "src/broker/common",
+      "owner": "PROVIDER_SDK",
+      "owner_source": "policy",
+      "path": "src/broker/common/remote_history.py",
       "retention_state": null
     },
     {
@@ -7877,6 +7926,8 @@
         "src/app",
         "src/app/services",
         "src/broker/providers",
+        "src/data",
+        "src/remote",
         "tools"
       ],
       "depends_on_actual": [],
@@ -7891,6 +7942,7 @@
         "src/broker/common/credentials.py",
         "src/broker/common/credentials_store.py",
         "src/broker/common/manager.py",
+        "src/broker/common/remote_history.py",
         "src/broker/common/selenium_driver.py",
         "src/broker/common/throttle.py"
       ],
@@ -8059,9 +8111,11 @@
       "depended_on_by": [
         "src/app",
         "src/app/services",
-        "src/data/provider"
+        "src/data/provider",
+        "src/remote"
       ],
       "depends_on_actual": [
+        "src/broker/common",
         "src/core/native"
       ],
       "depends_on_declared": [
@@ -8302,7 +8356,9 @@
       "depends_on_actual": [
         "src/app",
         "src/app/services",
-        "src/broker/providers"
+        "src/broker/common",
+        "src/broker/providers",
+        "src/data"
       ],
       "depends_on_declared": [],
       "domain": "REMOTE_TRANSPORT",
@@ -8723,7 +8779,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 17733,
+  "relationship_count": 17785,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -10784,11 +10840,13 @@
         "app.tests.test_historical_download_service:test_broker_switch_during_download_aborts_safely",
         "app.tests.test_historical_download_service:test_cancel_and_restart_via_service_resumes_from_committed_candles",
         "app.tests.test_historical_download_service:test_dates_are_display_only_and_engine_unchanged",
+        "app.tests.test_historical_download_service:test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_range",
         "app.tests.test_historical_download_service:test_disconnected_or_unauthenticated_broker_blocks_download",
         "app.tests.test_historical_download_service:test_download_uses_exactly_the_system_broker",
         "app.tests.test_historical_download_service:test_engine_derived_coverage_is_real_and_dates_are_display_only",
         "app.tests.test_historical_download_service:test_engine_own_abort_is_reported_as_failure_not_success",
         "app.tests.test_historical_download_service:test_engine_print_progress_is_actually_parsed",
+        "app.tests.test_historical_download_service:test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback",
         "app.tests.test_historical_download_service:test_failed_catalog_refresh_keeps_last_good_universe_and_selection",
         "app.tests.test_historical_download_service:test_headless_download_snapshot_refreshes_from_catalog",
         "app.tests.test_historical_download_service:test_large_selection_coverage_is_bounded_and_labelled",
@@ -10812,7 +10870,7 @@
       "file": "src/app/services/historical_download_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 81,
+      "line": 83,
       "module": "src/app/services",
       "name": "HistoricalDownloadService",
       "public": true,
@@ -10829,7 +10887,7 @@
       "file": "src/app/services/historical_download_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 70,
+      "line": 72,
       "module": "src/app/services",
       "name": "_LogCapture",
       "public": false,
@@ -15758,11 +15816,13 @@
         "app.tests.test_historical_download_service:test_active_job_events_separate_fields_handle_circuit_open_and_hide_empty_warning",
         "app.tests.test_historical_download_service:test_broker_switch_during_download_aborts_safely",
         "app.tests.test_historical_download_service:test_cancel_and_restart_via_service_resumes_from_committed_candles",
+        "app.tests.test_historical_download_service:test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_range",
         "app.tests.test_historical_download_service:test_disconnected_or_unauthenticated_broker_blocks_download",
         "app.tests.test_historical_download_service:test_download_uses_exactly_the_system_broker",
         "app.tests.test_historical_download_service:test_engine_derived_coverage_is_real_and_dates_are_display_only",
         "app.tests.test_historical_download_service:test_engine_own_abort_is_reported_as_failure_not_success",
         "app.tests.test_historical_download_service:test_engine_print_progress_is_actually_parsed",
+        "app.tests.test_historical_download_service:test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback",
         "app.tests.test_historical_download_service:test_failed_catalog_refresh_keeps_last_good_universe_and_selection",
         "app.tests.test_historical_download_service:test_headless_download_snapshot_refreshes_from_catalog",
         "app.tests.test_historical_download_service:test_headless_ui_flow_aaatech_15m_updates_db_and_status",
@@ -16007,6 +16067,24 @@
       "callers_complete": true,
       "calls": [
         "app.services.historical_download_service:HistoricalDownloadService",
+        "app.tests.test_historical_download_service:_Manager"
+      ],
+      "dotted": "app.tests.test_historical_download_service.test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_range",
+      "file": "src/app/tests/test_historical_download_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 962,
+      "module": "src/app",
+      "name": "test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_range",
+      "public": true,
+      "qualified": "app.tests.test_historical_download_service:test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_range",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.services.historical_download_service:HistoricalDownloadService",
         "app.tests.test_historical_download_service:_Manager",
         "app.tests.test_historical_download_service:service"
       ],
@@ -16097,6 +16175,24 @@
       "name": "test_engine_print_progress_is_actually_parsed",
       "public": true,
       "qualified": "app.tests.test_historical_download_service:test_engine_print_progress_is_actually_parsed",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.services.historical_download_service:HistoricalDownloadService",
+        "app.tests.test_historical_download_service:_Manager"
+      ],
+      "dotted": "app.tests.test_historical_download_service.test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback",
+      "file": "src/app/tests/test_historical_download_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1063,
+      "module": "src/app",
+      "name": "test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback",
+      "public": true,
+      "qualified": "app.tests.test_historical_download_service:test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback",
       "tests": []
     },
     {
@@ -27497,6 +27593,197 @@
       "name": "ProviderCredentialsManager",
       "public": true,
       "qualified": "broker.common.manager:ProviderCredentialsManager",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.common.remote_history:RemoteBrokerHistoryAdapter"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.common.remote_history.RemoteBrokerError",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 158,
+      "module": "src/broker/common",
+      "name": "RemoteBrokerError",
+      "public": true,
+      "qualified": "broker.common.remote_history:RemoteBrokerError",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "data.download_broker_adapter:build_selected_broker_shim",
+        "remote.tests.test_client:test_remote_history_stdlib_ws_round_trip"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.common.remote_history:RemoteBrokerError",
+        "broker.common.remote_history:_remote_rpc"
+      ],
+      "dotted": "broker.common.remote_history.RemoteBrokerHistoryAdapter",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 393,
+      "module": "src/broker/common",
+      "name": "RemoteBrokerHistoryAdapter",
+      "public": true,
+      "qualified": "broker.common.remote_history:RemoteBrokerHistoryAdapter",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.common.remote_history:_remote_rpc",
+        "broker.common.remote_history:_remote_snapshot_broker"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.common.remote_history._WsConn",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 41,
+      "module": "src/broker/common",
+      "name": "_WsConn",
+      "public": false,
+      "qualified": "broker.common.remote_history:_WsConn",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.common.remote_history:_remote_rpc",
+        "broker.common.remote_history:_remote_snapshot_broker"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.common.remote_history._error_text",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 175,
+      "module": "src/broker/common",
+      "name": "_error_text",
+      "public": false,
+      "qualified": "broker.common.remote_history:_error_text",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.common.remote_history:_remote_rpc",
+        "broker.common.remote_history:_remote_snapshot_broker",
+        "broker.common.remote_history:remote_broker_status"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.common.remote_history._remote_credentials",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 179,
+      "module": "src/broker/common",
+      "name": "_remote_credentials",
+      "public": false,
+      "qualified": "broker.common.remote_history:_remote_credentials",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.common.remote_history:RemoteBrokerHistoryAdapter"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.common.remote_history:_WsConn",
+        "broker.common.remote_history:_error_text",
+        "broker.common.remote_history:_remote_credentials",
+        "broker.common.remote_history:_ssh_broker_history"
+      ],
+      "dotted": "broker.common.remote_history._remote_rpc",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 316,
+      "module": "src/broker/common",
+      "name": "_remote_rpc",
+      "public": false,
+      "qualified": "broker.common.remote_history:_remote_rpc",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.common.remote_history:remote_broker_status"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.common.remote_history:_WsConn",
+        "broker.common.remote_history:_error_text",
+        "broker.common.remote_history:_remote_credentials"
+      ],
+      "dotted": "broker.common.remote_history._remote_snapshot_broker",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 189,
+      "module": "src/broker/common",
+      "name": "_remote_snapshot_broker",
+      "public": false,
+      "qualified": "broker.common.remote_history:_remote_snapshot_broker",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.common.remote_history:_remote_rpc"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.common.remote_history._ssh_broker_history",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 232,
+      "module": "src/broker/common",
+      "name": "_ssh_broker_history",
+      "public": false,
+      "qualified": "broker.common.remote_history:_ssh_broker_history",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "data.download_broker_adapter:build_selected_broker_shim",
+        "remote.tests.test_client:test_remote_history_stdlib_ws_round_trip"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.common.remote_history:_remote_credentials",
+        "broker.common.remote_history:_remote_snapshot_broker"
+      ],
+      "dotted": "broker.common.remote_history.remote_broker_status",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 375,
+      "module": "src/broker/common",
+      "name": "remote_broker_status",
+      "public": true,
+      "qualified": "broker.common.remote_history:remote_broker_status",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "remote.server:RemoteServer"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.common.remote_history.suspend_remote_proxy",
+      "file": "src/broker/common/remote_history.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 32,
+      "module": "src/broker/common",
+      "name": "suspend_remote_proxy",
+      "public": false,
+      "qualified": "broker.common.remote_history:suspend_remote_proxy",
       "tests": []
     },
     {
@@ -61713,7 +62000,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3528,
+      "line": 3506,
       "module": "crates/vayren-shell",
       "name": "apply_health_payload_ui",
       "public": false,
@@ -61728,7 +62015,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3176,
+      "line": 3169,
       "module": "crates/vayren-shell",
       "name": "apply_lifecycle_accepted",
       "public": false,
@@ -61743,7 +62030,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3243,
+      "line": 3236,
       "module": "crates/vayren-shell",
       "name": "apply_lifecycle_ack",
       "public": false,
@@ -61758,7 +62045,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3205,
+      "line": 3198,
       "module": "crates/vayren-shell",
       "name": "apply_lifecycle_progress",
       "public": false,
@@ -61769,26 +62056,11 @@
       "called_by": [],
       "callers_complete": false,
       "calls": [],
-      "dotted": "crates::vayren-shell::src::main::apply_remote_download_ack",
-      "file": "crates/vayren-shell/src/main.rs",
-      "kind": "fn",
-      "language": "RUST_SLINT",
-      "line": 3320,
-      "module": "crates/vayren-shell",
-      "name": "apply_remote_download_ack",
-      "public": false,
-      "qualified": "crates::vayren-shell::src::main::apply_remote_download_ack",
-      "tests": []
-    },
-    {
-      "called_by": [],
-      "callers_complete": false,
-      "calls": [],
       "dotted": "crates::vayren-shell::src::main::apply_remote_link_header_ui",
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3608,
+      "line": 3586,
       "module": "crates/vayren-shell",
       "name": "apply_remote_link_header_ui",
       "public": false,
@@ -61803,7 +62075,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3331,
+      "line": 3309,
       "module": "crates/vayren-shell",
       "name": "apply_remote_snapshot_header_ui",
       "public": false,
@@ -61818,7 +62090,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3686,
+      "line": 3664,
       "module": "crates/vayren-shell",
       "name": "apply_server_op_ack",
       "public": false,
@@ -61878,7 +62150,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3382,
+      "line": 3360,
       "module": "crates/vayren-shell",
       "name": "extract_host_label",
       "public": false,
@@ -61893,7 +62165,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3654,
+      "line": 3632,
       "module": "crates/vayren-shell",
       "name": "handle_remote_command_unknown_ui",
       "public": false,
@@ -61953,7 +62225,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3393,
+      "line": 3371,
       "module": "crates/vayren-shell",
       "name": "mark_remote_broker_link_state",
       "public": false,
@@ -61968,7 +62240,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3466,
+      "line": 3444,
       "module": "crates/vayren-shell",
       "name": "observe_auth_watchdog",
       "public": false,
@@ -62013,7 +62285,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3988,
+      "line": 3966,
       "module": "crates/vayren-shell",
       "name": "remote_retry_guard",
       "public": false,
@@ -62028,7 +62300,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 4026,
+      "line": 4004,
       "module": "crates/vayren-shell",
       "name": "send_remote_broker_command",
       "public": false,
@@ -62073,7 +62345,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3456,
+      "line": 3434,
       "module": "crates/vayren-shell",
       "name": "sync_restart_sm_ui",
       "public": false,
@@ -62088,7 +62360,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "mod",
       "language": "RUST_SLINT",
-      "line": 4145,
+      "line": 4123,
       "module": "crates/vayren-shell",
       "name": "tests",
       "public": false,
@@ -62118,7 +62390,7 @@
       "file": "crates/vayren-shell/src/main.rs",
       "kind": "fn",
       "language": "RUST_SLINT",
-      "line": 3795,
+      "line": 3773,
       "module": "crates/vayren-shell",
       "name": "wire_server_ops",
       "public": false,
@@ -70194,7 +70466,7 @@
       "file": "src/data/download_broker_adapter.py",
       "kind": "class",
       "language": "RUST",
-      "line": 40,
+      "line": 46,
       "module": "src/data",
       "name": "BrokerValidationError",
       "public": true,
@@ -70216,7 +70488,7 @@
       "file": "src/data/download_broker_adapter.py",
       "kind": "class",
       "language": "RUST",
-      "line": 78,
+      "line": 84,
       "module": "src/data",
       "name": "SelectedBrokerKite",
       "public": true,
@@ -70225,7 +70497,8 @@
     },
     {
       "called_by": [
-        "data.download_broker_adapter:build_selected_broker_shim"
+        "data.download_broker_adapter:build_selected_broker_shim",
+        "remote.gateway:HeadlessGateway"
       ],
       "callers_complete": true,
       "calls": [],
@@ -70233,7 +70506,7 @@
       "file": "src/data/download_broker_adapter.py",
       "kind": "function",
       "language": "RUST",
-      "line": 198,
+      "line": 204,
       "module": "src/data",
       "name": "_selected_broker",
       "public": false,
@@ -70250,7 +70523,7 @@
       "file": "src/data/download_broker_adapter.py",
       "kind": "function",
       "language": "RUST",
-      "line": 48,
+      "line": 54,
       "module": "src/data",
       "name": "_universe_symbol_rows",
       "public": false,
@@ -70263,6 +70536,8 @@
       ],
       "callers_complete": true,
       "calls": [
+        "broker.common.remote_history:RemoteBrokerHistoryAdapter",
+        "broker.common.remote_history:remote_broker_status",
         "data.download_broker_adapter:SelectedBrokerKite",
         "data.download_broker_adapter:_selected_broker"
       ],
@@ -70270,7 +70545,7 @@
       "file": "src/data/download_broker_adapter.py",
       "kind": "function",
       "language": "RUST",
-      "line": 231,
+      "line": 237,
       "module": "src/data",
       "name": "build_selected_broker_shim",
       "public": true,
@@ -70287,7 +70562,7 @@
       "file": "src/data/download_schema_compat.py",
       "kind": "function",
       "language": "RUST",
-      "line": 59,
+      "line": 61,
       "module": "src/data",
       "name": "ensure_download_schema",
       "public": true,
@@ -70306,7 +70581,7 @@
       "file": "src/data/download_schema_compat.py",
       "kind": "function",
       "language": "RUST",
-      "line": 26,
+      "line": 28,
       "module": "src/data",
       "name": "ensure_history_boundaries",
       "public": true,
@@ -90426,6 +90701,7 @@
       "called_by": [
         "app.tests.test_system_layer_critical:test_gateway_save_credentials_uses_manager_and_never_connects",
         "remote.runner:main",
+        "remote.tests.test_gateway:test_broker_history_proxy_does_not_touch_gateway_candle_dbs",
         "remote.tests.test_gateway:test_get_snapshot_carries_authoritative_session",
         "remote.tests.test_gateway:test_get_snapshot_without_manager_stays_minimal",
         "remote.tests.test_gateway:test_headless_gateway_close_is_safe_without_manager",
@@ -90439,6 +90715,7 @@
         "app.headless:_safe_disconnect_service",
         "app.headless:_trading_service_snapshot",
         "app.services.broker_manager:shared_manager",
+        "data.download_broker_adapter:_selected_broker",
         "remote.gateway:BackendGateway"
       ],
       "dotted": "remote.gateway.HeadlessGateway",
@@ -90819,7 +91096,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 181,
+      "line": 186,
       "module": "src/remote",
       "name": "ConfigError",
       "public": true,
@@ -90844,7 +91121,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 186,
+      "line": 191,
       "module": "src/remote",
       "name": "RemoteConfig",
       "public": true,
@@ -90871,6 +91148,7 @@
       "calls": [
         "app.headless:_download_snapshot",
         "app.headless:_ensure_download_service",
+        "broker.common.remote_history:suspend_remote_proxy",
         "remote.auth:RemoteRole",
         "remote.auth:TokenEntry",
         "remote.auth:verify_token",
@@ -90903,7 +91181,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 530,
+      "line": 535,
       "module": "src/remote",
       "name": "RemoteServer",
       "public": true,
@@ -90922,7 +91200,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 500,
+      "line": 505,
       "module": "src/remote",
       "name": "_CommandCircuit",
       "public": false,
@@ -90944,7 +91222,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 432,
+      "line": 437,
       "module": "src/remote",
       "name": "_Connection",
       "public": false,
@@ -90963,7 +91241,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 460,
+      "line": 465,
       "module": "src/remote",
       "name": "_IdempotentResult",
       "public": false,
@@ -90982,7 +91260,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 397,
+      "line": 402,
       "module": "src/remote",
       "name": "_OutboundFrame",
       "public": false,
@@ -91001,7 +91279,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 466,
+      "line": 471,
       "module": "src/remote",
       "name": "_RequestStats",
       "public": false,
@@ -91021,7 +91299,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 409,
+      "line": 414,
       "module": "src/remote",
       "name": "_SnapshotBundle",
       "public": false,
@@ -91042,7 +91320,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 422,
+      "line": 427,
       "module": "src/remote",
       "name": "_SnapshotFetch",
       "public": false,
@@ -91061,7 +91339,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 287,
+      "line": 292,
       "module": "src/remote",
       "name": "_accept_key",
       "public": false,
@@ -91080,7 +91358,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 292,
+      "line": 297,
       "module": "src/remote",
       "name": "_recv_exact",
       "public": false,
@@ -91102,7 +91380,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2084,
+      "line": 2125,
       "module": "src/remote",
       "name": "_stable_hash",
       "public": false,
@@ -91124,7 +91402,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 242,
+      "line": 247,
       "module": "src/remote",
       "name": "config_from_env",
       "public": true,
@@ -91143,7 +91421,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2092,
+      "line": 2133,
       "module": "src/remote",
       "name": "entry_tail_signature",
       "public": true,
@@ -91165,7 +91443,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 348,
+      "line": 353,
       "module": "src/remote",
       "name": "perform_handshake",
       "public": true,
@@ -91187,7 +91465,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 304,
+      "line": 309,
       "module": "src/remote",
       "name": "read_frame",
       "public": true,
@@ -91208,7 +91486,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 344,
+      "line": 349,
       "module": "src/remote",
       "name": "send_text",
       "public": true,
@@ -91228,7 +91506,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 331,
+      "line": 336,
       "module": "src/remote",
       "name": "write_frame",
       "public": true,
@@ -92525,6 +92803,7 @@
         "remote.tests.test_client:test_events_arrive_in_seq_order",
         "remote.tests.test_client:test_hello_gets_welcome_and_snapshot",
         "remote.tests.test_client:test_ping_pong",
+        "remote.tests.test_client:test_remote_history_stdlib_ws_round_trip",
         "remote.tests.test_client:test_request_id_reuse_replays_cached_result",
         "remote.tests.test_client:test_resubscribe_replays_from_last_seq",
         "remote.tests.test_client:test_token_hygiene",
@@ -92668,6 +92947,25 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [
+        "broker.common.remote_history:RemoteBrokerHistoryAdapter",
+        "broker.common.remote_history:remote_broker_status",
+        "remote.tests.test_client:live_server"
+      ],
+      "dotted": "remote.tests.test_client.test_remote_history_stdlib_ws_round_trip",
+      "file": "src/remote/tests/test_client.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 288,
+      "module": "src/remote",
+      "name": "test_remote_history_stdlib_ws_round_trip",
+      "public": true,
+      "qualified": "remote.tests.test_client:test_remote_history_stdlib_ws_round_trip",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
         "remote.tests.test_client:live_server",
         "remote.tests.test_client:make_client"
       ],
@@ -92795,6 +93093,23 @@
       "name": "_entry",
       "public": false,
       "qualified": "remote.tests.test_gateway:_entry",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "remote.gateway:HeadlessGateway"
+      ],
+      "dotted": "remote.tests.test_gateway.test_broker_history_proxy_does_not_touch_gateway_candle_dbs",
+      "file": "src/remote/tests/test_gateway.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 166,
+      "module": "src/remote",
+      "name": "test_broker_history_proxy_does_not_touch_gateway_candle_dbs",
+      "public": true,
+      "qualified": "remote.tests.test_gateway:test_broker_history_proxy_does_not_touch_gateway_candle_dbs",
       "tests": []
     },
     {

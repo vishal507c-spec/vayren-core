@@ -161,3 +161,75 @@ def test_get_snapshot_without_manager_stays_minimal(monkeypatch) -> None:  # noq
     finally:
         gateway.close()
     assert live == {"session_status": "STOPPED"}
+
+
+def test_broker_history_proxy_does_not_touch_gateway_candle_dbs(monkeypatch, tmp_path) -> None:  # noqa: ANN001
+    """broker_history reads symbols/candles from the connected adapter without touching DBs."""
+    from datetime import datetime
+
+    class _Adapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, object]]:
+            return [{"tradingsymbol": s, "instrument_token": 555} for s in symbols]
+
+        def fetch_candles(
+            self, symbol: str, interval: str, start: datetime, end: datetime
+        ) -> list[dict[str, object]]:
+            _ = (symbol, interval, start)
+            return [
+                {
+                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                    "open": 100.0,
+                    "high": 102.0,
+                    "low": 99.0,
+                    "close": 101.0,
+                    "volume": 500,
+                }
+            ]
+
+    class _ConnectedMgr:
+        def snapshot(self) -> dict[str, str]:
+            return {"active_broker": "fyers"}
+
+        def is_connected(self, broker_id: str) -> bool:
+            return broker_id == "fyers"
+
+        def get_session_snapshot(self, _broker_id: str) -> dict[str, object]:
+            return {"state": "CONNECTED", "auth_valid": True}
+
+        def read_only_adapter(self, _broker_id: str) -> _Adapter:
+            return _Adapter()
+
+    db_file = tmp_path / "ACUTAAS.db"
+    db_file.write_bytes(b"untouched")
+    mtime_before = db_file.stat().st_mtime_ns
+
+    monkeypatch.setattr(HeadlessGateway, "_ensure_manager", lambda _self: _ConnectedMgr())
+    gateway = HeadlessGateway(str(tmp_path), str(tmp_path))
+    try:
+        st = gateway.apply_command({"action": "broker_history", "op": "status"})
+        assert st == {"ok": True, "broker_id": "fyers"}
+
+        sym_res = gateway.apply_command(
+            {"action": "broker_history", "op": "resolve_nse_symbols", "symbols": ["ACUTAAS"]}
+        )
+        assert sym_res["ok"] is True
+        assert sym_res["rows"] == [{"tradingsymbol": "ACUTAAS", "instrument_token": 555}]
+
+        can_res = gateway.apply_command(
+            {
+                "action": "broker_history",
+                "op": "fetch_candles",
+                "symbol": "ACUTAAS",
+                "interval": "15m",
+                "start_iso": "2026-06-08T15:16:00",
+                "end_iso": "2026-11-30T15:15:00",
+            }
+        )
+        assert can_res["ok"] is True
+        assert len(can_res["candles"]) == 1
+        assert can_res["candles"][0]["close"] == 101.0
+    finally:
+        gateway.close()
+
+    assert db_file.stat().st_mtime_ns == mtime_before
+    assert db_file.read_bytes() == b"untouched"

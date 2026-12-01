@@ -957,3 +957,130 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
         assert final_snap["status"]["run_rows"] == "1"  # duplicate ignored!
     finally:
         headless._DOWNLOAD_SERVICE = orig_service
+
+
+def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_range(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Coverage, Plan, and Download share one DB store and make 0 requests for existing range."""
+    from datetime import datetime
+
+    from data import historical_download_engine as engine
+
+    monkeypatch.setattr(engine, "is_market_open", lambda: False)
+    monkeypatch.setattr(engine, "_jitter_sleep", lambda *_a, **_kw: True)
+    monkeypatch.setattr(engine._throttle, "wait", lambda *_a, **_kw: True)
+    monkeypatch.setattr(engine, "CHUNK_DELAY_MIN", 0.0)
+    monkeypatch.setattr(engine, "CHUNK_DELAY_MAX", 0.0)
+    monkeypatch.setattr(engine, "SYMBOL_DELAY_MIN", 0.0)
+    monkeypatch.setattr(engine, "SYMBOL_DELAY_MAX", 0.0)
+    monkeypatch.setattr(engine, "MIN_INTER_CALL_SECONDS", 0.0)
+
+    symbol = "ACUTAAS"
+    db_file = tmp_path / f"{symbol}.db"
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
+            "low REAL, close REAL, volume INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE history_boundaries (boundary_type TEXT PRIMARY KEY, "
+            "boundary_date TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 1, "
+            "verified_at TEXT NOT NULL)"
+        )
+        conn.executemany(
+            "INSERT INTO ohlcv VALUES (?, 100.0, 102.0, 99.0, 101.0, 500)",
+            [("2021-09-14 09:15:00",), ("2026-06-08 15:15:00",)],
+        )
+        conn.execute(
+            "INSERT INTO history_boundaries VALUES ('LISTING_START', '2021-09-14', 1, '2026-06-08')"
+        )
+
+    fetched_windows: list[tuple[datetime, datetime]] = []
+
+    class _Adapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 777} for s in symbols]
+
+        def fetch_candles(
+            self, _symbol: str, _interval: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            fetched_windows.append((start, end))
+            return [
+                {
+                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                    "open": 105.0,
+                    "high": 106.0,
+                    "low": 104.0,
+                    "close": 105.5,
+                    "volume": 300,
+                }
+            ]
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _Adapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe([symbol])
+    svc.handle_wire(f"dl:select:{symbol}")
+    svc.handle_wire("dl:interval:2")  # 15m
+
+    # 1) Plan shows DB source, saved rows, and first/last candle
+    plan = svc.snapshot()["plan"]
+    assert plan["rows"] == "2 saved"
+    assert str(db_file) in plan["range"]
+    assert "2021-09-14 09:15:00" in plan["range"]
+    assert "2026-06-08 15:15:00" in plan["range"]
+
+    # 2) Check Coverage uses the same verified DB store
+    svc.handle_wire("dl:coverage")
+    cov_status = svc.snapshot()["status"]
+    assert cov_status["mode"] == "coverage"
+    assert cov_status["cov_symbol"] == symbol
+    assert cov_status["cov_interval"] == "15m"
+    assert str(db_file) in cov_status["cov_range"]
+    assert cov_status["cov_rows"] == "2 saved rows"
+    assert "2021-09-14 09:15:00" in cov_status["cov_coverage"]
+    assert "2026-06-08 15:15:00" in cov_status["cov_coverage"]
+
+    # 3) Actual download makes ZERO broker requests for [2021-09-14 .. 2026-06-08]
+    progress: list[dict[str, Any]] = []
+    svc.set_progress_emitter(progress.append)
+    assert svc.start()["ok"] is True
+    for _ in range(100):
+        if progress and progress[-1].get("kind") == "done":
+            break
+        time.sleep(0.05)
+
+    assert fetched_windows, "Expected tail fetch after 2026-06-08"
+    for start_dt, _end_dt in fetched_windows:
+        assert start_dt >= datetime(2026, 6, 8, 15, 15), (
+            f"Broker called for already-stored range: {start_dt}"
+        )
+
+
+def test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Schema check touches only selected symbol DBs; remote broker status acts as fallback."""
+    from data import download_broker_adapter as dba
+    from data import download_schema_compat as compat
+
+    acutaas = tmp_path / "ACUTAAS.db"
+    other = tmp_path / "OTHER.db"
+    for p in (acutaas, other):
+        with sqlite3.connect(p) as conn:
+            conn.execute("CREATE TABLE history_boundaries (boundary_type TEXT PRIMARY KEY)")
+
+    summary = compat.ensure_download_schema(str(tmp_path), symbols=["ACUTAAS"])
+    assert summary == {"checked": 1, "repaired": ["ACUTAAS.db"], "failed": []}
+    assert (tmp_path / "ACUTAAS.db.pre-boundary-migration.bak").is_file()
+    assert not (tmp_path / "OTHER.db.pre-boundary-migration.bak").exists()
+
+    # When local BrokerManager is disconnected, service falls back to remote_broker_status().
+    monkeypatch.setattr(dba, "remote_broker_status", lambda **_kw: ("fyers", ""))
+    disconnected = _Manager(broker_id="paper", connected=False)
+    svc = HistoricalDownloadService(str(tmp_path), disconnected)
+    assert svc.refresh_broker_state() == "fyers"
+    assert svc._broker_is_remote is True

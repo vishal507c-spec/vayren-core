@@ -93,6 +93,10 @@ MUTATING_ACTIONS = (
     # Historical Download: runs the preserved engine against the broker that
     # is CONNECTED on the gateway. Network-bound, deferred and progress-bearing.
     "download_action",
+    # Read-only broker history proxy: lets the local desktop download worker
+    # resolve NSE symbols & fetch candles via EC2's connected broker without
+    # reading or writing any EC2 candle DB.
+    "broker_history",
 )
 
 #: Commands whose backend work is network-bound (broker auth, REST,
@@ -112,6 +116,7 @@ _DEFERRED_ACTIONS = frozenset(
         "order_test",
         "safe_disconnect",
         "download_action",
+        "broker_history",
     }
 )
 
@@ -1468,6 +1473,27 @@ class RemoteServer:
                 "wire": wire.strip()[:200],
                 "request_id": request_id,
             }
+        if action == "broker_history":
+            op = str(args.get("op") or "").strip()
+            if op not in ("status", "resolve_nse_symbols", "fetch_candles"):
+                return None
+            out_args: dict[str, Any] = {
+                "action": "broker_history",
+                "op": op,
+                "request_id": request_id,
+            }
+            if op == "resolve_nse_symbols":
+                raw_syms = args.get("symbols") or []
+                if isinstance(raw_syms, list):
+                    out_args["symbols"] = [
+                        str(s).strip().upper() for s in raw_syms[:200] if str(s).strip()
+                    ]
+            elif op == "fetch_candles":
+                for key in ("symbol", "interval", "start_iso", "end_iso"):
+                    val = args.get(key)
+                    if isinstance(val, str):
+                        out_args[key] = val.strip()[:64]
+            return out_args
         return None
 
     def _command_result(
@@ -1530,6 +1556,19 @@ class RemoteServer:
             out["download"] = dict(fresh["download"])
         if isinstance(fresh.get("broker_session"), dict):
             out["broker_session"] = dict(fresh["broker_session"])
+        if action == "broker_history":
+            keep = (
+                "ok",
+                "broker_id",
+                "rows",
+                "candles",
+                "http_status",
+                "error",
+                "retry_after_s",
+                "retry_at",
+            )
+            out["broker_history"] = {k: v for k, v in fresh.items() if k in keep}
+            out["ok"] = bool(fresh.get("ok", False))
         if isinstance(fresh.get("action_note"), str):
             out["detail"] = fresh["action_note"]
         return out
@@ -1745,13 +1784,15 @@ class RemoteServer:
         minimal and its tests/contract are unchanged.
         """
         from app.headless import _download_snapshot, _ensure_download_service
+        from broker.common.remote_history import suspend_remote_proxy
 
         try:
-            manager = getattr(self._gateway, "_ensure_manager", lambda: None)()
-            _ensure_download_service(getattr(self._gateway, "_data_dir", ""), manager)
-            out = dict(snapshot)
-            out["download"] = _download_snapshot()
-            return out
+            with suspend_remote_proxy():
+                manager = getattr(self._gateway, "_ensure_manager", lambda: None)()
+                _ensure_download_service(getattr(self._gateway, "_data_dir", ""), manager)
+                out = dict(snapshot)
+                out["download"] = _download_snapshot()
+                return out
         except Exception as exc:  # noqa: BLE001
             logger.warning("remote: download section unavailable: %s", exc)
             return snapshot

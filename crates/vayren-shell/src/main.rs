@@ -852,6 +852,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(ref url) = remote_gateway_url {
         println!("VAYREN starting (PRODUCTION REMOTE DESKTOP CLIENT)...");
         println!("Gateway: {url}");
+        // Historical Download always runs on the local Windows worker reading
+        // D:\ZerodhaTradingData\<SYMBOL>.db, using EC2 only as a read-only
+        // broker candle/symbol proxy when no local broker is connected.
+        if std::env::var_os(vayren_remote_client::launch::REMOTE_URL_ENV_VAR).is_none() {
+            std::env::set_var(vayren_remote_client::launch::REMOTE_URL_ENV_VAR, url);
+        }
+        if std::env::var_os(vayren_remote_client::TOKEN_ENV_VAR).is_none() {
+            if let Ok(token) = vayren_remote_client::resolve_remote_token() {
+                std::env::set_var(vayren_remote_client::TOKEN_ENV_VAR, token);
+            }
+        }
     } else {
         println!("VAYREN starting in DEVELOPMENT / LOCAL MODE (local Python backend)...");
         println!("[DEV MODE NOTICE] Operating in local mode. Official production desktop runs remote by default.");
@@ -1388,36 +1399,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     });
-    // Historical-Download wires are forwarded to the composition service,
-    // which runs the preserved Python engine against the SYSTEM-connected
-    // broker. The Slint panel and its projection are unchanged.
+    // Historical-Download wires ALWAYS run on the local Windows Python worker
+    // against D:\ZerodhaTradingData\<SYMBOL>.db (never reading/writing EC2
+    // candle DBs). In remote mode the local worker borrows EC2's connected
+    // broker session read-only for NSE symbols and missing candle ranges.
     let fetch_download: Rc<dyn Fn(String)> = Rc::new({
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&download_seq);
-        let remote = remote_command_tx.clone();
         move |wire: String| {
-            // In packaged-remote mode the authoritative broker connection
-            // lives on EC2, so the preserved engine must run there too.
-            if let Some(sender) = remote.as_ref() {
-                let _ = sender.send(vayren_shell::remote_live::RemoteCommand {
-                    action: "download_action".to_string(),
-                    params: serde_json::json!({ "wire": wire }),
-                });
-                return;
-            }
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
             let command = BackendCommand::DownloadAction {
-                action: serde_json::Value::String(wire),
+                action: serde_json::Value::String(wire.clone()),
             };
             let backend = Arc::clone(&backend);
             let progress_tx = tx.clone();
             let error_tx = tx.clone();
             let result_tx = tx.clone();
+            let poll_seq = Arc::clone(&seq);
             std::thread::spawn(move || {
-                // The engine streams its own log lines as `lab_progress`
-                // frames; the streaming reader keeps them out of the command
-                // response (the plain reader would fail to parse them).
                 let data = PythonBackend::lock_send_streaming(
                     &backend,
                     command,
@@ -1446,7 +1446,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         None
                     }
                 };
+                let mut is_busy = payload
+                    .as_ref()
+                    .and_then(|v| v.get("busy"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let _ = result_tx.send(FetchResult::Download(id, payload));
+                if (wire == "dl:download" || wire == "dl:retry") && is_busy {
+                    while is_busy {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        let poll_id = poll_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let p_tx = result_tx.clone();
+                        let e_tx = result_tx.clone();
+                        let poll_res = PythonBackend::lock_send_streaming(
+                            &backend,
+                            BackendCommand::GetDownloadSnapshot,
+                            move |event| {
+                                let _ = p_tx.send(FetchResult::DownloadProgress(poll_id, event));
+                            },
+                            move |message| {
+                                let _ = e_tx.send(FetchResult::DownloadProgress(
+                                    poll_id,
+                                    serde_json::json!({"kind": "log", "line": message}),
+                                ));
+                            },
+                        );
+                        match poll_res {
+                            Ok(BackendResponse::DownloadSnapshot { data }) => {
+                                is_busy =
+                                    data.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let _ = result_tx.send(FetchResult::Download(poll_id, Some(data)));
+                            }
+                            _ => break,
+                        }
+                    }
+                }
             });
         }
     });
@@ -1665,13 +1699,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         params: serde_json::json!({ "op": "health" }),
                                     });
                                 }
-                                if let Some(dl) = sections.get("download") {
-                                    market_download::apply_download_snapshot(
-                                        &mut market_state.borrow_mut().download,
-                                        dl,
-                                    );
-                                    shell::apply_market(&ui, &market_state.borrow());
-                                }
                                 dirty = true;
                             }
                             RemoteUiUpdate::StateUpdate { sections } => {
@@ -1703,13 +1730,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &ui,
                                     command_tx,
                                 );
-                                if let Some(dl) = sections.get("download") {
-                                    market_download::apply_download_snapshot(
-                                        &mut market_state.borrow_mut().download,
-                                        dl,
-                                    );
-                                    shell::apply_market(&ui, &market_state.borrow());
-                                }
                                 dirty = true;
                             }
                             RemoteUiUpdate::StreamEvent { name, payload } => {
@@ -1828,33 +1848,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 payload,
                             } => {
                                 // The gateway's verdict on a control command.
-                                // Clear the matching pending action either way
-                                // and paint the real outcome — never leave the
-                                // button spinning, never imply a start that the
-                                // gateway refused.
-                                if action == "download_action" {
-                                    apply_remote_download_ack(&ui, &market_state, &payload);
-                                    let has_snapshot = payload
-                                        .get("download")
-                                        .map(|v| v.is_object())
-                                        .unwrap_or(false);
-                                    if !has_snapshot {
-                                        // An ack without the authoritative
-                                        // snapshot is NOT success. Show the
-                                        // gateway's real verdict or the exact
-                                        // protocol mismatch.
-                                        let mut market = market_state.borrow_mut();
-                                        market.download.plan.error = if detail.trim().is_empty() {
-                                            "EC2 gateway returned no download snapshot".to_string()
-                                        } else {
-                                            detail.clone()
-                                        };
-                                        if !ok {
-                                            market.download.status.mode = "failed".to_string();
-                                        }
-                                    }
-                                    shell::apply_market(&ui, &market_state.borrow());
-                                }
                                 if action == "server_op" {
                                     let op = payload
                                         .get("op")
@@ -3310,21 +3303,6 @@ fn apply_lifecycle_ack(
         if snapshot.is_object() {
             vayren_shell::remote_live::apply_remote_sections(state, snapshot, false);
         }
-    }
-}
-
-/// A remote `download_action` ack carries the gateway's authoritative
-/// download snapshot. Apply it immediately: the optimistic checkbox state
-/// alone is not proof that the backend accepted the selection, and waiting
-/// for the next periodic state_update leaves the plan count stale.
-fn apply_remote_download_ack(
-    ui: &vayren_shell::AppWindow,
-    market: &Rc<RefCell<market::MarketState>>,
-    payload: &serde_json::Value,
-) {
-    if let Some(dl) = payload.get("download").filter(|value| value.is_object()) {
-        market_download::apply_download_snapshot(&mut market.borrow_mut().download, dl);
-        shell::apply_market(ui, &market.borrow());
     }
 }
 

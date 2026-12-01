@@ -1,0 +1,443 @@
+"""Read-only proxy client for fetching historical candles via EC2's broker session.
+
+Lives under ``src/broker/common/`` so all network transport stays inside the
+approved broker transport boundary without touching any EC2 candle database.
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import contextvars
+import json
+import os
+import shlex
+import socket
+import ssl
+import struct
+import subprocess
+import time
+import urllib.parse
+import uuid
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from typing import Any
+
+_SUSPEND_REMOTE_PROXY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "vayren_suspend_remote_proxy", default=False
+)
+
+
+@contextlib.contextmanager
+def suspend_remote_proxy() -> Iterator[None]:
+    """Suppress remote proxy lookups inside server-side snapshot projection."""
+    token = _SUSPEND_REMOTE_PROXY.set(True)
+    try:
+        yield
+    finally:
+        _SUSPEND_REMOTE_PROXY.reset(token)
+
+
+class _WsConn:
+    """Minimal RFC 6455 stdlib WebSocket client (zero third-party dependencies)."""
+
+    def __init__(self, url: str, *, open_timeout: float = 10.0) -> None:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+        if not host:
+            raise ValueError(f"Invalid WebSocket URL: {url!r}")
+        use_tls = parsed.scheme == "wss"
+        port = parsed.port or (443 if use_tls else 80)
+        path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        raw = socket.create_connection((host, port), timeout=open_timeout)
+        try:
+            sock: socket.socket = (
+                ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+                if use_tls
+                else raw
+            )
+        except Exception:
+            raw.close()
+            raise
+        self._sock = sock
+        self._buf = bytearray()
+        try:
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host_hdr = parsed.netloc or host
+            sock.sendall(
+                (
+                    f"GET {path} HTTP/1.1\r\n"
+                    f"Host: {host_hdr}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("latin-1")
+            )
+            hdr = b""
+            while b"\r\n\r\n" not in hdr:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("WebSocket handshake closed by peer")
+                hdr += chunk
+                if len(hdr) > 16_384:
+                    raise ConnectionError("WebSocket handshake headers too large")
+            head, tail = hdr.split(b"\r\n\r\n", 1)
+            if tail:
+                self._buf.extend(tail)
+            status = head.split(b"\r\n", 1)[0]
+            if b"101" not in status:
+                raise ConnectionError(f"WebSocket handshake rejected: {status!r}")
+        except Exception:
+            sock.close()
+            raise
+
+    def __enter__(self) -> _WsConn:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        with contextlib.suppress(OSError):
+            self._sock.close()
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        length = len(payload)
+        if length < 126:
+            header = bytes([0x80 | (opcode & 0x0F), 0x80 | length])
+        elif length < 65_536:
+            header = bytes([0x80 | (opcode & 0x0F), 0x80 | 126]) + struct.pack("!H", length)
+        else:
+            header = bytes([0x80 | (opcode & 0x0F), 0x80 | 127]) + struct.pack("!Q", length)
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(header + mask + masked)
+
+    def send(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def _recv_exact(self, count: int) -> bytes:
+        while len(self._buf) < count:
+            chunk = self._sock.recv(max(4096, count - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("WebSocket closed by peer")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:count])
+        del self._buf[:count]
+        return out
+
+    def recv(self, timeout: float = 10.0) -> str:
+        self._sock.settimeout(timeout)
+        fragments: list[bytes] = []
+        while True:
+            hdr = self._recv_exact(2)
+            fin = (hdr[0] & 0x80) != 0
+            opcode = hdr[0] & 0x0F
+            masked = (hdr[1] & 0x80) != 0
+            length = hdr[1] & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._recv_exact(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._recv_exact(8))
+            mask_key = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length) if length else b""
+            if masked:
+                payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x8:
+                raise ConnectionError("WebSocket closed by server")
+            if opcode == 0x9:
+                with contextlib.suppress(OSError):
+                    self._send_frame(0xA, payload[:125])
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x0):
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8")
+
+
+class RemoteBrokerError(RuntimeError):
+    """Preserves HTTP status / circuit-open metadata from the EC2 broker proxy."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        retry_after_s: float | None = None,
+        retry_at: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.retry_after_s = retry_after_s
+        self.retry_at = retry_at
+
+
+def _error_text(payload: dict[str, Any], default: str) -> str:
+    return str(payload.get("detail") or payload.get("message") or default)
+
+
+def _remote_credentials() -> tuple[str, str] | None:
+    if _SUSPEND_REMOTE_PROXY.get():
+        return None
+    url = os.environ.get("VAYREN_REMOTE_URL", "").strip()
+    token = os.environ.get("VAYREN_REMOTE_TOKEN", "").strip()
+    if not url or not token:
+        return None
+    return url, token
+
+
+def _remote_snapshot_broker() -> tuple[str, str]:
+    """Read ``broker_session`` from EC2's live snapshot (never touches DBs)."""
+    creds = _remote_credentials()
+    if creds is None:
+        return "", ""
+    url, token = creds
+    with _WsConn(url, open_timeout=10) as ws:
+        ws.send(
+            json.dumps(
+                {
+                    "type": "hello",
+                    "v": 1,
+                    "ts": datetime.now(UTC).isoformat(),
+                    "payload": {"token": token, "client": "vayren-local-download"},
+                }
+            )
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            payload = msg.get("payload") or {}
+            if mtype == "error":
+                return "", _error_text(payload, "EC2 gateway error")
+            if mtype == "snapshot":
+                snap = payload.get("snapshot") or {}
+                bs = snap.get("broker_session") or {}
+                bid = str(bs.get("broker_id") or "").strip().lower()
+                state = str(bs.get("state") or "").strip().upper()
+                auth_valid = bs.get("auth_valid")
+                if (
+                    bid
+                    and bid != "paper"
+                    and (state == "CONNECTED" or (state == "DEGRADED" and auth_valid is True))
+                ):
+                    return bid, ""
+                return "", (
+                    f"Connect broker in SYSTEM — EC2 {bid or 'broker'} is {state or 'disconnected'}"
+                )
+    return "", "Timed out reading EC2 broker status"
+
+
+def _ssh_broker_history(op: str, **params: Any) -> dict[str, Any]:
+    """Read-only fallback over SSH when live EC2 gateway predates ``broker_history``."""
+    host = os.environ.get("VAYREN_REMOTE_SSH_HOST", "vayren").strip() or "vayren"
+    req_json = json.dumps({"op": op, **params})
+    script = (
+        "import json, sys\n"
+        "sys.path.insert(0, '/home/ubuntu/vayren-core/src')\n"
+        "from datetime import datetime\n"
+        "from pathlib import Path\n"
+        "from app.services.broker_manager import BrokerManager\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "data_dir = '/home/ubuntu/.vayren/data'\n"
+        "sel = json.loads((Path(data_dir) / 'broker_selection.json').read_text(encoding='utf-8'))\n"
+        "bid = str(sel.get('name') or '').strip().lower()\n"
+        "mgr = BrokerManager(data_dir)\n"
+        "try:\n"
+        "    ad = mgr.read_only_adapter(bid)\n"
+        "    if ad is None:\n"
+        "        print(json.dumps({'ok': False, 'error': f'No EC2 session for {bid}'}))\n"
+        "    elif req['op'] == 'resolve_nse_symbols':\n"
+        "        syms = [str(s).strip().upper() for s in (req.get('symbols') or [])\n"
+        "                if str(s).strip()]\n"
+        "        rows = (list(ad.resolve_nse_symbols(syms))\n"
+        "                if hasattr(ad, 'resolve_nse_symbols') else list(ad.nse_instruments()))\n"
+        "        wanted = set(syms)\n"
+        "        if wanted:\n"
+        "            rows = [r for r in rows\n"
+        "                    if str(r.get('tradingsymbol') or '').strip().upper() in wanted]\n"
+        "        print(json.dumps({'ok': True, 'broker_id': bid, 'rows': rows}))\n"
+        "    elif req['op'] == 'fetch_candles':\n"
+        "        s = datetime.fromisoformat(req['start_iso'])\n"
+        "        e = datetime.fromisoformat(req['end_iso'])\n"
+        "        raw = list(ad.fetch_candles(req['symbol'], req['interval'], s, e))\n"
+        "        out = [\n"
+        "            {\n"
+        "                'date': (r['date'].isoformat() if isinstance(r.get('date'), datetime)\n"
+        "                         else str(r.get('date') or '')),\n"
+        "                'open': float(r['open']),\n"
+        "                'high': float(r['high']),\n"
+        "                'low': float(r['low']),\n"
+        "                'close': float(r['close']),\n"
+        "                'volume': int(r['volume']),\n"
+        "            }\n"
+        "            for r in raw\n"
+        "        ]\n"
+        "        print(json.dumps({'ok': True, 'broker_id': bid, 'candles': out}))\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({\n"
+        "        'ok': False,\n"
+        "        'broker_id': bid,\n"
+        "        'http_status': getattr(exc, 'http_status', None),\n"
+        "        'error': str(exc),\n"
+        "        'retry_after_s': getattr(exc, 'retry_after_s', None),\n"
+        "        'retry_at': getattr(exc, 'retry_at', None),\n"
+        "    }))\n"
+        "finally:\n"
+        "    mgr._worker.stop()\n"
+    )
+    py_cmd = f"/home/ubuntu/vayren-core/.venv/bin/python -c {shlex.quote(script)}"
+    proc = subprocess.run(
+        [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            host,
+            f"cd /home/ubuntu/vayren-core && {py_cmd}",
+        ],
+        input=req_json,
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err_msg = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"EC2 SSH broker proxy failed: {err_msg}")
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError("EC2 SSH broker proxy returned empty output")
+    return dict(json.loads(lines[-1]))
+
+
+def _remote_rpc(op: str, **params: Any) -> dict[str, Any]:
+    creds = _remote_credentials()
+    if creds is None:
+        raise RuntimeError("Remote broker URL/token not configured")
+    url, token = creds
+    req_id = f"bh-{uuid.uuid4().hex[:12]}"
+    ts = datetime.now(UTC).isoformat()
+    with _WsConn(url, open_timeout=10) as ws:
+        ws.send(
+            json.dumps(
+                {
+                    "type": "hello",
+                    "v": 1,
+                    "ts": ts,
+                    "payload": {"token": token, "client": "vayren-local-download"},
+                }
+            )
+        )
+        welcome = json.loads(ws.recv(timeout=10))
+        if welcome.get("type") == "error":
+            raise RuntimeError(_error_text(welcome.get("payload") or {}, "auth failed"))
+        ws.send(
+            json.dumps(
+                {
+                    "type": "command",
+                    "v": 1,
+                    "ts": datetime.now(UTC).isoformat(),
+                    "request_id": req_id,
+                    "payload": {
+                        "action": "broker_history",
+                        "params": {"op": op, **params},
+                    },
+                }
+            )
+        )
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            payload = msg.get("payload") or {}
+            msg_req_id = msg.get("request_id") or payload.get("request_id")
+            if mtype == "command_result" and msg_req_id == req_id:
+                bh = payload.get("broker_history")
+                if isinstance(bh, dict):
+                    return bh
+                return {"ok": bool(payload.get("ok", False)), "error": payload.get("detail", "")}
+            if mtype == "error" and msg_req_id in (req_id, None):
+                code = str(payload.get("code") or "")
+                message = _error_text(payload, "remote command error")
+                if code == "UNKNOWN_COMMAND" and op != "status":
+                    return _ssh_broker_history(op, **params)
+                raise RuntimeError(message)
+    raise TimeoutError(f"Timed out waiting for remote broker_history ({op})")
+
+
+_REMOTE_STATUS_CACHE: tuple[float, str, str] | None = None
+
+
+def remote_broker_status(*, max_age_s: float = 2.0) -> tuple[str, str]:
+    """Return ``(broker_id, error)`` from EC2's connected broker."""
+    global _REMOTE_STATUS_CACHE
+    if _remote_credentials() is None:
+        return "", ""
+    now = time.monotonic()
+    if _REMOTE_STATUS_CACHE is not None and (now - _REMOTE_STATUS_CACHE[0]) < max_age_s:
+        return _REMOTE_STATUS_CACHE[1], _REMOTE_STATUS_CACHE[2]
+    try:
+        bid, err = _remote_snapshot_broker()
+        _REMOTE_STATUS_CACHE = (now, bid, err)
+        return bid, err
+    except Exception as exc:
+        err = f"Remote broker status unavailable: {exc}"
+        _REMOTE_STATUS_CACHE = (now, "", err)
+        return "", err
+
+
+class RemoteBrokerHistoryAdapter:
+    """Read-only proxy to EC2's connected broker for local desktop candle downloads."""
+
+    def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+        res = _remote_rpc("resolve_nse_symbols", symbols=list(symbols))
+        if not res.get("ok"):
+            raise RemoteBrokerError(
+                str(res.get("error") or "symbol resolution failed"),
+                http_status=res.get("http_status"),
+                retry_after_s=res.get("retry_after_s"),
+                retry_at=res.get("retry_at"),
+            )
+        return list(res.get("rows") or [])
+
+    def fetch_candles(
+        self, symbol: str, interval: str, start: datetime, end: datetime
+    ) -> list[dict[str, Any]]:
+        res = _remote_rpc(
+            "fetch_candles",
+            symbol=symbol,
+            interval=interval,
+            start_iso=start.isoformat(),
+            end_iso=end.isoformat(),
+        )
+        if not res.get("ok"):
+            raise RemoteBrokerError(
+                str(res.get("error") or "historical fetch failed"),
+                http_status=res.get("http_status"),
+                retry_after_s=res.get("retry_after_s"),
+                retry_at=res.get("retry_at"),
+            )
+        out: list[dict[str, Any]] = []
+        for row in res.get("candles") or []:
+            out.append(
+                {
+                    "date": datetime.fromisoformat(str(row["date"])),
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": int(row["volume"]),
+                }
+            )
+        return out
+
+
+__all__ = [
+    "RemoteBrokerError",
+    "RemoteBrokerHistoryAdapter",
+    "remote_broker_status",
+]

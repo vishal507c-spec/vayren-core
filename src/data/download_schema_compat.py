@@ -10,8 +10,10 @@ inventing boundary dates. It is deliberately outside
 
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -56,15 +58,27 @@ def ensure_history_boundaries(path: str | Path) -> bool:
         conn.close()
 
 
-def ensure_download_schema(data_dir: str) -> dict[str, Any]:
-    """Repair every legacy candle DB in ``data_dir``; return an honest summary."""
+def ensure_download_schema(
+    data_dir: str,
+    *,
+    symbols: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Repair legacy candle DBs in ``data_dir``; return an honest summary."""
     root = Path(data_dir)
     checked = 0
     repaired: list[str] = []
     failed: list[str] = []
     if root.is_dir():
-        for db in sorted(root.glob("*.db")):
-            if db.name.endswith(_BACKUP_SUFFIX):
+        if symbols is not None:
+            targets: list[Path] = []
+            for sym in symbols:
+                safe = re.sub(r"[^A-Za-z0-9_]", "", str(sym or "").strip().upper())
+                if safe:
+                    targets.append(root / f"{safe}.db")
+        else:
+            targets = sorted(root.glob("*.db"))
+        for db in targets:
+            if not db.is_file() or db.name.endswith(_BACKUP_SUFFIX):
                 continue
             checked += 1
             try:

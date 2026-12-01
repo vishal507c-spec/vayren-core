@@ -12,6 +12,7 @@ import csv
 import logging
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from app.services.download_universe_service import DownloadUniverseService
+from data import download_broker_adapter as broker_adapter
 from data import download_schema_compat as schema_compat
 from data import historical_download_engine as engine_module
 
@@ -96,7 +98,7 @@ class HistoricalDownloadService:
         self._selected: list[str] = []
         self._universe_source = ""
         self._universe_error = ""
-        self._coverage_cache: dict[str, tuple[int, int, tuple[str, str] | None]] = {}
+        self._coverage_cache: dict[str, tuple[int, int, tuple[int, str, str, bool] | None]] = {}
         self._interval_items: list[str] = list(_DISPLAY_TO_KITE)
         self._interval = "15m"
         self._from_display = ""
@@ -107,6 +109,7 @@ class HistoricalDownloadService:
         self._status: dict[str, Any] = self._empty_status()
         # SYSTEM UI is the ONLY broker authority. No selector state is kept here.
         self._broker_id = ""
+        self._broker_is_remote = False
         self._broker_block = ""
         self._broker_aborted = False
         self._last_error = ""
@@ -187,37 +190,52 @@ class HistoricalDownloadService:
         return found
 
     def _connected_broker(self) -> str:
-        """Resolve the authoritative SYSTEM broker; never fall back/switch."""
+        """Resolve the authoritative SYSTEM broker (local first, then EC2 proxy)."""
+        local_err: RuntimeError | None = None
         manager = self._broker_manager
         if manager is None:
-            raise RuntimeError("Connect broker in SYSTEM")
-        try:
-            snapshot = manager.snapshot() or {}
-            broker_id = str(snapshot.get("active_broker") or "").strip()
-            if not broker_id or broker_id == "paper":
-                raise RuntimeError("Connect broker in SYSTEM")
-            if not manager.is_connected(broker_id):
-                raise RuntimeError(f"Connect broker in SYSTEM — {broker_id} is disconnected")
-            get_session = getattr(manager, "get_session_snapshot", None)
-            if not callable(get_session):
-                raise RuntimeError(
-                    f"Broker {broker_id} is selected but not authenticated in SYSTEM"
-                )
-            raw_session = get_session(broker_id) or {}
-            session = raw_session if isinstance(raw_session, dict) else {}
-        except RuntimeError:
-            raise
-        except Exception:
-            raise RuntimeError("Connect broker in SYSTEM — broker state unavailable") from None
-        state = str(session.get("state") or "").strip()
-        auth_valid = session.get("auth_valid")
-        # ``auth_valid`` is the unified session's authority (DEGRADED keeps it
-        # true: REST history still works while a websocket leg recovers).
-        if auth_valid is False or (
-            auth_valid is None and state and state not in ("CONNECTED", "DEGRADED")
-        ):
-            raise RuntimeError(f"Broker {broker_id} is selected but not authenticated in SYSTEM")
-        return broker_id
+            local_err = RuntimeError("Connect broker in SYSTEM")
+        else:
+            try:
+                snapshot = manager.snapshot() or {}
+                broker_id = str(snapshot.get("active_broker") or "").strip()
+                if not broker_id or broker_id == "paper":
+                    raise RuntimeError("Connect broker in SYSTEM")
+                if not manager.is_connected(broker_id):
+                    raise RuntimeError(f"Connect broker in SYSTEM — {broker_id} is disconnected")
+                get_session = getattr(manager, "get_session_snapshot", None)
+                if not callable(get_session):
+                    raise RuntimeError(
+                        f"Broker {broker_id} is selected but not authenticated in SYSTEM"
+                    )
+                raw_session = get_session(broker_id) or {}
+                session = raw_session if isinstance(raw_session, dict) else {}
+                state = str(session.get("state") or "").strip()
+                auth_valid = session.get("auth_valid")
+                # ``auth_valid`` is the unified session's authority (DEGRADED keeps it
+                # true: REST history still works while a websocket leg recovers).
+                if auth_valid is False or (
+                    auth_valid is None and state and state not in ("CONNECTED", "DEGRADED")
+                ):
+                    raise RuntimeError(
+                        f"Broker {broker_id} is selected but not authenticated in SYSTEM"
+                    )
+                self._broker_is_remote = False
+                return broker_id
+            except RuntimeError as exc:
+                local_err = exc
+            except Exception:
+                local_err = RuntimeError("Connect broker in SYSTEM — broker state unavailable")
+
+        remote_id, remote_err = broker_adapter.remote_broker_status()
+        if remote_id:
+            self._broker_is_remote = True
+            return remote_id
+        self._broker_is_remote = False
+        if remote_err:
+            raise RuntimeError(remote_err)
+        assert local_err is not None
+        raise local_err
 
     def refresh_broker_state(self) -> str:
         """Re-read SYSTEM on every snapshot so a switch/disconnect is visible."""
@@ -248,8 +266,19 @@ class HistoricalDownloadService:
             healthy = False
             reason = "SYSTEM broker changed or disconnected - download stopped"
             try:
-                manager = self._broker_manager
-                if manager is not None:
+                if self._broker_is_remote:
+                    remote_id, remote_err = broker_adapter.remote_broker_status(max_age_s=2.0)
+                    if remote_id == expected_broker:
+                        healthy = True
+                    elif remote_id:
+                        reason = (
+                            f"SYSTEM broker changed or disconnected "
+                            f"(active broker switched from {broker_id} to {remote_id})"
+                        )
+                    elif remote_err:
+                        reason = remote_err
+                elif self._broker_manager is not None:
+                    manager = self._broker_manager
                     snap = manager.snapshot() or {}
                     active = str(snap.get("active_broker") or "").strip().lower()
                     if active != expected_broker:
@@ -340,7 +369,7 @@ class HistoricalDownloadService:
             # Legacy candle DBs predate the boundary columns the engine reads.
             # Repair in place (with a one-time backup) BEFORE the engine opens
             # them; the preserved engine itself is untouched.
-            migration = schema_compat.ensure_download_schema(self._data_dir)
+            migration = schema_compat.ensure_download_schema(self._data_dir, symbols=self._selected)
             if migration["repaired"] or migration["failed"]:
                 self._note(
                     "Database compatibility: "
@@ -450,32 +479,29 @@ class HistoricalDownloadService:
             self._thread.start()
             return {"ok": True, "broker": broker_id}
 
-    def _db_actual_bounds_str(self, symbol: str) -> str:
-        """Read actual MIN(candle_time)/MAX(candle_time) directly from the candle DB."""
+    def _verified_db_path(self, symbol: str) -> str:
+        """Exact candle DB path used by the engine inside ``self._data_dir``."""
         sym = str(symbol or "").strip().upper()
         if not sym:
+            return ""
+        safe = re.sub(r"[^A-Za-z0-9_]", "", sym)
+        if not safe:
+            return ""
+        return os.path.abspath(os.path.join(self._data_dir, f"{safe}.db"))
+
+    def _db_source_label(self, path: str) -> str:
+        host = socket.gethostname() or "localhost"
+        return f"{host}:{os.path.abspath(path)}"
+
+    def _db_actual_bounds_str(self, symbol: str) -> str:
+        """Read actual MIN(candle_time)/MAX(candle_time) directly from the candle DB."""
+        path = self._verified_db_path(symbol)
+        if not path or not os.path.isfile(path):
             return "No candles in DB yet"
-        candidates = [
-            os.path.join(self._data_dir, f"{re.sub(r'[^A-Za-z0-9_]', '', sym)}.db"),
-            os.path.join(self._data_dir, f"{re.sub(r'[^A-Za-z0-9_-]', '', sym)}.db"),
-        ]
-        path = next((p for p in candidates if os.path.isfile(p)), "")
-        if not path:
+        stats = self._coverage_of(str(symbol or "").strip().upper(), path)
+        if stats is None or stats[0] <= 0:
             return "No candles in DB yet"
-        conn = None
-        try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-            raw = conn.execute(
-                "SELECT MIN(candle_time), MAX(candle_time), COUNT(*) FROM ohlcv"
-            ).fetchone()
-            if not raw or not raw[2] or not raw[0] or not raw[1]:
-                return "No candles in DB yet"
-            return f"{str(raw[0])[:16]} → {str(raw[1])[:16]}"
-        except sqlite3.Error:
-            return "No candles in DB yet"
-        finally:
-            if conn is not None:
-                conn.close()
+        return f"{stats[1][:16]} → {stats[2][:16]}"
 
     def _populate_complete_stats(self) -> None:
         with self._lock:
@@ -733,11 +759,11 @@ class HistoricalDownloadService:
             elif wire.startswith("dl:day:"):
                 self._note("UI date is display-only; the engine derives its own coverage.")
             elif wire in ("dl:coverage", "dl:view-coverage"):
-                self._note("Coverage is derived from candle DBs on every engine start.")
+                self._populate_coverage_status()
         return {"ok": True}
 
-    def _coverage_of(self, symbol: str, path: str) -> tuple[str, str] | None:
-        """Cached MIN/MAX for one DB; re-read only when the file actually changes."""
+    def _coverage_of(self, symbol: str, path: str) -> tuple[int, str, str, bool] | None:
+        """Cached (COUNT, MIN, MAX, listing_verified) for one DB."""
         try:
             stat = os.stat(path)
             fingerprint = (stat.st_mtime_ns, stat.st_size)
@@ -746,13 +772,25 @@ class HistoricalDownloadService:
         cached = self._coverage_cache.get(symbol)
         if cached is not None and cached[:2] == fingerprint:
             return cached[2]
-        row: tuple[str, str] | None = None
+        row: tuple[int, str, str, bool] | None = None
         conn = None
         try:
             conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-            raw = conn.execute("SELECT MIN(candle_time), MAX(candle_time) FROM ohlcv").fetchone()
-            if raw and all(isinstance(value, str) and value for value in raw):
-                row = (str(raw[0])[:10], str(raw[1])[:10])
+            raw = conn.execute(
+                "SELECT COUNT(*), MIN(candle_time), MAX(candle_time) FROM ohlcv"
+            ).fetchone()
+            if raw and int(raw[0] or 0) > 0 and isinstance(raw[1], str) and isinstance(raw[2], str):
+                listing_verified = False
+                try:
+                    b = conn.execute(
+                        "SELECT boundary_date, verified FROM history_boundaries "
+                        "WHERE boundary_type='LISTING_START'"
+                    ).fetchone()
+                    if b and int(b[1] or 0) == 1 and str(b[0] or "") <= str(raw[1])[:10]:
+                        listing_verified = True
+                except sqlite3.Error:
+                    listing_verified = False
+                row = (int(raw[0]), str(raw[1]), str(raw[2]), listing_verified)
         except sqlite3.Error:
             row = None
         finally:
@@ -761,48 +799,125 @@ class HistoricalDownloadService:
         self._coverage_cache[symbol] = (fingerprint[0], fingerprint[1], row)
         return row
 
-    def _coverage_text(self) -> str:
-        """Read-only, bounded projection of the range the engine will use.
-
-        The engine derives its target from ``MAX_HISTORY_YEARS`` and fills
-        head/tail gaps from the per-symbol candle DBs. Nothing here changes
-        that logic; the panel only reports a SMALL, clearly-labelled sample of
-        existing candles so a 3,143-symbol Select All cannot freeze the UI.
-        """
-        if not self._selected:
-            return "Select stocks to see engine-derived coverage."
+    def _collect_selection_coverage(self) -> dict[str, Any]:
+        """Read-only coverage summary using the exact verified engine DB path."""
         target_from = engine_module.target_start_dt().date().isoformat()
         target_to = datetime.now().date().isoformat()
         paths: list[tuple[str, str]] = []
         for symbol in self._selected:
-            safe = re.sub(r"[^A-Za-z0-9_-]", "", symbol)
-            path = os.path.join(self._data_dir, f"{safe}.db")
-            if os.path.isfile(path):
+            path = self._verified_db_path(symbol)
+            if path and os.path.isfile(path):
                 paths.append((symbol, path))
-        total = len(paths)
-        sampled = total > _COVERAGE_SAMPLE_LIMIT
-        if sampled:
-            paths = paths[:_COVERAGE_SAMPLE_LIMIT]
-        rows: list[tuple[str, str]] = []
-        if paths:
-            with ThreadPoolExecutor(max_workers=min(8, len(paths))) as pool:
-                for row in pool.map(lambda item: self._coverage_of(*item), paths):
-                    if row is not None:
-                        rows.append(row)
-        earliest = min((row[0] for row in rows), default=None)
-        latest = max((row[1] for row in rows), default=None)
+        total_dbs = len(paths)
+        sampled = total_dbs > _COVERAGE_SAMPLE_LIMIT
+        sample_paths = paths[:_COVERAGE_SAMPLE_LIMIT] if sampled else paths
+        stats_list: list[tuple[int, str, str, bool]] = []
+        if sample_paths:
+            with ThreadPoolExecutor(max_workers=min(8, len(sample_paths))) as pool:
+                for item in pool.map(lambda pair: self._coverage_of(*pair), sample_paths):
+                    if item is not None:
+                        stats_list.append(item)
+        total_rows = sum(s[0] for s in stats_list)
+        first_ts = min((s[1] for s in stats_list), default="")
+        last_ts = max((s[2] for s in stats_list), default="")
+        all_head_verified = bool(stats_list) and all(s[3] for s in stats_list)
+        if len(self._selected) == 1:
+            single_path = self._verified_db_path(self._selected[0])
+            target_path = single_path or self._data_dir
+        else:
+            target_path = self._data_dir
+        db_source = self._db_source_label(target_path)
+        return {
+            "target_from": target_from,
+            "target_to": target_to,
+            "total_dbs": total_dbs,
+            "sampled": sampled,
+            "sample_count": len(sample_paths),
+            "total_rows": total_rows,
+            "first_ts": first_ts,
+            "last_ts": last_ts,
+            "head_verified": all_head_verified,
+            "db_source": db_source,
+        }
+
+    def _populate_coverage_status(self) -> None:
+        if not self._selected:
+            self._status["mode"] = "coverage"
+            self._status["cov_symbol"] = "None selected"
+            self._status["cov_interval"] = self._interval
+            self._status["cov_range"] = f"DB source: {self._db_source_label(self._data_dir)}"
+            self._status["cov_coverage"] = "Select at least one stock to check DB coverage."
+            self._status["cov_rows"] = "0 saved rows"
+            self._note("Select at least one stock to check DB coverage.")
+            return
+        cov = self._collect_selection_coverage()
+        sym_label = (
+            self._selected[0]
+            if len(self._selected) == 1
+            else f"{len(self._selected)} selected (first: {self._selected[0]})"
+        )
+        first_ts = cov["first_ts"]
+        last_ts = cov["last_ts"]
+        total_rows = cov["total_rows"]
+        if first_ts and last_ts:
+            earliest_d = first_ts[:10]
+            latest_d = last_ts[:10]
+            gaps: list[str] = []
+            if cov["target_from"] < earliest_d and not cov.get("head_verified"):
+                gaps.append(f"missing head {cov['target_from']}..{earliest_d}")
+            if latest_d < cov["target_to"]:
+                gaps.append(f"missing tail {latest_d}..{cov['target_to']}")
+            gap_note = f" ({', '.join(gaps)})" if gaps else " (complete)"
+            cov_text = f"First: {first_ts} | Last: {last_ts}{gap_note}"
+        else:
+            cov_text = "No candles in DB yet"
+        rows_label = f"{total_rows:,} saved rows"
+        if cov["sampled"]:
+            rows_label += f" (first {cov['sample_count']} of {cov['total_dbs']} DBs)"
+        self._status["mode"] = "coverage"
+        self._status["cov_symbol"] = sym_label
+        self._status["cov_interval"] = self._interval
+        self._status["cov_range"] = (
+            f"DB source: {cov['db_source']} | Target: {cov['target_from']} → {cov['target_to']}"
+        )
+        self._status["cov_coverage"] = cov_text
+        self._status["cov_rows"] = rows_label
+        self._note(
+            f"[Coverage] {sym_label} [{self._interval}] | "
+            f"{cov['db_source']} | {rows_label} | {cov_text}"
+        )
+
+    def _coverage_text(self, cov: dict[str, Any] | None = None) -> str:
+        """Read-only, bounded projection of the range the engine will use."""
+        if not self._selected:
+            return "Select stocks to see engine-derived coverage."
+        info = cov if cov is not None else self._collect_selection_coverage()
+        target_from = info["target_from"]
+        target_to = info["target_to"]
         scope = (
-            f" (sample: first {len(paths)} of {total} selected DBs; engine derives full coverage)"
-            if sampled
+            f" (sample: first {info['sample_count']} of {info['total_dbs']} "
+            "selected DBs; engine derives full coverage)"
+            if info["sampled"]
             else ""
         )
         prefix = f"Engine-derived from candle DBs{scope}: target {target_from} to {target_to}"
-        if earliest is None or latest is None:
-            return f"{prefix}; no candles yet. FROM/TO controls are display-only."
-        head = f"; missing head {target_from}..{earliest}" if target_from < earliest else ""
+        if not info["first_ts"] or not info["last_ts"]:
+            return (
+                f"{prefix}; no candles yet. DB source: {info['db_source']}. "
+                "FROM/TO controls are display-only."
+            )
+        earliest = info["first_ts"][:10]
+        latest = info["last_ts"][:10]
+        head = (
+            f"; missing head {target_from}..{earliest}"
+            if target_from < earliest and not info.get("head_verified")
+            else ""
+        )
         tail = f"; missing tail {latest}..{target_to}" if latest < target_to else ""
         return (
             f"{prefix}; existing {earliest} to {latest}{head}{tail}. "
+            f"DB source: {info['db_source']}; saved {info['total_rows']:,} rows "
+            f"({info['first_ts']} → {info['last_ts']}). "
             "FROM/TO controls are display-only."
         )
 
@@ -862,12 +977,14 @@ class HistoricalDownloadService:
             )
             if universe and catalog_error:
                 universe_text += f" — {catalog_error}"
+            cov = self._collect_selection_coverage() if selected else None
+            plan_rows = f"{cov['total_rows']:,} saved" if cov is not None else ""
             plan = {
                 "stocks": str(len(selected)),
                 "interval": self._interval,
-                "range": self._coverage_text(),
+                "range": self._coverage_text(cov),
                 "days": "",
-                "rows": "",
+                "rows": plan_rows,
                 "universe": universe_text,
                 "error": error,
             }
