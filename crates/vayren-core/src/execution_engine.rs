@@ -232,6 +232,23 @@ impl ExecutionEngine {
             .get(client_order_id)
             .expect("checked above")
             .clone();
+        if order_state::is_terminal(order.state) {
+            if !order_state::is_terminal(target) {
+                return Err(format!(
+                    "cannot reactivate terminal order {client_order_id}: {} -> {broker_state}",
+                    state_name(order.state)
+                ));
+            }
+            if order.state == order_state::FILLED
+                && target != order_state::FILLED
+                && order.quantity > 0.0
+                && order.filled_qty >= order.quantity - 1e-9
+            {
+                return Err(format!(
+                    "cannot downgrade filled order {client_order_id}: FILLED -> {broker_state}"
+                ));
+            }
+        }
         let why = if reason.is_empty() {
             "reconciled"
         } else {
@@ -239,8 +256,14 @@ impl ExecutionEngine {
         };
         // Direct stamp: Python's `with_state` bypasses the table here, so any
         // non-UNKNOWN target resolves (UNKNOWN sources included).
-        let mut updated = BrokerOrder {
+        let merged_qty = order.filled_qty.max(broker_filled_qty);
+        let updated = BrokerOrder {
             state: target,
+            filled_qty: if merged_qty > 0.0 {
+                merged_qty
+            } else {
+                order.filled_qty
+            },
             reason: if why.is_empty() {
                 order.reason.clone()
             } else {
@@ -253,9 +276,6 @@ impl ExecutionEngine {
             },
             ..order
         };
-        if broker_filled_qty != 0.0 {
-            updated.filled_qty = broker_filled_qty;
-        }
         self.orders
             .insert(client_order_id.to_string(), updated.clone());
         Ok(updated)

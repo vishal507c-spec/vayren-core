@@ -378,6 +378,11 @@ class FyersSessionAdapter:
             str, float
         ] = {}  # Max cumulative filled qty emitted across OnOrders/OnTrades/REST
         self._order_trade_cum: dict[str, float] = {}  # Cumulative tradedQty across unique OnTrades
+        #: Known client order ids restored from checkpoint/journal for hash-tag lookup.
+        self._known_client_ids: set[str] = set()
+        #: Confirmed terminal broker statuses keyed by broker_order_id and client_order_id.
+        #: Guards WS/REST diffs against late stale WORKING/OPEN frames after CANCELLED/FILLED.
+        self._terminal_order_statuses: dict[str, str] = {}
 
     # ── capabilities & environment ─────────────────────────────────────
 
@@ -937,9 +942,13 @@ class FyersSessionAdapter:
 
         status = order.get("status")
         state = _order_status(status)
+        known_terminal = self._is_confirmed_terminal(tag, order_id)
+        if state in _TERMINAL_STATUS_NAMES:
+            self._remember_terminal_order(tag, order_id, state)
         # The order socket and the REST order book read the SAME status table:
         # 4 transit and 6 pending mean the venue still works the order.
-        if state == STATUS_OPEN:
+        # Ignore late WORKING/OPEN ack frames once a terminal state is confirmed.
+        if state == STATUS_OPEN and known_terminal is None:
             events.append(
                 {
                     "type": "ack",
@@ -1263,9 +1272,15 @@ class FyersSessionAdapter:
     def trades(self, *, bypass_circuit: bool = False) -> list[dict[str, Any]]:
         """Normalized executed fills from FYERS `/tradebook` (empty when none)."""
         body = self._get("tradebook", bypass_circuit=bypass_circuit)
-        if body.get("s") == "no_data":
+        status_flag = body.get("s")
+        if status_flag not in ("ok", "no_data"):
+            raise BrokerError(
+                f"tradebook response incomplete or unconfirmed (s={status_flag!r})",
+                code=ErrorCode.NETWORK_ERROR,
+            )
+        if status_flag == "no_data":
             return []
-        if body.get("s") == "ok" and "tradeBook" not in body:
+        if status_flag == "ok" and "tradeBook" not in body:
             return []
         rows = self._required_rows(body, "tradeBook", "tradebook")
         return [self._normalized_trade(row) for row in rows if isinstance(row, dict)]
@@ -1443,6 +1458,12 @@ class FyersSessionAdapter:
 
     def _required_rows(self, body: dict[str, Any], key: str, context: str) -> list[Any]:
         """A missing/!list account field is an unreadable response, not \"flat\"."""
+        status_flag = body.get("s")
+        if status_flag not in ("ok", "no_data"):
+            raise BrokerError(
+                f"{context} response incomplete or unconfirmed (s={status_flag!r})",
+                code=ErrorCode.NETWORK_ERROR,
+            )
         rows = body.get(key)
         if not isinstance(rows, list):
             raise BrokerError(f"{context} response missing {key}", code=ErrorCode.NETWORK_ERROR)
@@ -1886,12 +1907,14 @@ class FyersSessionAdapter:
         if client_order_id in self._seen_client_ids:
             return self._seen_client_ids[client_order_id]
 
-        # Idempotency check 2: active open orders tag scan. The scan is a
+        # Idempotency check 2: active or already-filled orders tag scan. The scan is a
         # read: for a protective exit it is attempted even when the read
         # circuit is open (bypass_circuit), because the duplicate check must
         # not silently disappear — an unreadable order book still fails the
         # protective order, it just gets the chance to be sent.
-        adopted = self._find_by_tag(client_order_id, bypass_circuit=protective)
+        # If the first order filled whose HTTP response was lost, filled_ok=True
+        # adopts that filled broker_order_id instead of placing a duplicate order.
+        adopted = self._find_by_tag(client_order_id, bypass_circuit=protective, filled_ok=True)
         if adopted is not None:
             self._seen_client_ids[client_order_id] = adopted
             self._remember_order_intent(adopted, "protective" if protective else "entry")
@@ -2311,10 +2334,66 @@ class FyersSessionAdapter:
 
     def _tag_candidates(self) -> tuple[str, ...]:
         """Internal ids this adapter knows, for hash-tag reverse matching."""
-        return tuple(self._seen_client_ids.keys())
+        return tuple(dict.fromkeys((*self._seen_client_ids.keys(), *self._known_client_ids)))
+
+    def seed_known_orders(self, pairs: Iterable[tuple[str, str, str]]) -> None:
+        """Hydrate persisted (client_order_id, broker_order_id, state) identities on recovery.
+
+        Restores reverse hash-tag matching across restarts, prevents resending an
+        already-filled order whose response was lost, and guards confirmed
+        terminal orders against late stale WORKING frames.
+        """
+        for client_order_id, broker_order_id, state in pairs:
+            cid = str(client_order_id or "").strip()
+            bid = str(broker_order_id or "").strip()
+            norm_state = str(state or "").strip().upper()
+            if cid:
+                self._known_client_ids.add(cid)
+            if norm_state in _TERMINAL_STATUS_NAMES:
+                self._remember_terminal_order(cid, bid, norm_state)
+            if (
+                cid
+                and bid
+                and norm_state
+                in (
+                    "FILLED",
+                    "ACKNOWLEDGED",
+                    "SUBMITTED",
+                    "PARTIALLY_FILLED",
+                    "CANCEL_PENDING",
+                )
+            ):
+                self._seen_client_ids.setdefault(cid, bid)
+
+    def _remember_terminal_order(
+        self, client_order_id: str, broker_order_id: str, status: str
+    ) -> None:
+        if status not in _TERMINAL_STATUS_NAMES:
+            return
+        if client_order_id:
+            self._terminal_order_statuses[f"c:{client_order_id}"] = status
+        if broker_order_id:
+            self._terminal_order_statuses[f"b:{broker_order_id}"] = status
+        while len(self._terminal_order_statuses) > _ORDER_INTENT_MEMORY_LIMIT * 2:
+            oldest = next(iter(self._terminal_order_statuses))
+            del self._terminal_order_statuses[oldest]
+
+    def _is_confirmed_terminal(self, client_order_id: str, broker_order_id: str) -> str | None:
+        if client_order_id:
+            found = self._terminal_order_statuses.get(f"c:{client_order_id}")
+            if found is not None:
+                return found
+        if broker_order_id:
+            return self._terminal_order_statuses.get(f"b:{broker_order_id}")
+        return None
 
     def _find_by_tag(
-        self, tag: str, *, bypass_circuit: bool = False, terminal_ok: bool = False
+        self,
+        tag: str,
+        *,
+        bypass_circuit: bool = False,
+        terminal_ok: bool = False,
+        filled_ok: bool = False,
     ) -> str | None:
         """Return an active broker order for ``tag``; read failures propagate.
 
@@ -2327,6 +2406,8 @@ class FyersSessionAdapter:
         found here — the previous status mapping treated it as terminal and
         let a duplicate order through.
 
+        ``filled_ok`` adopts an already-filled (or partially filled) order on
+        retry so a lost response never causes a second execution.
         ``terminal_ok`` is for the timeout path only: a FINISHED order still
         proves the tag reached the venue, so the resolver adopts its id
         instead of sending a second order for a possibly-filled first one.
@@ -2339,8 +2420,11 @@ class FyersSessionAdapter:
         for order in self._order_snapshot(bypass_circuit=bypass_circuit):
             if order["client_order_id"] != tag:
                 continue
-            if order["status"] in _TERMINAL_STATUS_NAMES:
-                if terminal_ok and best is None:
+            status = order["status"]
+            if status in _TERMINAL_STATUS_NAMES:
+                self._remember_terminal_order(tag, str(order["broker_order_id"] or ""), status)
+                has_fill = status == STATUS_FILLED or _safe_amount(order.get("filled_qty")) > 0.0
+                if (terminal_ok or (filled_ok and has_fill)) and best is None:
                     best = order["broker_order_id"]
                 continue
             return order["broker_order_id"]
@@ -2510,6 +2594,15 @@ class FyersSessionAdapter:
         # 7 is EXPIRED. Reading 6 as "cancelled" made a live pending order
         # look finished and produced a cancel event that never happened.
         status = order.get("status")
+        oid = str(order.get("broker_order_id") or "")
+        known_terminal = self._is_confirmed_terminal(tag, oid)
+        if status in _TERMINAL_STATUS_NAMES:
+            self._remember_terminal_order(tag, oid, str(status))
+        elif known_terminal is not None and status == STATUS_OPEN:
+            # Late/stale OPEN snapshot after a confirmed terminal status must
+            # not wipe out our terminal status memory or emit reopening diffs.
+            order["status"] = known_terminal
+            return events
         prev_status = previous.get("status") if previous else None
         if status == STATUS_REJECTED and prev_status != STATUS_REJECTED:
             events.append(
@@ -2680,8 +2773,26 @@ class FyersSessionAdapter:
         return body
 
     def _raise_on_venue_error(self, body: dict[str, Any], context: str) -> None:
-        """Never let an explicit venue error envelope look like empty account truth."""
-        if body.get("s") != "error":
+        """Never let an explicit venue error or incomplete envelope look like empty truth."""
+        incomplete_flags = (
+            "partial",
+            "incomplete",
+            "truncated",
+            "has_more",
+            "hasMore",
+            "nextPage",
+            "next_page",
+        )
+        if any(bool(body.get(flag)) for flag in incomplete_flags):
+            raise BrokerError(
+                f"{context}: incomplete/partial venue response", code=ErrorCode.NETWORK_ERROR
+            )
+        status_flag = body.get("s")
+        if status_flag is not None and status_flag not in ("ok", "no_data", "error"):
+            raise BrokerError(
+                f"{context}: unexpected venue status {status_flag!r}", code=ErrorCode.NETWORK_ERROR
+            )
+        if status_flag != "error":
             return
         message = str(body.get("message") or "venue rejected the request")
         lowered = message.lower()

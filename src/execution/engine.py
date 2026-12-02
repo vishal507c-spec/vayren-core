@@ -132,6 +132,39 @@ class ExecutionEngine:
         self._orders[updated.client_order_id] = updated
         return updated
 
+    def record_terminal_fill(self, order: BrokerOrder, fill: Fill) -> BrokerOrder:
+        """Fold a late/settled fill into an already-terminal order without reopening it.
+
+        Used when a partial fill landed on the venue before a CANCEL/EXPIRE
+        completed, or when tradebook fill confirmation arrives after a terminal
+        order status frame. Keeps the terminal state (e.g. CANCELLED) intact
+        while accurately recording cumulative filled_qty and average price.
+        """
+        stored = self._orders.get(order.client_order_id, order)
+        prev_qty = stored.filled_qty
+        prev_avg = stored.avg_fill_price or 0.0
+        new_qty, new_avg = native_order_apply_fill(
+            prev_qty, prev_avg, fill.fill_qty, fill.fill_price
+        )
+        updated = BrokerOrder(
+            client_order_id=stored.client_order_id,
+            intent_id=stored.intent_id,
+            symbol=stored.symbol,
+            side=stored.side,
+            quantity=stored.quantity,
+            order_type=stored.order_type,
+            limit_price=stored.limit_price,
+            state=stored.state,
+            filled_qty=new_qty,
+            avg_fill_price=new_avg,
+            broker_order_id=fill.broker_order_id or stored.broker_order_id,
+            reason=stored.reason,
+            history=stored.history,
+            session_date=stored.session_date,
+        )
+        self._orders[updated.client_order_id] = updated
+        return updated
+
     def reconcile(
         self,
         client_order_id: str,
@@ -141,8 +174,9 @@ class ExecutionEngine:
     ) -> BrokerOrder:
         """Resolve any order (including UNKNOWN) against a broker snapshot.
 
-        The ONLY exit from UNKNOWN. Never creates fills — only aligns state;
-        fill economics arrive through apply_fill.
+        The ONLY exit from UNKNOWN. Never reopens a confirmed terminal order
+        back into a working state; fill economics arrive through apply_fill or
+        record_terminal_fill.
         """
         order = self._orders.get(client_order_id)
         if order is None:
@@ -153,8 +187,25 @@ class ExecutionEngine:
             raise IllegalTransitionError(f"broker reported unknown state: {broker_state}") from None
         if target == OrderState.UNKNOWN:
             raise IllegalTransitionError("reconcile cannot resolve UNKNOWN to UNKNOWN")
+        if order.state in TERMINAL_STATES:
+            if target not in TERMINAL_STATES:
+                raise IllegalTransitionError(
+                    f"cannot reactivate terminal order {client_order_id}: "
+                    f"{order.state.value} -> {target.value}"
+                )
+            if (
+                order.state == OrderState.FILLED
+                and target != OrderState.FILLED
+                and order.quantity > 0
+                and order.filled_qty >= order.quantity - 1e-9
+            ):
+                raise IllegalTransitionError(
+                    f"cannot downgrade filled order {client_order_id}: "
+                    f"{order.state.value} -> {target.value}"
+                )
         updated = order.with_state(target, self._now(), reason=reason or "reconciled")
-        if broker_filled_qty:
+        merged_qty = max(float(order.filled_qty), float(broker_filled_qty or 0.0))
+        if merged_qty > 0:
             updated = BrokerOrder(
                 client_order_id=updated.client_order_id,
                 intent_id=updated.intent_id,
@@ -164,11 +215,12 @@ class ExecutionEngine:
                 order_type=updated.order_type,
                 limit_price=updated.limit_price,
                 state=updated.state,
-                filled_qty=broker_filled_qty,
+                filled_qty=merged_qty,
                 avg_fill_price=updated.avg_fill_price,
                 broker_order_id=updated.broker_order_id,
                 reason=updated.reason,
                 history=updated.history,
+                session_date=updated.session_date,
             )
         self._orders[client_order_id] = updated
         return updated

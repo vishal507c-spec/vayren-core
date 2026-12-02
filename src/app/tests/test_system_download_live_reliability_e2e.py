@@ -377,3 +377,291 @@ def test_broker_session_stale_version_rejected_and_audit_status_non_unknown(
     entry = json.loads(log_path.read_text(encoding="utf-8").strip())
     assert entry["status"] == "HEALTHY"
     assert entry["status"] != "UNKNOWN"
+
+
+def test_live_trading_service_dec1_unified_reconcile_on_open_reconnect_and_start(
+    tmp_path: Path,
+) -> None:
+    """Unified read-only reconcile runs identically on open, reconnect, and before START."""
+    data_dir = tmp_path / "data"
+    candles_dir = data_dir / "candles"
+    base_dt = datetime(2026, 11, 20, 9, 15, tzinfo=IST)
+    sample_rows = [
+        ((base_dt + timedelta(minutes=30 * i)).strftime("%Y-%m-%d %H:%M:%S"), 100.0 + (i % 5))
+        for i in range(130)
+    ]
+    for db_name in ("VIKRAN.db", "DCW.db", "SAGILITY.db"):
+        _write_local_ohlcv(candles_dir / db_name, sample_rows)
+    strat_dir = data_dir / "strategies"
+    strat_dir.mkdir(parents=True, exist_ok=True)
+
+    today_date = ist_session_date()
+
+    class _Dec1Broker:
+        name = "fyers"
+        connected = True
+        account_id = "XV29244"
+        capabilities = ("orders.market", "account.positions", "account.open_orders")
+        fills: tuple[Any, ...] = ()
+
+        def __init__(self) -> None:
+            self.positions_rows: list[dict[str, Any]] = []
+            self.order_rows: list[dict[str, Any]] = []
+            self.trade_rows: list[dict[str, Any]] = []
+            self.placed: list[Any] = []
+            self.cancelled: list[str] = []
+
+        def positions(self) -> list[dict[str, Any]]:
+            return list(self.positions_rows)
+
+        def open_orders(self) -> list[dict[str, Any]]:
+            return [r for r in self.order_rows if str(r.get("status", "")).upper() == "OPEN"]
+
+        def trades(self) -> list[dict[str, Any]]:
+            return list(self.trade_rows)
+
+        def funds(self) -> dict[str, Any]:
+            return {"equity": 100000.0, "available": 100000.0}
+
+        def reconciliation_snapshot(
+            self,
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+            return (list(self.positions_rows), list(self.order_rows), list(self.trade_rows))
+
+        def place_order(self, *args: Any, **kwargs: Any) -> str:
+            self.placed.append((args, kwargs))
+            raise AssertionError("read-only reconcile must never call place_order")
+
+        def cancel_order(self, broker_order_id: str) -> bool:
+            self.cancelled.append(broker_order_id)
+            raise AssertionError("read-only reconcile must never call cancel_order")
+
+    broker = _Dec1Broker()
+    broker.positions_rows = [
+        {
+            "symbol": "NSE:VIKRAN",
+            "netQty": -3.0,
+            "productType": "INTRADAY",
+            "account_id": "XV29244",
+        },
+        {"symbol": "NSE:DCW", "netQty": -1.0, "productType": "INTRADAY", "account_id": "XV29244"},
+        {
+            "symbol": "NSE:SAGILITY",
+            "netQty": -1.0,
+            "productType": "INTRADAY",
+            "account_id": "XV29244",
+        },
+    ]
+
+    store_path = data_dir / "live" / "live_session.json"
+    store_path.parent.mkdir(parents=True, exist_ok=True)
+    # Seed 3 Dec-1-style checkpoints with ACKNOWLEDGED SL orders
+    store_path.write_text(
+        json.dumps(
+            {
+                "config": {
+                    "strategy_name": "OBR C1C4",
+                    "symbols": ["NSE:VIKRAN", "NSE:DCW", "NSE:SAGILITY"],
+                    "timeframe": "30m",
+                    "mode": "LIVE",
+                    "quantity": 1.0,
+                    "capital": 100000.0,
+                    "account_confirmed": True,
+                    "confirmed_account_id": "XV29244",
+                },
+                "checkpoints": {
+                    "NSE:VIKRAN": {
+                        "session_date": today_date,
+                        "positions": [
+                            {
+                                "symbol": "NSE:VIKRAN",
+                                "quantity": -3.0,
+                                "avg_price": 100.0,
+                                "realized_pnl": 0.0,
+                            }
+                        ],
+                        "engine": {
+                            "orders": [
+                                {
+                                    "client_order_id": "sl:NSE:VIKRAN:1:o1",
+                                    "intent_id": "sl:NSE:VIKRAN:1",
+                                    "symbol": "NSE:VIKRAN",
+                                    "side": "BUY",
+                                    "quantity": 3.0,
+                                    "order_type": "STOP_MARKET",
+                                    "state": "ACKNOWLEDGED",
+                                    "broker_order_id": "FY-SL-VIK",
+                                    "session_date": today_date,
+                                }
+                            ]
+                        },
+                    },
+                    "NSE:DCW": {
+                        "session_date": today_date,
+                        "positions": [
+                            {
+                                "symbol": "NSE:DCW",
+                                "quantity": -1.0,
+                                "avg_price": 50.0,
+                                "realized_pnl": 0.0,
+                            }
+                        ],
+                        "engine": {
+                            "orders": [
+                                {
+                                    "client_order_id": "sl:NSE:DCW:1:o1",
+                                    "intent_id": "sl:NSE:DCW:1",
+                                    "symbol": "NSE:DCW",
+                                    "side": "BUY",
+                                    "quantity": 1.0,
+                                    "order_type": "STOP_MARKET",
+                                    "state": "ACKNOWLEDGED",
+                                    "broker_order_id": "FY-SL-DCW",
+                                    "session_date": today_date,
+                                }
+                            ]
+                        },
+                    },
+                    "NSE:SAGILITY": {
+                        "session_date": today_date,
+                        "positions": [
+                            {
+                                "symbol": "NSE:SAGILITY",
+                                "quantity": -1.0,
+                                "avg_price": 40.0,
+                                "realized_pnl": 0.0,
+                            }
+                        ],
+                        "engine": {
+                            "orders": [
+                                {
+                                    "client_order_id": "sl:NSE:SAGILITY:1:o1",
+                                    "intent_id": "sl:NSE:SAGILITY:1",
+                                    "symbol": "NSE:SAGILITY",
+                                    "side": "BUY",
+                                    "quantity": 1.0,
+                                    "order_type": "STOP_MARKET",
+                                    "state": "ACKNOWLEDGED",
+                                    "broker_order_id": "FY-SL-SAG",
+                                    "session_date": today_date,
+                                }
+                            ]
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Mgr:
+        def __init__(self, conn: bool) -> None:
+            self.conn = conn
+
+        def is_connected(self, _name: str) -> bool:
+            return self.conn
+
+        def read_only_adapter(self, _name: str) -> Any:
+            return broker
+
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "active_broker": "fyers",
+                "fyers": {
+                    "connected": self.conn,
+                    "status": "CONNECTED" if self.conn else "DISCONNECTED",
+                },
+            }
+
+        def state(self, _name: str) -> dict[str, Any]:
+            return {"status": "CONNECTED" if self.conn else "DISCONNECTED"}
+
+    # 1. App opens offline -> unified idle reconcile aligns Positions/Orders/Banner/RECON & BLOCKS
+    svc = LiveTradingService(data_dir, strategy_dir=strat_dir)
+    svc._universes.save("OBR C1C4", ("NSE:VIKRAN", "NSE:DCW", "NSE:SAGILITY"))
+    snap_open = svc.snapshot()
+    assert snap_open["reconciliation"]["status"] == "BLOCKED"
+    assert snap_open["reconciliation"]["blocks_live"] is True
+    assert len(snap_open["positions"]) == 3
+    assert len(snap_open["orders"]) == 3
+
+    # 2. Broker reconnects after all 3 external BUY exits & all 3 SL cancels happened on FYERS
+    broker.positions_rows = []
+    broker.order_rows = [
+        {
+            "client_order_id": "sl:NSE:VIKRAN:1:o1",
+            "broker_order_id": "FY-SL-VIK",
+            "symbol": "NSE:VIKRAN",
+            "status": "CANCELLED",
+            "filled_qty": 0.0,
+            "product": "INTRADAY",
+            "account_id": "XV29244",
+        },
+        {
+            "client_order_id": "sl:NSE:DCW:1:o1",
+            "broker_order_id": "FY-SL-DCW",
+            "symbol": "NSE:DCW",
+            "status": "CANCELLED",
+            "filled_qty": 0.0,
+            "product": "INTRADAY",
+            "account_id": "XV29244",
+        },
+        {
+            "client_order_id": "sl:NSE:SAGILITY:1:o1",
+            "broker_order_id": "FY-SL-SAG",
+            "symbol": "NSE:SAGILITY",
+            "status": "CANCELLED",
+            "filled_qty": 0.0,
+            "product": "INTRADAY",
+            "account_id": "XV29244",
+        },
+    ]
+    broker.trade_rows = [
+        {
+            "trade_id": "FT-VIK",
+            "broker_order_id": "B-VIK",
+            "symbol": "NSE:VIKRAN",
+            "side": "BUY",
+            "quantity": 3.0,
+            "price": 98.0,
+            "product": "INTRADAY",
+            "account_id": "XV29244",
+        },
+        {
+            "trade_id": "FT-DCW",
+            "broker_order_id": "B-DCW",
+            "symbol": "NSE:DCW",
+            "side": "BUY",
+            "quantity": 1.0,
+            "price": 48.0,
+            "product": "INTRADAY",
+            "account_id": "XV29244",
+        },
+        {
+            "trade_id": "FT-SAG",
+            "broker_order_id": "B-SAG",
+            "symbol": "NSE:SAGILITY",
+            "side": "BUY",
+            "quantity": 1.0,
+            "price": 39.0,
+            "product": "INTRADAY",
+            "account_id": "XV29244",
+        },
+    ]
+    svc.attach_broker_view(
+        _Mgr(True),
+        SimpleNamespace(current=lambda: SimpleNamespace(name="fyers", reason="user-selected")),
+    )
+    snap_reconn = svc.snapshot()
+    assert snap_reconn["reconciliation"]["status"] == "SYNCED", snap_reconn["reconciliation"]
+    assert snap_reconn["reconciliation"]["blocks_live"] is False
+    assert snap_reconn["positions"] == []
+    assert all(o["status"] == "CANCELLED" for o in snap_reconn["orders"])
+    assert not any("reconcil" in b.lower() for b in snap_reconn["start_blockers"])
+    assert broker.placed == []
+    assert broker.cancelled == []
+
+    # Remote snapshot agrees 100% on SYNCED & zero positions
+    remote = build_snapshot(snap_reconn)
+    assert remote["reconciliation"]["status"] == "SYNCED"
+    assert remote["positions"] == []

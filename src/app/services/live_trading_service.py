@@ -398,6 +398,8 @@ class LiveTradingService:
         self._last_reconciliation: dict[str, Any] = {}
         self._last_reconciled_positions: list[dict[str, Any]] = []
         self._last_reconciled_orders: list[dict[str, Any]] = []
+        self._cp_persist_lock = threading.Lock()
+        self._cp_fallback_cache: tuple[tuple[str, tuple[int, int] | None], Any] | None = None
         self._market_fanouts: list[MarketDataFanout] = []
         # True only after this process actually started the interval worker.
         # A manually-set RUNNING status in diagnostics/tests must not be
@@ -744,18 +746,17 @@ class LiveTradingService:
 
         # 2. File-backed library strategies (Strategy Lab store, e.g. "OBR")
         try:
-            target_dir = self._strategy_dir
-            legacy_dir = Path(r"D:\VAYREN_STRATEGIES")
-            if (not target_dir or not Path(target_dir).is_dir()) and legacy_dir.is_dir():
-                target_dir = legacy_dir
-
             # Resolving the strategy root walks/creates directories on every
             # call; cache the PATH (not the listing) per data-dir/env while the
             # directory mtime below still detects real library changes.
-            dir_base = (str(target_dir or ""), os.environ.get("VAYREN_STRATEGIES", ""))
+            dir_base = (str(self._strategy_dir or ""), os.environ.get("VAYREN_STRATEGIES", ""))
+            legacy_dir = Path(r"D:\VAYREN_STRATEGIES")
             if self._avail_strat_dir is not None and self._avail_strat_dir_base == dir_base:
                 resolved_dir = self._avail_strat_dir
             else:
+                target_dir = self._strategy_dir
+                if (not target_dir or not Path(target_dir).is_dir()) and legacy_dir.is_dir():
+                    target_dir = legacy_dir
                 resolved_dir = resolve_strategy_dir(target_dir)
                 self._avail_strat_dir = resolved_dir
                 self._avail_strat_dir_base = dir_base
@@ -767,7 +768,7 @@ class LiveTradingService:
             if cache_key == self._avail_strat_key and self._avail_strat_files is not None:
                 file_names = list(self._avail_strat_files)
             else:
-                file_names = [str(n) for n in (list_strategies(target_dir) or [])]
+                file_names = [str(n) for n in (list_strategies(resolved_dir) or [])]
                 if (
                     "OBR" not in file_names
                     and legacy_dir.is_dir()
@@ -1057,6 +1058,8 @@ class LiveTradingService:
         quotes: list[dict[str, Any]] | None = None,
         recon_blocks: bool | None = None,
         recon_reason: str = "",
+        precomputed_validate: tuple[str, ...] | None = None,
+        precomputed_strategies: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Readiness diagnostics (system + strategy + instruments).
 
@@ -1068,8 +1071,14 @@ class LiveTradingService:
         from app.services.eligibility import build_eligibility_engine, canonical_id_for
 
         try:
-            cached_strategies = self.available_strategies()
-            cached_validate = self.validate()
+            cached_strategies = (
+                precomputed_strategies
+                if precomputed_strategies is not None
+                else self.available_strategies()
+            )
+            cached_validate = (
+                precomputed_validate if precomputed_validate is not None else self.validate()
+            )
             cached_live_blockers: tuple[str, ...] | None = None
             cached_account_ok: bool | None = None
             cached_symbols: dict[str, tuple[str, ...]] = {}
@@ -1204,9 +1213,7 @@ class LiveTradingService:
         if key != self._last_broker_key:
             self._last_broker_key = key
             self.invalidate_validation_cache()
-            for s in self._sessions.values():
-                with contextlib.suppress(Exception):
-                    s.reconcile_now()
+            self.reconcile_all()
 
     def _broker_key(self) -> tuple:
         """Connectivity triple driving cache invalidation (cheap strings).
@@ -1432,7 +1439,9 @@ class LiveTradingService:
             # invalidates explicitly) or any other writer. Fingerprints are
             # cheap stats, never re-reads.
             self._store_fingerprints(),
+            str(self._last_reconciliation.get("status", "")),
             bool(self._last_reconciliation.get("blocks_live", False)),
+            tuple(str(m) for m in (self._last_reconciliation.get("mismatches") or ())[:5]),
             str(self._last_reconciliation.get("last_check", "")),
         )
         if key == self._validate_key and self._validate_cache is not None:
@@ -2394,11 +2403,20 @@ class LiveTradingService:
             pass
         return facts
 
+    def _save_symbol_checkpoint(self, symbol: str, checkpoint: dict[str, Any]) -> None:
+        """Atomically persist a single symbol checkpoint (fills/P&L/fill-ids together)."""
+        with self._cp_persist_lock, contextlib.suppress(Exception):
+            data = self._store.load()
+            checkpoints = dict(data.get("checkpoints") or {})
+            checkpoints[symbol] = checkpoint
+            data["checkpoints"] = checkpoints
+            self._store.save(data)
+
     def _persist_session_checkpoints(self, sessions_map: dict[str, LiveSession]) -> None:
         """Persist latest session checkpoints (e.g. after partial reconciliation)."""
         if not sessions_map:
             return
-        with contextlib.suppress(Exception):
+        with self._cp_persist_lock, contextlib.suppress(Exception):
             data = self._store.load()
             checkpoints = dict(data.get("checkpoints") or {})
             for sym, session in sessions_map.items():
@@ -2406,6 +2424,187 @@ class LiveTradingService:
                     checkpoints[sym] = session.checkpoint()
             data["checkpoints"] = checkpoints
             self._store.save(data)
+
+    def _resolve_readonly_broker_adapter(self) -> Any | None:
+        """Return connected read-only adapter from manager/registry when available."""
+        manager = self._broker_manager
+        name = self.broker_name() or self._live_venue_id
+        if not name and manager is not None:
+            with contextlib.suppress(Exception):
+                msnap = manager.snapshot()
+                if isinstance(msnap, dict):
+                    name = str(msnap.get("active_broker") or "")
+        if manager is not None and name:
+            is_conn_fn = getattr(manager, "is_connected", None)
+            connected = bool(is_conn_fn(name)) if callable(is_conn_fn) else True
+            if connected:
+                ro_fn = getattr(manager, "read_only_adapter", None)
+                if callable(ro_fn):
+                    with contextlib.suppress(Exception):
+                        adapter = ro_fn(name)
+                        if adapter is not None:
+                            return adapter
+        venue_id = self._live_venue_id or name
+        if venue_id and self._config.mode == "LIVE":
+            with contextlib.suppress(Exception):
+                from broker.registry import default_registry
+                from broker.vocab import Domain
+
+                face = default_registry().get(venue_id).plugin.face(Domain.TRADING)
+                if getattr(face, "connected", False):
+                    return face
+        return None
+
+    def reconcile_all(
+        self,
+        *,
+        broker_view: Any | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Run one unified strictly read-only reconciliation on open, reconnect, or idle.
+
+        Never places or cancels broker orders (uses ``LiveSession.reconcile_truth``).
+        Updates ``_last_reconciliation``, ``_last_reconciled_positions``,
+        ``_last_reconciled_orders``, and invalidates validation cache so
+        Positions, Orders, START banner, and RECON footer reflect one decision.
+        """
+        ro_adapter = (
+            broker_view if broker_view is not None else self._resolve_readonly_broker_adapter()
+        )
+        with self._state_lock:
+            live_sessions = dict(self._sessions)
+        if live_sessions:
+            for session in live_sessions.values():
+                with contextlib.suppress(Exception):
+                    if hasattr(session, "reconcile_truth"):
+                        session.reconcile_truth(broker_view=ro_adapter)
+                    else:
+                        session.reconcile_now()
+            recon, pos_list, ord_list, _attn, _prot, _f, _r, _u, _w, _l = (
+                self._collect_session_recon_and_state(live_sessions)
+            )
+            self._last_reconciliation = dict(recon)
+            self._last_reconciled_positions = list(pos_list)
+            self._last_reconciled_orders = list(ord_list)
+            self._persist_session_checkpoints(live_sessions)
+            self.invalidate_validation_cache()
+            return recon, pos_list, ord_list
+
+        data = self._store.load()
+        raw_cps = data.get("checkpoints")
+        checkpoints: dict[str, Any] = dict(raw_cps) if isinstance(raw_cps, dict) else {}
+        target_syms = sorted(
+            {str(s) for s in self._config.symbols if s}
+            | {str(k) for k, v in checkpoints.items() if k and isinstance(v, dict) and v}
+        )
+        if not target_syms or (ro_adapter is None and not checkpoints):
+            return self._effective_reconciliation_state()
+
+        idle_sessions: dict[str, LiveSession] = {}
+        has_any_issue = False
+        session_account = str(
+            self._confirmed_account_id or self._broker_view().get("account_id") or ""
+        )
+        base_dir = self._data_dir / "live" / "sessions"
+        for sym in target_syms:
+            cp = checkpoints.get(sym)
+            safe_sym = sym.replace(":", "_").replace("/", "_")
+            jpath = base_dir / safe_sym / "journal.jsonl"
+            has_cp = isinstance(cp, dict) and bool(cp)
+            if not has_cp and not jpath.is_file() and ro_adapter is None:
+                continue
+            inspect_sess = LiveSession(
+                SessionConfig(
+                    mode=ExecutionMode.LIVE,
+                    gates=ModeGates(),
+                    journal_path=str(jpath) if jpath.is_file() else None,
+                    session_start="09:15",
+                    session_end="15:30",
+                    shared_account_symbols=tuple(s for s in target_syms if s != sym),
+                    account_id=session_account,
+                    product="INTRADAY",
+                ),
+                SqliteTailProvider(self._data_dir, self._config.timeframe or "30m"),
+                RiskPolicy(max_order_qty=None, max_position_qty=None, allowed_symbols=(sym,)),
+                request_id=f"idle-recon-{sym}",
+            )
+            inspect_sess._mode = ExecutionMode.LIVE
+            inspect_sess._subscribed_symbols = (sym,)
+            if isinstance(cp, dict) and cp:
+                with contextlib.suppress(Exception):
+                    inspect_sess.recover(cp)
+            if ro_adapter is not None:
+                inspect_sess.reconcile_truth(broker_view=ro_adapter)
+            elif (
+                any(not p.flat for p in inspect_sess.ledger.all_positions())
+                or inspect_sess.engine.open_orders()
+                or inspect_sess._unresolved_prior_day
+                or inspect_sess._pending_strategy_attributions
+            ):
+                # Without a broker connection yet, unclosed recovered state stays visibly BLOCKED.
+                from execution.portfolio.reconcile import (
+                    ReconciliationMismatch,
+                    ReconciliationReport,
+                    ReconciliationState,
+                )
+
+                pos_mm = tuple(
+                    ReconciliationMismatch(
+                        kind="positions",
+                        symbol_or_id=p.symbol,
+                        local=f"{p.quantity:g}",
+                        broker="broker offline — verification pending",
+                    )
+                    for p in inspect_sess.ledger.all_positions()
+                    if not p.flat
+                )
+                ord_mm = tuple(
+                    ReconciliationMismatch(
+                        kind="orders",
+                        symbol_or_id=o.client_order_id,
+                        local=o.state.value,
+                        broker=str(
+                            inspect_sess._unresolved_prior_day.get(o.client_order_id, {}).get(
+                                "message"
+                            )
+                            or (
+                                f"ऑर्डर {o.client_order_id} ({o.symbol}): "
+                                "ब्रोकर से अंतिम स्थिति की पुष्टि बाकी"
+                            )
+                        ),
+                    )
+                    for o in inspect_sess.engine.open_orders()
+                )
+                inspect_sess._reconciliation = ReconciliationState(
+                    positions=ReconciliationReport(matched=not pos_mm, mismatches=pos_mm),
+                    orders=ReconciliationReport(matched=not ord_mm, mismatches=ord_mm),
+                )
+                has_any_issue = True
+            if (
+                inspect_sess.reconciliation.blocks_live
+                or any(not p.flat for p in inspect_sess.ledger.all_positions())
+                or inspect_sess.engine.open_orders()
+                or has_cp
+            ):
+                idle_sessions[sym] = inspect_sess
+
+        if not idle_sessions:
+            return self._effective_reconciliation_state()
+
+        recon, pos_list, ord_list, _attn, _prot, _f, _r, _u, _w, _l = (
+            self._collect_session_recon_and_state(idle_sessions)
+        )
+        if has_any_issue and not recon.get("blocks_live"):
+            recon["blocks_live"] = True
+            recon["status"] = "BLOCKED"
+        self._last_reconciliation = dict(recon)
+        self._last_reconciled_positions = list(pos_list)
+        self._last_reconciled_orders = list(ord_list)
+        if ro_adapter is not None:
+            for sym, sess_obj in idle_sessions.items():
+                if isinstance(checkpoints.get(sym), dict):
+                    self._save_symbol_checkpoint(sym, sess_obj.checkpoint())
+        self.invalidate_validation_cache()
+        return recon, pos_list, ord_list
 
     def _collect_session_recon_and_state(
         self,
@@ -2554,6 +2753,34 @@ class LiveTradingService:
                             if msg and msg not in recon_mismatches:
                                 recon_mismatches.append(msg)
             with contextlib.suppress(Exception):
+                pending_attr = getattr(session, "_pending_strategy_attributions", None)
+                if isinstance(pending_attr, dict) and pending_attr:
+                    recon_blocks = True
+                    recon_status = "BLOCKED"
+                    for pinfo in pending_attr.values():
+                        if isinstance(pinfo, dict):
+                            pmsg = str(pinfo.get("message") or "")
+                            if pmsg and pmsg not in recon_mismatches:
+                                recon_mismatches.append(pmsg)
+            with contextlib.suppress(Exception):
+                inc_map = getattr(session, "_incomplete_confirmations", None)
+                if isinstance(inc_map, dict) and inc_map:
+                    recon_blocks = True
+                    recon_status = "BLOCKED"
+                    for imsg in inc_map.values():
+                        if isinstance(imsg, str) and imsg and imsg not in recon_mismatches:
+                            recon_mismatches.append(imsg)
+            with contextlib.suppress(Exception):
+                prior_map = getattr(session, "_unresolved_prior_day", None)
+                if isinstance(prior_map, dict) and prior_map:
+                    recon_blocks = True
+                    recon_status = "BLOCKED"
+                    for uinfo in prior_map.values():
+                        if isinstance(uinfo, dict):
+                            umsg = str(uinfo.get("message") or "")
+                            if umsg and umsg not in recon_mismatches:
+                                recon_mismatches.append(umsg)
+            with contextlib.suppress(Exception):
                 for attn_sym in getattr(session, "_sl_attention", ()) or ():
                     attn_text = str(attn_sym)
                     if attn_text and attn_text not in sl_attention:
@@ -2609,22 +2836,31 @@ class LiveTradingService:
     def _checkpoint_reconciliation_fallback(
         self,
     ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]] | None:
-        """Inspect same-day checkpoints when sessions are idle so open state stays visible."""
+        """Inspect checkpoints when sessions are idle so open/prior-day state stays visible."""
+        today_str = datetime.now(_VENUE_TZ).strftime("%Y-%m-%d")
+        stat_sig: tuple[int, int] | None = None
+        with contextlib.suppress(OSError):
+            st = self._store.path.stat()
+            stat_sig = (st.st_mtime_ns, st.st_size)
+        cache_key = (today_str, stat_sig)
+        if self._cp_fallback_cache is not None and self._cp_fallback_cache[0] == cache_key:
+            return self._cp_fallback_cache[1]
         with contextlib.suppress(Exception):
             data = self._store.load()
             checkpoints = data.get("checkpoints", {})
             if not isinstance(checkpoints, dict) or not checkpoints:
+                self._cp_fallback_cache = (cache_key, None)
                 return None
-            today_str = datetime.now(_VENUE_TZ).strftime("%Y-%m-%d")
             positions: list[dict[str, Any]] = []
             orders: list[dict[str, Any]] = []
             mismatches: list[str] = []
             uncertain_orders: list[dict[str, str]] = []
+            has_open_orders = False
             for sym, cp in checkpoints.items():
                 if not isinstance(cp, dict):
                     continue
-                if str(cp.get("session_date") or "") != today_str:
-                    continue
+                cp_date = str(cp.get("session_date") or "")
+                is_same_day = cp_date == today_str
                 for raw_p in cp.get("positions", ()) or ():
                     if not isinstance(raw_p, dict):
                         continue
@@ -2651,19 +2887,35 @@ class LiveTradingService:
                             "entry_time": self._open_since.get(psym, ""),
                         }
                     )
-                    mismatches.append(
-                        f"{psym}: local checkpoint holds {qty:g} open qty — reconciliation required"
-                    )
+                    if is_same_day:
+                        mismatches.append(
+                            f"{psym}: local checkpoint holds {qty:g} open qty "
+                            "— reconciliation required"
+                        )
+                    else:
+                        mismatches.append(
+                            f"{psym}: पिछले दिन ({cp_date or '?'}) की पोज़िशन ({qty:g}) की पुष्टि बाकी"
+                        )
                 eng = cp.get("engine") or {}
                 for item in eng.get("orders", ()) or ():
                     if not isinstance(item, dict):
                         continue
                     state_str = str(item.get("state", ""))
                     cid = str(item.get("client_order_id", ""))
-                    if state_str in ("UNKNOWN", "SUBMITTED", "ACKNOWLEDGED", "PARTIALLY_FILLED"):
+                    if state_str in (
+                        "UNKNOWN",
+                        "CREATED",
+                        "VALIDATED",
+                        "SUBMITTED",
+                        "ACKNOWLEDGED",
+                        "PARTIALLY_FILLED",
+                        "CANCEL_PENDING",
+                        "MODIFY_PENDING",
+                    ):
+                        has_open_orders = True
                         reason_str = str(item.get("reason", "") or "")
-                        if state_str == "UNKNOWN":
-                            detail_msg = reason_str or "broker confirmation pending"
+                        detail_msg = reason_str or "broker confirmation pending"
+                        if state_str == "UNKNOWN" or not is_same_day:
                             msg = f"ऑर्डर की पुष्टि बाकी — {cid}: {detail_msg}"
                             uncertain_orders.append(
                                 {
@@ -2676,6 +2928,11 @@ class LiveTradingService:
                                 }
                             )
                             mismatches.append(msg)
+                        else:
+                            mismatches.append(
+                                f"ऑर्डर {cid} ({item.get('symbol') or sym}, "
+                                f"{state_str}) की पुष्टि बाकी"
+                            )
                         orders.append(
                             {
                                 "order_id": cid,
@@ -2694,7 +2951,7 @@ class LiveTradingService:
                                 "filled_qty": float(item.get("filled_qty", 0.0) or 0.0),
                             }
                         )
-            if positions or uncertain_orders:
+            if positions or uncertain_orders or has_open_orders:
                 recon = {
                     "status": "BLOCKED",
                     "positions": len(positions),
@@ -2704,7 +2961,9 @@ class LiveTradingService:
                     "blocks_live": True,
                     "uncertain_orders": uncertain_orders[:20],
                 }
+                self._cp_fallback_cache = (cache_key, (recon, positions, orders))
                 return recon, positions, orders
+        self._cp_fallback_cache = (cache_key, None)
         return None
 
     def _effective_reconciliation_state(
@@ -3144,6 +3403,7 @@ class LiveTradingService:
             with contextlib.suppress(Exception):
                 md_per_symbol.update(fanout.per_symbol_stats())
 
+        avail_strategies = self.available_strategies()
         snap = {
             "mode": self._config.mode,
             "session_status": self._status,
@@ -3302,7 +3562,7 @@ class LiveTradingService:
             "market_symbol": self._config.symbols[0] if self._config.symbols else "",
             "market_timeframe": self._config.timeframe,
             "market_bars": self._chart_bars(),
-            "available_strategies": self.available_strategies(),
+            "available_strategies": avail_strategies,
             "available_symbols": universe,
             "selected_symbols": self._config.symbols,
             "available_timeframes": self._setup_timeframes(),
@@ -3421,7 +3681,11 @@ class LiveTradingService:
         # snapshot's own quotes and reconciliation facts (no double reads,
         # no recursion — the engine never calls snapshot() from here).
         snap["eligibility"] = self.eligibility_snapshot(
-            quotes=quotes, recon_blocks=recon_blocks, recon_reason=recon_status
+            quotes=quotes,
+            recon_blocks=recon_blocks,
+            recon_reason=recon_status,
+            precomputed_validate=blockers if self._status != "RUNNING" else None,
+            precomputed_strategies=avail_strategies,
         )
         # Lifecycle progress mirror: the same stage/detail the async worker
         # streams as command_progress frames, so a reconnected or late-
@@ -3665,6 +3929,7 @@ class LiveTradingService:
                     policy,
                     request_id=f"live-{symbol}",
                     order_gate=self._session_order_gate(),
+                    checkpoint_saver=lambda cp, sym=symbol: self._save_symbol_checkpoint(sym, cp),
                 )
                 with attempted_lock:
                     attempted_sessions[symbol] = session
@@ -3717,10 +3982,18 @@ class LiveTradingService:
 
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = {pool.submit(_build_one, sym): sym for sym in self._config.symbols}
+                first_exc: BaseException | None = None
                 for done_count, future in enumerate(as_completed(futures), start=1):
                     if gen is not None and self._lifecycle_cancelled(cancel_event, gen):
-                        raise LiveConfigError("cancelled by STOP")
-                    sym, session, session_dir, cursor = future.result()
+                        if first_exc is None:
+                            first_exc = LiveConfigError("cancelled by STOP")
+                        continue
+                    try:
+                        sym, session, session_dir, cursor = future.result()
+                    except BaseException as exc:  # noqa: BLE001 - drain every symbol before failing
+                        if first_exc is None:
+                            first_exc = exc
+                        continue
                     sessions[sym] = session
                     self._session_dirs[sym] = session_dir
                     self._journal_cursors[sym] = cursor
@@ -3729,6 +4002,8 @@ class LiveTradingService:
                     self._emit_progress(
                         progress_cb, "sessions", f"building session {sym}", done_count, total
                     )
+                if first_exc is not None:
+                    raise first_exc
         except Exception as exc:
             with attempted_lock:
                 capture_map = dict(attempted_sessions)
@@ -5505,6 +5780,9 @@ class LiveTradingService:
         if store_dirty:
             with contextlib.suppress(Exception):
                 self._store.save(data)
+        if data.get("checkpoints"):
+            with contextlib.suppress(Exception):
+                self.reconcile_all()
 
     def _persist_config(self) -> None:
         data = self._store.load()

@@ -312,7 +312,9 @@ def test_graph_has_no_canonical_prose() -> None:
     # 2026-11-27: +~80 KB across 7,085 entities / 17,315 relationships for the
     # 3,143-stock download universe service, 26-Nov SL incident & replay suites,
     # and the 3-level gate workflow modules (~621 B/entity, budget < 700 B).
-    assert size < 4_550_000, f"graph artifact grew past the cap: {size} B"
+    # 2026-12-02: +~15 KB across 7,311 entities / 18,029 relationships for the
+    # broker-vs-app live reconciliation hardening & Dec 1 proof suites (~624 B/entity).
+    assert size < 4_650_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0

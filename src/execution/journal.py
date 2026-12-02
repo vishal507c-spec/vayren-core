@@ -42,6 +42,7 @@ class ExecutionJournal:
                 handle.write(
                     json.dumps({"kind": entry.kind, "ts": entry.timestamp, **entry.payload}) + "\n"
                 )
+                handle.flush()
         return entry
 
     @property
