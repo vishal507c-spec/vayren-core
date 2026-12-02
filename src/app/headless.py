@@ -2523,6 +2523,27 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                     snapshot = _market_snapshot(
                         repository, command, str(strategy_dir), data_dir=str(data_dir)
                     )
+                    svc = _ensure_download_service(data_dir, broker_manager)
+                    market_syms = [
+                        item["symbol"] if isinstance(item, dict) else str(item)
+                        for item in (snapshot.get("symbols") or ())
+                        if (isinstance(item, dict) and item.get("symbol"))
+                        or (isinstance(item, str) and item.strip())
+                    ]
+                    entries = [
+                        {"name": "All Symbols", "kind": "market", "symbols": market_syms},
+                        *[
+                            {
+                                "name": s["name"],
+                                "kind": "strategy",
+                                "symbols": s.get("symbols") or [],
+                            }
+                            for s in (snapshot.get("strategy_stocks") or ())
+                            if isinstance(s, dict) and s.get("name")
+                        ],
+                    ]
+                    if hasattr(svc, "sync_watchlists"):
+                        svc.sync_watchlists(None, entries, preserve_custom=True)
                     snapshot["download"] = _download_snapshot()
                     result = {"type": "market_snapshot", "data": snapshot}
                     if not _emit(result):

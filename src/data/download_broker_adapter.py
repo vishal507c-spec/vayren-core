@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
@@ -43,12 +44,140 @@ _ZERODHA_CHUNK_DAYS: dict[str, int] = {
 }
 
 
+def _redact_secret_text(text: str) -> str:
+    """Strip any bearer tokens, secrets, or auth fields from error messages."""
+    cleaned = str(text or "")
+    for pat, repl in (
+        (r"(?i)(authorization|bearer)\s*[:=]\s*[^\s,;]+", r"\1=[REDACTED]"),
+        (r"(?i)\bBearer\s+[A-Za-z0-9\-_.~+/=]+", "Bearer [REDACTED]"),
+        (
+            r"(?i)(access_token|refresh_token|app_id|appIdHash|secret|auth_code)\s*[:=]\s*['\"]?[^'\"\s,;]+['\"]?",
+            r"\1=[REDACTED]",
+        ),
+    ):
+        cleaned = re.sub(pat, repl, cleaned)
+    return cleaned
+
+
 class BrokerValidationError(RuntimeError):
     """Non-retriable venue request/range validation error (e.g. HTTP 400/422)."""
 
-    def __init__(self, message: str, *, http_status: int = 422) -> None:
-        super().__init__(message)
+    error_type: str = "INVALID_DATE_RANGE"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int = 422,
+        venue_code: Any = None,
+        raw_error: str = "",
+        error_type: str = "INVALID_DATE_RANGE",
+    ) -> None:
+        super().__init__(_redact_secret_text(message))
         self.http_status = http_status
+        self.venue_code = venue_code
+        self.raw_error = _redact_secret_text(raw_error) if raw_error else ""
+        self.error_type = error_type
+
+
+class BrokerInvalidSymbolError(BrokerValidationError):
+    """Venue rejected the symbol / instrument mapping permanently."""
+
+    error_type: str = "UNSUPPORTED_SYMBOL"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int = 422,
+        venue_code: Any = None,
+        raw_error: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            http_status=http_status,
+            venue_code=venue_code,
+            raw_error=raw_error,
+            error_type="UNSUPPORTED_SYMBOL",
+        )
+
+
+def classify_broker_error(exc: Exception) -> tuple[str, int | None, str, str, str]:
+    """Classify a broker exception into canonical historical-download categories."""
+    status = getattr(exc, "http_status", None)
+    venue_code = getattr(exc, "venue_code", None)
+    raw_error = _redact_secret_text(str(getattr(exc, "raw_error", "") or ""))
+    safe_msg = _redact_secret_text(str(exc))
+    lowered = safe_msg.lower()
+
+    if isinstance(exc, BrokerInvalidSymbolError) or any(
+        k in lowered
+        for k in (
+            "invalid symbol",
+            "unknown symbol",
+            "unsupported symbol",
+            "symbol not found",
+            "no matching symbol",
+            "invalid instrument token",
+        )
+    ):
+        return (
+            "UNSUPPORTED_SYMBOL",
+            int(status or 422),
+            str(venue_code or ""),
+            safe_msg,
+            raw_error,
+        )
+    if (
+        isinstance(exc, BrokerValidationError)
+        or status in (400, 422)
+        or "http 422" in lowered
+        or ("422" in lowered and "invalid" in lowered)
+        or "invalid date" in lowered
+        or "invalid range" in lowered
+    ):
+        err_status = int(status) if isinstance(status, int) else 422
+        return (
+            "INVALID_DATE_RANGE",
+            err_status,
+            str(venue_code or ""),
+            safe_msg,
+            raw_error,
+        )
+    if (
+        isinstance(exc, TimeoutError)
+        or status in (408, 504)
+        or "timeout" in lowered
+        or "timed out" in lowered
+    ):
+        err_status = int(status) if isinstance(status, int) else 408
+        return ("NETWORK_TIMEOUT", err_status, str(venue_code or ""), safe_msg, raw_error)
+    if status == 429 or "429" in lowered or "rate limit" in lowered or "rate" in lowered:
+        return ("RATE_LIMIT", 429, str(venue_code or ""), safe_msg, raw_error)
+    if status in (401, 403) or any(
+        marker in lowered
+        for marker in ("auth", "token", "unauthorized", "session expired", "401", "403")
+    ):
+        err_status = int(status) if isinstance(status, int) else 401
+        return ("AUTHENTICATION", err_status, str(venue_code or ""), safe_msg, raw_error)
+    return (
+        "MARKET_BROKER_ERROR",
+        int(status) if isinstance(status, int) else None,
+        str(venue_code or ""),
+        safe_msg,
+        raw_error,
+    )
+
+
+def min_history_date_for(broker_id: str, interval: str) -> datetime | None:
+    """Earliest historical boundary supported by ``broker_id`` for ``interval``."""
+    bid = str(broker_id or "").strip().lower()
+    canon = _KITE_TO_CANONICAL.get(str(interval), str(interval).lower())
+    if bid == "fyers" and canon != "1d":
+        # 09:15 IST = 03:45 UTC on 2017-07-03; 00:00 IST maps to 2017-07-02 18:30 UTC
+        # which FYERS /data/history rejects with HTTP 422 Invalid input.
+        return datetime(2017, 7, 3, 9, 15)
+    return None
 
 
 def _universe_symbol_rows(symbols_csv: str) -> list[dict[str, Any]]:
@@ -118,12 +247,7 @@ class SelectedBrokerKite:
 
     def min_history_date(self, interval: str) -> datetime | None:
         """Earliest historical boundary supported by the active broker, or None."""
-        canon = _KITE_TO_CANONICAL.get(str(interval), str(interval).lower())
-        if self._broker_id == "fyers" and canon != "1d":
-            # 09:15 IST = 03:45 UTC on 2017-07-03; 00:00 IST would be 2017-07-02 18:30 UTC
-            # which FYERS /data/history rejects with HTTP 422 Invalid input.
-            return datetime(2017, 7, 3, 9, 15)
-        return None
+        return min_history_date_for(self._broker_id, interval)
 
     def _active_adapter(self) -> Any:
         return self._provider if self._provider is not None else self._fyers
@@ -181,22 +305,30 @@ class SelectedBrokerKite:
             # Never mask an already-open API circuit as a generic or auth error.
             if getattr(exc, "http_status", None) == 503 or "circuit open" in str(exc).lower():
                 raise
-            message = str(exc)
-            lowered = message.lower()
-            status = getattr(exc, "http_status", None)
-            if status == 422 or ("422" in lowered and "invalid" in lowered):
-                raise BrokerValidationError(
-                    f"venue rejected historical request (HTTP 422): {message}",
-                    http_status=422,
+            if isinstance(exc, BrokerValidationError):
+                raise
+            err_type, status, v_code, safe_msg, safe_raw = classify_broker_error(exc)
+            if err_type == "UNSUPPORTED_SYMBOL":
+                raise BrokerInvalidSymbolError(
+                    f"venue rejected symbol {symbol} (HTTP {status or 422}): {safe_msg}",
+                    http_status=status or 422,
+                    venue_code=v_code or None,
+                    raw_error=safe_raw,
                 ) from exc
-            if status == 429 or "429" in lowered or "rate" in lowered:
-                raise RuntimeError(f"rate limited by venue (HTTP 429): {message}") from exc
-            if any(
-                marker in lowered
-                for marker in ("auth", "token", "unauthorized", "session expired", "401", "403")
-            ):
+            if err_type == "INVALID_DATE_RANGE":
+                raise BrokerValidationError(
+                    f"venue rejected historical request (HTTP {status or 422}): {safe_msg}",
+                    http_status=status or 422,
+                    venue_code=v_code or None,
+                    raw_error=safe_raw,
+                ) from exc
+            if err_type == "NETWORK_TIMEOUT":
+                raise TimeoutError(f"venue request timeout: {safe_msg}") from exc
+            if err_type == "RATE_LIMIT":
+                raise RuntimeError(f"rate limited by venue (HTTP 429): {safe_msg}") from exc
+            if err_type == "AUTHENTICATION":
                 raise RuntimeError(
-                    f"invalid broker token / authentication failed: {message}"
+                    f"invalid broker token / authentication failed: {safe_msg}"
                 ) from exc
             raise
 
@@ -275,10 +407,13 @@ def build_selected_broker_shim(
 
 
 __all__ = [
+    "BrokerInvalidSymbolError",
     "BrokerValidationError",
     "RemoteBrokerError",
     "RemoteBrokerHistoryAdapter",
     "SelectedBrokerKite",
     "build_selected_broker_shim",
+    "classify_broker_error",
+    "min_history_date_for",
     "remote_broker_status",
 ]

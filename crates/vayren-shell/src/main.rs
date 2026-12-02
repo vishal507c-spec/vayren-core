@@ -12,7 +12,7 @@ use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -974,6 +974,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    market_state.sync_download_from_market(true);
+    if let Ok(BackendResponse::DownloadSnapshot { data }) = PythonBackend::lock_send(
+        &backend,
+        BackendCommand::DownloadAction {
+            action: serde_json::Value::String(market_state.download_watchlist_sync_wire()),
+        },
+    ) {
+        market_download::apply_download_snapshot(&mut market_state.download, &data);
+        market_state.sync_download_from_market(false);
+    }
     let market_view = market::project(&market_state);
     println!(
         "Market ready: {} {} ({} bars, {} watchlist rows, list '{}') — {}",
@@ -1445,29 +1455,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // against D:\ZerodhaTradingData\<SYMBOL>.db (never reading/writing EC2
     // candle DBs). In remote mode the local worker borrows EC2's connected
     // broker session read-only for NSE symbols and missing candle ranges.
-    let fetch_download: Rc<dyn Fn(String)> = Rc::new({
+    // A single FIFO worker serializes wire execution (`dl:sync-watchlists` before
+    // `dl:refresh`) so concurrent OS threads cannot overtake each other.
+    let (dl_wire_tx, dl_wire_rx) = mpsc::channel::<(u64, String)>();
+    let dl_poll_active = Arc::new(AtomicBool::new(false));
+    let dl_barrier_seq = Arc::new(AtomicU64::new(0));
+    {
         let backend = Arc::clone(&backend);
-        let tx = fetch_tx.clone();
-        let seq = Arc::clone(&download_seq);
-        move |wire: String| {
-            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let command = BackendCommand::DownloadAction {
-                action: serde_json::Value::String(wire.clone()),
-            };
-            let backend = Arc::clone(&backend);
-            let progress_tx = tx.clone();
-            let error_tx = tx.clone();
-            let result_tx = tx.clone();
-            let poll_seq = Arc::clone(&seq);
-            std::thread::spawn(move || {
+        let result_tx = fetch_tx.clone();
+        let poll_seq = Arc::clone(&download_seq);
+        let poll_active = Arc::clone(&dl_poll_active);
+        std::thread::spawn(move || {
+            for (id, wire) in dl_wire_rx {
+                let command = BackendCommand::DownloadAction {
+                    action: serde_json::Value::String(wire.clone()),
+                };
+                let p_tx = result_tx.clone();
+                let e_tx = result_tx.clone();
                 let data = PythonBackend::lock_send_streaming(
                     &backend,
                     command,
                     move |event| {
-                        let _ = progress_tx.send(FetchResult::DownloadProgress(id, event));
+                        let _ = p_tx.send(FetchResult::DownloadProgress(id, event));
                     },
                     move |message| {
-                        let _ = error_tx.send(FetchResult::DownloadProgress(
+                        let _ = e_tx.send(FetchResult::DownloadProgress(
                             id,
                             serde_json::json!({"kind": "log", "line": message}),
                         ));
@@ -1488,42 +1500,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         None
                     }
                 };
-                let mut is_busy = payload
+                let is_busy = payload
                     .as_ref()
                     .and_then(|v| v.get("busy"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let _ = result_tx.send(FetchResult::Download(id, payload));
-                if (wire == "dl:download" || wire == "dl:retry") && is_busy {
-                    while is_busy {
-                        std::thread::sleep(std::time::Duration::from_millis(400));
-                        let poll_id = poll_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                        let p_tx = result_tx.clone();
-                        let e_tx = result_tx.clone();
-                        let poll_res = PythonBackend::lock_send_streaming(
-                            &backend,
-                            BackendCommand::GetDownloadSnapshot,
-                            move |event| {
-                                let _ = p_tx.send(FetchResult::DownloadProgress(poll_id, event));
-                            },
-                            move |message| {
-                                let _ = e_tx.send(FetchResult::DownloadProgress(
-                                    poll_id,
-                                    serde_json::json!({"kind": "log", "line": message}),
-                                ));
-                            },
-                        );
-                        match poll_res {
-                            Ok(BackendResponse::DownloadSnapshot { data }) => {
-                                is_busy =
-                                    data.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
-                                let _ = result_tx.send(FetchResult::Download(poll_id, Some(data)));
+                if (wire == "dl:download" || wire == "dl:retry" || wire == "dl:retry-failed")
+                    && is_busy
+                    && !poll_active.swap(true, Ordering::SeqCst)
+                {
+                    let backend = Arc::clone(&backend);
+                    let poll_tx = result_tx.clone();
+                    let poll_seq = Arc::clone(&poll_seq);
+                    let poll_active = Arc::clone(&poll_active);
+                    std::thread::spawn(move || {
+                        let mut active = true;
+                        while active {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                            let poll_id = poll_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let p_tx = poll_tx.clone();
+                            let e_tx = poll_tx.clone();
+                            let poll_res = PythonBackend::lock_send_streaming(
+                                &backend,
+                                BackendCommand::GetDownloadSnapshot,
+                                move |event| {
+                                    let _ =
+                                        p_tx.send(FetchResult::DownloadProgress(poll_id, event));
+                                },
+                                move |message| {
+                                    let _ = e_tx.send(FetchResult::DownloadProgress(
+                                        poll_id,
+                                        serde_json::json!({"kind": "log", "line": message}),
+                                    ));
+                                },
+                            );
+                            match poll_res {
+                                Ok(BackendResponse::DownloadSnapshot { data }) => {
+                                    active =
+                                        data.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
+                                    let _ =
+                                        poll_tx.send(FetchResult::Download(poll_id, Some(data)));
+                                }
+                                _ => break,
                             }
-                            _ => break,
                         }
-                    }
+                        poll_active.store(false, Ordering::SeqCst);
+                    });
                 }
-            });
+            }
+        });
+    }
+    let fetch_download: Rc<dyn Fn(String)> = Rc::new({
+        let seq = Arc::clone(&download_seq);
+        let barrier = Arc::clone(&dl_barrier_seq);
+        move |wire: String| {
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            if wire == "dl:download" || wire == "dl:retry" || wire == "dl:retry-failed" {
+                barrier.store(id, Ordering::SeqCst);
+            }
+            let _ = dl_wire_tx.send((id, wire));
         }
     });
     let market_state = Rc::new(RefCell::new(market_state));
@@ -1576,11 +1612,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let broker_guard_timer = broker_session_guard.clone();
         let synced_broker_timer = last_synced_broker_key.clone();
         let dl_seq_timer = Arc::clone(&download_seq);
+        let dl_barrier_timer = Arc::clone(&dl_barrier_seq);
         fetch_timer.start(
             slint::TimerMode::Repeated,
             std::time::Duration::from_millis(15),
             move || {
                 let Some(ui) = weak.upgrade() else { return };
+                if market_state
+                    .borrow_mut()
+                    .download
+                    .tick_cancel_timeout(std::time::Instant::now())
+                {
+                    shell::apply_market(&ui, &market_state.borrow());
+                }
                 if !restart_sm_timer.borrow().is_busy() {
                     if let Ok(mut pending) = server_op_timer_pending.try_lock() {
                         if let Some(t0) = *pending {
@@ -2253,6 +2297,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         FetchResult::Download(id, data) => {
+                            let barrier = dl_barrier_timer.load(Ordering::SeqCst);
+                            let busy_in_payload = data
+                                .as_ref()
+                                .and_then(|v| v.get("busy"))
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if id < barrier && !busy_in_payload {
+                                continue;
+                            }
                             if id > last_download
                                 && latest_download
                                     .as_ref()
@@ -2262,32 +2315,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         FetchResult::DownloadProgress(_id, event) => {
-                            let mut state = market_state.borrow_mut();
-                            match event.get("kind").and_then(|v| v.as_str()) {
-                                Some("log") => {
-                                    if let Some(line) = event.get("line").and_then(|v| v.as_str()) {
-                                        state.download.log.push(line.to_string());
-                                        if state.download.log.len() > 200 {
-                                            state.download.log.remove(0);
-                                        }
-                                        state.download.status.progress_note = line.to_string();
+                            // UI-thread progress frames never override authoritative
+                            // backend download state (`run_state`, `phase_label`, `%`);
+                            // only stream engine log lines here.
+                            if event.get("kind").and_then(|v| v.as_str()) == Some("log") {
+                                if let Some(line) = event.get("line").and_then(|v| v.as_str()) {
+                                    let mut state = market_state.borrow_mut();
+                                    state.download.log.push(line.to_string());
+                                    if state.download.log.len() > 200 {
+                                        state.download.log.remove(0);
                                     }
+                                    drop(state);
+                                    shell::apply_market(&ui, &market_state.borrow());
                                 }
-                                Some("done") => {
-                                    if let Some(mode) = event.get("mode").and_then(|v| v.as_str()) {
-                                        state.download.status.mode = mode.to_string();
-                                        if mode == "complete" {
-                                            state.download.status.progress_pct = 100.0;
-                                        }
-                                    }
-                                    if let Some(note) = event.get("note").and_then(|v| v.as_str()) {
-                                        state.download.status.progress_note = note.to_string();
-                                    }
-                                }
-                                _ => {}
                             }
-                            drop(state);
-                            shell::apply_market(&ui, &market_state.borrow());
                         }
                         FetchResult::LabSelect(id, data) => {
                             if id > last_select
@@ -2438,11 +2479,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some((id, data)) = latest_download {
                     last_download = id;
                     if let Some(data) = data {
-                        market_download::apply_download_snapshot(
-                            &mut market_state.borrow_mut().download,
-                            &data,
-                        );
-                        shell::apply_market(&ui, &market_state.borrow());
+                        let mut st = market_state.borrow_mut();
+                        market_download::apply_download_snapshot(&mut st.download, &data);
+                        st.sync_download_from_market(false);
+                        shell::apply_market(&ui, &st);
                     }
                 }
                 if let Some((id, data)) = latest_lab_select {
@@ -3288,6 +3328,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shell::initial_screen(&argv)
     };
     shell::select(&ui, initial);
+    {
+        let weak_close = ui.as_weak();
+        let market_close = market_state.clone();
+        ui.window().on_close_requested(move || {
+            if market_close.borrow().download.is_active() {
+                let mut st = market_close.borrow_mut();
+                st.download.open = true;
+                st.download.close_confirm_open = true;
+                drop(st);
+                if let Some(ui) = weak_close.upgrade() {
+                    shell::select(&ui, shell::ShellScreen::Chart);
+                    shell::apply_market(&ui, &market_close.borrow());
+                }
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     println!("VAYREN UI ready - entering event loop");
     ui.run()?;
 

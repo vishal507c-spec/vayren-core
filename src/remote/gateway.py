@@ -213,7 +213,7 @@ class HeadlessGateway(BackendGateway):
             return self._apply_broker_history(act)
         if name == "download_action":
             wire = str(act.get("wire", "") or "").strip()
-            if wire in ("dl:download", "dl:retry"):
+            if wire in ("dl:download", "dl:retry", "dl:retry-failed"):
                 return {
                     "ok": False,
                     "reason": (
@@ -312,6 +312,8 @@ class HeadlessGateway(BackendGateway):
                 "ok": False,
                 "broker_id": broker_id,
                 "http_status": getattr(exc, "http_status", None),
+                "venue_code": getattr(exc, "venue_code", None),
+                "raw_error": getattr(exc, "raw_error", ""),
                 "error": str(exc),
                 "retry_after_s": getattr(exc, "retry_after_s", None),
                 "retry_at": getattr(exc, "retry_at", None),

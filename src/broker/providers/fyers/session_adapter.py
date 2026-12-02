@@ -12,6 +12,7 @@ import contextlib
 import csv
 import importlib
 import io
+import json
 import logging
 import queue
 import re
@@ -35,6 +36,7 @@ from broker.providers.fyers.live_auth import (
     AuthError,
     HttpTransport,
     _UrllibTransport,
+    redact_secret_text,
 )
 from broker.providers.fyers.socket_close import bounded_close_sdk_socket
 from broker.vocab import BrokerError, Environment, ErrorCode
@@ -1644,9 +1646,29 @@ class FyersSessionAdapter:
             if status == "no_data":
                 return []
             if status not in (None, "ok"):
+                safe_raw = json.dumps(
+                    {
+                        "s": status,
+                        "code": body.get("code"),
+                        "message": redact_secret_text(str(body.get("message") or "")),
+                    },
+                    separators=(",", ":"),
+                )
+                logger.warning(
+                    "FYERS history rejected sym=%s res=%s range=%s..%s err=%s",
+                    venue_symbol,
+                    interval,
+                    int(from_epoch),
+                    int(to_epoch),
+                    safe_raw,
+                )
+                safe_msg = redact_secret_text(str(body.get("message", "")))
                 raise BrokerError(
-                    f"history rejected by venue: {body.get('message', '')}",
+                    f"history rejected by venue: {safe_msg}",
                     code=ErrorCode.NETWORK_ERROR,
+                    http_status=body.get("code") if isinstance(body.get("code"), int) else None,
+                    venue_code=body.get("code"),
+                    raw_error=safe_raw,
                 )
             rows = body.get("candles") or []
             out: list[tuple[int, float, float, float, float, int]] = []
@@ -1846,22 +1868,41 @@ class FyersSessionAdapter:
         url = f"{MARKET_DATA_BASE}/{path}"
         try:
             body = self._http.get_json(url, headers=self._headers())
-        except (AuthError, BrokerError):
-            # Keep a 429/auth failure classified as such; only generic
-            # transport failures are wrapped as a network error.
+        except (AuthError, BrokerError) as exc:
+            # Keep 429/422/auth classification intact; log only secret-free JSON/code metadata.
+            logger.warning(
+                "FYERS data endpoint error path=%s status=%s venue_code=%s raw=%s",
+                path.split("?", 1)[0],
+                getattr(exc, "http_status", None),
+                getattr(exc, "venue_code", None),
+                redact_secret_text(str(getattr(exc, "raw_error", "") or exc)),
+            )
             raise
         except Exception as exc:
             raise BrokerError(
-                f"market data request failed: {exc}", code=ErrorCode.NETWORK_ERROR
+                f"market data request failed: {redact_secret_text(str(exc))}",
+                code=ErrorCode.NETWORK_ERROR,
             ) from None
         if not isinstance(body, dict):
             raise BrokerError("market data response unreadable", code=ErrorCode.NETWORK_ERROR)
         self._raise_on_venue_error(body, "market data request")
         code = body.get("code")
         if isinstance(code, int) and code >= 400:
+            safe_raw = json.dumps(
+                {
+                    "s": body.get("s"),
+                    "code": code,
+                    "message": redact_secret_text(str(body.get("message") or "")),
+                },
+                separators=(",", ":"),
+            )
             raise BrokerError(
-                f"market data rejected by venue (code {code}): {body.get('message', '')}",
+                f"market data rejected by venue (code {code}): "
+                f"{redact_secret_text(str(body.get('message', '')))}",
                 code=ErrorCode.NETWORK_ERROR,
+                http_status=code,
+                venue_code=code,
+                raw_error=safe_raw,
             )
         return body
 

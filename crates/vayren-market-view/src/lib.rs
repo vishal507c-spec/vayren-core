@@ -195,6 +195,7 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
         )
     };
     ui.set_price_ticks(ticks(view.price_ticks));
+    ui.set_price_axis_w(view.price_axis_w);
     ui.set_time_ticks(ticks(view.time_ticks));
     ui.set_plot_segments(model(
         view.plot_segments
@@ -287,6 +288,9 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
 fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
     ui.set_dl_open(d.open);
     ui.set_dl_busy(d.busy);
+    ui.set_dl_is_active(d.is_active);
+    ui.set_dl_run_state(d.run_state.clone().into());
+    ui.set_dl_phase_label(d.phase_label.clone().into());
     ui.set_dl_interval_index(d.interval_index as i32);
     ui.set_dl_interval_label(d.interval_label.clone().into());
     ui.set_dl_interval_items(model(
@@ -295,8 +299,21 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
             .map(|s| SharedString::from(s.clone()))
             .collect(),
     ));
+    ui.set_dl_selected_count(d.selected_count as i32);
     ui.set_dl_selected_text(d.selected_text.clone().into());
     ui.set_dl_progress_text(d.progress_text.clone().into());
+    ui.set_dl_overall_pct(d.overall_pct as f32);
+    ui.set_dl_chunk_pct(d.chunk_pct as f32);
+    ui.set_dl_overall_progress_text(d.overall_progress_text.clone().into());
+    ui.set_dl_chunk_progress_text(d.chunk_progress_text.clone().into());
+    ui.set_dl_can_download(d.can_download);
+    ui.set_dl_can_cancel(d.can_cancel);
+    ui.set_dl_cancel_button_text(d.cancel_button_text.clone().into());
+    ui.set_dl_cancel_button_enabled(d.cancel_button_enabled);
+    ui.set_dl_can_retry_failed(d.can_retry_failed);
+    ui.set_dl_retry_button_text(d.retry_button_text.clone().into());
+    ui.set_dl_close_confirm_open(d.close_confirm_open);
+    ui.set_dl_clear_log_confirm_open(d.clear_log_confirm_open);
     ui.set_dl_stock_rows(model(
         d.stock_rows
             .iter()
@@ -304,6 +321,18 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
                 symbol: s.symbol.clone().into(),
                 selected: s.selected,
                 has_candles: s.has_candles,
+            })
+            .collect(),
+    ));
+    ui.set_dl_symbol_rows(model(
+        d.symbol_rows
+            .iter()
+            .map(|s| DlSymbolRow {
+                symbol: s.symbol.clone().into(),
+                status: s.status.clone().into(),
+                rows: s.rows.clone().into(),
+                progress: s.progress.clone().into(),
+                last_message: s.last_message.clone().into(),
             })
             .collect(),
     ));
@@ -329,17 +358,41 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
     let s = &d.status;
     ui.set_dl_status(DlStatus {
         mode: s.mode.clone().into(),
+        run_state: s.run_state.clone().into(),
+        phase_label: s.phase_label.clone().into(),
+        cancel_acknowledged: s.cancel_acknowledged,
         broker: s.broker.clone().into(),
         status: s.status.clone().into(),
         symbol: s.symbol.clone().into(),
         interval: s.interval.clone().into(),
         range: s.range.clone().into(),
         chunk: s.chunk.clone().into(),
+        chunk_label: s.chunk_label.clone().into(),
+        current_date_range: s.current_date_range.clone().into(),
         rows: s.rows.clone().into(),
         coverage: s.coverage.clone().into(),
+        watchlist_label: s.watchlist_label.clone().into(),
+        symbols_progress: s.symbols_progress.clone().into(),
+        symbols_completed_text: s.symbols_completed_text.clone().into(),
+        missing_symbols_text: s.missing_symbols_text.clone().into(),
+        local_coverage: s.local_coverage.clone().into(),
+        missing_range: s.missing_range.clone().into(),
+        saved_rows: s.saved_rows.clone().into(),
+        rate_limit_status: s.rate_limit_status.clone().into(),
+        last_error: s.last_error.clone().into(),
+        simple_error: s.simple_error.clone().into(),
+        failed_count: s.failed_count,
+        failed_symbols_text: s.failed_symbols_text.clone().into(),
+        failed_overview: s.failed_overview.clone().into(),
         // Slint's `float` is f32; the view-model keeps the full f64 so the
         // narrowing happens exactly at this UI boundary.
         progress_pct: s.progress_pct as f32,
+        overall_pct: s.overall_pct as f32,
+        chunk_pct: s.chunk_pct as f32,
+        speed_text: s.speed_text.clone().into(),
+        last_activity_at: s.last_activity_at.clone().into(),
+        no_progress_s: s.no_progress_s,
+        stall_note: s.stall_note.clone().into(),
         progress_note: s.progress_note.clone().into(),
         perf_rows: s.perf_rows.clone().into(),
         perf_elapsed: s.perf_elapsed.clone().into(),
@@ -385,6 +438,28 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
             .map(|s| SharedString::from(s.clone()))
             .collect(),
     ));
+    let wl_idx = d
+        .watchlists
+        .iter()
+        .position(|w| w == &d.watchlist_name)
+        .unwrap_or(0) as i32;
+    ui.set_dl_watchlist_name(d.watchlist_name.clone().into());
+    ui.set_dl_watchlist_index(wl_idx);
+    ui.set_dl_watchlists(model(
+        d.watchlists
+            .iter()
+            .map(|s| SharedString::from(s.clone()))
+            .collect(),
+    ));
+    ui.set_dl_watchlist_label(d.watchlist_label.clone().into());
+    ui.set_dl_symbols_summary(d.symbols_summary.clone().into());
+    ui.set_dl_requested_range(d.requested_range.clone().into());
+    ui.set_dl_local_coverage(d.local_coverage.clone().into());
+    ui.set_dl_missing_range(d.missing_range.clone().into());
+    ui.set_dl_missing_rows(d.missing_rows.clone().into());
+    ui.set_dl_remaining_symbols(d.remaining_symbols_text.clone().into());
+    ui.set_dl_missing_symbols_text(d.missing_symbols_text.clone().into());
+    ui.set_dl_symbols_completed_text(d.symbols_completed_text.clone().into());
 }
 
 /// Report a Slint interaction into the central state, then re-bind the view.
@@ -433,6 +508,14 @@ fn wire_dl(ui: &MarketHostWindow, state: &Rc<RefCell<MarketState>>) {
         }};
     }
     dl_unit!(on_dl_toggle, DownloadAction::Toggle);
+    dl_unit!(
+        on_dl_confirm_cancel_and_close,
+        DownloadAction::ConfirmCancelAndClose
+    );
+    dl_unit!(
+        on_dl_dismiss_close_confirm,
+        DownloadAction::DismissCloseConfirm
+    );
     dl_unit!(on_dl_select_all, DownloadAction::SelectAll);
     dl_unit!(on_dl_clear_all, DownloadAction::ClearAll);
     dl_unit!(on_dl_close_cal, DownloadAction::CloseCal);
@@ -445,7 +528,13 @@ fn wire_dl(ui: &MarketHostWindow, state: &Rc<RefCell<MarketState>>) {
     dl_unit!(on_dl_view_coverage, DownloadAction::ViewCoverage);
     dl_unit!(on_dl_error_details, DownloadAction::ToggleErrorDetails);
     dl_unit!(on_dl_log_toggle, DownloadAction::ToggleLog);
+    dl_unit!(on_dl_request_clear_log, DownloadAction::RequestClearLog);
+    dl_unit!(on_dl_confirm_clear_log, DownloadAction::ConfirmClearLog);
+    dl_unit!(on_dl_cancel_clear_log, DownloadAction::CancelClearLog);
     dl_unit!(on_dl_log_clear, DownloadAction::ClearLog);
+    dl_str!(on_dl_select_watchlist, |v| DownloadAction::SelectWatchlist(
+        v
+    ));
     dl_str!(on_dl_interval, |v| DownloadAction::Interval(v));
     dl_str!(on_dl_toggle_symbol, |v| DownloadAction::ToggleSymbol(v));
     dl_str!(on_dl_filter_changed, |v| DownloadAction::SetFilter(v));
@@ -1153,5 +1242,242 @@ mod tests {
         market::apply_snapshot_json(&mut state, &value);
         assert_eq!(state.status, market::MarketStatus::Loading);
         assert!(!market::project(&state).has_data);
+    }
+
+    #[test]
+    fn download_dock_ui_interactive_buttons_and_states() {
+        let view = MarketView::create(1280, 720, 1.0).unwrap();
+        let snap = serde_json::json!({
+            "symbols": [{"symbol": "INFY", "price": 1500.0, "change_pct": 1.0}],
+            "selected_symbol": "INFY",
+            "watchlists": ["All Symbols", "OBR C1C4"],
+            "active_watchlist": "OBR C1C4",
+            "strategy_stocks": [{"name": "OBR C1C4", "symbols": ["INFY", "AVANTIFEED"]}],
+            "timeframes": ["15m"],
+            "timeframe": "15m",
+            "exchange": "NSE",
+            "status": "ready",
+            "bars": [],
+            "download": {
+                "busy": false,
+                "run_state": "IDLE",
+                "phase_label": "IDLE",
+                "watchlist_name": "OBR C1C4",
+                "watchlists": ["All Symbols", "OBR C1C4"],
+                "universe": ["INFY", "AVANTIFEED"],
+                "selected": ["INFY", "AVANTIFEED"],
+                "interval_items": ["15m"],
+                "interval_index": 0,
+                "status": {"mode": "idle", "run_state": "IDLE", "phase_label": "IDLE", "failed_count": 0},
+                "log": ["[Init] Ready"]
+            }
+        });
+        {
+            let mut st = view.state.borrow_mut();
+            market::apply_snapshot_json(&mut st, &snap);
+        }
+        apply_state(&view._ui, &view.state.borrow());
+        view.window.request_redraw();
+        let mut buf = vec![0u8; 1280 * 720 * 3];
+        let _ = view.render_into(&mut buf);
+
+        // Warm up window focus/input state on empty padding before clicking DL rail.
+        let pad = LogicalPosition::new(1.0, 1.0);
+        view.window
+            .dispatch_event(WindowEvent::PointerMoved { position: pad });
+        view.window.dispatch_event(WindowEvent::PointerPressed {
+            position: pad,
+            button: PointerEventButton::Left,
+        });
+        slint::platform::update_timers_and_animations();
+        view.window.dispatch_event(WindowEvent::PointerReleased {
+            position: pad,
+            button: PointerEventButton::Left,
+        });
+        slint::platform::update_timers_and_animations();
+
+        // Click DL rail button at (20, 52) to open DownloadDock.
+        let pos = LogicalPosition::new(20.0, 52.0);
+        view.window
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        view.window.dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        slint::platform::update_timers_and_animations();
+        view.window.dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button: PointerEventButton::Left,
+        });
+        slint::platform::update_timers_and_animations();
+        assert!(
+            view.state.borrow().download.open,
+            "DL rail click must set download.open"
+        );
+        assert!(view._ui.get_dl_open());
+        assert!(view._ui.get_dl_can_download());
+        assert!(!view._ui.get_dl_can_cancel());
+        assert!(!view._ui.get_dl_can_retry_failed());
+
+        // Select stocks from active watchlist via Select All button.
+        view._ui.invoke_dl_select_all();
+        assert_eq!(view._ui.get_dl_selected_count(), 2);
+        assert!(view
+            .state
+            .borrow()
+            .pending_actions
+            .iter()
+            .any(|w| w == "dl:select-all"));
+
+        // Check Coverage is read-only and never flips active state.
+        view._ui.invoke_dl_coverage();
+        assert!(!view._ui.get_dl_is_active());
+        assert!(view
+            .state
+            .borrow()
+            .pending_actions
+            .iter()
+            .any(|w| w == "dl:coverage"));
+
+        // Clicking Download Data starts single active run immediately.
+        view._ui.invoke_dl_download();
+        assert!(!view._ui.get_dl_can_download());
+        assert!(view._ui.get_dl_can_cancel());
+        assert!(view._ui.get_dl_overall_pct() >= 1.0);
+        let dl_count_1 = view
+            .state
+            .borrow()
+            .pending_actions
+            .iter()
+            .filter(|w| *w == "dl:download")
+            .count();
+        assert_eq!(dl_count_1, 1);
+        view._ui.invoke_dl_download(); // second click ignored while active
+        let dl_count_2 = view
+            .state
+            .borrow()
+            .pending_actions
+            .iter()
+            .filter(|w| *w == "dl:download")
+            .count();
+        assert_eq!(dl_count_2, 1);
+
+        // Apply stalled RUNNING snapshot (WAITING FOR BROKER + chunk bar).
+        {
+            let mut st = view.state.borrow_mut();
+            mdownload::apply_download_snapshot(
+                &mut st.download,
+                &serde_json::json!({
+                    "busy": true,
+                    "run_state": "RUNNING",
+                    "phase_label": "WAITING FOR BROKER",
+                    "cancel_acknowledged": false,
+                    "status": {
+                        "mode": "running",
+                        "run_state": "RUNNING",
+                        "phase_label": "WAITING FOR BROKER",
+                        "run_symbol": "INFY",
+                        "chunk_label": "1 / 3 chunks",
+                        "overall_pct": 18.0,
+                        "chunk_pct": 40.0,
+                        "no_progress_s": 5,
+                        "stall_note": "No progress for 5 seconds",
+                        "progress_note": "No progress for 5 seconds"
+                    },
+                    "log": ["[Broker] Waiting"]
+                }),
+            );
+        }
+        apply_state(&view._ui, &view.state.borrow());
+        assert_eq!(view._ui.get_dl_phase_label().as_str(), "WAITING FOR BROKER");
+        assert_eq!(
+            view._ui.get_dl_status().stall_note.as_str(),
+            "No progress for 5 seconds"
+        );
+        assert!((view._ui.get_dl_chunk_pct() - 40.0).abs() < 0.01);
+
+        // Closing while active asks confirmation instead of killing worker.
+        view._ui.invoke_dl_toggle();
+        assert!(view._ui.get_dl_close_confirm_open());
+        assert!(view._ui.get_dl_open());
+        view._ui.invoke_dl_dismiss_close_confirm();
+        assert!(!view._ui.get_dl_close_confirm_open());
+
+        // Cancel sets "Cancelling..." immediately without claiming ack before backend.
+        view._ui.invoke_dl_cancel();
+        assert_eq!(view._ui.get_dl_cancel_button_text().as_str(), "Cancelling…");
+        assert!(!view._ui.get_dl_cancel_button_enabled());
+        assert!(!view._ui.get_dl_status().cancel_acknowledged);
+        assert!(view
+            .state
+            .borrow()
+            .pending_actions
+            .iter()
+            .any(|w| w == "dl:cancel"));
+
+        // Clear Log asks confirmation first, then clears log only.
+        view._ui.invoke_dl_error_details();
+        assert!(view._ui.get_dl_status().error_details_shown);
+        view._ui.invoke_dl_request_clear_log();
+        assert!(view._ui.get_dl_clear_log_confirm_open());
+        view._ui.invoke_dl_cancel_clear_log();
+        assert!(!view._ui.get_dl_clear_log_confirm_open());
+        assert!(!view.state.borrow().download.log.is_empty());
+        view._ui.invoke_dl_request_clear_log();
+        view._ui.invoke_dl_confirm_clear_log();
+        assert!(view.state.borrow().download.log.is_empty());
+        assert!(view
+            .state
+            .borrow()
+            .pending_actions
+            .iter()
+            .any(|w| w == "dl:log-clear"));
+
+        // COMPLETED_WITH_ERRORS enables Retry Failed (1) -> sends dl:retry-failed.
+        {
+            let mut st = view.state.borrow_mut();
+            mdownload::apply_download_snapshot(
+                &mut st.download,
+                &serde_json::json!({
+                    "busy": false,
+                    "run_state": "COMPLETED_WITH_ERRORS",
+                    "phase_label": "COMPLETED WITH ERRORS",
+                    "status": {"mode": "failed", "run_state": "COMPLETED_WITH_ERRORS", "failed_count": 1}
+                }),
+            );
+        }
+        apply_state(&view._ui, &view.state.borrow());
+        assert!(view._ui.get_dl_can_retry_failed());
+        assert_eq!(
+            view._ui.get_dl_retry_button_text().as_str(),
+            "Retry Failed (1)"
+        );
+        view._ui.invoke_dl_retry();
+        assert!(view
+            .state
+            .borrow()
+            .pending_actions
+            .iter()
+            .any(|w| w == "dl:retry-failed"));
+
+        // Idle close dismisses dock cleanly.
+        {
+            let mut st = view.state.borrow_mut();
+            mdownload::apply_download_snapshot(
+                &mut st.download,
+                &serde_json::json!({
+                    "busy": false,
+                    "run_state": "COMPLETED",
+                    "phase_label": "COMPLETED",
+                    "status": {"mode": "complete", "run_state": "COMPLETED", "failed_count": 0}
+                }),
+            );
+        }
+        apply_state(&view._ui, &view.state.borrow());
+        assert!(view._ui.get_dl_can_download());
+        assert!(!view._ui.get_dl_can_retry_failed());
+        view._ui.invoke_dl_toggle();
+        assert!(!view._ui.get_dl_open());
+        let _ = view.render_into(&mut buf);
     }
 }

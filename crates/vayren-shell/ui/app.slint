@@ -7,7 +7,7 @@
 import { VayrenPalette, VayrenDesign } from "palette.slint";
 import { VBadge, VButton } from "components.slint";
 import { StrategyLabScreen, LabHeader, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabPoint, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow, LabPreset, RankWindow } from "lab.slint";
-import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketTradeContext, DlPlan, DlStatus, DlCalDay, DlStock } from "market.slint";
+import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketTradeContext, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow } from "market.slint";
 import { ResearchScreen, ResearchMetric, ResearchSignalRow, ResearchTradeRow, ResearchRobustRow, ResearchKv, ResearchCompareRow, ResearchStrategyRow, ResearchExperimentRow, ResearchField, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchKvGroup } from "research.slint";
 import { PortfolioKpi, PortfolioGate, PortfolioPosition, PortfolioAlloc, PortfolioOrder, PortfolioFill, PortfolioRisk } from "portfolio.slint";
 import { LiveScreen, LiveBar, LiveSetup, LiveMarket, LiveSymbolRow, LiveGate, LiveKv, LiveStat, LivePosition, LiveOrder, LiveFill, LiveEventRow, LiveTiers, LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveEligibility, LiveEligibilityRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway } from "live.slint";
@@ -255,6 +255,8 @@ export component AppWindow inherits Window {
     callback market-trade-open();
     callback market-chart-opt-picked(string);
     callback market-dl-toggle();
+    callback market-dl-confirm-cancel-and-close();
+    callback market-dl-dismiss-close-confirm();
     callback market-dl-interval(string);
     callback market-dl-toggle-symbol(string);
     callback market-dl-select-all();
@@ -273,7 +275,11 @@ export component AppWindow inherits Window {
     callback market-dl-view-coverage();
     callback market-dl-error-details();
     callback market-dl-log-toggle();
+    callback market-dl-request-clear-log();
+    callback market-dl-confirm-clear-log();
+    callback market-dl-cancel-clear-log();
     callback market-dl-log-clear();
+    callback market-dl-select-watchlist(string);
 
     in-out property <ShellScreen> active-screen: ShellScreen.broker;
     in-out property <string> screen-title: "BROKER";
@@ -409,6 +415,7 @@ export component AppWindow inherits Window {
     in-out property <int> market-plot-slots: 0;
     in-out property <[MarketCandle]> market-candles;
     in-out property <[MarketTick]> market-price-ticks;
+    in-out property <float> market-price-axis-w: 64.0;
     in-out property <[MarketTick]> market-time-ticks;
     in-out property <[MarketRayLevel]> market-ray-levels;
     in-out property <[MarketPlotSeg]> market-plot-segments;
@@ -445,13 +452,29 @@ export component AppWindow inherits Window {
     in-out property <MarketTradeContext> market-trade-context;
     in-out property <bool> market-dl-open: false;
     in-out property <bool> market-dl-busy: false;
+    in-out property <bool> market-dl-is-active: false;
+    in-out property <string> market-dl-run-state: "IDLE";
+    in-out property <string> market-dl-phase-label: "IDLE";
     in-out property <int> market-dl-interval-index: 0;
     in-out property <string> market-dl-interval-label: "";
     in-out property <[string]> market-dl-interval-items;
     in-out property <int> market-dl-selected-count: 0;
     in-out property <string> market-dl-selected-text: "";
     in-out property <string> market-dl-progress-text: "";
+    in-out property <float> market-dl-overall-pct: 0.0;
+    in-out property <float> market-dl-chunk-pct: 0.0;
+    in-out property <string> market-dl-overall-progress-text: "0%";
+    in-out property <string> market-dl-chunk-progress-text: "0%";
+    in-out property <bool> market-dl-can-download: true;
+    in-out property <bool> market-dl-can-cancel: false;
+    in-out property <string> market-dl-cancel-button-text: "Cancel";
+    in-out property <bool> market-dl-cancel-button-enabled: true;
+    in-out property <bool> market-dl-can-retry-failed: false;
+    in-out property <string> market-dl-retry-button-text: "Retry Failed";
+    in-out property <bool> market-dl-close-confirm-open: false;
+    in-out property <bool> market-dl-clear-log-confirm-open: false;
     in-out property <[DlStock]> market-dl-stock-rows;
+    in-out property <[DlSymbolRow]> market-dl-symbol-rows;
     in-out property <[string]> market-dl-chips;
     in-out property <string> market-dl-chips-note: "";
     in-out property <string> market-dl-filter: "";
@@ -465,6 +488,18 @@ export component AppWindow inherits Window {
     in-out property <string> market-dl-cal-title: "";
     in-out property <[DlCalDay]> market-dl-cal-days;
     in-out property <[string]> market-dl-weekdays;
+    in-out property <string> market-dl-watchlist-name: "All Symbols";
+    in-out property <[string]> market-dl-watchlists;
+    in-out property <int> market-dl-watchlist-index: 0;
+    in-out property <string> market-dl-watchlist-label: "";
+    in-out property <string> market-dl-symbols-summary: "";
+    in-out property <string> market-dl-requested-range: "";
+    in-out property <string> market-dl-local-coverage: "";
+    in-out property <string> market-dl-missing-range: "";
+    in-out property <string> market-dl-missing-rows: "";
+    in-out property <string> market-dl-remaining-symbols: "";
+    in-out property <string> market-dl-missing-symbols-text: "";
+    in-out property <string> market-dl-symbols-completed-text: "";
 
     // Chart viewport zoom (Rust-owned state; Slint only renders + reports
     // the Reset Zoom action).
@@ -772,6 +807,7 @@ export component AppWindow inherits Window {
                     plot-slots: root.market-plot-slots;
                     candles: root.market-candles;
                     price-ticks: root.market-price-ticks;
+                    price-strip: root.market-price-axis-w * 1px;
                     time-ticks: root.market-time-ticks;
                     ray-levels: root.market-ray-levels;
                     plot-segments: root.market-plot-segments;
@@ -808,13 +844,29 @@ export component AppWindow inherits Window {
                     trade-context: root.market-trade-context;
                     dl-open: root.market-dl-open;
                     dl-busy: root.market-dl-busy;
+                    dl-is-active: root.market-dl-is-active;
+                    dl-run-state: root.market-dl-run-state;
+                    dl-phase-label: root.market-dl-phase-label;
                     dl-interval-index: root.market-dl-interval-index;
                     dl-interval-label: root.market-dl-interval-label;
                     dl-interval-items: root.market-dl-interval-items;
                     dl-selected-count: root.market-dl-selected-count;
                     dl-selected-text: root.market-dl-selected-text;
                     dl-progress-text: root.market-dl-progress-text;
+                    dl-overall-pct: root.market-dl-overall-pct;
+                    dl-chunk-pct: root.market-dl-chunk-pct;
+                    dl-overall-progress-text: root.market-dl-overall-progress-text;
+                    dl-chunk-progress-text: root.market-dl-chunk-progress-text;
+                    dl-can-download: root.market-dl-can-download;
+                    dl-can-cancel: root.market-dl-can-cancel;
+                    dl-cancel-button-text: root.market-dl-cancel-button-text;
+                    dl-cancel-button-enabled: root.market-dl-cancel-button-enabled;
+                    dl-can-retry-failed: root.market-dl-can-retry-failed;
+                    dl-retry-button-text: root.market-dl-retry-button-text;
+                    dl-close-confirm-open: root.market-dl-close-confirm-open;
+                    dl-clear-log-confirm-open: root.market-dl-clear-log-confirm-open;
                     dl-stock-rows: root.market-dl-stock-rows;
+                    dl-symbol-rows: root.market-dl-symbol-rows;
                     dl-chips: root.market-dl-chips;
                     dl-chips-note: root.market-dl-chips-note;
                     dl-filter: root.market-dl-filter;
@@ -828,6 +880,18 @@ export component AppWindow inherits Window {
                     dl-cal-title: root.market-dl-cal-title;
                     dl-cal-days: root.market-dl-cal-days;
                     dl-weekdays: root.market-dl-weekdays;
+                    dl-watchlist-name: root.market-dl-watchlist-name;
+                    dl-watchlists: root.market-dl-watchlists;
+                    dl-watchlist-index: root.market-dl-watchlist-index;
+                    dl-watchlist-label: root.market-dl-watchlist-label;
+                    dl-symbols-summary: root.market-dl-symbols-summary;
+                    dl-requested-range: root.market-dl-requested-range;
+                    dl-local-coverage: root.market-dl-local-coverage;
+                    dl-missing-range: root.market-dl-missing-range;
+                    dl-missing-rows: root.market-dl-missing-rows;
+                    dl-remaining-symbols: root.market-dl-remaining-symbols;
+                    dl-missing-symbols-text: root.market-dl-missing-symbols-text;
+                    dl-symbols-completed-text: root.market-dl-symbols-completed-text;
                     wide: root.width >= 1180px;
                     medium: root.width >= 820px;
                     panel-toggle() => { root.market-panel-toggle(); }
@@ -886,6 +950,8 @@ export component AppWindow inherits Window {
                     trade-open() => { root.market-trade-open(); }
                     chart-opt-picked(s) => { root.market-chart-opt-picked(s); }
                     dl-toggle() => { root.market-dl-toggle(); }
+                    dl-confirm-cancel-and-close() => { root.market-dl-confirm-cancel-and-close(); }
+                    dl-dismiss-close-confirm() => { root.market-dl-dismiss-close-confirm(); }
                     dl-interval(s) => { root.market-dl-interval(s); }
                     dl-toggle-symbol(s) => { root.market-dl-toggle-symbol(s); }
                     dl-select-all() => { root.market-dl-select-all(); }
@@ -904,7 +970,11 @@ export component AppWindow inherits Window {
                     dl-view-coverage() => { root.market-dl-view-coverage(); }
                     dl-error-details() => { root.market-dl-error-details(); }
                     dl-log-toggle() => { root.market-dl-log-toggle(); }
+                    dl-request-clear-log() => { root.market-dl-request-clear-log(); }
+                    dl-confirm-clear-log() => { root.market-dl-confirm-clear-log(); }
+                    dl-cancel-clear-log() => { root.market-dl-cancel-clear-log(); }
                     dl-log-clear() => { root.market-dl-log-clear(); }
+                    dl-select-watchlist(w) => { root.market-dl-select-watchlist(w); }
                 }
                 if !root.screen-pending && root.active-screen == ShellScreen.broker: BrokerConnectionWorkspace {
                     width: 100%;

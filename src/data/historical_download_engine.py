@@ -53,6 +53,7 @@ import re
 import signal
 import sqlite3
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -654,10 +655,9 @@ class CandleDB:
         except Exception:
             return 0
 
-    def upsert(self, candles: list) -> int:
-        if not candles:
-            return 0
-        rows = []
+    def _build_ohlcv_rows(self, candles: list) -> list[tuple[str, float, float, float, float, int]]:
+        rows: list[tuple[str, float, float, float, float, int]] = []
+        _SQLITE_INT_MAX = (1 << 63) - 1
         for c in candles:
             try:
                 if isinstance(c["date"], datetime):
@@ -666,7 +666,6 @@ class CandleDB:
                     ts = normalise_ts_str(str(c["date"]))
                 vol = int(c["volume"])
                 # SQLite INTEGER is signed 64-bit; clamp oversized values
-                _SQLITE_INT_MAX = (1 << 63) - 1
                 if vol > _SQLITE_INT_MAX:
                     vol = _SQLITE_INT_MAX
                 elif vol < 0:
@@ -683,16 +682,44 @@ class CandleDB:
                 )
             except Exception as e:
                 log.warning(f"Bad candle skipped: {e}")
-        if not rows:
+        return rows
+
+    def upsert(self, candles: list) -> int:
+        return self.commit_chunk(candles)
+
+    def commit_chunk(
+        self,
+        candles: list,
+        *,
+        checkpoint_type: str = "",
+        checkpoint_value: str = "",
+    ) -> int:
+        """Atomically insert deduplicated candles and optional chunk checkpoint."""
+        rows = self._build_ohlcv_rows(candles) if candles else []
+        if not rows and not checkpoint_type:
             return 0
-        before = self._conn.total_changes
-        self._conn.executemany(
-            "INSERT OR IGNORE INTO ohlcv "
-            "(candle_time,open,high,low,close,volume) VALUES (?,?,?,?,?,?)",
-            rows,
-        )
-        self._conn.commit()
-        return self._conn.total_changes - before
+        conn = self._conn
+        assert conn is not None
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with conn:
+            inserted = 0
+            if rows:
+                before = conn.total_changes
+                conn.executemany(
+                    "INSERT OR IGNORE INTO ohlcv "
+                    "(candle_time,open,high,low,close,volume) VALUES (?,?,?,?,?,?)",
+                    rows,
+                )
+                inserted = conn.total_changes - before
+            if checkpoint_type:
+                # verified=0 distinguishes a chunk checkpoint from LISTING_START (verified=1).
+                conn.execute(
+                    "INSERT OR REPLACE INTO history_boundaries "
+                    "(boundary_type, boundary_date, verified, verified_at) "
+                    "VALUES (?, ?, 0, ?)",
+                    (checkpoint_type, checkpoint_value, now_str),
+                )
+        return inserted
 
     def remove_duplicates(self) -> int:
         before = self.count()
@@ -937,9 +964,11 @@ class DownloadQueue:
         infos: List[SymbolInfo],
         token_map: Dict[str, int],
         min_history_fn: Optional[Callable[[str], Optional[datetime]]] = None,
+        exclude_pairs: Optional[Set[Tuple[str, str]]] = None,
     ):
         self._jobs = []
         today_end = today_end_dt()
+        excluded = exclude_pairs or set()
 
         # Priority: PARTIAL first, then NOT_STARTED, skip DOWNLOAD_COMPLETE
         priority_map = {
@@ -952,6 +981,9 @@ class DownloadQueue:
         for si in sorted_infos:
             if si.state == DLState.DOWNLOAD_COMPLETE:
                 # Nothing to download — skip entirely
+                continue
+
+            if (si.symbol, si.interval) in excluded:
                 continue
 
             if token_map.get(si.symbol) is None:
@@ -977,15 +1009,17 @@ class DownloadQueue:
                 # Skip entirely when LISTING_START boundary already verified.
                 if si.missing_head and not si.listing_start_verified:
                     if si.earliest:
-                        self._jobs.append(
-                            DownloadJob(
-                                symbol=si.symbol,
-                                interval=si.interval,
-                                from_dt=target,
-                                to_dt=si.earliest - timedelta(minutes=1),
-                                reason="PARTIAL: missing head coverage",
+                        head_to = si.earliest - timedelta(minutes=1)
+                        if target <= head_to:
+                            self._jobs.append(
+                                DownloadJob(
+                                    symbol=si.symbol,
+                                    interval=si.interval,
+                                    from_dt=target,
+                                    to_dt=head_to,
+                                    reason="PARTIAL: missing head coverage",
+                                )
                             )
-                        )
                     else:
                         self._jobs.append(
                             DownloadJob(
@@ -1000,15 +1034,17 @@ class DownloadQueue:
                 # Tail gap: latest DB candle → today
                 if si.missing_tail:
                     if si.latest:
-                        self._jobs.append(
-                            DownloadJob(
-                                symbol=si.symbol,
-                                interval=si.interval,
-                                from_dt=si.latest + timedelta(minutes=1),
-                                to_dt=today_end,
-                                reason="PARTIAL: missing tail coverage",
+                        tail_from = si.latest + timedelta(minutes=1)
+                        if tail_from <= today_end:
+                            self._jobs.append(
+                                DownloadJob(
+                                    symbol=si.symbol,
+                                    interval=si.interval,
+                                    from_dt=tail_from,
+                                    to_dt=today_end,
+                                    reason="PARTIAL: missing tail coverage",
+                                )
                             )
-                        )
                     else:
                         self._jobs.append(
                             DownloadJob(
@@ -1043,6 +1079,9 @@ class DownloadQueue:
 
 
 class FetchEngine:
+    ABORT_INFLIGHT_TIMEOUT_S = 1.5
+    REQUEST_TIMEOUT_S = 35.0
+
     def __init__(
         self,
         kite: KiteConnect,
@@ -1053,8 +1092,10 @@ class FetchEngine:
         self._consec_429 = 0
         self._should_abort = should_abort or (lambda: False)
         self._event_cb = event_cb
+        self.request_count: int = 0
         self.last_failure_reason: str = ""
         self.last_failure_message: str = ""
+        self.last_failure_http_status: Optional[int] = None
 
     def _emit(self, event: Dict[str, Any]) -> None:
         if self._event_cb is not None:
@@ -1063,20 +1104,16 @@ class FetchEngine:
             except Exception:
                 pass
 
-    def fetch(
-        self, token: int, interval: str, from_dt: datetime, to_dt: datetime, chunk_num: int = 0
-    ):
-        for attempt in range(1, MAX_RETRIES + 1):
-            if self._should_abort():
-                self.last_failure_reason = "aborted"
-                self.last_failure_message = "Aborted"
-                return _ABORTED
+    def _call_with_abort(
+        self, token: int, from_dt: datetime, to_dt: datetime, interval: str
+    ) -> Any:
+        """Run one broker history request with bounded wait and cancel timeout."""
+        done = threading.Event()
+        box: Dict[str, Any] = {}
+
+        def _worker() -> None:
             try:
-                if not _throttle.wait(self._should_abort):
-                    self.last_failure_reason = "aborted"
-                    self.last_failure_message = "Aborted"
-                    return _ABORTED
-                data = self._kite.historical_data(
+                box["data"] = self._kite.historical_data(
                     instrument_token=token,
                     from_date=from_dt,
                     to_date=to_dt,
@@ -1084,19 +1121,85 @@ class FetchEngine:
                     continuous=False,
                     oi=False,
                 )
+            except BaseException as exc:
+                box["exc"] = exc
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_worker, name="hist-dl-broker-call", daemon=True)
+        t.start()
+        started = time.monotonic()
+        abort_seen_at: Optional[float] = None
+        while not done.wait(0.05):
+            now = time.monotonic()
+            if self._should_abort():
+                if abort_seen_at is None:
+                    abort_seen_at = now
+                elif (now - abort_seen_at) >= self.ABORT_INFLIGHT_TIMEOUT_S:
+                    return _ABORTED
+            if (now - started) >= self.REQUEST_TIMEOUT_S:
+                raise TimeoutError(
+                    f"Broker historical request timed out after {int(self.REQUEST_TIMEOUT_S)}s"
+                )
+        if self._should_abort() and abort_seen_at is not None:
+            return _ABORTED
+        if "exc" in box:
+            raise box["exc"]
+        return box.get("data") or []
+
+    def fetch(
+        self, token: int, interval: str, from_dt: datetime, to_dt: datetime, chunk_num: int = 0
+    ):
+        for attempt in range(1, MAX_RETRIES + 1):
+            if self._should_abort():
+                self.last_failure_reason = "aborted"
+                self.last_failure_message = "Cancelled by user"
+                self.last_failure_http_status = None
+                return _ABORTED
+            if attempt > 1:
+                self._emit(
+                    {
+                        "type": "chunk_retrying",
+                        "chunk": chunk_num,
+                        "attempt": attempt,
+                        "max_retries": MAX_RETRIES,
+                    }
+                )
+            try:
+                if not _throttle.wait(self._should_abort):
+                    self.last_failure_reason = "aborted"
+                    self.last_failure_message = "Cancelled by user"
+                    self.last_failure_http_status = None
+                    return _ABORTED
+                if self._should_abort():
+                    self.last_failure_reason = "aborted"
+                    self.last_failure_message = "Cancelled by user"
+                    self.last_failure_http_status = None
+                    return _ABORTED
+                self.request_count += 1
+                data = self._call_with_abort(token, from_dt, to_dt, interval)
+                if data is _ABORTED:
+                    self.last_failure_reason = "aborted"
+                    self.last_failure_message = "Cancelled by user"
+                    self.last_failure_http_status = None
+                    return _ABORTED
                 self._consec_429 = 0
                 self.last_failure_reason = ""
                 self.last_failure_message = ""
+                self.last_failure_http_status = None
                 return data or []
 
             except Exception as exc:
                 if self._should_abort():
                     self.last_failure_reason = "aborted"
-                    self.last_failure_message = "Aborted"
+                    self.last_failure_message = "Cancelled by user"
+                    self.last_failure_http_status = None
                     return _ABORTED
                 msg = str(exc)
                 lowered = msg.lower()
                 status = getattr(exc, "http_status", None)
+                err_type = str(getattr(exc, "error_type", "") or "").upper()
+                self.last_failure_http_status = int(status) if isinstance(status, int) else None
                 if status == 503 or "circuit open" in lowered:
                     self._consec_429 = 0
                     if attempt >= MAX_RETRIES:
@@ -1141,18 +1244,50 @@ class FetchEngine:
                     )
                     if not _sleep_interruptible(wait_s, self._should_abort):
                         self.last_failure_reason = "aborted"
-                        self.last_failure_message = "Aborted"
+                        self.last_failure_message = "Cancelled by user"
                         return _ABORTED
                     continue
-                if status in (400, 422) or "http 422" in lowered:
+                if err_type == "UNSUPPORTED_SYMBOL" or any(
+                    k in lowered
+                    for k in (
+                        "invalid symbol",
+                        "unknown symbol",
+                        "unsupported symbol",
+                        "symbol not found",
+                        "no matching symbol",
+                        "invalid instrument token",
+                    )
+                ):
                     self._consec_429 = 0
-                    self.last_failure_reason = "validation_error"
+                    self.last_failure_reason = "unsupported_symbol"
                     self.last_failure_message = msg
-                    log.error(f"[Fetch] Validation rejected chunk={chunk_num}: {exc}")
+                    log.error(f"[Fetch] Unsupported symbol chunk={chunk_num}: {exc}")
                     self._emit(
                         {
                             "type": "chunk_failed",
-                            "reason": "validation_error",
+                            "reason": "unsupported_symbol",
+                            "chunk": chunk_num,
+                            "message": msg,
+                        }
+                    )
+                    return _FETCH_FAILED
+                if (
+                    err_type == "INVALID_DATE_RANGE"
+                    or status in (400, 422)
+                    or "http 422" in lowered
+                    or ("422" in lowered and "invalid" in lowered)
+                    or "invalid date" in lowered
+                    or "invalid range" in lowered
+                    or "invalid input" in lowered
+                ):
+                    self._consec_429 = 0
+                    self.last_failure_reason = "invalid_date_range"
+                    self.last_failure_message = msg
+                    log.error(f"[Fetch] Invalid date range chunk={chunk_num}: {exc}")
+                    self._emit(
+                        {
+                            "type": "chunk_failed",
+                            "reason": "invalid_date_range",
                             "chunk": chunk_num,
                             "message": msg,
                         }
@@ -1160,11 +1295,14 @@ class FetchEngine:
                     return _FETCH_FAILED
                 if (
                     "TokenException" in msg
+                    or status in (401, 403)
                     or "invalid broker token" in lowered
                     or "authentication failed" in lowered
+                    or "session expired" in lowered
+                    or "token expired" in lowered
+                    or "unauthorized" in lowered
                     or "401" in msg
                     or "403" in msg
-                    or "invalid" in lowered
                 ):
                     self.last_failure_reason = "token_expired"
                     self.last_failure_message = msg
@@ -1213,10 +1351,17 @@ class FetchEngine:
                     )
                     if not _sleep_interruptible(wait_s, self._should_abort):
                         self.last_failure_reason = "aborted"
-                        self.last_failure_message = "Aborted"
+                        self.last_failure_message = "Cancelled by user"
                         return _ABORTED
                     continue
                 self._consec_429 = 0
+                is_timeout = (
+                    isinstance(exc, TimeoutError)
+                    or status in (408, 504)
+                    or "timeout" in lowered
+                    or "timed out" in lowered
+                )
+                fail_reason = "network_timeout" if is_timeout else "fetch_failed"
                 wait = float(RETRY_DELAY_S * attempt)
                 log.warning(f"[Fetch] attempt={attempt}: {exc} — retry in {wait:.0f}s")
                 if attempt < MAX_RETRIES:
@@ -1226,7 +1371,7 @@ class FetchEngine:
                     self._emit(
                         {
                             "type": "waiting_retry",
-                            "reason": "error",
+                            "reason": fail_reason,
                             "chunk": chunk_num,
                             "retry_after_s": round(wait, 1),
                             "retry_at": retry_at_str,
@@ -1235,16 +1380,16 @@ class FetchEngine:
                     )
                     if not _sleep_interruptible(wait, self._should_abort):
                         self.last_failure_reason = "aborted"
-                        self.last_failure_message = "Aborted"
+                        self.last_failure_message = "Cancelled by user"
                         return _ABORTED
                 else:
-                    self.last_failure_reason = "fetch_failed"
+                    self.last_failure_reason = fail_reason
                     self.last_failure_message = msg
                     log.error(f"[Fetch] All retries exhausted chunk={chunk_num}: {exc}")
                     self._emit(
                         {
                             "type": "chunk_failed",
-                            "reason": "fetch_failed",
+                            "reason": fail_reason,
                             "chunk": chunk_num,
                             "message": msg,
                         }
@@ -1347,13 +1492,34 @@ def forward_sweep(
                     "to_date": req_to,
                     "reason": getattr(fetcher, "last_failure_reason", "failed"),
                     "message": getattr(fetcher, "last_failure_message", ""),
+                    "broker_requests": getattr(fetcher, "request_count", 0),
                 }
             )
             return False, total_new, False
 
-        new = 0
-        if result:
-            new = candle_db.upsert(result)
+        candles = result or []
+        ckpt_value = f"{req_from}..{req_to}|rows={len(candles)}"
+        _emit(
+            {
+                "type": "chunk_saving",
+                "symbol": symbol,
+                "interval": lbl,
+                "chunk": n,
+                "total_chunks": total_chunks,
+                "from_date": req_from,
+                "to_date": req_to,
+                "rows": len(candles),
+            }
+        )
+        if hasattr(candle_db, "commit_chunk"):
+            new = candle_db.commit_chunk(
+                candles,
+                checkpoint_type=f"CHECKPOINT_{lbl}",
+                checkpoint_value=ckpt_value,
+            )
+        else:
+            new = candle_db.upsert(candles) if candles else 0
+        if new:
             total_new += new
             log.info(f"  [{symbol}] chunk {n}: {chunk.date()}→{end.date()} +{new} rows")
 
@@ -1375,6 +1541,8 @@ def forward_sweep(
                 "earliest": e_now.strftime("%Y-%m-%d %H:%M") if e_now else "",
                 "latest": l_now.strftime("%Y-%m-%d %H:%M") if l_now else "",
                 "pct": round(pct, 1),
+                "broker_requests": getattr(fetcher, "request_count", 0),
+                "checkpoint": ckpt_value,
             }
         )
         print(
@@ -1680,12 +1848,22 @@ class HistoricalDownloadEngine:
         self._abort = False
         self._symbols_ref: List[Dict] = []
         self._event_cb: Optional[Callable[[Dict[str, Any]], None]] = None
+        self._failed_pairs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._last_failed_range: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        self._hb_stop: threading.Event = threading.Event()
 
     def set_event_callback(self, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
         """Register structured progress callback for service/UI consumers."""
         self._event_cb = callback
 
     def _emit_event(self, payload: Dict[str, Any]) -> None:
+        if payload.get("type") == "chunk_aborted":
+            sym = str(payload.get("symbol") or "").strip().upper()
+            lbl = str(payload.get("interval") or "").strip()
+            from_d = str(payload.get("from_date") or "")
+            to_d = str(payload.get("to_date") or "")
+            if sym and (from_d or to_d):
+                self._last_failed_range[(sym, lbl)] = (from_d, to_d)
         if self._event_cb is not None:
             try:
                 self._event_cb(payload)
@@ -1710,6 +1888,17 @@ class HistoricalDownloadEngine:
                 return cast(Optional[datetime], fn(interval))
             except Exception:
                 pass
+        if _broker_context is not None:
+            try:
+                manager = _broker_context[0]
+                snap = manager.snapshot() if manager is not None else None
+                active = str((snap or {}).get("active_broker") or "").strip().lower()
+                if active and active != "paper":
+                    from data.download_broker_adapter import min_history_date_for
+
+                    return min_history_date_for(active, interval)
+            except Exception:
+                pass
         return None
 
     def run(self):
@@ -1718,10 +1907,12 @@ class HistoricalDownloadEngine:
         if not self._lock.try_acquire():
             sys.exit(1)
 
+        self._hb_stop.clear()
         self._start_heartbeat()
         try:
             self._run_inner()
         finally:
+            self._hb_stop.set()
             self._lock.release()
 
     def _run_inner(self):
@@ -1807,6 +1998,24 @@ class HistoricalDownloadEngine:
         print("═" * 100)
         print()
 
+        # Emit already-covered symbols cleanly so status tables reflect 100% Completed.
+        for si in infos:
+            if si.state == DLState.DOWNLOAD_COMPLETE:
+                self._emit_event(
+                    {
+                        "type": "symbol_done",
+                        "broker": "",
+                        "symbol": si.symbol,
+                        "interval": INTERVAL_LABEL.get(si.interval, si.interval),
+                        "new_rows": 0,
+                        "db_total": si.row_count,
+                        "trading_days": si.trading_days,
+                        "earliest": si.earliest.strftime("%Y-%m-%d %H:%M") if si.earliest else "",
+                        "latest": si.latest.strftime("%Y-%m-%d %H:%M") if si.latest else "",
+                        "already_complete": True,
+                    }
+                )
+
         # DB-first guarantee: if all selected symbols are already covered in local
         # SQLite stores, skip broker auth, instrument resolution, and candle fetch.
         initial_remaining = [si for si in infos if si.state != DLState.DOWNLOAD_COMPLETE]
@@ -1819,6 +2028,9 @@ class HistoricalDownloadEngine:
             self._emit_event({"type": "complete", "message": "Download complete"})
             return
 
+        if self._abort:
+            return
+
         requested_syms = [si.symbol for si in initial_remaining if si.symbol]
 
         print("  Authenticating …", end="", flush=True)
@@ -1826,6 +2038,9 @@ class HistoricalDownloadEngine:
         broker_id = str(getattr(self._kite, "broker_id", "") or "").upper()
         self._emit_event({"type": "broker_ready", "broker": broker_id})
         print(" ✓")
+
+        if self._abort:
+            return
 
         print("  Loading instruments …", end="", flush=True)
         self._resolver = InstrumentResolver(self._kite)
@@ -1839,6 +2054,9 @@ class HistoricalDownloadEngine:
         )
         token_map = self._resolver.map()
 
+        self._failed_pairs.clear()
+        self._last_failed_range.clear()
+
         for pass_num in range(1, self.MAX_PASSES + 1):
             log.info(f"[HistDL] === PASS {pass_num}/{self.MAX_PASSES} ===")
 
@@ -1849,32 +2067,83 @@ class HistoricalDownloadEngine:
 
             _print_download_status(infos)
 
-            remaining = [si for si in infos if si.state != DLState.DOWNLOAD_COMPLETE]
+            remaining = [
+                si
+                for si in infos
+                if si.state != DLState.DOWNLOAD_COMPLETE
+                and (si.symbol, si.interval) not in self._failed_pairs
+            ]
             if not remaining:
+                if self._failed_pairs:
+                    self._emit_event(
+                        {
+                            "type": "run_incomplete",
+                            "failed": list(self._failed_pairs.values()),
+                            "broker_requests": self._fetcher.request_count if self._fetcher else 0,
+                        }
+                    )
+                    return
                 print()
                 print("  ✔  All symbols DOWNLOAD_COMPLETE.")
                 print("     Run gap_repair_engine.py to audit and repair gaps.")
                 print()
                 log.info("[HistDL] All symbols DOWNLOAD_COMPLETE.")
-                self._emit_event({"type": "complete", "message": "Download complete"})
+                self._emit_event(
+                    {
+                        "type": "complete",
+                        "message": "Download complete",
+                        "broker_requests": self._fetcher.request_count if self._fetcher else 0,
+                    }
+                )
                 return
 
+            unresolved_infos = [si for si in remaining if token_map.get(si.symbol) is None]
+            for si in unresolved_infos:
+                lbl = INTERVAL_LABEL.get(si.interval, si.interval)
+                t_start = target_start_dt(self._min_history_for(si.interval)).strftime("%Y-%m-%d")
+                t_end = today_end_dt().strftime("%Y-%m-%d")
+                err_msg = (
+                    f"Unsupported symbol: {si.symbol} was not found on {broker_id or 'broker'}."
+                )
+                failure_entry = {
+                    "type": "symbol_failed",
+                    "symbol": si.symbol,
+                    "interval": lbl,
+                    "from_date": t_start,
+                    "to_date": t_end,
+                    "reason": "unsupported_symbol",
+                    "message": err_msg,
+                }
+                self._failed_pairs[(si.symbol, si.interval)] = failure_entry
+                log.error(f"[HistDL] {err_msg}")
+                self._emit_event(failure_entry)
+
             queue = DownloadQueue()
-            queue.build_from_scan(infos, token_map, min_history_fn=self._min_history_for)
+            queue.build_from_scan(
+                infos,
+                token_map,
+                min_history_fn=self._min_history_for,
+                exclude_pairs=set(self._failed_pairs),
+            )
 
             if queue.total() == 0:
-                unresolved = [si.symbol for si in remaining if token_map.get(si.symbol) is None]
-                if unresolved:
-                    err_msg = (
-                        f"Symbol resolution failed on {broker_id or 'broker'} for: "
-                        + ", ".join(unresolved[:5])
+                if self._failed_pairs:
+                    self._emit_event(
+                        {
+                            "type": "run_incomplete",
+                            "failed": list(self._failed_pairs.values()),
+                            "broker_requests": self._fetcher.request_count if self._fetcher else 0,
+                        }
                     )
-                    log.error(f"[HistDL] {err_msg}")
-                    self._emit_event({"type": "error", "message": err_msg})
-                    self._abort = True
                     return
                 print("  ✔  No download jobs — all historical ranges covered.")
-                self._emit_event({"type": "complete", "message": "Download complete"})
+                self._emit_event(
+                    {
+                        "type": "complete",
+                        "message": "Download complete",
+                        "broker_requests": self._fetcher.request_count if self._fetcher else 0,
+                    }
+                )
                 return
 
             print(f"  Download queue: {queue.total()} job(s)\n")
@@ -1890,6 +2159,14 @@ class HistoricalDownloadEngine:
         # Final scan
         final_infos = self._scanner.scan(symbols, min_history_fn=self._min_history_for)
         _print_download_status(final_infos)
+        if not self._abort and self._failed_pairs:
+            self._emit_event(
+                {
+                    "type": "run_incomplete",
+                    "failed": list(self._failed_pairs.values()),
+                    "broker_requests": self._fetcher.request_count if self._fetcher else 0,
+                }
+            )
 
     def _execute_queue(
         self,
@@ -1912,16 +2189,33 @@ class HistoricalDownloadEngine:
 
             if not ok:
                 reason = self._fetcher.last_failure_reason if self._fetcher else ""
-                if self._abort or reason != "token_expired":
+                err_msg = self._fetcher.last_failure_message if self._fetcher else ""
+                lbl = INTERVAL_LABEL.get(interval, interval)
+                from_d, to_d = self._last_failed_range.get((symbol, lbl), ("", ""))
+                if self._abort or reason in ("aborted", "rate_limited"):
                     self._abort = True
                     break
-                if not self._try_renew_token():
-                    self._abort = True
-                    break
-                ok2 = self._process_symbol(symbol, interval, token, queue)
-                if not ok2:
-                    self._abort = True
-                    break
+                if reason == "token_expired":
+                    if not self._try_renew_token():
+                        self._abort = True
+                        break
+                    ok2 = self._process_symbol(symbol, interval, token, queue)
+                    if not ok2:
+                        self._abort = True
+                        break
+                else:
+                    failure_entry = {
+                        "type": "symbol_failed",
+                        "symbol": symbol,
+                        "interval": lbl,
+                        "from_date": from_d,
+                        "to_date": to_d,
+                        "reason": reason or "fetch_failed",
+                        "message": err_msg or "Download failed",
+                        "broker_requests": self._fetcher.request_count if self._fetcher else 0,
+                    }
+                    self._failed_pairs[(symbol, interval)] = failure_entry
+                    self._emit_event(failure_entry)
 
             # Live summary after every symbol
             fresh_infos = self._scanner.scan(
@@ -2093,17 +2387,14 @@ class HistoricalDownloadEngine:
             return False
 
     def _start_heartbeat(self):
-        import threading
-
         def _beat():
-            while True:
-                time.sleep(30)
+            while not self._hb_stop.wait(30):
                 try:
                     self._lock.heartbeat()
                 except Exception:
                     pass
 
-        threading.Thread(target=_beat, daemon=True).start()
+        threading.Thread(target=_beat, name="hist-dl-heartbeat", daemon=True).start()
 
 
 # =============================================================================

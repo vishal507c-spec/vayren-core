@@ -36,6 +36,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import secrets
 import threading
 import urllib.error
@@ -74,15 +75,37 @@ USER_AGENT = (
 _EXPIRED_CODES = {-8, -15, -16, -17}
 
 
+def redact_secret_text(text: str) -> str:
+    """Scrub bearer tokens, secrets, and auth headers before logging or persistence."""
+    cleaned = str(text or "")
+    for pat, repl in (
+        (r"(?i)(authorization|bearer)\s*[:=]\s*[^\s,;]+", r"\1=[REDACTED]"),
+        (r"(?i)\bBearer\s+[A-Za-z0-9\-_.~+/=]+", "Bearer [REDACTED]"),
+        (
+            r"(?i)(access_token|refresh_token|app_id|appIdHash|secret|auth_code)\s*[:=]\s*['\"]?[^'\"\s,;]+['\"]?",
+            r"\1=[REDACTED]",
+        ),
+    ):
+        cleaned = re.sub(pat, repl, cleaned)
+    return cleaned
+
+
 class AuthError(RuntimeError):
     """Normalized authentication failure (reasons carry no secret values)."""
 
     def __init__(
-        self, message: str, code: str = "AUTH_ERROR", http_status: int | None = None
+        self,
+        message: str,
+        code: str = "AUTH_ERROR",
+        http_status: int | None = None,
+        venue_code: Any = None,
+        raw_error: str = "",
     ) -> None:
-        super().__init__(message)
+        super().__init__(redact_secret_text(message))
         self.code = code
         self.http_status = http_status
+        self.venue_code = venue_code
+        self.raw_error = redact_secret_text(raw_error) if raw_error else ""
 
 
 def default_redirect_url(port: int = DEFAULT_CALLBACK_PORT) -> str:
@@ -238,19 +261,34 @@ class _UrllibTransport:
                     except ValueError:
                         pass
             err_msg = ""
+            venue_code: Any = None
+            raw_error = ""
             try:
                 err_raw = exc.read().decode("utf-8", "replace")
                 if err_raw:
                     err_json = json.loads(err_raw)
                     if isinstance(err_json, dict):
                         message = err_json.get("message") or err_json.get("error") or ""
-                        err_msg = str(message).strip()
+                        err_msg = redact_secret_text(str(message).strip())
+                        venue_code = err_json.get("code")
+                        raw_error = json.dumps(
+                            {
+                                "s": err_json.get("s"),
+                                "code": venue_code,
+                                "message": err_msg,
+                            },
+                            separators=(",", ":"),
+                        )
             except Exception:
                 pass
 
             lower_msg = err_msg.lower()
             if exc.code in (401, 403):
                 code = "AUTH_EXPIRED" if exc.code == 401 else "AUTH_INVALID"
+            elif exc.code == 422:
+                code = "INVALID_INPUT"
+            elif exc.code == 429:
+                code = "RATE_LIMITED"
             elif exc.code == 400 and any(
                 k in lower_msg
                 for k in ("token", "expired", "auth", "session", "unauthorized", "invalid token")
@@ -267,10 +305,18 @@ class _UrllibTransport:
 
             if err_msg:
                 raise AuthError(
-                    f"{err_msg} (HTTP {exc.code})", code=code, http_status=exc.code
+                    f"{err_msg} (HTTP {exc.code})",
+                    code=code,
+                    http_status=exc.code,
+                    venue_code=venue_code,
+                    raw_error=raw_error,
                 ) from None
             raise AuthError(
-                f"venue request failed (HTTP {exc.code})", code=code, http_status=exc.code
+                f"venue request failed (HTTP {exc.code})",
+                code=code,
+                http_status=exc.code,
+                venue_code=venue_code,
+                raw_error=raw_error,
             ) from None
         except TimeoutError as exc:
             raise AuthError(f"venue timeout: {exc}", code="TIMEOUT", http_status=408) from None

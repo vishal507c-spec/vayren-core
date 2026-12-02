@@ -165,11 +165,15 @@ class RemoteBrokerError(RuntimeError):
         http_status: int | None = None,
         retry_after_s: float | None = None,
         retry_at: float | None = None,
+        venue_code: Any = None,
+        raw_error: str = "",
     ) -> None:
         super().__init__(message)
         self.http_status = http_status
         self.retry_after_s = retry_after_s
         self.retry_at = retry_at
+        self.venue_code = venue_code
+        self.raw_error = raw_error
 
 
 def _error_text(payload: dict[str, Any], default: str) -> str:
@@ -478,6 +482,8 @@ class RemoteBrokerHistoryAdapter:
                 http_status=res.get("http_status"),
                 retry_after_s=res.get("retry_after_s"),
                 retry_at=res.get("retry_at"),
+                venue_code=res.get("venue_code"),
+                raw_error=str(res.get("raw_error") or ""),
             )
         out: list[dict[str, Any]] = []
         for row in res.get("candles") or []:

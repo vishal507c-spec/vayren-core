@@ -23,6 +23,7 @@ import {
     DlStatus,
     DlCalDay,
     DlStock,
+    DlSymbolRow,
 } from "../../vayren-shell/ui/market.slint";
 
 export component MarketHostWindow inherits Window {
@@ -66,6 +67,7 @@ export component MarketHostWindow inherits Window {
     in-out property <int> plot-slots: 0;
     in-out property <[MarketCandle]> candles;
     in-out property <[MarketTick]> price-ticks;
+    in-out property <float> price-axis-w: 64.0;
     in-out property <[MarketTick]> time-ticks;
     in-out property <[MarketPlotSeg]> plot-segments;
     in-out property <[MarketMarker]> markers;
@@ -92,12 +94,29 @@ export component MarketHostWindow inherits Window {
     // Historical-Download console pass-through
     in-out property <bool> dl-open: false;
     in-out property <bool> dl-busy: false;
+    in-out property <bool> dl-is-active: false;
+    in-out property <string> dl-run-state: "IDLE";
+    in-out property <string> dl-phase-label: "IDLE";
     in-out property <int> dl-interval-index: 0;
     in-out property <string> dl-interval-label;
     in-out property <[string]> dl-interval-items;
+    in-out property <int> dl-selected-count: 0;
     in-out property <string> dl-selected-text;
     in-out property <string> dl-progress-text;
+    in-out property <float> dl-overall-pct: 0.0;
+    in-out property <float> dl-chunk-pct: 0.0;
+    in-out property <string> dl-overall-progress-text: "0%";
+    in-out property <string> dl-chunk-progress-text: "0%";
+    in-out property <bool> dl-can-download: true;
+    in-out property <bool> dl-can-cancel: false;
+    in-out property <string> dl-cancel-button-text: "Cancel";
+    in-out property <bool> dl-cancel-button-enabled: true;
+    in-out property <bool> dl-can-retry-failed: false;
+    in-out property <string> dl-retry-button-text: "Retry Failed";
+    in-out property <bool> dl-close-confirm-open: false;
+    in-out property <bool> dl-clear-log-confirm-open: false;
     in-out property <[DlStock]> dl-stock-rows;
+    in-out property <[DlSymbolRow]> dl-symbol-rows;
     in-out property <[string]> dl-chips;
     in-out property <string> dl-chips-note;
     in-out property <string> dl-filter;
@@ -111,7 +130,22 @@ export component MarketHostWindow inherits Window {
     in-out property <string> dl-cal-title;
     in-out property <[DlCalDay]> dl-cal-days;
     in-out property <[string]> dl-weekdays;
+    in-out property <string> dl-watchlist-name: "All Symbols";
+    in-out property <[string]> dl-watchlists;
+    in-out property <int> dl-watchlist-index: 0;
+    in-out property <string> dl-watchlist-label: "";
+    in-out property <string> dl-symbols-summary: "";
+    in-out property <string> dl-requested-range: "";
+    in-out property <string> dl-local-coverage: "";
+    in-out property <string> dl-missing-range: "";
+    in-out property <string> dl-missing-rows: "";
+    in-out property <string> dl-remaining-symbols: "";
+    in-out property <string> dl-missing-symbols-text: "";
+    in-out property <string> dl-symbols-completed-text: "";
     callback dl-toggle();
+    callback dl-confirm-cancel-and-close();
+    callback dl-dismiss-close-confirm();
+    callback dl-select-watchlist(string);
     callback dl-interval(string);
     callback dl-toggle-symbol(string);
     callback dl-select-all();
@@ -130,6 +164,9 @@ export component MarketHostWindow inherits Window {
     callback dl-view-coverage();
     callback dl-error-details();
     callback dl-log-toggle();
+    callback dl-request-clear-log();
+    callback dl-confirm-clear-log();
+    callback dl-cancel-clear-log();
     callback dl-log-clear();
 
     callback panel-toggle();
@@ -225,6 +262,7 @@ export component MarketHostWindow inherits Window {
         plot-slots: root.plot-slots;
         candles: root.candles;
         price-ticks: root.price-ticks;
+        price-strip: root.price-axis-w * 1px;
         time-ticks: root.time-ticks;
         plot-segments: root.plot-segments;
         markers: root.markers;
@@ -302,12 +340,29 @@ export component MarketHostWindow inherits Window {
         trade-open() => { root.trade-open(); }
         dl-open: root.dl-open;
         dl-busy: root.dl-busy;
+        dl-is-active: root.dl-is-active;
+        dl-run-state: root.dl-run-state;
+        dl-phase-label: root.dl-phase-label;
         dl-interval-index: root.dl-interval-index;
         dl-interval-label: root.dl-interval-label;
         dl-interval-items: root.dl-interval-items;
+        dl-selected-count: root.dl-selected-count;
         dl-selected-text: root.dl-selected-text;
         dl-progress-text: root.dl-progress-text;
+        dl-overall-pct: root.dl-overall-pct;
+        dl-chunk-pct: root.dl-chunk-pct;
+        dl-overall-progress-text: root.dl-overall-progress-text;
+        dl-chunk-progress-text: root.dl-chunk-progress-text;
+        dl-can-download: root.dl-can-download;
+        dl-can-cancel: root.dl-can-cancel;
+        dl-cancel-button-text: root.dl-cancel-button-text;
+        dl-cancel-button-enabled: root.dl-cancel-button-enabled;
+        dl-can-retry-failed: root.dl-can-retry-failed;
+        dl-retry-button-text: root.dl-retry-button-text;
+        dl-close-confirm-open: root.dl-close-confirm-open;
+        dl-clear-log-confirm-open: root.dl-clear-log-confirm-open;
         dl-stock-rows: root.dl-stock-rows;
+        dl-symbol-rows: root.dl-symbol-rows;
         dl-chips: root.dl-chips;
         dl-chips-note: root.dl-chips-note;
         dl-filter: root.dl-filter;
@@ -321,7 +376,22 @@ export component MarketHostWindow inherits Window {
         dl-cal-title: root.dl-cal-title;
         dl-cal-days: root.dl-cal-days;
         dl-weekdays: root.dl-weekdays;
+        dl-watchlist-name: root.dl-watchlist-name;
+        dl-watchlists: root.dl-watchlists;
+        dl-watchlist-index: root.dl-watchlist-index;
+        dl-watchlist-label: root.dl-watchlist-label;
+        dl-symbols-summary: root.dl-symbols-summary;
+        dl-requested-range: root.dl-requested-range;
+        dl-local-coverage: root.dl-local-coverage;
+        dl-missing-range: root.dl-missing-range;
+        dl-missing-rows: root.dl-missing-rows;
+        dl-remaining-symbols: root.dl-remaining-symbols;
+        dl-missing-symbols-text: root.dl-missing-symbols-text;
+        dl-symbols-completed-text: root.dl-symbols-completed-text;
         dl-toggle() => { root.dl-toggle(); }
+        dl-confirm-cancel-and-close() => { root.dl-confirm-cancel-and-close(); }
+        dl-dismiss-close-confirm() => { root.dl-dismiss-close-confirm(); }
+        dl-select-watchlist(w) => { root.dl-select-watchlist(w); }
         dl-interval(v) => { root.dl-interval(v); }
         dl-toggle-symbol(s) => { root.dl-toggle-symbol(s); }
         dl-select-all() => { root.dl-select-all(); }
@@ -340,6 +410,9 @@ export component MarketHostWindow inherits Window {
         dl-view-coverage() => { root.dl-view-coverage(); }
         dl-error-details() => { root.dl-error-details(); }
         dl-log-toggle() => { root.dl-log-toggle(); }
+        dl-request-clear-log() => { root.dl-request-clear-log(); }
+        dl-confirm-clear-log() => { root.dl-confirm-clear-log(); }
+        dl-cancel-clear-log() => { root.dl-cancel-clear-log(); }
         dl-log-clear() => { root.dl-log-clear(); }
     }
 }

@@ -163,15 +163,39 @@ export struct DlPlan {
 
 export struct DlStatus {
     mode: string,
+    run-state: string,
+    phase-label: string,
+    cancel-acknowledged: bool,
     broker: string,
     status: string,
     symbol: string,
     interval: string,
     range: string,
     chunk: string,
+    chunk-label: string,
+    current-date-range: string,
     rows: string,
     coverage: string,
+    watchlist-label: string,
+    symbols-progress: string,
+    symbols-completed-text: string,
+    missing-symbols-text: string,
+    local-coverage: string,
+    missing-range: string,
+    saved-rows: string,
+    rate-limit-status: string,
+    last-error: string,
+    simple-error: string,
+    failed-count: int,
+    failed-symbols-text: string,
+    failed-overview: string,
     progress-pct: float,
+    overall-pct: float,
+    chunk-pct: float,
+    speed-text: string,
+    last-activity-at: string,
+    no-progress-s: int,
+    stall-note: string,
     progress-note: string,
     perf-rows: string,
     perf-elapsed: string,
@@ -203,6 +227,14 @@ export struct DlStock {
     symbol: string,
     selected: bool,
     has-candles: bool,
+}
+
+export struct DlSymbolRow {
+    symbol: string,
+    status: string,
+    rows: string,
+    progress: string,
+    last-message: string,
 }
 
 // Dark Obsidian single-line text field matching VAYREN's watchlist palette.
@@ -1238,6 +1270,41 @@ component CandleGlyph inherits Rectangle {
     }
 }
 
+// TradingView-grade price-axis tag: flat left edge flush on the axis border,
+// rounded right corners, and right-aligned tabular numerals matching tick labels.
+component PriceAxisFlag inherits Rectangle {
+    in property <string> label;
+    in property <color> tag-bg;
+    in property <color> ink: VayrenPalette.text-bright;
+
+    height: 19px;
+    background: root.tag-bg;
+    border-radius: VayrenDesign.radius-sm;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: VayrenDesign.radius-sm;
+        height: parent.height;
+        background: parent.background;
+    }
+
+    Text {
+        x: 6px;
+        y: 0px;
+        width: parent.width - 11px;
+        height: parent.height;
+        text: root.label;
+        color: root.ink;
+        font-size: VayrenDesign.fs-label;
+        font-weight: 700;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 // One INDICATORS popup row: section header, selectable item, or empty note.
 component PopupItem inherits Rectangle {
     in property <MarketPopupRow> pr;
@@ -1411,15 +1478,15 @@ component DlField inherits Rectangle {
             background: root.enabled && ta.has-hover ? VayrenPalette.hover : VayrenPalette.bg;
             ta := TouchArea {
                 enabled: root.enabled;
-                mouse-cursor: pointer;
-                clicked => { root.open(); }
+                mouse-cursor: root.enabled ? pointer : default;
+                clicked => { if root.enabled { root.open(); } }
             }
             HorizontalLayout {
                 padding-left: 6px;
                 padding-right: 6px;
                 Text {
                     text: root.value;
-                    color: VayrenPalette.text;
+                    color: root.enabled ? VayrenPalette.text : VayrenPalette.faint;
                     font-size: VayrenDesign.fs-small;
                     vertical-alignment: center;
                     overflow: elide;
@@ -1512,22 +1579,24 @@ component DlCheckRow inherits Rectangle {
 
 component DlChip inherits Rectangle {
     in property <string> label;
+    in property <bool> enabled: true;
     callback removed();
     height: 20px;
     border-radius: VayrenDesign.radius-sm;
     border-width: 1px;
     border-color: VayrenPalette.hairline;
-    background: ta.has-hover ? VayrenPalette.hover : VayrenPalette.bg;
+    background: root.enabled && ta.has-hover ? VayrenPalette.hover : VayrenPalette.bg;
     ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.removed(); }
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if root.enabled { root.removed(); } }
     }
     HorizontalLayout {
         padding-left: 6px;
         padding-right: 6px;
         Text {
             text: root.label + " \u{00d7}";
-            color: VayrenPalette.accent;
+            color: root.enabled ? VayrenPalette.accent : VayrenPalette.faint;
             font-size: VayrenDesign.fs-label;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -1612,14 +1681,153 @@ component CalendarPopup inherits Rectangle {
     }
 }
 
+component DlCard inherits Rectangle {
+    border-radius: VayrenDesign.radius-sm;
+    border-width: 1px;
+    border-color: VayrenPalette.hairline;
+    background: VayrenPalette.bg1;
+}
+
+component DlStatusBadge inherits Rectangle {
+    in property <string> label: "IDLE";
+    in property <string> run-state: "IDLE";
+    property <bool> is-pos: root.label == "COMPLETED" || root.run-state == "COMPLETED";
+    property <bool> is-neg: root.label == "FAILED" || root.run-state == "FAILED";
+    property <bool> is-warn: root.label == "WAITING FOR BROKER"
+        || root.label == "RETRYING"
+        || root.label == "CANCELLING"
+        || root.label == "COMPLETED WITH ERRORS"
+        || root.run-state == "CANCELLING"
+        || root.run-state == "COMPLETED_WITH_ERRORS";
+    property <bool> is-active: root.label == "RUNNING" || root.label == "SAVING" || root.run-state == "RUNNING";
+    height: 22px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: root.is-pos ? VayrenPalette.pos
+        : root.is-neg ? VayrenPalette.neg
+        : root.is-warn ? VayrenPalette.amber
+        : root.is-active ? VayrenPalette.accent
+        : VayrenPalette.hairline;
+    background: root.is-pos ? VayrenPalette.pos-dim
+        : root.is-neg ? VayrenPalette.neg-dim
+        : root.is-warn ? VayrenPalette.warn-dim
+        : root.is-active ? VayrenPalette.flash-info-bg
+        : VayrenPalette.bg2;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.label;
+            color: root.is-pos ? VayrenPalette.pos
+                : root.is-neg ? VayrenPalette.neg
+                : root.is-warn ? VayrenPalette.amber
+                : root.is-active ? VayrenPalette.accent
+                : VayrenPalette.muted;
+            font-size: VayrenDesign.fs-label;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component DlSymbolStatusRow inherits Rectangle {
+    in property <DlSymbolRow> entry;
+    height: 24px;
+    border-width: 0px;
+    background: transparent;
+    property <color> st-color: root.entry.status == "Completed" ? VayrenPalette.pos
+        : root.entry.status == "Failed" ? VayrenPalette.neg
+        : (root.entry.status == "Waiting" || root.entry.status == "Retrying" || root.entry.status == "Cancelled") ? VayrenPalette.amber
+        : root.entry.status == "Running" ? VayrenPalette.accent
+        : VayrenPalette.faint;
+    HorizontalLayout {
+        spacing: 4px;
+        padding-left: 6px;
+        padding-right: 6px;
+        Text {
+            width: 82px;
+            text: root.entry.symbol;
+            color: VayrenPalette.text;
+            font-size: VayrenDesign.fs-label;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            width: 64px;
+            text: root.entry.status;
+            color: root.st-color;
+            font-size: VayrenDesign.fs-label;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            width: 44px;
+            text: root.entry.rows;
+            color: VayrenPalette.text;
+            font-size: VayrenDesign.fs-label;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            width: 44px;
+            text: root.entry.progress;
+            color: VayrenPalette.muted;
+            font-size: VayrenDesign.fs-label;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.entry.last-message;
+            color: VayrenPalette.faint;
+            font-size: VayrenDesign.fs-label;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
 component DownloadDock inherits Rectangle {
     in property <bool> busy: false;
+    in property <bool> is-active: false;
+    in property <string> run-state: "IDLE";
+    in property <string> phase-label: "IDLE";
     in property <int> interval-index: 0;
     in property <string> interval-label;
     in property <[string]> interval-items;
+    in property <string> watchlist-name: "All Symbols";
+    in property <[string]> watchlists;
+    in property <int> watchlist-index: 0;
+    in property <string> watchlist-label: "";
+    in property <string> symbols-summary: "";
+    in property <string> requested-range: "";
+    in property <string> local-coverage: "";
+    in property <string> missing-range: "";
+    in property <string> missing-rows: "";
+    in property <string> remaining-symbols: "";
+    in property <string> missing-symbols-text: "";
+    in property <string> symbols-completed-text: "";
+    in property <int> selected-count: 0;
     in property <string> selected-text;
     in property <string> progress-text;
+    in property <float> overall-pct: 0.0;
+    in property <float> chunk-pct: 0.0;
+    in property <string> overall-progress-text: "0%";
+    in property <string> chunk-progress-text: "0%";
+    in property <bool> can-download: true;
+    in property <bool> can-cancel: false;
+    in property <string> cancel-button-text: "Cancel";
+    in property <bool> cancel-button-enabled: true;
+    in property <bool> can-retry-failed: false;
+    in property <string> retry-button-text: "Retry Failed";
+    in property <bool> close-confirm-open: false;
+    in property <bool> clear-log-confirm-open: false;
     in property <[DlStock]> stock-rows;
+    in property <[DlSymbolRow]> symbol-rows;
     in property <[string]> chips;
     in property <string> chips-note;
     in property <string> filter;
@@ -1635,6 +1843,9 @@ component DownloadDock inherits Rectangle {
     in property <[string]> weekdays;
 
     callback close();
+    callback confirm-cancel-and-close();
+    callback dismiss-close-confirm();
+    callback select-watchlist(string);
     callback interval-picked(string);
     callback toggle-symbol(string);
     callback select-all();
@@ -1653,12 +1864,31 @@ component DownloadDock inherits Rectangle {
     callback view-coverage();
     callback error-details();
     callback log-toggle();
+    callback request-clear-log();
+    callback confirm-clear-log();
+    callback cancel-clear-log();
     callback log-clear();
+
+    property <bool> details-visible: root.status.error-details-shown || root.log-expanded;
+    property <string> bar-note: root.status.stall-note != "" ? root.status.stall-note
+        : (root.status.progress-note != "" ? root.status.progress-note
+            : (root.status.complete-status != "" ? root.status.complete-status : ""));
+    property <bool> show-live-card: root.is-active || (root.status.symbol != "" && root.run-state != "IDLE");
+    property <bool> show-error-card: root.status.failed-count > 0 || root.status.simple-error != "" || root.status.error-line != "";
+    property <string> overview-saved-rows: root.status.saved-rows != "" ? root.status.saved-rows
+        : (root.status.complete-rows != "" ? root.status.complete-rows : root.plan.rows);
+    property <string> overview-failed: root.status.failed-overview != "" ? root.status.failed-overview : "0";
+    property <string> live-chunk-text: root.status.chunk-label != "" ? root.status.chunk-label : root.status.chunk;
+    property <string> live-date-range: root.status.current-date-range != "" ? root.status.current-date-range : root.status.range;
+    property <string> live-speed: root.status.speed-text != "" ? root.status.speed-text : (root.status.perf-rows != "" ? root.status.perf-rows : "\u{2014}");
+    property <string> live-activity: root.status.stall-note != "" ? root.status.stall-note : root.status.last-activity-at;
+    property <string> error-simple-text: root.status.simple-error != "" ? root.status.simple-error : root.status.error-line;
 
     background: VayrenPalette.bg;
     VerticalLayout {
         spacing: 0;
-        // header (title + close) â€” mirrors HistoricalDownloadPanel._header
+
+        // ── Header (title + Close ×) ──────────────────────────────────────
         Rectangle {
             height: 40px;
             background: VayrenPalette.surface;
@@ -1689,281 +1919,503 @@ component DownloadDock inherits Rectangle {
         }
         Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
+        // ── Close-while-running confirmation modal banner ────────────────
+        if root.close-confirm-open: Rectangle {
+            background: VayrenPalette.warn-dim;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                Text {
+                    text: "Download is active. Cancel and close, or keep running?";
+                    color: VayrenPalette.text-bright;
+                    font-size: VayrenDesign.fs-label;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    SmallButton {
+                        label: "Cancel and Close";
+                        outlined: true;
+                        picked => { root.confirm-cancel-and-close(); }
+                    }
+                    SmallButton {
+                        label: "Keep Running";
+                        primary: true;
+                        picked => { root.dismiss-close-confirm(); }
+                    }
+                }
+            }
+        }
+        if root.close-confirm-open: Rectangle { height: 1px; background: VayrenPalette.amber; }
+
+        // ── A. Sticky Top Status Bar (always visible, 3-second clarity) ──
+        Rectangle {
+            background: VayrenPalette.bg1;
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    DlStatusBadge {
+                        label: root.phase-label;
+                        run-state: root.run-state;
+                    }
+                    Text {
+                        text: root.symbols-completed-text + " symbols";
+                        color: VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    Text {
+                        text: root.overall-progress-text;
+                        color: root.is-active ? VayrenPalette.accent : VayrenPalette.text;
+                        font-size: VayrenDesign.fs-small;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: VayrenPalette.bg2;
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        height: parent.height;
+                        border-radius: 3px;
+                        width: parent.width * Math.clamp(root.overall-pct, 0.0, 100.0) / 100.0;
+                        background: root.run-state == "FAILED" ? VayrenPalette.neg
+                            : (root.run-state == "COMPLETED_WITH_ERRORS" || root.run-state == "CANCELLING" || root.status.stall-note != "") ? VayrenPalette.amber
+                            : root.run-state == "COMPLETED" ? VayrenPalette.pos
+                            : VayrenPalette.accent;
+                    }
+                }
+                if root.bar-note != "": Text {
+                    text: root.bar-note;
+                    color: root.status.stall-note != "" ? VayrenPalette.amber
+                        : root.run-state == "FAILED" ? VayrenPalette.neg
+                        : VayrenPalette.muted;
+                    font-size: VayrenDesign.fs-label;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        Rectangle { height: 1px; background: VayrenPalette.hairline; }
+
+        // ── Sticky Primary Action Bar (Download / Cancel always accessible)
+        Rectangle {
+            background: VayrenPalette.bg1;
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    if root.can-download: SmallButton {
+                        horizontal-stretch: 1;
+                        label: "Download Data";
+                        primary: true;
+                        enabled: root.can-download && root.selected-count > 0 && root.plan.error == "";
+                        picked => { root.download(); }
+                    }
+                    if root.can-cancel: SmallButton {
+                        horizontal-stretch: 1;
+                        label: root.cancel-button-text;
+                        outlined: true;
+                        enabled: root.cancel-button-enabled;
+                        picked => { root.cancel(); }
+                    }
+                    SmallButton {
+                        label: "Check Coverage";
+                        enabled: !root.is-active;
+                        picked => { root.coverage(); }
+                    }
+                }
+                if root.can-retry-failed || root.show-error-card || root.log.length > 0 || root.details-visible: HorizontalLayout {
+                    spacing: 6px;
+                    if root.can-retry-failed: SmallButton {
+                        label: root.retry-button-text;
+                        outlined: true;
+                        enabled: !root.is-active;
+                        picked => { root.retry(); }
+                    }
+                    SmallButton {
+                        label: root.details-visible ? "Hide Details" : "View Details";
+                        active: root.details-visible;
+                        picked => { root.error-details(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: VayrenPalette.hairline; }
+
+        // ── Scrollable Body (Cards shown cleanly without duplication) ────
         ScrollView {
             horizontal-stretch: 1;
             vertical-stretch: 1;
             viewport-width: self.width;
             body := VerticalLayout {
-                spacing: 8px;
+                spacing: 10px;
                 padding: 12px;
 
-                DlSection { label: "Configuration"; }
-                VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: "INTERVAL";
-                        color: VayrenPalette.faint;
-                        font-size: VayrenDesign.fs-label;
-                        font-weight: 600;
-                    }
-                    ComboBox {
-                        enabled: !root.busy;
-                        model: root.interval-items;
-                        current-index: root.interval-index;
-                        selected(v) => { root.interval-picked(v); }
+                // ── B. Single Run Overview Card ───────────────────────────
+                DlCard {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        DlSection { label: "Run Overview"; }
+                        DlKVRow { caption: "Selected Watchlist"; value: root.watchlist-label; wrap: true; }
+                        DlKVRow { caption: "Symbols (Done / Total)"; value: root.symbols-completed-text; }
+                        DlKVRow { caption: "Interval"; value: root.plan.interval != "" ? root.plan.interval : root.interval-label; }
+                        DlKVRow { caption: "Requested Range"; value: root.requested-range; wrap: true; }
+                        DlKVRow { caption: "Local Coverage"; value: root.local-coverage; wrap: true; }
+                        DlKVRow { caption: "Missing Symbols"; value: root.missing-symbols-text; }
+                        DlKVRow { caption: "Saved Rows"; value: root.overview-saved-rows; }
+                        DlKVRow { caption: "Failed Symbols"; value: root.overview-failed; wrap: true; }
+                        if root.status.mode == "coverage" && root.status.cov-symbol != "": DlKVRow {
+                            caption: "Coverage Readout";
+                            value: root.status.cov-symbol + " (" + root.status.cov-coverage + ")";
+                            wrap: true;
+                        }
                     }
                 }
-                VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: "STOCKS";
-                        color: VayrenPalette.faint;
-                        font-size: VayrenDesign.fs-label;
-                        font-weight: 600;
+
+                // ── C. Single Live Activity Card ──────────────────────────
+                if root.show-live-card: DlCard {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        DlSection { label: "Live Activity"; }
+                        DlKVRow { caption: "Current Symbol"; value: root.status.symbol != "" ? root.status.symbol : "\u{2014}"; strong: true; }
+                        DlKVRow { caption: "Current Chunk"; value: root.live-chunk-text != "" ? root.live-chunk-text : "\u{2014}"; wrap: true; }
+                        DlKVRow { caption: "Current Date Range"; value: root.live-date-range != "" ? root.live-date-range : "\u{2014}"; wrap: true; }
+                        DlKVRow { caption: "Rows Downloaded"; value: root.status.rows != "" ? root.status.rows : "0"; }
+                        DlKVRow { caption: "Chunk Progress"; value: root.chunk-progress-text; }
+                        Rectangle {
+                            height: 5px;
+                            border-radius: 2px;
+                            background: VayrenPalette.bg2;
+                            Rectangle {
+                                x: 0;
+                                y: 0;
+                                height: parent.height;
+                                border-radius: 2px;
+                                width: parent.width * Math.clamp(root.chunk-pct, 0.0, 100.0) / 100.0;
+                                background: VayrenPalette.accent;
+                            }
+                        }
+                        DlKVRow { caption: "Speed"; value: root.live-speed; }
+                        DlKVRow { caption: "Last Activity"; value: root.live-activity != "" ? root.live-activity : "\u{2014}"; wrap: true; }
                     }
-                    LineEdit {
-                        enabled: !root.busy;
-                        text: root.filter;
-                        placeholder-text: "Search stocks\u{2026}";
-                        edited(v) => { root.filter-changed(v); }
+                }
+
+                // ── D. Single Error Card (human-readable only) ────────────
+                if root.show-error-card: DlCard {
+                    border-color: VayrenPalette.neg;
+                    background: VayrenPalette.bg2;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            DlSection { label: "Error Summary"; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            if root.status.failed-count > 0: Text {
+                                text: root.status.failed-count + " failed";
+                                color: VayrenPalette.neg;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.status.failed-symbols-text != "": DlKVRow {
+                            caption: "Symbols";
+                            value: root.status.failed-symbols-text;
+                            wrap: true;
+                        }
+                        if root.error-simple-text != "": Text {
+                            text: root.error-simple-text;
+                            color: VayrenPalette.neg;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            SmallButton {
+                                label: root.details-visible ? "Hide Details" : "View Details";
+                                picked => { root.error-details(); }
+                            }
+                            if root.can-retry-failed: SmallButton {
+                                label: root.retry-button-text;
+                                outlined: true;
+                                picked => { root.retry(); }
+                            }
+                        }
                     }
-                    HorizontalLayout {
-                        spacing: 2px;
-                        SmallButton { label: "Select All"; enabled: !root.busy; picked => { root.select-all(); } }
-                        SmallButton { label: "Clear All"; enabled: !root.busy; picked => { root.clear-all(); } }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                        Text {
-                            text: root.selected-text;
+                }
+
+                // ── E. Symbol Status Table ────────────────────────────────
+                DlCard {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        DlSection { label: "Symbol Status"; }
+                        Rectangle {
+                            height: 20px;
+                            background: VayrenPalette.bg2;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text { width: 82px; text: "Symbol"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
+                                Text { width: 64px; text: "Status"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
+                                Text { width: 44px; text: "Rows"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 44px; text: "Prog"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { horizontal-stretch: 1; text: "Last Message"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                        if root.symbol-rows.length == 0: Text {
+                            text: "No symbols selected yet.";
                             color: VayrenPalette.faint;
                             font-size: VayrenDesign.fs-label;
-                            vertical-alignment: center;
                         }
-                    }
-                    if root.chips.length > 0: HorizontalLayout {
-                        spacing: 4px;
-                        for chip in root.chips: DlChip {
-                            label: chip;
-                            removed() => { root.toggle-symbol(chip); }
-                        }
-                    }
-                    if root.chips-note != "": Text {
-                        text: root.chips-note;
-                        color: VayrenPalette.faint;
-                        font-size: VayrenDesign.fs-label;
-                    }
-                    Rectangle {
-                        height: Math.min(208px, Math.max(120px, root.stock-rows.length * 26px));
-                        border-radius: VayrenDesign.radius-sm;
-                        border-width: 1px;
-                        border-color: VayrenPalette.hairline;
-                        ScrollView {
-                            viewport-width: self.width;
-                            stock-col := VerticalLayout {
-                                spacing: 0;
-                                for s in root.stock-rows: DlCheckRow {
-                                    label: s.symbol;
-                                    checked: s.selected;
-                                    has-candles: s.has-candles;
-                                    enabled: !root.busy;
-                                    picked() => { root.toggle-symbol(s.symbol); }
+                        if root.symbol-rows.length > 0: Rectangle {
+                            height: Math.min(200px, Math.max(48px, root.symbol-rows.length * 24px));
+                            ScrollView {
+                                viewport-width: self.width;
+                                VerticalLayout {
+                                    spacing: 0;
+                                    for sr in root.symbol-rows: DlSymbolStatusRow { entry: sr; }
                                 }
                             }
                         }
                     }
                 }
-                VerticalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: "DATE RANGE";
-                        color: VayrenPalette.faint;
-                        font-size: VayrenDesign.fs-label;
-                        font-weight: 600;
-                    }
-                    DlField {
-                        caption: "FROM (display only)";
-                        value: root.from-display;
-                        enabled: !root.busy;
-                        open() => { root.open-cal("from"); }
-                    }
-                    DlField {
-                        caption: "TO (display only)";
-                        value: root.to-display;
-                        enabled: !root.busy;
-                        open() => { root.open-cal("to"); }
-                    }
-                    HorizontalLayout {
-                        spacing: 4px;
-                        for cap in ["1M", "3M", "6M", "1Y", "MAX"]: SmallButton {
-                            label: cap;
-                            enabled: !root.busy;
-                            picked => { root.quick(cap); }
-                        }
-                    }
-                    Text {
-                        text: "Display-only. The engine derives coverage from candle databases.";
-                        color: VayrenPalette.faint;
-                        font-size: VayrenDesign.fs-label;
-                        wrap: word-wrap;
-                    }
-                }
 
-                DlSection { label: "Download Plan"; }
-                DlKVRow { caption: "Stocks"; value: root.plan.stocks; }
-                DlKVRow { caption: "Universe"; value: root.plan.universe; wrap: true; }
-                DlKVRow { caption: "Interval"; value: root.plan.interval; }
-                // Engine-derived coverage can be long; give it its own
-                // multi-line block so it cannot overlap the rows below.
-                VerticalLayout {
-                    spacing: 2px;
-                    Text {
-                        text: "Date Range (engine-derived)";
-                        color: VayrenPalette.faint;
-                        font-size: VayrenDesign.fs-label;
-                    }
-                    Text {
-                        text: root.plan.range;
-                        color: VayrenPalette.text;
-                        font-size: VayrenDesign.fs-label;
-                        wrap: word-wrap;
-                    }
-                }
-                DlKVRow { caption: "Est. Trading Days"; value: root.plan.days; }
-                DlKVRow { caption: "Est. Data Rows"; value: root.plan.rows; }
-                if root.plan.error != "" && !(root.busy && root.plan.error == "Select at least one stock."): Text {
-                    text: root.plan.error;
-                    color: VayrenPalette.neg;
-                    font-size: VayrenDesign.fs-label;
-                    wrap: word-wrap;
-                }
-
-                // Action row
-                VerticalLayout {
-                    spacing: 4px;
-                    SmallButton {
-                        label: "Download Data";
-                        primary: true;
-                        enabled: !root.busy && root.plan.error == "";
-                        picked => { root.download(); }
-                    }
-                    HorizontalLayout {
-                        spacing: 4px;
-                        SmallButton {
-                            label: "Check Coverage";
-                            enabled: !root.busy;
-                            picked => { root.coverage(); }
+                // ── Configuration (Watchlist, Interval, Stocks, Dates) ────
+                DlCard {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 8px;
+                        DlSection { label: "Configuration"; }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "WATCHLIST";
+                                color: VayrenPalette.faint;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 600;
+                            }
+                            ComboBox {
+                                enabled: !root.is-active;
+                                model: root.watchlists;
+                                current-index: root.watchlist-index;
+                                selected(v) => { root.select-watchlist(v); }
+                            }
                         }
-                        if root.busy: SmallButton {
-                            label: "Cancel Download";
-                            picked => { root.cancel(); }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "INTERVAL";
+                                color: VayrenPalette.faint;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 600;
+                            }
+                            ComboBox {
+                                enabled: !root.is-active;
+                                model: root.interval-items;
+                                current-index: root.interval-index;
+                                selected(v) => { root.interval-picked(v); }
+                            }
                         }
-                    }
-                }
-
-                // Status cards (mode-driven)
-                if root.status.mode == "pending": VerticalLayout {
-                    spacing: 3px;
-                    DlSection { label: "Download Starting"; }
-                    Text { text: root.status.progress-note; color: VayrenPalette.accent; font-size: VayrenDesign.fs-label; font-weight: 600; wrap: word-wrap; }
-                }
-                if root.status.mode == "running": VerticalLayout {
-                    spacing: 3px;
-                    DlSection { label: "Download Status"; }
-                    DlKVRow { caption: "Broker"; value: root.status.broker; }
-                    DlKVRow { caption: "Status"; value: root.status.status; wrap: true; }
-                    DlKVRow { caption: "Current Symbol"; value: root.status.symbol; }
-                    DlKVRow { caption: "Interval"; value: root.status.interval; }
-                    DlKVRow { caption: "Current Range"; value: root.status.range; wrap: true; }
-                    DlKVRow { caption: "Requested Chunk"; value: root.status.chunk; wrap: true; }
-                    DlKVRow { caption: "Rows Downloaded"; value: root.status.rows; }
-                    DlKVRow { caption: "Coverage"; value: root.status.coverage; wrap: true; }
-                    Rectangle {
-                        height: 8px;
-                        border-radius: 2px;
-                        background: VayrenPalette.bg2;
-                        Rectangle {
-                            width: parent.width * root.status.progress-pct / 100.0;
-                            background: VayrenPalette.accent;
-                        }
-                    }
-                    DlKVRow { caption: "Progress"; value: root.progress-text; }
-                    Text { text: root.status.progress-note; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; wrap: word-wrap; }
-                    DlSection { label: "Performance"; }
-                    DlKVRow { caption: "Rows/sec"; value: root.status.perf-rows; }
-                    DlKVRow { caption: "Elapsed"; value: root.status.perf-elapsed; }
-                    DlKVRow { caption: "ETA"; value: root.status.perf-eta; }
-                    DlKVRow { caption: "Downloaded (est.)"; value: root.status.perf-size; }
-                }
-                if root.status.mode == "complete": VerticalLayout {
-                    spacing: 3px;
-                    DlSection { label: "Download Complete"; }
-                    Text { text: root.status.complete-status; color: VayrenPalette.pos; font-size: VayrenDesign.fs-label; font-weight: 700; wrap: word-wrap; }
-                    DlKVRow { caption: "Rows"; value: root.status.complete-rows; }
-                    DlKVRow { caption: "Coverage"; value: root.status.complete-coverage; }
-                    DlKVRow { caption: "Duration"; value: root.status.complete-duration; }
-                    DlKVRow { caption: "Data Size (est.)"; value: root.status.complete-size; }
-                    SmallButton { label: "View Coverage"; picked => { root.view-coverage(); } }
-                }
-                if root.status.mode == "failed": VerticalLayout {
-                    spacing: 3px;
-                    DlSection { label: "Download Failed"; }
-                    Text { text: root.status.error-line; color: VayrenPalette.neg; font-size: VayrenDesign.fs-label; font-weight: 600; wrap: word-wrap; }
-                    HorizontalLayout {
-                        spacing: 4px;
-                        SmallButton { label: "Retry"; picked => { root.retry(); } }
-                        SmallButton {
-                            label: root.status.error-details-shown ? "Hide Details" : "View Details";
-                            picked => { root.error-details(); }
-                        }
-                    }
-                    if root.status.error-details-shown: Text {
-                        text: root.status.error-detail;
-                        color: VayrenPalette.muted;
-                        font-size: VayrenDesign.fs-label;
-                        wrap: word-wrap;
-                    }
-                }
-                if root.status.mode == "coverage": VerticalLayout {
-                    spacing: 3px;
-                    DlSection { label: "Coverage"; }
-                    DlKVRow { caption: "Symbol"; value: root.status.cov-symbol; }
-                    DlKVRow { caption: "Interval"; value: root.status.cov-interval; }
-                    DlKVRow { caption: "Range"; value: root.status.cov-range; wrap: true; }
-                    DlKVRow { caption: "Coverage"; value: root.status.cov-coverage; wrap: true; }
-                    DlKVRow { caption: "Rows"; value: root.status.cov-rows; wrap: true; }
-                }
-
-                // Engine log (collapsible)
-                VerticalLayout {
-                    spacing: 2px;
-                    HorizontalLayout {
-                        spacing: 4px;
-                        SmallButton { label: root.log-expanded ? "\u{2303}" : "\u{2304}"; picked => { root.log-toggle(); } }
-                        Text { text: "ENGINE LOG"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
-                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                        SmallButton { label: "Clear Log"; picked => { root.log-clear(); } }
-                    }
-                    if root.log-expanded: Rectangle {
-                        height: 150px;
-                        border-radius: VayrenDesign.radius-sm;
-                        border-width: 1px;
-                        border-color: VayrenPalette.hairline;
-                        background: VayrenPalette.bg2;
-                        ScrollView {
-                            viewport-width: self.width;
-                            log-col := VerticalLayout {
-                                spacing: 0;
-                                if root.log.length == 0: Text {
-                                    x: 4px;
-                                    text: "Engine log \u{2014} no output yet.";
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "STOCKS (" + root.watchlist-name + ")";
+                                color: VayrenPalette.faint;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 600;
+                            }
+                            LineEdit {
+                                enabled: !root.is-active;
+                                text: root.filter;
+                                placeholder-text: "Search in watchlist\u{2026}";
+                                edited(v) => { root.filter-changed(v); }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                SmallButton { label: "Select All"; enabled: !root.is-active; picked => { root.select-all(); } }
+                                SmallButton { label: "Clear All"; enabled: !root.is-active; picked => { root.clear-all(); } }
+                                Rectangle { horizontal-stretch: 1; background: transparent; }
+                                Text {
+                                    text: root.selected-text;
                                     color: VayrenPalette.faint;
                                     font-size: VayrenDesign.fs-label;
+                                    vertical-alignment: center;
                                 }
-                                for line in root.log: Text {
-                                    text: line;
-                                    color: VayrenPalette.muted;
+                            }
+                            if root.chips.length > 0: HorizontalLayout {
+                                spacing: 4px;
+                                for chip in root.chips: DlChip {
+                                    label: chip;
+                                    enabled: !root.is-active;
+                                    removed() => { root.toggle-symbol(chip); }
+                                }
+                            }
+                            if root.chips-note != "": Text {
+                                text: root.chips-note;
+                                color: VayrenPalette.faint;
+                                font-size: VayrenDesign.fs-label;
+                            }
+                            Rectangle {
+                                height: Math.min(182px, Math.max(78px, root.stock-rows.length * 26px));
+                                border-radius: VayrenDesign.radius-sm;
+                                border-width: 1px;
+                                border-color: VayrenPalette.hairline;
+                                ScrollView {
+                                    viewport-width: self.width;
+                                    stock-col := VerticalLayout {
+                                        spacing: 0;
+                                        for s in root.stock-rows: DlCheckRow {
+                                            label: s.symbol;
+                                            checked: s.selected;
+                                            has-candles: s.has-candles;
+                                            enabled: !root.is-active;
+                                            picked() => { root.toggle-symbol(s.symbol); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "DATE RANGE";
+                                color: VayrenPalette.faint;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 600;
+                            }
+                            DlField {
+                                caption: "FROM";
+                                value: root.from-display;
+                                enabled: !root.is-active;
+                                open() => { root.open-cal("from"); }
+                            }
+                            DlField {
+                                caption: "TO";
+                                value: root.to-display;
+                                enabled: !root.is-active;
+                                open() => { root.open-cal("to"); }
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for cap in ["1M", "3M", "6M", "1Y", "MAX"]: SmallButton {
+                                    label: cap;
+                                    enabled: !root.is-active;
+                                    picked => { root.quick(cap); }
+                                }
+                            }
+                        }
+                        if root.plan.error != "" && !(root.is-active && root.plan.error == "Select at least one stock."): Text {
+                            text: root.plan.error;
+                            color: VayrenPalette.neg;
+                            font-size: VayrenDesign.fs-label;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // ── Technical Details & Engine Log (collapsible via View Details)
+                if root.details-visible: DlCard {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            DlSection { label: "Technical Details & Engine Logs"; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            SmallButton {
+                                label: "Clear Log";
+                                enabled: root.log.length > 0;
+                                picked => { root.request-clear-log(); }
+                            }
+                        }
+                        if root.clear-log-confirm-open: Rectangle {
+                            border-radius: VayrenDesign.radius-sm;
+                            border-width: 1px;
+                            border-color: VayrenPalette.amber;
+                            background: VayrenPalette.warn-dim;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                Text {
+                                    text: "Clear UI engine logs only? Local DB candles and checkpoints will NOT be deleted.";
+                                    color: VayrenPalette.text-bright;
                                     font-size: VayrenDesign.fs-label;
-                                    wrap: no-wrap;
-                                    overflow: elide;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    SmallButton {
+                                        label: "Confirm Clear Log";
+                                        outlined: true;
+                                        picked => { root.confirm-clear-log(); }
+                                    }
+                                    SmallButton {
+                                        label: "Cancel";
+                                        picked => { root.cancel-clear-log(); }
+                                    }
+                                }
+                            }
+                        }
+                        if root.status.error-detail != "": VerticalLayout {
+                            spacing: 2px;
+                            Text {
+                                text: "HTTP / Broker Diagnostics (sanitized)";
+                                color: VayrenPalette.faint;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: root.status.error-detail;
+                                color: VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                wrap: word-wrap;
+                            }
+                        }
+                        Rectangle {
+                            height: 140px;
+                            border-radius: VayrenDesign.radius-sm;
+                            border-width: 1px;
+                            border-color: VayrenPalette.hairline;
+                            background: VayrenPalette.bg2;
+                            ScrollView {
+                                viewport-width: self.width;
+                                log-col := VerticalLayout {
+                                    spacing: 0;
+                                    if root.log.length == 0: Text {
+                                        x: 4px;
+                                        text: "Engine log \u{2014} no output yet.";
+                                        color: VayrenPalette.faint;
+                                        font-size: VayrenDesign.fs-label;
+                                    }
+                                    for line in root.log: Text {
+                                        text: line;
+                                        color: VayrenPalette.muted;
+                                        font-size: VayrenDesign.fs-label;
+                                        wrap: no-wrap;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }
@@ -2042,6 +2494,7 @@ export component MarketScreen inherits Rectangle {
     in property <int> plot-slots: 0;
     in property <[MarketCandle]> candles;
     in property <[MarketTick]> price-ticks;
+    in property <length> price-strip: 64px;
     in property <[MarketTick]> time-ticks;
     in property <[MarketRayLevel]> ray-levels;
     in property <[MarketPlotSeg]> plot-segments;
@@ -2085,13 +2538,29 @@ export component MarketScreen inherits Rectangle {
     // â”€â”€ Historical-Download console (bound from Rust DownloadView) â”€â”€
     in property <bool> dl-open: false;
     in property <bool> dl-busy: false;
+    in property <bool> dl-is-active: false;
+    in property <string> dl-run-state: "IDLE";
+    in property <string> dl-phase-label: "IDLE";
     in property <int> dl-interval-index: 0;
     in property <string> dl-interval-label;
     in property <[string]> dl-interval-items;
     in property <int> dl-selected-count: 0;
     in property <string> dl-selected-text;
     in property <string> dl-progress-text;
+    in property <float> dl-overall-pct: 0.0;
+    in property <float> dl-chunk-pct: 0.0;
+    in property <string> dl-overall-progress-text: "0%";
+    in property <string> dl-chunk-progress-text: "0%";
+    in property <bool> dl-can-download: true;
+    in property <bool> dl-can-cancel: false;
+    in property <string> dl-cancel-button-text: "Cancel";
+    in property <bool> dl-cancel-button-enabled: true;
+    in property <bool> dl-can-retry-failed: false;
+    in property <string> dl-retry-button-text: "Retry Failed";
+    in property <bool> dl-close-confirm-open: false;
+    in property <bool> dl-clear-log-confirm-open: false;
     in property <[DlStock]> dl-stock-rows;
+    in property <[DlSymbolRow]> dl-symbol-rows;
     in property <[string]> dl-chips;
     in property <string> dl-chips-note;
     in property <string> dl-filter;
@@ -2105,8 +2574,23 @@ export component MarketScreen inherits Rectangle {
     in property <string> dl-cal-title;
     in property <[DlCalDay]> dl-cal-days;
     in property <[string]> dl-weekdays;
+    in property <string> dl-watchlist-name: "All Symbols";
+    in property <[string]> dl-watchlists;
+    in property <int> dl-watchlist-index: 0;
+    in property <string> dl-watchlist-label: "";
+    in property <string> dl-symbols-summary: "";
+    in property <string> dl-requested-range: "";
+    in property <string> dl-local-coverage: "";
+    in property <string> dl-missing-range: "";
+    in property <string> dl-missing-rows: "";
+    in property <string> dl-remaining-symbols: "";
+    in property <string> dl-missing-symbols-text: "";
+    in property <string> dl-symbols-completed-text: "";
 
     callback dl-toggle();
+    callback dl-confirm-cancel-and-close();
+    callback dl-dismiss-close-confirm();
+    callback dl-select-watchlist(string);
     callback dl-interval(string);
     callback dl-toggle-symbol(string);
     callback dl-select-all();
@@ -2125,6 +2609,9 @@ export component MarketScreen inherits Rectangle {
     callback dl-view-coverage();
     callback dl-error-details();
     callback dl-log-toggle();
+    callback dl-request-clear-log();
+    callback dl-confirm-clear-log();
+    callback dl-cancel-clear-log();
     callback dl-log-clear();
 
     // â”€â”€ reported interactions (screen -> Rust) â”€â”€
@@ -2206,7 +2693,6 @@ export component MarketScreen inherits Rectangle {
     // press pixel, so the delta is measured from it, not the live cursor.
     property <float> price-anchor-fy: 0.5;
 
-    property <length> price-strip: 96px;
     property <length> time-axis-h: 24px;
     property <length> header-h: 28px;
 
@@ -2951,114 +3437,102 @@ export component MarketScreen inherits Rectangle {
                             }
                         }
 
-                        // price scale strip (labels + manual scale target)
-                        Rectangle {
+                        // price scale strip (TradingView-grade compact axis + tags + manual scale target)
+                        price-axis := Rectangle {
                             width: root.price-strip;
                             background: VayrenPalette.bg1;
                             property <length> grid-h: self.height;
+                            property <length> tick-h: 16px;
+                            property <length> tag-h: 19px;
 
-                            // 1px subtle vertical separator line between plot and price axis
+                            // 1px crisp vertical separator line between plot and price axis
                             Rectangle {
                                 x: 0px;
                                 y: 0px;
                                 width: 1px;
                                 height: parent.height;
-                                background: VayrenPalette.hairline-soft;
+                                background: VayrenPalette.hairline;
                             }
 
-                            property <length> tick-h: 14px;
                             // TradingView rule: a scale label that would sit
                             // under a badge is suppressed — the badge carries
                             // that price already. Two labels fighting for the
                             // same pixels was the "1,160.00" clipping bug.
-                            for t in root.price-ticks: Text {
-                                visible: !(root.has-data && root.has-last-price
-                                    && Math.abs(t.pos - root.last-price-pos) * parent.grid-h < 20px)
+                            for t in root.price-ticks: Rectangle {
+                                property <bool> show-tick: !(root.has-data && root.has-last-price
+                                    && Math.abs(t.pos - root.last-price-pos) * price-axis.grid-h < 25px)
                                     && !(root.has-hover && root.cross-visible
-                                    && Math.abs(t.pos - root.hover-y) * parent.grid-h < 20px);
-                                y: Math.max(2px, Math.min(t.pos * parent.grid-h - parent.tick-h / 2, parent.grid-h - parent.tick-h - 2px));
-                                height: parent.tick-h;
-                                x: 6px;
-                                width: parent.width - 14px;
-                                text: t.label;
-                                color: VayrenPalette.muted;
-                                font-size: VayrenDesign.fs-label;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
-                                overflow: elide;
+                                    && Math.abs(t.pos - root.hover-y) * price-axis.grid-h < 25px);
+                                visible: self.show-tick;
+                                x: 0px;
+                                y: Math.max(2px, Math.min(t.pos * price-axis.grid-h - price-axis.tick-h / 2, price-axis.grid-h - price-axis.tick-h - 2px));
+                                width: price-axis.width;
+                                height: price-axis.tick-h;
+                                background: transparent;
+
+                                // 4px TradingView tick notch connecting the plot grid to the label
+                                Rectangle {
+                                    x: 1px;
+                                    y: Math.max(0px, Math.min(t.pos * price-axis.grid-h - parent.y, parent.height - 1px));
+                                    width: 4px;
+                                    height: 1px;
+                                    background: VayrenPalette.hairline;
+                                }
+
+                                Text {
+                                    x: 8px;
+                                    y: 0px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    text: t.label;
+                                    color: VayrenPalette.muted;
+                                    font-size: VayrenDesign.fs-label;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
                             }
 
-                            // Active crosshair price badge on right price axis.
-                            // Clamped into the strip; when the pointer is near
-                            // the permanent LTP badge it shifts away (above or
-                            // below) so the two markers never overlap; if a
-                            // residual collision persists at the pin edges, the
-                            // LTP badge owns the space and this hides instead.
-                            if root.has-hover && root.cross-visible: Rectangle {
-                                property <length> lbl-w: 80px;
-                                property <length> lbl-h: 18px;
-                                property <length> c: root.hover-y * parent.grid-h;
-                                property <length> l: root.last-price-pos * parent.grid-h;
+                            // Active crosshair price tag on right price axis (flush-left
+                            // TradingView flag silhouette; avoids colliding with LTP).
+                            if root.has-hover && root.cross-visible: PriceAxisFlag {
+                                property <length> lbl-h: price-axis.tag-h;
+                                property <length> c: root.hover-y * price-axis.grid-h;
+                                property <length> l: root.last-price-pos * price-axis.grid-h;
+                                property <length> ltp-y: Math.max(2px, Math.min(l - self.lbl-h / 2, price-axis.grid-h - self.lbl-h - 2px));
                                 property <bool> near-ltp: root.has-data && root.has-last-price
-                                    && Math.abs(c - l) < self.lbl-h + 6px;
-                                property <length> base-y: near-ltp && c > l
-                                    ? c + self.lbl-h / 2
+                                    && Math.abs(c - l) < self.lbl-h + 2px;
+                                property <length> raw-y: near-ltp
+                                    ? (c > l ? ltp-y + self.lbl-h + 2px : ltp-y - self.lbl-h - 2px)
                                     : c - self.lbl-h / 2;
-                                property <length> badge-y: Math.max(2px, Math.min(base-y, parent.grid-h - self.lbl-h - 2px));
+                                property <length> badge-y: Math.max(2px, Math.min(raw-y, price-axis.grid-h - self.lbl-h - 2px));
                                 visible: !(root.has-data && root.has-last-price
-                                    && Math.abs(badge-y - l) < self.lbl-h);
-                                x: (parent.width - self.lbl-w) / 2;
+                                    && Math.abs(badge-y - ltp-y) < self.lbl-h);
+                                x: 0px;
                                 y: badge-y;
-                                width: self.lbl-w;
+                                width: price-axis.width - 3px;
                                 height: self.lbl-h;
-                                background: VayrenPalette.crosshair-bg;
-                                border-width: 1px;
-                                border-color: VayrenPalette.crosshair-border;
-                                border-radius: VayrenDesign.radius-sm;
-                                clip: true;
-
-                                Text {
-                                    text: root.hover-price;
-                                    color: VayrenPalette.text;
-                                    font-size: VayrenDesign.fs-label;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
+                                label: root.hover-price;
+                                tag-bg: VayrenPalette.crosshair-bg;
                             }
 
-                            // TradingView parity: permanent last-price badge â€”
-                            // direction-colored, painted after (above) the
-                            // crosshair badge so it is never hidden by it.
-                            if root.has-data && root.has-last-price: Rectangle {
-                                // Slim pill centred on the EXACT same Y as the
-                                // dotted price line in the plot (the line's Y is
-                                // `last-price-pos * grid-h`; the pill follows it,
-                                // clamped at the strip's top/bottom edges).
-                                property <length> lbl-w: parent.width - 16px;
-                                property <length> lbl-h: 16px;
-                                x: 8px;
-                                y: Math.max(2px, Math.min(root.last-price-pos * parent.grid-h - self.lbl-h / 2, parent.grid-h - self.lbl-h - 2px));
-                                width: self.lbl-w;
+                            // TradingView parity: permanent last-price flag —
+                            // direction-colored with crisp white tabular numerals,
+                            // painted after (above) the crosshair tag.
+                            if root.has-data && root.has-last-price: PriceAxisFlag {
+                                property <length> lbl-h: price-axis.tag-h;
+                                x: 0px;
+                                y: Math.max(2px, Math.min(root.last-price-pos * price-axis.grid-h - self.lbl-h / 2, price-axis.grid-h - self.lbl-h - 2px));
+                                width: price-axis.width - 3px;
                                 height: self.lbl-h;
-                                background: root.last-price-up
-                                    ? VayrenPalette.pos : VayrenPalette.neg;
-                                border-radius: VayrenDesign.radius-sm;
-                                clip: true;
-
-                                Text {
-                                    text: root.last-price;
-                                    color: VayrenPalette.accent-text;
-                                    font-size: VayrenDesign.fs-label;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
+                                label: root.last-price;
+                                tag-bg: root.last-price-up
+                                    ? VayrenPalette.axis-tag-pos : VayrenPalette.axis-tag-neg;
                             }
 
-                            // Strategy-owned REF level tags: hollow pills in
-                            // the line's own color, centered on its level â€”
-                            // every persistent line carries its value.
+                            // Strategy-owned REF level tags: outlined pills in
+                            // the line's own color with opaque axis fill so ticks
+                            // beneath never bleed through.
                             for r in root.ray-levels: Rectangle {
                                 property <color> ink: r.color == 2 ? VayrenPalette.pos
                                     : r.color == 1 ? VayrenPalette.amber
@@ -3068,23 +3542,27 @@ export component MarketScreen inherits Rectangle {
                                     : r.color == 6 ? VayrenPalette.strat-orange
                                     : r.color == 0 ? VayrenPalette.text
                                     : VayrenPalette.accent;
-                                property <length> lbl-w: 76px;
-                                property <length> lbl-h: 16px;
-                                x: (parent.width - self.lbl-w) / 2;
-                                y: Math.max(1px, Math.min(r.pos * parent.grid-h - self.lbl-h / 2, parent.grid-h - self.lbl-h - 1px));
-                                width: self.lbl-w;
+                                property <length> lbl-h: 18px;
+                                x: 1px;
+                                y: Math.max(1px, Math.min(r.pos * price-axis.grid-h - self.lbl-h / 2, price-axis.grid-h - self.lbl-h - 1px));
+                                width: price-axis.width - 4px;
                                 height: self.lbl-h;
-                                background: transparent;
+                                background: VayrenPalette.bg1;
                                 border-width: 1px;
                                 border-color: self.ink;
-                                border-radius: 3px;
+                                border-radius: VayrenDesign.radius-sm;
                                 clip: true;
 
                                 Text {
+                                    x: 5px;
+                                    y: 0px;
+                                    width: parent.width - 10px;
+                                    height: parent.height;
                                     text: r.label;
                                     color: parent.ink;
                                     font-size: VayrenDesign.fs-label;
-                                    horizontal-alignment: center;
+                                    font-weight: 600;
+                                    horizontal-alignment: right;
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
@@ -3125,7 +3603,7 @@ export component MarketScreen inherits Rectangle {
                                 y: 0;
                                 width: parent.width;
                                 height: parent.height;
-                                mouse-cursor: crosshair;
+                                mouse-cursor: ns-resize;
                                 pointer-event(ev) => {
                                     if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
                                         root.price-dragging = true;
@@ -3209,9 +3687,9 @@ export component MarketScreen inherits Rectangle {
                             clip: true;
                             Text {
                                 text: root.hover-time;
-                                color: VayrenPalette.text;
+                                color: VayrenPalette.text-bright;
                                 font-size: VayrenDesign.fs-label;
-                                font-weight: 600;
+                                font-weight: 700;
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -3251,6 +3729,44 @@ export component MarketScreen inherits Rectangle {
                                 reject
                             }
                         }
+
+                        // Bottom-right axis corner (continues price-axis divider + scale-mode toggle)
+                        Rectangle {
+                            x: parent.width - root.price-strip;
+                            y: 1px;
+                            width: root.price-strip;
+                            height: parent.height - 1px;
+                            background: scale-ta.has-hover ? VayrenPalette.hover : VayrenPalette.bg1;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: 1px;
+                                height: parent.height;
+                                background: VayrenPalette.hairline;
+                            }
+
+                            scale-ta := TouchArea {
+                                enabled: root.has-data;
+                                mouse-cursor: root.has-data ? pointer : default;
+                                clicked => { root.chart-opt-picked("scale"); }
+                            }
+
+                            if root.has-data: Text {
+                                x: 1px;
+                                y: 0px;
+                                width: parent.width - 1px;
+                                height: parent.height;
+                                text: root.scale-label;
+                                color: root.scale-mode != 0 ? VayrenPalette.accent
+                                    : scale-ta.has-hover ? VayrenPalette.text
+                                    : VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
                     }
                 }
             }
@@ -3261,14 +3777,31 @@ export component MarketScreen inherits Rectangle {
                 background: VayrenPalette.hairline;
             }
             if root.dl-open: DownloadDock {
-                width: 340px;
+                width: 400px;
                 busy: root.dl-busy;
+                is-active: root.dl-is-active;
+                run-state: root.dl-run-state;
+                phase-label: root.dl-phase-label;
                 interval-index: root.dl-interval-index;
                 interval-label: root.dl-interval-label;
                 interval-items: root.dl-interval-items;
+                selected-count: root.dl-selected-count;
                 selected-text: root.dl-selected-text;
                 progress-text: root.dl-progress-text;
+                overall-pct: root.dl-overall-pct;
+                chunk-pct: root.dl-chunk-pct;
+                overall-progress-text: root.dl-overall-progress-text;
+                chunk-progress-text: root.dl-chunk-progress-text;
+                can-download: root.dl-can-download;
+                can-cancel: root.dl-can-cancel;
+                cancel-button-text: root.dl-cancel-button-text;
+                cancel-button-enabled: root.dl-cancel-button-enabled;
+                can-retry-failed: root.dl-can-retry-failed;
+                retry-button-text: root.dl-retry-button-text;
+                close-confirm-open: root.dl-close-confirm-open;
+                clear-log-confirm-open: root.dl-clear-log-confirm-open;
                 stock-rows: root.dl-stock-rows;
+                symbol-rows: root.dl-symbol-rows;
                 chips: root.dl-chips;
                 chips-note: root.dl-chips-note;
                 filter: root.dl-filter;
@@ -3282,6 +3815,22 @@ export component MarketScreen inherits Rectangle {
                 cal-title: root.dl-cal-title;
                 cal-days: root.dl-cal-days;
                 weekdays: root.dl-weekdays;
+                watchlist-name: root.dl-watchlist-name;
+                watchlists: root.dl-watchlists;
+                watchlist-index: root.dl-watchlist-index;
+                watchlist-label: root.dl-watchlist-label;
+                symbols-summary: root.dl-symbols-summary;
+                requested-range: root.dl-requested-range;
+                local-coverage: root.dl-local-coverage;
+                missing-range: root.dl-missing-range;
+                missing-rows: root.dl-missing-rows;
+                remaining-symbols: root.dl-remaining-symbols;
+                missing-symbols-text: root.dl-missing-symbols-text;
+                symbols-completed-text: root.dl-symbols-completed-text;
+                close() => { root.dl-toggle(); }
+                confirm-cancel-and-close() => { root.dl-confirm-cancel-and-close(); }
+                dismiss-close-confirm() => { root.dl-dismiss-close-confirm(); }
+                select-watchlist(w) => { root.dl-select-watchlist(w); }
                 interval-picked(i) => { root.dl-interval(i); }
                 toggle-symbol(s) => { root.dl-toggle-symbol(s); }
                 select-all() => { root.dl-select-all(); }
@@ -3300,6 +3849,9 @@ export component MarketScreen inherits Rectangle {
                 view-coverage() => { root.dl-view-coverage(); }
                 error-details() => { root.dl-error-details(); }
                 log-toggle() => { root.dl-log-toggle(); }
+                request-clear-log() => { root.dl-request-clear-log(); }
+                confirm-clear-log() => { root.dl-confirm-clear-log(); }
+                cancel-clear-log() => { root.dl-cancel-clear-log(); }
                 log-clear() => { root.dl-log-clear(); }
             }
         }
@@ -3716,5 +4268,3 @@ export component MarketScreen inherits Rectangle {
         }
     }
 }
-
-// phase6 benchmark probe

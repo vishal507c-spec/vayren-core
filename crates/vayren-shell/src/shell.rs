@@ -19,10 +19,10 @@ use crate::viewport::ChartViewportZoom;
 pub use crate::ShellScreen;
 use crate::{
     ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CapabilityRowView, CredentialFieldView,
-    DlCalDay, DlPlan, DlStatus, DlStock, LabBoardCell, LabCheckData, LabDetailMetric, LabHeader,
-    LabKpi, LabLibraryRow, LabMatrixRow, LabParam, LabPoint, LabPreset, LabRankRow, LabTradeMetric,
-    LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow, LiveEventRow,
-    LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder,
+    DlCalDay, DlPlan, DlStatus, DlStock, DlSymbolRow, LabBoardCell, LabCheckData, LabDetailMetric,
+    LabHeader, LabKpi, LabLibraryRow, LabMatrixRow, LabParam, LabPoint, LabPreset, LabRankRow,
+    LabTradeMetric, LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow,
+    LiveEventRow, LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder,
     LivePipelineStep, LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat,
     LiveSymbolRow, LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle,
     MarketIndicator, MarketMarker, MarketPlotSeg, MarketPopupRow, MarketRayLevel,
@@ -451,6 +451,7 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_plot_slots(view.plot_slots);
     ui.set_market_candles(candles_model(view.candles));
     ui.set_market_price_ticks(ticks_model(view.price_ticks));
+    ui.set_market_price_axis_w(view.price_axis_w);
     ui.set_market_time_ticks(ticks_model(view.time_ticks));
     ui.set_market_last_price(view.last_price.into());
     ui.set_market_last_price_pos(view.last_price_pos);
@@ -535,16 +536,32 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     let dl = mdownload::project_download(&state.download);
     ui.set_market_dl_open(dl.open);
     ui.set_market_dl_busy(dl.busy);
-    ui.set_market_dl_interval_index(dl.interval_index as i32);
-    ui.set_market_dl_interval_label(dl.interval_label.clone().into());
+    ui.set_market_dl_is_active(dl.is_active);
+    ui.set_market_dl_run_state(dl.run_state.clone().into());
+    ui.set_market_dl_phase_label(dl.phase_label.clone().into());
     ui.set_market_dl_interval_items(market_model(
         dl.interval_items
             .iter()
             .map(|s| slint::SharedString::from(s.clone()))
             .collect(),
     ));
+    ui.set_market_dl_interval_index(dl.interval_index as i32);
+    ui.set_market_dl_interval_label(dl.interval_label.clone().into());
+    ui.set_market_dl_selected_count(dl.selected_count as i32);
     ui.set_market_dl_selected_text(dl.selected_text.clone().into());
     ui.set_market_dl_progress_text(dl.progress_text.clone().into());
+    ui.set_market_dl_overall_pct(dl.overall_pct as f32);
+    ui.set_market_dl_chunk_pct(dl.chunk_pct as f32);
+    ui.set_market_dl_overall_progress_text(dl.overall_progress_text.clone().into());
+    ui.set_market_dl_chunk_progress_text(dl.chunk_progress_text.clone().into());
+    ui.set_market_dl_can_download(dl.can_download);
+    ui.set_market_dl_can_cancel(dl.can_cancel);
+    ui.set_market_dl_cancel_button_text(dl.cancel_button_text.clone().into());
+    ui.set_market_dl_cancel_button_enabled(dl.cancel_button_enabled);
+    ui.set_market_dl_can_retry_failed(dl.can_retry_failed);
+    ui.set_market_dl_retry_button_text(dl.retry_button_text.clone().into());
+    ui.set_market_dl_close_confirm_open(dl.close_confirm_open);
+    ui.set_market_dl_clear_log_confirm_open(dl.clear_log_confirm_open);
     ui.set_market_dl_stock_rows(market_model(
         dl.stock_rows
             .iter()
@@ -552,6 +569,18 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
                 symbol: s.symbol.clone().into(),
                 selected: s.selected,
                 has_candles: s.has_candles,
+            })
+            .collect(),
+    ));
+    ui.set_market_dl_symbol_rows(market_model(
+        dl.symbol_rows
+            .iter()
+            .map(|s| DlSymbolRow {
+                symbol: s.symbol.clone().into(),
+                status: s.status.clone().into(),
+                rows: s.rows.clone().into(),
+                progress: s.progress.clone().into(),
+                last_message: s.last_message.clone().into(),
             })
             .collect(),
     ));
@@ -577,18 +606,42 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     let dl_status = &dl.status;
     ui.set_market_dl_status(DlStatus {
         mode: dl_status.mode.clone().into(),
+        run_state: dl_status.run_state.clone().into(),
+        phase_label: dl_status.phase_label.clone().into(),
+        cancel_acknowledged: dl_status.cancel_acknowledged,
         broker: dl_status.broker.clone().into(),
         status: dl_status.status.clone().into(),
         symbol: dl_status.symbol.clone().into(),
         interval: dl_status.interval.clone().into(),
         range: dl_status.range.clone().into(),
         chunk: dl_status.chunk.clone().into(),
+        chunk_label: dl_status.chunk_label.clone().into(),
+        current_date_range: dl_status.current_date_range.clone().into(),
         rows: dl_status.rows.clone().into(),
         coverage: dl_status.coverage.clone().into(),
+        watchlist_label: dl_status.watchlist_label.clone().into(),
+        symbols_progress: dl_status.symbols_progress.clone().into(),
+        symbols_completed_text: dl_status.symbols_completed_text.clone().into(),
+        missing_symbols_text: dl_status.missing_symbols_text.clone().into(),
+        local_coverage: dl_status.local_coverage.clone().into(),
+        missing_range: dl_status.missing_range.clone().into(),
+        saved_rows: dl_status.saved_rows.clone().into(),
+        rate_limit_status: dl_status.rate_limit_status.clone().into(),
+        last_error: dl_status.last_error.clone().into(),
+        simple_error: dl_status.simple_error.clone().into(),
+        failed_count: dl_status.failed_count,
+        failed_symbols_text: dl_status.failed_symbols_text.clone().into(),
+        failed_overview: dl_status.failed_overview.clone().into(),
         // Slint's `float` is f32, so the narrowing happens exactly here at the
         // UI boundary — the view-model keeps the full f64 so the label and any
         // Rust-side comparison use the value the backend actually measured.
         progress_pct: dl_status.progress_pct as f32,
+        overall_pct: dl_status.overall_pct as f32,
+        chunk_pct: dl_status.chunk_pct as f32,
+        speed_text: dl_status.speed_text.clone().into(),
+        last_activity_at: dl_status.last_activity_at.clone().into(),
+        no_progress_s: dl_status.no_progress_s,
+        stall_note: dl_status.stall_note.clone().into(),
         progress_note: dl_status.progress_note.clone().into(),
         perf_rows: dl_status.perf_rows.clone().into(),
         perf_elapsed: dl_status.perf_elapsed.clone().into(),
@@ -634,6 +687,28 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
             .map(|s| slint::SharedString::from(s.clone()))
             .collect(),
     ));
+    let wl_idx = dl
+        .watchlists
+        .iter()
+        .position(|w| w == &dl.watchlist_name)
+        .unwrap_or(0) as i32;
+    ui.set_market_dl_watchlists(market_model(
+        dl.watchlists
+            .iter()
+            .map(|s| slint::SharedString::from(s.clone()))
+            .collect(),
+    ));
+    ui.set_market_dl_watchlist_name(dl.watchlist_name.clone().into());
+    ui.set_market_dl_watchlist_index(wl_idx);
+    ui.set_market_dl_watchlist_label(dl.watchlist_label.clone().into());
+    ui.set_market_dl_symbols_summary(dl.symbols_summary.clone().into());
+    ui.set_market_dl_requested_range(dl.requested_range.clone().into());
+    ui.set_market_dl_local_coverage(dl.local_coverage.clone().into());
+    ui.set_market_dl_missing_range(dl.missing_range.clone().into());
+    ui.set_market_dl_missing_rows(dl.missing_rows.clone().into());
+    ui.set_market_dl_remaining_symbols(dl.remaining_symbols_text.clone().into());
+    ui.set_market_dl_missing_symbols_text(dl.missing_symbols_text.clone().into());
+    ui.set_market_dl_symbols_completed_text(dl.symbols_completed_text.clone().into());
 }
 
 /// Wire the Market chart interactions: Slint reports, Rust mutates centrally,
@@ -746,6 +821,7 @@ pub fn apply_market_viewport(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_plot_slots(view.plot_slots);
     ui.set_market_candles(candles_model(view.candles));
     ui.set_market_price_ticks(ticks_model(view.price_ticks));
+    ui.set_market_price_axis_w(view.price_axis_w);
     ui.set_market_time_ticks(ticks_model(view.time_ticks));
     ui.set_market_last_price(view.last_price.into());
     ui.set_market_last_price_pos(view.last_price_pos);
@@ -924,18 +1000,18 @@ pub fn wire_market(
             refresh_viewport(&ui, &strong);
         });
     }
-    act!(on_market_sort_asc, "sort", market::MarketAction::SortAsc);
-    act!(on_market_sort_desc, "sort", market::MarketAction::SortDesc);
     {
         let strong = state.clone();
         let weak = ui.as_weak();
-        ui.on_market_add_watchlist(move || {
+        let dispatch = dispatch_download.clone();
+        ui.on_market_sort_asc(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if strong
+            strong
                 .borrow_mut()
-                .interact("watchlist:add", market::MarketAction::AddWatchlist)
-            {
-                persist_market_settings(&strong.borrow());
+                .interact("sort", market::MarketAction::SortAsc);
+            if strong.borrow().download.open {
+                let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                dispatch(sync_wire);
             }
             refresh(&ui, &strong);
         });
@@ -943,6 +1019,42 @@ pub fn wire_market(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
+        ui.on_market_sort_desc(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            strong
+                .borrow_mut()
+                .interact("sort", market::MarketAction::SortDesc);
+            if strong.borrow().download.open {
+                let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                dispatch(sync_wire);
+            }
+            refresh(&ui, &strong);
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
+        ui.on_market_add_watchlist(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("watchlist:add", market::MarketAction::AddWatchlist)
+            {
+                persist_market_settings(&strong.borrow());
+                if strong.borrow().download.open {
+                    let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                    dispatch(sync_wire);
+                }
+            }
+            refresh(&ui, &strong);
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
         ui.on_market_remove_watchlist(move || {
             let Some(ui) = weak.upgrade() else { return };
             if strong
@@ -950,6 +1062,10 @@ pub fn wire_market(
                 .interact("watchlist:remove", market::MarketAction::RemoveWatchlist)
             {
                 persist_market_settings(&strong.borrow());
+                if strong.borrow().download.open {
+                    let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                    dispatch(sync_wire);
+                }
             }
             refresh(&ui, &strong);
         });
@@ -971,6 +1087,7 @@ pub fn wire_market(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
         ui.on_market_create_watchlist(move |name: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             if strong
@@ -978,6 +1095,10 @@ pub fn wire_market(
                 .interact("", market::MarketAction::CreateWatchlist(name.to_string()))
             {
                 persist_market_settings(&strong.borrow());
+                if strong.borrow().download.open {
+                    let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                    dispatch(sync_wire);
+                }
             }
             refresh(&ui, &strong);
         });
@@ -985,6 +1106,7 @@ pub fn wire_market(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
         ui.on_market_toggle_pin_symbol(move |sym: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             if strong
@@ -992,6 +1114,10 @@ pub fn wire_market(
                 .interact("", market::MarketAction::TogglePinSymbol(sym.to_string()))
             {
                 persist_market_settings(&strong.borrow());
+                if strong.borrow().download.open {
+                    let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                    dispatch(sync_wire);
+                }
             }
             refresh(&ui, &strong);
         });
@@ -999,6 +1125,7 @@ pub fn wire_market(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
         ui.on_market_remove_watchlist_symbol(move |sym: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             if strong.borrow_mut().interact(
@@ -1006,6 +1133,10 @@ pub fn wire_market(
                 market::MarketAction::RemoveSymbolFromWatchlist(sym.to_string()),
             ) {
                 persist_market_settings(&strong.borrow());
+                if strong.borrow().download.open {
+                    let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                    dispatch(sync_wire);
+                }
             }
             refresh(&ui, &strong);
         });
@@ -1075,6 +1206,7 @@ pub fn wire_market(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
         ui.on_market_commit_add_stocks(move || {
             let Some(ui) = weak.upgrade() else { return };
             if strong
@@ -1082,6 +1214,10 @@ pub fn wire_market(
                 .interact("", market::MarketAction::CommitAddStocks)
             {
                 persist_market_settings(&strong.borrow());
+                if strong.borrow().download.open {
+                    let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                    dispatch(sync_wire);
+                }
             }
             refresh(&ui, &strong);
         });
@@ -1151,6 +1287,7 @@ pub fn wire_market(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let dispatch = dispatch_download.clone();
         ui.on_market_select_watchlist(move |name: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             let name_str = name.to_string();
@@ -1159,6 +1296,10 @@ pub fn wire_market(
                 market::MarketAction::SelectWatchlist(name_str),
             ) {
                 persist_market_settings(&strong.borrow());
+            }
+            if strong.borrow().download.open {
+                let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                dispatch(sync_wire);
             }
             refresh(&ui, &strong);
         });
@@ -1392,17 +1533,32 @@ pub fn wire_market(
         let dispatch = dispatch_download.clone();
         ui.on_market_dl_toggle(move || {
             let Some(ui) = weak.upgrade() else { return };
+            let was_open = strong.borrow().download.open;
             strong
                 .borrow_mut()
                 .interact_download(mdownload::DownloadAction::Toggle);
             let now_open = strong.borrow().download.open;
             flush_download_wires(&strong, &dispatch);
-            if now_open {
+            if !was_open && now_open {
+                let sync_wire = strong.borrow().download_watchlist_sync_wire();
+                dispatch(sync_wire);
                 dispatch("dl:refresh".to_string());
             }
             refresh(&ui, &strong);
         });
     }
+    dl_act!(
+        on_market_dl_confirm_cancel_and_close,
+        mdownload::DownloadAction::ConfirmCancelAndClose
+    );
+    dl_act!(
+        on_market_dl_dismiss_close_confirm,
+        mdownload::DownloadAction::DismissCloseConfirm
+    );
+    dl_str!(
+        on_market_dl_select_watchlist,
+        mdownload::DownloadAction::SelectWatchlist
+    );
     dl_act!(
         on_market_dl_select_all,
         mdownload::DownloadAction::SelectAll
@@ -1435,6 +1591,18 @@ pub fn wire_market(
     dl_act!(
         on_market_dl_log_toggle,
         mdownload::DownloadAction::ToggleLog
+    );
+    dl_act!(
+        on_market_dl_request_clear_log,
+        mdownload::DownloadAction::RequestClearLog
+    );
+    dl_act!(
+        on_market_dl_confirm_clear_log,
+        mdownload::DownloadAction::ConfirmClearLog
+    );
+    dl_act!(
+        on_market_dl_cancel_clear_log,
+        mdownload::DownloadAction::CancelClearLog
     );
     dl_act!(on_market_dl_log_clear, mdownload::DownloadAction::ClearLog);
     dl_str!(on_market_dl_interval, mdownload::DownloadAction::Interval);

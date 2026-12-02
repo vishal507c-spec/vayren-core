@@ -882,3 +882,222 @@ fn market_trade_overlay_paints_parity_markers() {
     );
     vayren_market_view_destroy(view);
 }
+
+#[test]
+fn historical_download_dock_renders_all_states_without_blanking() {
+    let snapshots = [
+        serde_json::json!({
+            "busy": false,
+            "run_state": "IDLE",
+            "phase_label": "IDLE",
+            "watchlist_name": "OBR C1C4",
+            "watchlists": ["All Symbols", "OBR C1C4"],
+            "watchlist_label": "OBR C1C4 (2 symbols)",
+            "symbols_summary": "2 selected of 2",
+            "requested_range": "2025-01-01 → 2025-03-01",
+            "local_coverage": "No candles in DB yet",
+            "missing_symbols_text": "2 (INFY, AVANTIFEED)",
+            "remaining_symbols_text": "2 remaining",
+            "universe": ["INFY", "AVANTIFEED"],
+            "selected": ["INFY", "AVANTIFEED"],
+            "interval_items": ["15m", "1h"],
+            "interval_index": 0,
+            "from_display": "01 Jan 2025",
+            "to_display": "01 Mar 2025",
+            "plan": {"stocks": "2", "interval": "15m", "range": "No DB", "days": "40", "rows": "0", "error": ""},
+            "symbol_rows": [
+                {"symbol": "INFY", "status": "Pending", "rows": "0", "progress": "0%", "last_message": "Pending"},
+                {"symbol": "AVANTIFEED", "status": "Pending", "rows": "0", "progress": "0%", "last_message": "Pending"}
+            ],
+            "status": {"mode": "idle", "run_state": "IDLE", "phase_label": "IDLE", "symbols_completed_text": "0 / 2"}
+        }),
+        serde_json::json!({
+            "busy": true,
+            "run_state": "RUNNING",
+            "phase_label": "WAITING FOR BROKER",
+            "cancel_acknowledged": false,
+            "watchlist_name": "OBR C1C4",
+            "watchlists": ["All Symbols", "OBR C1C4"],
+            "watchlist_label": "OBR C1C4 (2 symbols)",
+            "universe": ["INFY", "AVANTIFEED"],
+            "selected": ["INFY", "AVANTIFEED"],
+            "interval_items": ["15m"],
+            "interval_index": 0,
+            "symbol_rows": [
+                {"symbol": "INFY", "status": "Completed", "rows": "375", "progress": "100%", "last_message": "Saved 375 rows"},
+                {"symbol": "AVANTIFEED", "status": "Waiting", "rows": "120", "progress": "40%", "last_message": "No progress for 4 seconds"}
+            ],
+            "status": {
+                "mode": "running",
+                "run_state": "RUNNING",
+                "phase_label": "WAITING FOR BROKER",
+                "run_symbol": "AVANTIFEED",
+                "chunk_label": "2 / 5 chunks",
+                "current_date_range": "2025-02-01 → 2025-02-15",
+                "run_rows": "120",
+                "saved_rows": "495",
+                "symbols_completed_text": "1 / 2",
+                "missing_symbols_text": "1 (AVANTIFEED)",
+                "overall_pct": 55.0,
+                "chunk_pct": 40.0,
+                "speed_text": "240 rows/sec",
+                "last_activity_at": "12:00:05 IST",
+                "no_progress_s": 4,
+                "stall_note": "No progress for 4 seconds",
+                "progress_note": "No progress for 4 seconds"
+            }
+        }),
+        serde_json::json!({
+            "busy": false,
+            "run_state": "COMPLETED_WITH_ERRORS",
+            "phase_label": "COMPLETED WITH ERRORS",
+            "universe": ["INFY", "AVANTIFEED"],
+            "selected": ["INFY", "AVANTIFEED"],
+            "interval_items": ["15m"],
+            "interval_index": 0,
+            "symbol_rows": [
+                {"symbol": "INFY", "status": "Completed", "rows": "375", "progress": "100%", "last_message": "Saved 375 rows"},
+                {"symbol": "AVANTIFEED", "status": "Failed", "rows": "0", "progress": "20%", "last_message": "Broker rejected input"}
+            ],
+            "status": {
+                "mode": "failed",
+                "run_state": "COMPLETED_WITH_ERRORS",
+                "phase_label": "COMPLETED WITH ERRORS",
+                "failed_count": 1,
+                "failed_symbols_text": "AVANTIFEED",
+                "failed_overview": "1 (AVANTIFEED)",
+                "simple_error": "Broker rejected request parameters for this symbol/date chunk.",
+                "error_detail": "HTTP 422 Invalid input for AVANTIFEED",
+                "error_details_shown": true,
+                "symbols_completed_text": "1 / 2",
+                "overall_pct": 100.0
+            },
+            "log": ["[FYERS] AVANTIFEED HTTP 422 Invalid input"]
+        }),
+    ];
+
+    for (w, h) in [(1280u32, 720u32), (1920u32, 1080u32)] {
+        let view = vayren_market_view_create(w, h, 1.0);
+        assert!(!view.is_null());
+
+        let base_json = serde_json::json!({
+            "symbols": [{"symbol": "INFY", "price": 1500.0, "change_pct": 1.0}],
+            "selected_symbol": "INFY",
+            "watchlists": ["All Symbols", "OBR C1C4"],
+            "active_watchlist": "OBR C1C4",
+            "timeframes": ["15m"],
+            "timeframe": "15m",
+            "exchange": "NSE",
+            "status": "ready",
+            "bars": [],
+            "download": snapshots[0],
+        });
+        let cstr = CString::new(base_json.to_string()).unwrap();
+        assert_eq!(vayren_market_view_resize(view, w, h, 1.0), 0);
+        assert_eq!(vayren_market_view_set_snapshot(view, cstr.as_ptr()), 0);
+        assert_eq!(vayren_market_view_tick(view), 0);
+        let mut closed_buf = vec![0u8; (w * h * 3) as usize];
+        assert_eq!(
+            vayren_market_view_render(view, closed_buf.as_mut_ptr(), closed_buf.len()),
+            1
+        );
+
+        // Warm up MinimalSoftwareWindow input state before clicking left-rail DL button.
+        assert_eq!(vayren_market_view_pointer_move(view, 1.0, 1.0), 0);
+        assert_eq!(vayren_market_view_pointer_press(view, 1.0, 1.0, 0), 0);
+        assert_eq!(vayren_market_view_tick(view), 0);
+        assert_eq!(vayren_market_view_pointer_release(view, 1.0, 1.0, 0), 0);
+        assert_eq!(vayren_market_view_tick(view), 0);
+
+        // Click left-rail "DL" toggle button at (20, 52) to open DownloadDock.
+        assert_eq!(vayren_market_view_pointer_move(view, 20.0, 52.0), 0);
+        assert_eq!(vayren_market_view_pointer_press(view, 20.0, 52.0, 0), 0);
+        assert_eq!(vayren_market_view_tick(view), 0);
+        assert_eq!(vayren_market_view_pointer_release(view, 20.0, 52.0, 0), 0);
+        assert_eq!(vayren_market_view_tick(view), 0);
+
+        let mut open_probe = vec![0u8; (w * h * 3) as usize];
+        let repainted_after_click =
+            vayren_market_view_render(view, open_probe.as_mut_ptr(), open_probe.len());
+        let whole_diff = diff_frac(&closed_buf, &open_probe);
+        assert!(
+            repainted_after_click == 1 && whole_diff > 0.05,
+            "clicking DL rail at (20, 52) repainted={repainted_after_click}, diff={whole_diff:.4}"
+        );
+
+        let mut prev_dock_slice: Option<Vec<u8>> = None;
+        for dl in &snapshots {
+            let snap_json = serde_json::json!({
+                "symbols": [{"symbol": "INFY", "price": 1500.0, "change_pct": 1.0}],
+                "selected_symbol": "INFY",
+                "watchlists": ["All Symbols", "OBR C1C4"],
+                "active_watchlist": "OBR C1C4",
+                "timeframes": ["15m"],
+                "timeframe": "15m",
+                "exchange": "NSE",
+                "status": "ready",
+                "bars": [],
+                "download": dl,
+            });
+            let cstr = CString::new(snap_json.to_string()).unwrap();
+            assert_eq!(vayren_market_view_set_snapshot(view, cstr.as_ptr()), 0);
+            assert_eq!(vayren_market_view_tick(view), 0);
+            let mut out = vec![0u8; (w * h * 3) as usize];
+            assert_eq!(
+                vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
+                1
+            );
+
+            // Inspect the right-hand 400px DownloadDock strip so we prove the
+            // dock opened visually and updated across every state.
+            let mut dock_slice = Vec::with_capacity((400 * h * 3) as usize);
+            let mut closed_slice = Vec::with_capacity((400 * h * 3) as usize);
+            for y in 0..h {
+                let start = ((y * w + (w - 400)) * 3) as usize;
+                let end = ((y * w + w) * 3) as usize;
+                dock_slice.extend_from_slice(&out[start..end]);
+                closed_slice.extend_from_slice(&closed_buf[start..end]);
+            }
+            assert!(
+                dock_slice != closed_slice,
+                "DownloadDock did not open visually at {w}x{h}"
+            );
+            if let Some(prev) = &prev_dock_slice {
+                assert!(
+                    &dock_slice != prev,
+                    "DownloadDock visual state did not update across backend states at {w}x{h}"
+                );
+            }
+            prev_dock_slice = Some(dock_slice);
+        }
+
+        // Click sticky Close (x) button at (w - 22, 20) while idle and verify dock closes.
+        let close_x = (w - 22) as f32;
+        assert_eq!(vayren_market_view_pointer_move(view, close_x, 20.0), 0);
+        assert_eq!(vayren_market_view_pointer_press(view, close_x, 20.0, 0), 0);
+        assert_eq!(vayren_market_view_tick(view), 0);
+        assert_eq!(
+            vayren_market_view_pointer_release(view, close_x, 20.0, 0),
+            0
+        );
+        assert_eq!(vayren_market_view_tick(view), 0);
+        let mut after_close = vec![0u8; (w * h * 3) as usize];
+        assert_eq!(
+            vayren_market_view_render(view, after_close.as_mut_ptr(), after_close.len()),
+            1
+        );
+        let mut closed_after = Vec::with_capacity((400 * h * 3) as usize);
+        if let Some(prev) = &prev_dock_slice {
+            for y in 0..h {
+                let start = ((y * w + (w - 400)) * 3) as usize;
+                let end = ((y * w + w) * 3) as usize;
+                closed_after.extend_from_slice(&after_close[start..end]);
+            }
+            assert!(
+                &closed_after != prev,
+                "Close button did not dismiss DownloadDock visually at {w}x{h}"
+            );
+        }
+        vayren_market_view_destroy(view);
+    }
+}

@@ -1084,3 +1084,715 @@ def test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback(
     svc = HistoricalDownloadService(str(tmp_path), disconnected)
     assert svc.refresh_broker_state() == "fyers"
     assert svc._broker_is_remote is True
+
+
+def _wait_done(progress: list[dict[str, Any]], timeout_s: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if progress and progress[-1].get("kind") == "done":
+            return progress[-1]
+        time.sleep(0.02)
+    raise AssertionError(f"Download did not finish within {timeout_s}s: {progress!r}")
+
+
+def _patch_fast_engine(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> None:
+    monkeypatch.setattr(engine_module, "DATA_FOLDER", str(data_dir))
+    monkeypatch.setattr(engine_module, "CHUNK_DELAY_MIN", 0.0)
+    monkeypatch.setattr(engine_module, "CHUNK_DELAY_MAX", 0.0)
+    monkeypatch.setattr(engine_module, "SYMBOL_DELAY_MIN", 0.0)
+    monkeypatch.setattr(engine_module, "SYMBOL_DELAY_MAX", 0.0)
+    monkeypatch.setattr(engine_module, "MIN_INTER_CALL_SECONDS", 0.0)
+    monkeypatch.setattr(engine_module, "RETRY_DELAY_S", 0.0)
+    monkeypatch.setattr(engine_module, "MAX_RETRIES", 2)
+    monkeypatch.setattr(engine_module._throttle, "wait", lambda *_a, **_kw: True)
+    monkeypatch.setattr(engine_module, "is_market_open", lambda: False)
+    monkeypatch.setattr(engine_module, "_jitter_sleep", lambda *_a, **_kw: True)
+    monkeypatch.setattr(engine_module, "_sleep_interruptible", lambda *_a, **_kw: True)
+
+
+def test_active_watchlist_scopes_22_symbols_never_loads_3154_and_keeps_all_symbols_explicit(
+    tmp_path: Path,
+) -> None:
+    universe_3154 = [f"STK{i:04d}" for i in range(3154)]
+    obr_22 = [f"OBR{i:02d}" for i in range(22)]
+    svc = HistoricalDownloadService(
+        str(tmp_path),
+        _Manager(),
+        universe_service=_catalog_service(tmp_path, universe_3154),
+    )
+    # Empty custom stub for OBR C1C4 must not shadow strategy OBR C1C4 (22 symbols).
+    svc.sync_watchlists(
+        "OBR C1C4",
+        [
+            {"name": "All Symbols", "kind": "market", "symbols": universe_3154},
+            {"name": "OBR C1C4", "kind": "custom", "symbols": []},
+            {"name": "OBR C1C4", "kind": "strategy", "symbols": obr_22},
+        ],
+        preserve_custom=False,
+    )
+    snap = svc.snapshot()
+    assert snap["watchlist_name"] == "OBR C1C4"
+    assert snap["universe"] == obr_22
+    assert len(snap["universe"]) == 22
+    assert snap["selected"] == []
+
+    # Refreshing catalog never overwrites active 22-symbol watchlist with 3,154.
+    svc.handle_wire("dl:refresh")
+    assert svc.snapshot()["universe"] == obr_22
+
+    # Select All scopes only to active 22-symbol watchlist.
+    svc.handle_wire("dl:select-all")
+    assert svc.snapshot()["selected"] == obr_22
+
+    # Switching explicitly to All Symbols clears prior selection (never mixes watchlists).
+    svc.handle_wire("dl:watchlist:All Symbols")
+    all_snap = svc.snapshot()
+    assert all_snap["watchlist_name"] == "All Symbols"
+    assert len(all_snap["universe"]) == 3154
+    assert all_snap["selected"] == []
+
+
+def test_complete_local_db_causes_zero_broker_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    target_min = today - timedelta(days=30)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+
+    for sym in ("SYM1", "SYM2"):
+        db_file = tmp_path / f"{sym}.db"
+        with sqlite3.connect(db_file) as conn:
+            conn.execute(
+                "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, "
+                "high REAL, low REAL, close REAL, volume INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO ohlcv VALUES (?, 100.0, 101.0, 99.0, 100.5, 50)",
+                ((target_min + timedelta(hours=9, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
+            )
+            conn.execute(
+                "INSERT INTO ohlcv VALUES (?, 101.0, 102.0, 100.0, 101.5, 60)",
+                ((today + timedelta(hours=15, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
+            )
+            conn.commit()
+
+    broker_calls: list[tuple[str, Any]] = []
+
+    class _CountingAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            broker_calls.append(("resolve", list(symbols)))
+            return [{"tradingsymbol": s, "instrument_token": i + 1} for i, s in enumerate(symbols)]
+
+        def fetch_candles(
+            self, symbol: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            broker_calls.append(("fetch", (symbol, start, end)))
+            return []
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _CountingAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.sync_watchlists(
+        "OBR Focus",
+        [{"name": "OBR Focus", "kind": "strategy", "symbols": ["SYM1", "SYM2"]}],
+        preserve_custom=False,
+    )
+    svc.handle_wire("dl:select-all")
+    plan_snap = svc.snapshot()
+    assert "None — local DB complete" in plan_snap["missing_range"]
+    assert plan_snap["missing_rows"] == "0"
+    assert plan_snap["remaining_symbols_text"] == "0 remaining"
+
+    progress: list[dict[str, Any]] = []
+    svc.set_progress_emitter(progress.append)
+    assert svc.start()["ok"] is True
+    done = _wait_done(progress)
+    assert done["mode"] == "complete"
+    assert "0 broker requests" in done["note"]
+    assert broker_calls == []
+    assert svc.snapshot()["broker_requests"] == 0
+
+
+def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    target_min = today - timedelta(days=40)
+    existing_last = today - timedelta(days=10)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+
+    db_file = tmp_path / "PARTSYM.db"
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, "
+            "high REAL, low REAL, close REAL, volume INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE history_boundaries (boundary_type TEXT PRIMARY KEY, "
+            "boundary_date TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 1, "
+            "verified_at TEXT NOT NULL)"
+        )
+        conn.executemany(
+            "INSERT INTO ohlcv VALUES (?, 100.0, 101.0, 99.0, 100.5, 50)",
+            [
+                ((target_min + timedelta(hours=9, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
+                ((existing_last + timedelta(hours=15, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO history_boundaries VALUES ('LISTING_START', ?, 1, '2026-01-01')",
+            (target_min.date().isoformat(),),
+        )
+        conn.commit()
+
+    fetched: list[tuple[datetime, datetime]] = []
+
+    class _TailAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 10} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            fetched.append((start, end))
+            return [
+                # Intentional overlap duplicate with existing_last + new tail bar on today.
+                {
+                    "date": existing_last + timedelta(hours=15, minutes=15),
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 99.0,
+                    "close": 100.5,
+                    "volume": 50,
+                },
+                {
+                    "date": today + timedelta(hours=15, minutes=15),
+                    "open": 105.0,
+                    "high": 106.0,
+                    "low": 104.0,
+                    "close": 105.5,
+                    "volume": 200,
+                },
+            ]
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _TailAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["PARTSYM"])
+    svc.handle_wire("dl:select:PARTSYM")
+    progress: list[dict[str, Any]] = []
+    svc.set_progress_emitter(progress.append)
+    assert svc.handle_wire("dl:download")["ok"] is True
+    assert _wait_done(progress)["mode"] == "complete"
+    assert len(fetched) == 1
+    assert fetched[0][0] > existing_last + timedelta(hours=15, minutes=15)
+
+    with sqlite3.connect(db_file) as conn:
+        rows_after_first = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
+    assert rows_after_first == 3  # no duplicates inserted
+
+    # Idempotent re-run must make 0 broker requests and keep exact row count.
+    fetched.clear()
+    progress.clear()
+    assert svc.handle_wire("dl:download")["ok"] is True
+    assert _wait_done(progress)["mode"] == "complete"
+    assert fetched == []
+    with sqlite3.connect(db_file) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 3
+
+
+def test_crash_restart_resumes_from_last_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    target_min = today - timedelta(days=200)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+
+    mode = {"fail_second": True}
+    calls: list[tuple[datetime, datetime]] = []
+
+    class _CrashAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 77} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            calls.append((start, end))
+            if mode["fail_second"] and len(calls) >= 2:
+                raise ConnectionError("simulated process crash / link drop")
+            # Commit boundary bars inside requested chunk so earliest moves backward.
+            return [
+                {
+                    "date": start + timedelta(hours=9, minutes=15),
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 99.0,
+                    "close": 100.5,
+                    "volume": 10,
+                },
+                {
+                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                    "open": 101.0,
+                    "high": 102.0,
+                    "low": 100.0,
+                    "close": 101.5,
+                    "volume": 20,
+                },
+            ]
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _CrashAdapter()
+
+    svc1 = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc1.refresh_universe(["CRASHSYM"])
+    svc1.handle_wire("dl:select:CRASHSYM")
+    prog1: list[dict[str, Any]] = []
+    svc1.set_progress_emitter(prog1.append)
+    assert svc1.start()["ok"] is True
+    assert _wait_done(prog1)["mode"] == "failed"
+
+    first_chunk_start = calls[0][0]
+    db_file = tmp_path / "CRASHSYM.db"
+    with sqlite3.connect(db_file) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+        ckpt = conn.execute(
+            "SELECT boundary_date, verified FROM history_boundaries "
+            "WHERE boundary_type='CHECKPOINT_15m'"
+        ).fetchone()
+        assert ckpt is not None and ckpt[1] == 0
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM history_boundaries WHERE boundary_type='LISTING_START'"
+            ).fetchone()[0]
+            == 0
+        )
+
+    # Fresh service simulates app restart and resumes older missing range.
+    mode["fail_second"] = False
+    calls.clear()
+    svc2 = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc2.refresh_universe(["CRASHSYM"])
+    svc2.handle_wire("dl:select:CRASHSYM")
+    prog2: list[dict[str, Any]] = []
+    svc2.set_progress_emitter(prog2.append)
+    assert svc2.start()["ok"] is True
+    assert _wait_done(prog2)["mode"] == "complete"
+    assert calls, "Expected remaining head chunks on restart"
+    for _c_start, c_end in calls:
+        assert c_end <= first_chunk_start + timedelta(hours=9, minutes=14)
+
+
+def test_rate_limit_retry_works_safely_and_updates_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    target_min = today - timedelta(days=30)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+
+    attempts = {"n": 0}
+    observed_rate_status: list[str] = []
+
+    class _RateLimitAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 88} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, _start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("rate limited by venue (HTTP 429)")
+            return [
+                {
+                    "date": target_min + timedelta(hours=9, minutes=15),
+                    "open": 10.0,
+                    "high": 11.0,
+                    "low": 9.0,
+                    "close": 10.5,
+                    "volume": 100,
+                },
+                {
+                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                    "open": 11.0,
+                    "high": 12.0,
+                    "low": 10.0,
+                    "close": 11.5,
+                    "volume": 120,
+                },
+            ]
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _RateLimitAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["RLSYM"])
+    svc.handle_wire("dl:select:RLSYM")
+    orig_event = svc._on_engine_event
+
+    def _spy_event(ev: dict[str, Any]) -> None:
+        orig_event(ev)
+        if ev.get("type") == "waiting_retry":
+            observed_rate_status.append(svc.snapshot()["status"]["rate_limit_status"])
+
+    svc._on_engine_event = _spy_event  # type: ignore[method-assign]
+    prog: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog.append)
+    assert svc.start()["ok"] is True
+    assert _wait_done(prog)["mode"] == "complete"
+    assert attempts["n"] == 2
+    assert any("429" in s or "Rate limited" in s for s in observed_rate_status)
+    assert svc.snapshot()["status"]["rate_limit_status"] == "Normal"
+
+
+def test_http_422_invalid_range_classified_never_complete_and_all_error_categories(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    from app.services.historical_download_service import _format_classified_error
+
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    target_min = today - timedelta(days=30)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+
+    class _Http422Adapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 99} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, _start: datetime, _end: datetime
+        ) -> list[dict[str, Any]]:
+            raise RuntimeError("Invalid input (HTTP 422)")
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _Http422Adapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["AVANTIFEED"])
+    svc.handle_wire("dl:select:AVANTIFEED")
+    prog: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog.append)
+    assert svc.start()["ok"] is True
+    done = _wait_done(prog)
+    assert done["mode"] == "failed"
+
+    st = svc.snapshot()["status"]
+    assert st["mode"] == "failed"
+    assert "Invalid date range" in st["last_error"]
+    assert "AVANTIFEED" in st["last_error"]
+    assert "→" in st["last_error"]
+    with sqlite3.connect(tmp_path / "AVANTIFEED.db") as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM history_boundaries WHERE boundary_type='LISTING_START'"
+            ).fetchone()[0]
+            == 0
+        )
+
+    # Verify all 7 canonical error classifications render clear English messages.
+    assert _format_classified_error("token_expired", "401 expired").startswith(
+        "Authentication error"
+    )
+    assert _format_classified_error("rate_limited", "HTTP 429").startswith("Rate limit exceeded")
+    assert _format_classified_error("network_timeout", "timed out").startswith("Network timeout")
+    assert _format_classified_error("invalid_date_range", "HTTP 422").startswith(
+        "Invalid date range"
+    )
+    assert _format_classified_error("unsupported_symbol", "unknown").startswith(
+        "Unsupported symbol"
+    )
+    assert _format_classified_error("fetch_failed", "HTTP 500").startswith("Market/broker error")
+    assert _format_classified_error("aborted", "user cancelled").startswith("Cancelled")
+
+
+def test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    target_min = today - timedelta(days=30)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+
+    state = {"fail_sym": True}
+    requested_symbols: list[str] = []
+
+    class _PartialRunAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [
+                {"tradingsymbol": s, "instrument_token": i + 100} for i, s in enumerate(symbols)
+            ]
+
+        def fetch_candles(
+            self, symbol: str, _iv: str, _start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            requested_symbols.append(symbol)
+            if state["fail_sym"] and symbol == "FAILSYM":
+                raise TimeoutError("broker read timed out")
+            return [
+                {
+                    "date": target_min + timedelta(hours=9, minutes=15),
+                    "open": 50.0,
+                    "high": 51.0,
+                    "low": 49.0,
+                    "close": 50.5,
+                    "volume": 100,
+                },
+                {
+                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                    "open": 51.0,
+                    "high": 52.0,
+                    "low": 50.0,
+                    "close": 51.5,
+                    "volume": 150,
+                },
+            ]
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _PartialRunAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.sync_watchlists(
+        "Watch2",
+        [{"name": "Watch2", "kind": "custom", "symbols": ["GOODSYM", "FAILSYM"]}],
+        preserve_custom=False,
+    )
+    svc.handle_wire("dl:select-all")
+
+    # Conflicting controls are rejected while active.
+    svc._busy = True
+    assert svc.handle_wire("dl:clear-all")["ok"] is False
+    assert svc.handle_wire("dl:interval:0")["ok"] is False
+    assert svc.handle_wire("dl:watchlist:Watch2")["ok"] is False
+    svc._busy = False
+
+    prog1: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog1.append)
+    assert svc.handle_wire("dl:download")["ok"] is True
+    assert _wait_done(prog1)["mode"] == "failed"
+
+    snap_after_fail = svc.snapshot()
+    assert snap_after_fail["remaining_symbols"] == ["FAILSYM"]
+    assert "Network timeout" in snap_after_fail["status"]["last_error"]
+    assert "FAILSYM" in snap_after_fail["status"]["last_error"]
+    with sqlite3.connect(tmp_path / "GOODSYM.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+
+    # Retry Remaining runs ONLY FAILSYM; GOODSYM makes 0 broker requests.
+    requested_symbols.clear()
+    state["fail_sym"] = False
+    prog2: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog2.append)
+    assert svc.handle_wire("dl:retry")["ok"] is True
+    assert _wait_done(prog2)["mode"] == "complete"
+    assert requested_symbols == ["FAILSYM"]
+    assert "GOODSYM" not in requested_symbols
+    assert svc.snapshot()["remaining_symbols"] == []
+
+
+def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive behavioral verification:
+    - Single active run enforcement (double start rejected)
+    - Check Coverage strictly read-only (0 broker calls, 0 DB modifications)
+    - Clear Log deletes UI logs ONLY, never DB rows/checkpoints/history
+    - Cancel aborts blocking in-flight request via bounded timeout, saves ONLY
+      completed chunks, emits CANCELLED state, and stops further broker requests
+    - Idempotent reopen/refresh preserves DB data with zero duplicate candles
+    - Retry Failed runs ONLY failed symbols
+    - Stall detection projects "No progress for X seconds" + "WAITING FOR BROKER"
+    """
+    from datetime import datetime, timedelta
+
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    target_min = today - timedelta(days=30)
+    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
+    monkeypatch.setattr(engine_module.FetchEngine, "ABORT_INFLIGHT_TIMEOUT_S", 0.25)
+
+    calls: list[str] = []
+    block_evt = threading.Event()
+    second_call_started = threading.Event()
+    state = {"slow_sym2": True, "fail_sym2": False}
+
+    class _RedesignAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [
+                {"tradingsymbol": s, "instrument_token": i + 100} for i, s in enumerate(symbols)
+            ]
+
+        def fetch_candles(
+            self,
+            symbol: str,
+            _iv: str,
+            _start: datetime,
+            end: datetime,
+        ) -> list[dict[str, Any]]:
+            calls.append(symbol)
+            if symbol == "SYM1":
+                return [
+                    {
+                        "date": target_min + timedelta(hours=9, minutes=15),
+                        "open": 100.0,
+                        "high": 101.0,
+                        "low": 99.0,
+                        "close": 100.5,
+                        "volume": 500,
+                    },
+                    {
+                        "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                        "open": 100.5,
+                        "high": 102.0,
+                        "low": 100.0,
+                        "close": 101.5,
+                        "volume": 600,
+                    },
+                ]
+            if state["slow_sym2"] and symbol == "SYM2":
+                second_call_started.set()
+                block_evt.wait(timeout=5.0)
+                raise TimeoutError("late abort")
+            if state["fail_sym2"] and symbol == "SYM2":
+                raise RuntimeError("HTTP 422: Invalid input")
+            return [
+                {
+                    "date": target_min + timedelta(hours=9, minutes=15),
+                    "open": 200.0,
+                    "high": 201.0,
+                    "low": 199.0,
+                    "close": 200.5,
+                    "volume": 300,
+                },
+                {
+                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                    "open": 200.5,
+                    "high": 202.0,
+                    "low": 200.0,
+                    "close": 201.5,
+                    "volume": 350,
+                },
+            ]
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _RedesignAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.sync_watchlists(
+        "Desk",
+        [{"name": "Desk", "kind": "custom", "symbols": ["SYM1", "SYM2", "SYM3"]}],
+        preserve_custom=False,
+    )
+    svc.handle_wire("dl:select-all")
+    svc.handle_wire("dl:quick:1M")
+
+    # 1) Check Coverage is strictly read-only: 0 broker calls and 0 DB files created.
+    assert svc.handle_wire("dl:coverage")["ok"] is True
+    assert calls == []
+    assert not (tmp_path / "SYM1.db").exists()
+
+    # 2) Start Download -> active RUNNING, duplicate Start rejected, bounded Cancel works.
+    prog: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog.append)
+    assert svc.handle_wire("dl:download")["ok"] is True
+    assert svc.handle_wire("dl:download")["ok"] is False  # single active run only
+    assert second_call_started.wait(timeout=3.0)
+
+    # Cancel sends CANCELLING ack immediately, aborts blocked call fast, skips SYM3.
+    t0 = time.monotonic()
+    cancel_res = svc.handle_wire("dl:cancel")
+    assert cancel_res["ok"] is True
+    snap_cancelling = svc.snapshot()
+    assert snap_cancelling["run_state"] == "CANCELLING"
+    assert snap_cancelling["cancel_acknowledged"] is True
+
+    done_evt = _wait_done(prog, timeout_s=3.0)
+    elapsed = time.monotonic() - t0
+    block_evt.set()
+    assert elapsed < 2.0, f"cancel took too long to unwind ({elapsed:.2f}s)"
+    assert done_evt["mode"] in ("failed", "complete")
+
+    snap_cancelled = svc.snapshot()
+    assert snap_cancelled["run_state"] == "CANCELLED"
+    assert snap_cancelled["phase_label"] == "CANCELLED"
+    assert "SYM3" not in calls, "post-cancel broker requests must stop immediately"
+    with sqlite3.connect(tmp_path / "SYM1.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+
+    # 3) Stall detection math projects "No progress for X seconds" + WAITING FOR BROKER.
+    with svc._lock:
+        svc._busy = True
+        svc._run_state = "RUNNING"
+        svc._phase_label = "RUNNING"
+        svc._last_activity_mono = time.monotonic() - 5.0
+    stalled = svc.snapshot()
+    assert stalled["status"]["stall_note"] == "No progress for 5 seconds"
+    assert stalled["phase_label"] == "WAITING FOR BROKER"
+    with svc._lock:
+        svc._busy = False
+        svc._run_state = "CANCELLED"
+        svc._phase_label = "CANCELLED"
+
+    # 4) Reopen / refresh is idempotent and keeps DB intact.
+    assert svc.handle_wire("dl:refresh")["ok"] is True
+    with sqlite3.connect(tmp_path / "SYM1.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+
+    # 5) Clear Log clears ONLY UI logs, leaving DB rows & history completely untouched.
+    assert len(svc.snapshot()["log"]) > 0
+    assert svc.handle_wire("dl:log-clear")["ok"] is True
+    assert svc.snapshot()["log"] == []
+    with sqlite3.connect(tmp_path / "SYM1.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+
+    # 6) Failure on SYM2 + COMPLETED_WITH_ERRORS -> Retry Failed retries ONLY SYM2.
+    calls.clear()
+    state["slow_sym2"] = False
+    state["fail_sym2"] = True
+    prog2: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog2.append)
+    assert svc.handle_wire("dl:download")["ok"] is True
+    _wait_done(prog2, timeout_s=3.0)
+    err_snap = svc.snapshot()
+    assert err_snap["run_state"] == "COMPLETED_WITH_ERRORS"
+    assert err_snap["status"]["failed_count"] == 1
+    assert err_snap["status"]["failed_symbols_text"] == "SYM2"
+    assert "422" not in err_snap["status"]["simple_error"]
+
+    calls.clear()
+    state["fail_sym2"] = False
+    prog3: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog3.append)
+    assert svc.handle_wire("dl:retry-failed")["ok"] is True
+    _wait_done(prog3, timeout_s=3.0)
+    assert set(calls) == {"SYM2"}
+    final_snap = svc.snapshot()
+    assert final_snap["run_state"] == "COMPLETED"
+    with sqlite3.connect(tmp_path / "SYM1.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+    with sqlite3.connect(tmp_path / "SYM2.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2

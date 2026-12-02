@@ -11,6 +11,7 @@ and this package must not create a second copy.
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Any
 
 
 class Domain(StrEnum):
@@ -69,12 +70,23 @@ class ErrorCode(StrEnum):
 class BrokerError(RuntimeError):
     """A normalized UBL failure; ``code`` is always an :class:`ErrorCode`."""
 
-    def __init__(self, message: str, code: ErrorCode = ErrorCode.UNKNOWN) -> None:
+    def __init__(
+        self,
+        message: str,
+        code: ErrorCode = ErrorCode.UNKNOWN,
+        *,
+        http_status: int | None = None,
+        venue_code: Any = None,
+        raw_error: str = "",
+    ) -> None:
         super().__init__(message)
         try:
             self.code = ErrorCode(code)
         except ValueError:
             self.code = ErrorCode.UNKNOWN
+        self.http_status = http_status
+        self.venue_code = venue_code
+        self.raw_error = raw_error
 
 
 class BrokerNotRegisteredError(BrokerError):

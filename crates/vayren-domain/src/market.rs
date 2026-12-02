@@ -361,6 +361,10 @@ pub const PRICE_EDGE_MARGIN: f64 = 0.05;
 /// plot's live height on resize and the domain derives how many levels the
 /// axis may show from it (see [`MarketState::set_plot_metrics`]).
 pub const PRICE_LABEL_SPACING_PX: f32 = 64.0;
+/// Compact TradingView-grade price-scale width bounds (logical px).
+pub const PRICE_AXIS_MIN_W: f32 = 60.0;
+pub const PRICE_AXIS_MAX_W: f32 = 84.0;
+pub const PRICE_AXIS_DEFAULT_W: f32 = 64.0;
 /// Floor/ceiling on the height-aware price label count. Below 4 levels a
 /// tall chart keeps sparser, readable labels; above 16 the levels run out
 /// of space before they outrun readability.
@@ -931,10 +935,12 @@ impl MarketState {
             }
             MarketAction::SortAsc => {
                 self.sort_ascending = true;
+                self.sync_download_from_market(false);
                 true
             }
             MarketAction::SortDesc => {
                 self.sort_ascending = false;
+                self.sync_download_from_market(false);
                 true
             }
             MarketAction::AddWatchlist => {
@@ -951,6 +957,7 @@ impl MarketState {
                 self.watchlist_symbols.entry(name.clone()).or_default();
                 self.active_watchlist = name;
                 self.watchlist_feedback.clear();
+                self.sync_download_from_market(true);
                 true
             }
             MarketAction::RemoveWatchlist => {
@@ -963,6 +970,7 @@ impl MarketState {
                 self.active_watchlist = ALL_SYMBOLS_WATCHLIST.to_string();
                 self.ensure_all_symbols_first();
                 self.watchlist_feedback.clear();
+                self.sync_download_from_market(true);
                 true
             }
             MarketAction::SelectWatchlist(name) => {
@@ -971,6 +979,7 @@ impl MarketState {
                     self.active_watchlist = norm;
                     self.new_list_open = false;
                     self.watchlist_feedback.clear();
+                    self.sync_download_from_market(true);
                     true
                 } else {
                     false
@@ -1002,6 +1011,7 @@ impl MarketState {
                 self.new_list_open = false;
                 self.new_list_name.clear();
                 self.watchlist_feedback = format!("List \"{name}\" ready");
+                self.sync_download_from_market(true);
                 true
             }
             MarketAction::TogglePinSymbol(symbol) => {
@@ -1014,6 +1024,7 @@ impl MarketState {
                 } else {
                     self.pinned_symbols.push(sym);
                 }
+                self.sync_download_from_market(false);
                 true
             }
             MarketAction::RemoveSymbolFromWatchlist(symbol) => {
@@ -1030,6 +1041,7 @@ impl MarketState {
                     if items.len() != before {
                         self.watchlist_feedback =
                             format!("{sym} removed from {}", self.active_watchlist);
+                        self.sync_download_from_market(false);
                         return true;
                     }
                 }
@@ -1208,6 +1220,7 @@ impl MarketState {
                 } else {
                     format!("{added} stocks added to {target}")
                 };
+                self.sync_download_from_market(true);
                 true
             }
             MarketAction::ResetView => {
@@ -1655,9 +1668,149 @@ impl MarketState {
     /// retained panel/manager. Pure view moves (calendar paging, filter, chip
     /// toggles handled locally) produce no wire.
     pub fn interact_download(&mut self, action: DownloadAction) {
+        let was_open = self.download.open;
+        let is_wl_pick = matches!(&action, DownloadAction::SelectWatchlist(_));
         if let Some(wire) = self.download.apply(action) {
             self.queue_pending(&wire);
         }
+        if !was_open && self.download.open {
+            self.sync_download_from_market(true);
+        } else if is_wl_pick {
+            self.sync_download_from_market(false);
+        }
+    }
+
+    /// Compare two symbols with the left MARKET list comparator (pinned first,
+    /// then active sort direction A-Z / Z-A).
+    fn compare_watch_symbols(&self, a: &str, b: &str) -> std::cmp::Ordering {
+        let a_pin = self
+            .pinned_symbols
+            .iter()
+            .any(|p| p == &normalize_watch_symbol(a));
+        let b_pin = self
+            .pinned_symbols
+            .iter()
+            .any(|p| p == &normalize_watch_symbol(b));
+        match b_pin.cmp(&a_pin) {
+            std::cmp::Ordering::Equal => {
+                if self.sort_ascending {
+                    a.cmp(b)
+                } else {
+                    b.cmp(a)
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Full ordered symbol list for a MARKET watchlist (All Symbols, custom,
+    /// or strategy-backed) using the exact same ordering as `listed_symbols()`.
+    pub fn full_watchlist_symbols(&self, list_name: &str) -> Vec<String> {
+        let mut syms: Vec<String> = if list_name == ALL_SYMBOLS_WATCHLIST {
+            self.symbols.iter().map(|s| s.symbol.clone()).collect()
+        } else if let Some(items) = self
+            .watchlist_symbols
+            .get(list_name)
+            .filter(|v| !v.is_empty())
+        {
+            items.clone()
+        } else if let Some(strat) = self.strategy_stocks.iter().find(|s| s.name == list_name) {
+            strat.symbols.clone()
+        } else {
+            self.watchlist_symbols
+                .get(list_name)
+                .cloned()
+                .unwrap_or_default()
+        };
+        syms.sort_by(|a, b| self.compare_watch_symbols(a, b));
+        syms.dedup();
+        syms
+    }
+
+    /// Synchronize active MARKET watchlist, custom watchlists, and strategy
+    /// watchlists into `self.download` without mixing lists or disrupting active runs.
+    pub fn sync_download_from_market(&mut self, follow_active: bool) {
+        let mut names = vec![ALL_SYMBOLS_WATCHLIST.to_string()];
+        for w in self.custom_watchlists() {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&w)) {
+                names.push(w);
+            }
+        }
+        for sw in &self.strategy_stocks {
+            if !sw.name.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(&sw.name)) {
+                names.push(sw.name.clone());
+            }
+        }
+        self.download.watchlists = names;
+        if self.download.is_active() {
+            return;
+        }
+        let prev_name = self.download.watchlist_name.clone();
+        if follow_active {
+            self.download.watchlist_name = self.active_watchlist.clone();
+        }
+        let target = self.download.watchlist_name.clone();
+        let has_resolved_source = target != ALL_SYMBOLS_WATCHLIST || !self.symbols.is_empty();
+        if has_resolved_source {
+            let syms = self.full_watchlist_symbols(&target);
+            self.download.symbols = syms.clone();
+            if target != prev_name {
+                self.download.selected.clear();
+            } else {
+                self.download
+                    .selected
+                    .retain(|s| syms.iter().any(|x| x == s));
+            }
+        }
+    }
+
+    /// JSON wire payload syncing MARKET's full left list + custom + strategy watchlists.
+    pub fn download_watchlist_sync_wire(&self) -> String {
+        let mut entries = Vec::new();
+        if !self.symbols.is_empty() {
+            entries.push(serde_json::json!({
+                "name": ALL_SYMBOLS_WATCHLIST,
+                "kind": "market",
+                "symbols": self.full_watchlist_symbols(ALL_SYMBOLS_WATCHLIST),
+            }));
+        }
+        for w in self.custom_watchlists() {
+            if self
+                .strategy_stocks
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&w))
+                && self
+                    .watchlist_symbols
+                    .get(&w)
+                    .is_none_or(|items| items.is_empty())
+            {
+                continue;
+            }
+            let syms = self.full_watchlist_symbols(&w);
+            entries.push(serde_json::json!({"name": w, "kind": "custom", "symbols": syms}));
+        }
+        for sw in &self.strategy_stocks {
+            let has_non_empty_custom = self.custom_watchlists().iter().any(|c| {
+                c.eq_ignore_ascii_case(&sw.name)
+                    && self
+                        .watchlist_symbols
+                        .get(c)
+                        .is_some_and(|items| !items.is_empty())
+            });
+            if !has_non_empty_custom {
+                let syms = self.full_watchlist_symbols(&sw.name);
+                entries.push(serde_json::json!({
+                    "name": sw.name,
+                    "kind": "strategy",
+                    "symbols": syms,
+                }));
+            }
+        }
+        let payload = serde_json::json!({
+            "active_watchlist": self.download.watchlist_name,
+            "watchlists": entries,
+        });
+        format!("dl:sync-watchlists:{payload}")
     }
 
     pub fn ensure_all_symbols_first(&mut self) {
@@ -1801,6 +1954,7 @@ impl MarketState {
             }
         }
         self.ensure_all_symbols_first();
+        self.sync_download_from_market(true);
     }
 
     /// Export custom watchlists, active list, selected symbol, and pins for UiSettings.
@@ -1903,34 +2057,30 @@ impl MarketState {
         } else {
             self.watchlist_symbols
                 .get(&self.active_watchlist)
+                .filter(|v| !v.is_empty())
                 .map(|syms| {
                     syms.iter()
                         .filter(|sym| needle.is_empty() || sym.to_lowercase().contains(&needle))
                         .map(|sym| self.entry_for_symbol(sym))
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_else(|| {
+                    self.strategy_stocks
+                        .iter()
+                        .find(|s| s.name == self.active_watchlist)
+                        .map(|s| {
+                            s.symbols
+                                .iter()
+                                .filter(|sym| {
+                                    needle.is_empty() || sym.to_lowercase().contains(&needle)
+                                })
+                                .map(|sym| self.entry_for_symbol(sym))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
         };
-        rows.sort_by(|a, b| {
-            let a_pin = self
-                .pinned_symbols
-                .iter()
-                .any(|p| p == &normalize_watch_symbol(&a.symbol));
-            let b_pin = self
-                .pinned_symbols
-                .iter()
-                .any(|p| p == &normalize_watch_symbol(&b.symbol));
-            match b_pin.cmp(&a_pin) {
-                std::cmp::Ordering::Equal => {
-                    if self.sort_ascending {
-                        a.symbol.cmp(&b.symbol)
-                    } else {
-                        b.symbol.cmp(&a.symbol)
-                    }
-                }
-                other => other,
-            }
-        });
+        rows.sort_by(|a, b| self.compare_watch_symbols(&a.symbol, &b.symbol));
         rows
     }
 
@@ -2602,6 +2752,7 @@ pub struct MarketView {
     pub plot_slots: i32,
     pub candles: Vec<CandlePoint>,
     pub price_ticks: Vec<AxisTick>,
+    pub price_axis_w: f32,
     pub time_ticks: Vec<AxisTick>,
     /// TradingView parity: permanent last-price line + badge (direction
     /// colored, pinned to the axis edge when panned out of view).
@@ -3062,6 +3213,45 @@ fn nice_price_ticks_at_height(
         }];
     }
     ticks
+}
+
+fn estimate_axis_label_px(label: &str) -> f32 {
+    label
+        .chars()
+        .map(|c| match c {
+            '.' | ',' | ' ' | ':' => 3.4,
+            '+' | '-' => 5.5,
+            '%' => 9.5,
+            _ => 6.8,
+        })
+        .sum()
+}
+
+/// Compact TradingView-grade price-scale width derived from visible ticks,
+/// last price, and strategy ray labels (never crosshair hover, so pointer
+/// movement cannot jitter plot width).
+pub fn compute_price_axis_width(
+    price_ticks: &[AxisTick],
+    last_price: &str,
+    has_last_price: bool,
+    ray_levels: &[RayLevel],
+) -> f32 {
+    let mut max_text_px = 0.0f32;
+    for t in price_ticks {
+        max_text_px = max_text_px.max(estimate_axis_label_px(&t.label));
+    }
+    if has_last_price && !last_price.is_empty() {
+        max_text_px = max_text_px.max(estimate_axis_label_px(last_price));
+    }
+    for r in ray_levels {
+        max_text_px = max_text_px.max(estimate_axis_label_px(&r.label));
+    }
+    if max_text_px <= 0.0 {
+        return PRICE_AXIS_DEFAULT_W;
+    }
+    (max_text_px + 17.0)
+        .ceil()
+        .clamp(PRICE_AXIS_MIN_W, PRICE_AXIS_MAX_W)
 }
 
 /// Axis/crosshair label with adaptive decimals (Identity/Log honor `dec`;
@@ -3951,6 +4141,9 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         mdownload::project_download(&state.download)
     };
 
+    let price_axis_w =
+        compute_price_axis_width(&price_ticks, &last_price, has_last_price, &ray_levels);
+
     MarketView {
         panel_visible: state.panel_visible,
         symbol_title: state.selected_symbol.clone(),
@@ -3989,6 +4182,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         plot_slots: plot_slots as i32,
         candles,
         price_ticks,
+        price_axis_w,
         time_ticks,
         last_price,
         last_price_pos,
@@ -4444,6 +4638,7 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
             mdownload::apply_download_snapshot(&mut state.download, dl);
         }
     }
+    state.sync_download_from_market(false);
 }
 
 #[cfg(test)]
@@ -4786,6 +4981,7 @@ mod tests {
         assert_eq!(vp.plot_slots, full.plot_slots);
         assert_eq!(vp.candles, full.candles);
         assert_eq!(vp.price_ticks, full.price_ticks);
+        assert_eq!(vp.price_axis_w, full.price_axis_w);
         assert_eq!(vp.time_ticks, full.time_ticks);
         assert_eq!(vp.last_price, full.last_price);
         assert_eq!(vp.last_price_pos, full.last_price_pos);
@@ -6073,6 +6269,33 @@ mod tests {
         assert!(!view.has_last_volume);
         assert_eq!(view.volume_max_label, fmt_volume(1000.0));
         assert_eq!(view.last_volume, fmt_volume(1000.0));
+        assert!((PRICE_AXIS_MIN_W..=PRICE_AXIS_MAX_W).contains(&view.price_axis_w));
+    }
+
+    #[test]
+    fn price_axis_width_stays_compact_and_fits_wide_prices() {
+        assert_eq!(
+            compute_price_axis_width(&[], "", false, &[]),
+            PRICE_AXIS_DEFAULT_W
+        );
+        let typical = vec![AxisTick {
+            pos: 0.5,
+            label: "1,350.00".to_string(),
+        }];
+        let typical_w = compute_price_axis_width(&typical, "1,207.42", true, &[]);
+        assert!(
+            (PRICE_AXIS_MIN_W..=70.0).contains(&typical_w),
+            "4-digit axis width must be sleek, got {typical_w}"
+        );
+        let wide = vec![AxisTick {
+            pos: 0.5,
+            label: "135,000.00".to_string(),
+        }];
+        let wide_w = compute_price_axis_width(&wide, "135,000.00", true, &[]);
+        assert!(
+            wide_w > typical_w && wide_w <= PRICE_AXIS_MAX_W,
+            "6-digit price must widen cleanly without clipping, got {wide_w}"
+        );
     }
 
     #[test]
@@ -7309,5 +7532,73 @@ mod tests {
         // Unparseable input yields nothing rather than a fabricated stamp.
         assert_eq!(shift_stamp_minutes("garbage", 15), None);
         assert_eq!(shift_stamp_minutes("", 15), None);
+    }
+
+    #[test]
+    fn download_panel_opens_on_market_watchlist_and_matches_left_order() {
+        let mut st = MarketState::default();
+        let snap = serde_json::json!({
+            "symbols": [
+                {"symbol": "ACUTAAS", "price": 1200.0, "change_pct": 0.4},
+                {"symbol": "KAYNES", "price": 3200.0, "change_pct": -0.2},
+                {"symbol": "AARTIIND", "price": 540.0, "change_pct": 1.1},
+                {"symbol": "360ONE", "price": 980.0, "change_pct": 0.9},
+                {"symbol": "KEC", "price": 490.0, "change_pct": 0.0}
+            ],
+            "strategy_stocks": [
+                {"name": "OBR C1C4", "symbols": ["ACUTAAS", "KAYNES", "AARTIIND"]}
+            ]
+        });
+        apply_snapshot_json(&mut st, &snap);
+        st.restore_watchlist_settings(
+            vec![("OBR Desk".into(), vec!["ACUTAAS".into(), "KAYNES".into()])],
+            Some("OBR Desk".into()),
+            None,
+            vec!["KEC".into()],
+        );
+        st.interact("", MarketAction::SelectWatchlist("OBR Desk".into()));
+        st.interact_download(mdownload::DownloadAction::Toggle);
+        assert!(st.download.open);
+        assert_eq!(st.download.watchlist_name, "OBR Desk");
+        assert_eq!(st.download.symbols, vec!["ACUTAAS", "KAYNES"]);
+
+        st.interact_download(mdownload::DownloadAction::SelectWatchlist(
+            "OBR C1C4".into(),
+        ));
+        assert_eq!(st.download.watchlist_name, "OBR C1C4");
+        assert_eq!(st.download.symbols, vec!["AARTIIND", "ACUTAAS", "KAYNES"]);
+
+        st.interact(
+            "",
+            MarketAction::SelectWatchlist(ALL_SYMBOLS_WATCHLIST.into()),
+        );
+        let left_order: Vec<String> = st.listed_symbols().into_iter().map(|r| r.symbol).collect();
+        assert_eq!(st.download.watchlist_name, ALL_SYMBOLS_WATCHLIST);
+        assert_eq!(
+            left_order,
+            vec!["KEC", "360ONE", "AARTIIND", "ACUTAAS", "KAYNES"]
+        );
+        assert_eq!(st.download.symbols, left_order);
+
+        st.interact("", MarketAction::SortDesc);
+        let left_desc: Vec<String> = st.listed_symbols().into_iter().map(|r| r.symbol).collect();
+        assert_eq!(
+            left_desc,
+            vec!["KEC", "KAYNES", "ACUTAAS", "AARTIIND", "360ONE"]
+        );
+        assert_eq!(st.download.symbols, left_desc);
+
+        // Regression: empty custom stub `"OBR C1C4": []` must NOT shadow strategy `"OBR C1C4"`.
+        st.restore_watchlist_settings(
+            vec![("OBR C1C4".into(), Vec::new())],
+            Some("OBR C1C4".into()),
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            st.full_watchlist_symbols("OBR C1C4"),
+            vec!["KAYNES", "ACUTAAS", "AARTIIND"]
+        );
+        assert_eq!(st.download.symbols, vec!["KAYNES", "ACUTAAS", "AARTIIND"]);
     }
 }
