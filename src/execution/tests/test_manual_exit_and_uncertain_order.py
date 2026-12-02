@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -1298,3 +1299,81 @@ def test_submit_empty_broker_id_marks_order_unknown(monkeypatch: Any, tmp_path: 
     assert ord_obj is not None and ord_obj.state == OrderState.UNKNOWN
     assert "empty-bid-1:o1" in sess.uncertain_orders
     assert sess.reconcile_truth().blocks_live is True
+
+
+def test_large_journal_binary_tail_recovery_and_read_only_mode(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Large multi-month journals recover tail fills fast without disk writes in read-only mode."""
+    day1 = "2026-12-01"
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: day1)
+    transport = _FakeFyersVenue()
+    sess, _adapter, jpath = _seed_vikran_short_session(monkeypatch, tmp_path, transport)
+    stale_checkpoint = sess.checkpoint()
+
+    # Prepend >320 KB of older historical noise lines before day1's exit/cancel entries
+    noise_line = (
+        '{"kind": "BROKER_STREAM_ERROR", "ts": "2026-10-15T06:00:00+00:00", '
+        '"reason": "historical order ws disconnect noise padding for tail search test"}\n'
+    )
+    prefix = noise_line * 2400
+    assert len(prefix) > 300_000
+    existing = jpath.read_text(encoding="utf-8") if jpath.exists() else ""
+    tail_rows = (
+        json.dumps(
+            {
+                "kind": "MANUAL_BROKER_EXIT_RECORDED",
+                "ts": f"{day1}T11:05:00+05:30",
+                "symbol": "NSE:VIKRAN",
+                "fill_id": "trade:FT-VIK-TAIL",
+                "broker_order_id": "SCT-TAIL",
+                "side": "BUY",
+                "fill_qty": 3.0,
+                "fill_price": 98.0,
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "kind": "SL_CANCELLED",
+                "ts": f"{day1}T11:05:01+05:30",
+                "symbol": "NSE:VIKRAN",
+                "client_order_id": "sl:NSE:VIKRAN:1:o1",
+                "reason": "confirmed cancel",
+            }
+        )
+        + "\n"
+    )
+    jpath.write_text(prefix + existing + tail_rows, encoding="utf-8")
+    size_before = jpath.stat().st_size
+
+    dummy_feed: Any = SimpleNamespace(
+        capabilities=("candles", "candle-close"),
+        open=lambda *_a: None,
+        poll=lambda: (),
+    )
+    ro_sess = LiveSession(
+        SessionConfig(
+            mode=ExecutionMode.LIVE,
+            gates=ALL_LIVE_GATES,
+            journal_path=str(jpath),
+            journal_read_only=True,
+            session_start="09:15",
+            session_end="15:30",
+            account_id="XV29244",
+            product="INTRADAY",
+        ),
+        dummy_feed,
+        RiskPolicy(max_order_qty=None, max_position_qty=None, allowed_symbols=("NSE:VIKRAN",)),
+        request_id="req-tail-ro",
+    )
+    t0 = time.monotonic()
+    ro_sess.recover(stale_checkpoint)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"expected fast binary tail recover, took {elapsed:.2f}s"
+    assert ro_sess.ledger.position("NSE:VIKRAN").quantity == 0.0
+    assert ro_sess.ledger.snapshot().day_pnl == 6.0
+    sl_ord = ro_sess.engine.get("sl:NSE:VIKRAN:1:o1")
+    assert sl_ord is not None and sl_ord.state == OrderState.CANCELLED
+    # journal_read_only=True must never append IDEMPOTENCY_RESTORED/RECONCILED lines to disk
+    assert jpath.stat().st_size == size_before

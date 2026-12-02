@@ -29,14 +29,15 @@ class JournalEntry:
 class ExecutionJournal:
     """Append-only JSONL journal. One file per session; fsync-free stdlib IO."""
 
-    def __init__(self, path: Path | str | None = None) -> None:
+    def __init__(self, path: Path | str | None = None, *, read_only: bool = False) -> None:
         self._path = Path(path) if path is not None else None
+        self._read_only = bool(read_only)
         self._entries: list[JournalEntry] = []
 
     def record(self, kind: str, timestamp: str | None = None, **payload: Any) -> JournalEntry:
         entry = JournalEntry(kind=kind, timestamp=timestamp or utcnow_iso(), payload=dict(payload))
         self._entries.append(entry)
-        if self._path is not None:
+        if self._path is not None and not self._read_only:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             with open(self._path, "a", encoding="utf-8") as handle:
                 handle.write(

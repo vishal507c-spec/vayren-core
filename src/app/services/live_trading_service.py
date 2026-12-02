@@ -173,6 +173,181 @@ def _as_float(value: Any) -> float | None:
     return number
 
 
+class _SharedReadOnlyBrokerView:
+    """Per-pass read-only cache so multi-symbol reconcile reuses one broker fetch."""
+
+    def __init__(self, adapter: Any) -> None:
+        self._adapter = adapter
+        self._pass_key: tuple[int, int] | None = None
+        self._snap_result: tuple[Any, ...] | None = None
+        self._snap_error: BaseException | None = None
+        self._positions_result: list[dict[str, Any]] | None = None
+        self._positions_error: BaseException | None = None
+        self._orders_result: list[dict[str, Any]] | None = None
+        self._orders_error: BaseException | None = None
+        self._trades_result: list[dict[str, Any]] | None = None
+        self._trades_error: BaseException | None = None
+        self._funds_result: Any = None
+        self._funds_loaded = False
+        self._order_states: dict[str, dict[str, Any] | None] = {}
+        self._seeded_pairs: set[tuple[str, str, str]] = set()
+
+    def _current_key(self) -> tuple[int, int]:
+        return (
+            int(getattr(self._adapter, "_order_ws_messages_received", 0) or 0),
+            int(getattr(self._adapter, "_account_snapshot_epoch", 0) or 0),
+        )
+
+    def _sync_epoch(self) -> None:
+        key = self._current_key()
+        if key != self._pass_key:
+            self._pass_key = key
+            self._snap_result = None
+            self._snap_error = None
+            self._positions_result = None
+            self._positions_error = None
+            self._orders_result = None
+            self._orders_error = None
+            self._trades_result = None
+            self._trades_error = None
+            self._funds_result = None
+            self._funds_loaded = False
+            self._order_states.clear()
+
+    @property
+    def _order_ws_messages_received(self) -> int:
+        return int(getattr(self._adapter, "_order_ws_messages_received", 0) or 0)
+
+    @property
+    def _account_snapshot_epoch(self) -> int:
+        return int(getattr(self._adapter, "_account_snapshot_epoch", 0) or 0)
+
+    @property
+    def name(self) -> str:
+        return str(getattr(self._adapter, "name", "") or "")
+
+    @property
+    def connected(self) -> bool:
+        return bool(getattr(self._adapter, "connected", False))
+
+    @property
+    def account_id(self) -> str:
+        return str(getattr(self._adapter, "account_id", "") or "")
+
+    @property
+    def capabilities(self) -> Any:
+        return getattr(self._adapter, "capabilities", ())
+
+    def health(self) -> tuple[bool, str]:
+        fn = getattr(self._adapter, "health", None)
+        if callable(fn):
+            return cast(tuple[bool, str], fn())
+        return (self.connected, "")
+
+    def seed_known_orders(self, pairs: list[tuple[str, str, str]]) -> None:
+        fn = getattr(self._adapter, "seed_known_orders", None)
+        if not callable(fn):
+            return
+        new_pairs = [p for p in pairs if p not in self._seeded_pairs]
+        if not new_pairs:
+            return
+        self._seeded_pairs.update(new_pairs)
+        fn(new_pairs)
+
+    def positions(self) -> list[dict[str, Any]]:
+        self._sync_epoch()
+        if self._positions_error is not None:
+            raise self._positions_error
+        if self._positions_result is None:
+            try:
+                self._positions_result = [dict(r) for r in (self._adapter.positions() or [])]
+            except BaseException as exc:
+                self._positions_error = exc
+                raise
+        return [dict(r) for r in self._positions_result]
+
+    def open_orders(self) -> list[dict[str, Any]]:
+        self._sync_epoch()
+        if self._orders_error is not None:
+            raise self._orders_error
+        if self._orders_result is None:
+            try:
+                self._orders_result = [dict(r) for r in (self._adapter.open_orders() or [])]
+            except BaseException as exc:
+                self._orders_error = exc
+                raise
+        return [dict(r) for r in self._orders_result]
+
+    def reconciliation_snapshot(self) -> tuple[Any, ...]:
+        self._sync_epoch()
+        if self._snap_error is not None:
+            raise self._snap_error
+        if self._snap_result is None:
+            reader = getattr(self._adapter, "reconciliation_snapshot", None)
+            try:
+                if callable(reader):
+                    raw = reader()
+                    if isinstance(raw, tuple):
+                        self._snap_result = tuple(
+                            [dict(r) if isinstance(r, dict) else r for r in item]
+                            if isinstance(item, list)
+                            else item
+                            for item in raw
+                        )
+                    else:
+                        self._snap_result = (self.positions(), self.open_orders())
+                else:
+                    self._snap_result = (self.positions(), self.open_orders())
+            except BaseException as exc:
+                self._snap_error = exc
+                raise
+        return tuple(
+            [dict(r) if isinstance(r, dict) else r for r in item]
+            if isinstance(item, list)
+            else item
+            for item in self._snap_result
+        )
+
+    def trades(self) -> list[dict[str, Any]]:
+        self._sync_epoch()
+        if self._trades_error is not None:
+            raise self._trades_error
+        if self._trades_result is None:
+            fn = getattr(self._adapter, "trades", None)
+            if not callable(fn):
+                self._trades_error = NotImplementedError("trades unavailable")
+                raise self._trades_error
+            try:
+                raw = fn()
+                self._trades_result = (
+                    [dict(r) for r in (raw or [])] if isinstance(raw, list) else []
+                )
+            except BaseException as exc:
+                self._trades_error = exc
+                raise
+        return [dict(r) for r in self._trades_result]
+
+    def funds(self) -> Any:
+        self._sync_epoch()
+        if not self._funds_loaded:
+            fn = getattr(self._adapter, "funds", None)
+            if callable(fn):
+                self._funds_result = fn()
+            self._funds_loaded = True
+        return (
+            dict(self._funds_result) if isinstance(self._funds_result, dict) else self._funds_result
+        )
+
+    def order_state(self, broker_order_id: str) -> dict[str, Any] | None:
+        self._sync_epoch()
+        if broker_order_id not in self._order_states:
+            fn = getattr(self._adapter, "order_state", None)
+            val = fn(broker_order_id) if callable(fn) else None
+            self._order_states[broker_order_id] = dict(val) if isinstance(val, dict) else None
+        cached = self._order_states[broker_order_id]
+        return dict(cached) if isinstance(cached, dict) else None
+
+
 def _risk_limit_text(value: float | int | None) -> str:
     """Operator-facing risk limit: ``None`` is an explicit uncapped policy."""
     return "UNCAPPED (DYNAMIC)" if value is None else f"{value:g}"
@@ -2470,13 +2645,14 @@ class LiveTradingService:
         ro_adapter = (
             broker_view if broker_view is not None else self._resolve_readonly_broker_adapter()
         )
+        shared_ro = _SharedReadOnlyBrokerView(ro_adapter) if ro_adapter is not None else None
         with self._state_lock:
             live_sessions = dict(self._sessions)
         if live_sessions:
             for session in live_sessions.values():
                 with contextlib.suppress(Exception):
                     if hasattr(session, "reconcile_truth"):
-                        session.reconcile_truth(broker_view=ro_adapter)
+                        session.reconcile_truth(broker_view=shared_ro)
                     else:
                         session.reconcile_now()
             recon, pos_list, ord_list, _attn, _prot, _f, _r, _u, _w, _l = (
@@ -2492,10 +2668,49 @@ class LiveTradingService:
         data = self._store.load()
         raw_cps = data.get("checkpoints")
         checkpoints: dict[str, Any] = dict(raw_cps) if isinstance(raw_cps, dict) else {}
-        target_syms = sorted(
-            {str(s) for s in self._config.symbols if s}
-            | {str(k) for k, v in checkpoints.items() if k and isinstance(v, dict) and v}
-        )
+
+        def _canon_sym(sym_text: str) -> str:
+            base = _clean_symbol(sym_text)
+            for suffix in ("-EQ", "-BE", "-BZ", "-SM", "-ST"):
+                if base.endswith(suffix):
+                    return base[: -len(suffix)]
+            return base
+
+        broker_active_syms: set[str] = set()
+        broker_active_bases: set[str] = set()
+        broker_probe_failed = False
+        if shared_ro is not None:
+            try:
+                snap_probe = shared_ro.reconciliation_snapshot()
+                probe_pos = (
+                    snap_probe[0] if len(snap_probe) > 0 and isinstance(snap_probe[0], list) else []
+                )
+                probe_ord = (
+                    snap_probe[1] if len(snap_probe) > 1 and isinstance(snap_probe[1], list) else []
+                )
+                for row in probe_pos:
+                    if isinstance(row, dict):
+                        qty_v = _as_float(row.get("quantity", row.get("netQty", row.get("qty"))))
+                        sym_v = str(row.get("symbol") or "").strip()
+                        if sym_v and qty_v is not None and abs(qty_v) > 1e-9:
+                            broker_active_syms.add(sym_v)
+                            broker_active_bases.add(_canon_sym(sym_v))
+                for row in probe_ord:
+                    if isinstance(row, dict):
+                        sym_v = str(row.get("symbol") or "").strip()
+                        if sym_v:
+                            broker_active_syms.add(sym_v)
+                            broker_active_bases.add(_canon_sym(sym_v))
+            except Exception:
+                broker_probe_failed = True
+        known_target_syms = {str(s) for s in self._config.symbols if s} | {
+            str(k) for k, v in checkpoints.items() if k and isinstance(v, dict) and v
+        }
+        known_target_bases = {_canon_sym(s) for s in known_target_syms}
+        extra_broker_syms = {
+            s for s in broker_active_syms if _canon_sym(s) not in known_target_bases
+        }
+        target_syms = sorted(known_target_syms | extra_broker_syms)
         if not target_syms or (ro_adapter is None and not checkpoints):
             return self._effective_reconciliation_state()
 
@@ -2510,13 +2725,17 @@ class LiveTradingService:
             safe_sym = sym.replace(":", "_").replace("/", "_")
             jpath = base_dir / safe_sym / "journal.jsonl"
             has_cp = isinstance(cp, dict) and bool(cp)
-            if not has_cp and not jpath.is_file() and ro_adapter is None:
-                continue
+            if not has_cp and not jpath.is_file():
+                if shared_ro is None:
+                    continue
+                if not broker_probe_failed and _canon_sym(sym) not in broker_active_bases:
+                    continue
             inspect_sess = LiveSession(
                 SessionConfig(
                     mode=ExecutionMode.LIVE,
                     gates=ModeGates(),
                     journal_path=str(jpath) if jpath.is_file() else None,
+                    journal_read_only=True,
                     session_start="09:15",
                     session_end="15:30",
                     shared_account_symbols=tuple(s for s in target_syms if s != sym),
@@ -2532,8 +2751,8 @@ class LiveTradingService:
             if isinstance(cp, dict) and cp:
                 with contextlib.suppress(Exception):
                     inspect_sess.recover(cp)
-            if ro_adapter is not None:
-                inspect_sess.reconcile_truth(broker_view=ro_adapter)
+            if shared_ro is not None:
+                inspect_sess.reconcile_truth(broker_view=shared_ro)
             elif (
                 any(not p.flat for p in inspect_sess.ledger.all_positions())
                 or inspect_sess.engine.open_orders()

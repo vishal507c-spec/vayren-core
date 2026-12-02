@@ -318,6 +318,81 @@ def _trade_sort_key(row: dict[str, Any], index: int) -> tuple[str, str, int]:
     return (parsed_iso, fid, index)
 
 
+_PRESERVED_JOURNAL_KINDS: frozenset[str] = frozenset(
+    {
+        "SL_SENT",
+        "ORDER_SUBMITTED",
+        "SL_ACKNOWLEDGED",
+        "ORDER_ACK",
+        "ORDER_CANCELLED",
+        "SL_CANCELLED",
+        "ORDER_REJECTED",
+        "ORDER_EXPIRED",
+        "SL_FINISHED_AT_VENUE",
+        "FILL",
+        "MANUAL_BROKER_EXIT_RECORDED",
+    }
+)
+_PRESERVED_KIND_BYTES: tuple[bytes, ...] = (
+    b'"SL_',
+    b'"ORDER_',
+    b'"FILL"',
+    b'"MANUAL_BROKER_EXIT_RECORDED"',
+)
+_JOURNAL_TAIL_THRESHOLD_BYTES = 262_144
+
+
+def _probe_journal_line_date(raw_line: bytes) -> str:
+    """Return parsed IST session date for a raw JSONL journal line, or ``""``."""
+    with suppress(Exception):
+        obj = json.loads(raw_line)
+        if isinstance(obj, dict):
+            return _parse_broker_timestamp_date(obj.get("ts"))
+    return ""
+
+
+def _find_journal_start_offset(handle: Any, file_size: int, cutoff_date: str) -> int:
+    """Locate earliest byte offset likely containing entries on or after ``cutoff_date``."""
+    if not cutoff_date or file_size <= _JOURNAL_TAIL_THRESHOLD_BYTES:
+        return 0
+    handle.seek(0)
+    first_date = _probe_journal_line_date(handle.readline())
+    handle.seek(max(0, file_size - 8192))
+    tail_lines = [ln for ln in handle.read().splitlines() if ln.strip()]
+    last_date = _probe_journal_line_date(tail_lines[-1]) if tail_lines else ""
+    handle.seek(file_size // 2)
+    if file_size > 1:
+        handle.readline()
+    mid_date = _probe_journal_line_date(handle.readline())
+    if not (first_date and last_date and mid_date and first_date <= mid_date <= last_date):
+        return 0
+    if last_date < cutoff_date:
+        return file_size
+
+    lo = 0
+    hi = file_size
+    while hi - lo > 65_536:
+        mid = (lo + hi) // 2
+        handle.seek(mid)
+        handle.readline()
+        aligned = handle.tell()
+        probe_line = handle.readline()
+        next_pos = handle.tell()
+        if not probe_line or aligned >= hi:
+            hi = mid
+            continue
+        pdate = _probe_journal_line_date(probe_line)
+        if not pdate:
+            return 0
+        if pdate >= cutoff_date:
+            hi = aligned
+        else:
+            if next_pos <= lo:
+                break
+            lo = next_pos
+    return max(0, lo - 65_536)
+
+
 class _ReconcileReadOnlyView:
     """Strictly read-only facade for reconciliation (no BUY, SELL, or CANCEL path)."""
 
@@ -363,6 +438,7 @@ class SessionConfig:
     slippage_pct: float = 0.02
     commission_pct: float = 0.03
     journal_path: str | None = None
+    journal_read_only: bool = False
     memory_path: str | None = None
     kill_switch_path: str | Path | None = None
     session_start: str | None = None
@@ -466,7 +542,9 @@ class LiveSession:
         self._risk = RiskEngine(risk_policy, self._kill_switch)
         self._planner = OrderPlanner()
         self._engine = ExecutionEngine(clock=_RealClock())
-        self._journal = ExecutionJournal(config.journal_path)
+        self._journal = ExecutionJournal(
+            config.journal_path, read_only=bool(getattr(config, "journal_read_only", False))
+        )
         self._latency = LatencyTracker()
         self._normalizer = StreamNormalizer(NormalizerConfig())
         self._attention = AttentionFilter(AttentionConfig())
@@ -3197,7 +3275,7 @@ class LiveSession:
             return _parse_broker_timestamp_date(ts)
 
         def _consider(kind: str, ts: str, payload: dict[str, Any]) -> None:
-            if not kind:
+            if kind not in _PRESERVED_JOURNAL_KINDS:
                 return
             ts_date = _row_date(ts)
             if allowed_dates and ts_date and ts_date not in allowed_dates:
@@ -3211,19 +3289,40 @@ class LiveSession:
             seen_keys.add(key)
             rows.append({"kind": kind, "ts": ts, **payload})
 
+        cutoff_date = ""
+        if allowed_dates:
+            parsed_dates: list[datetime] = []
+            for d_str in allowed_dates:
+                with suppress(ValueError):
+                    parsed_dates.append(datetime.strptime(d_str[:10], "%Y-%m-%d"))
+            if parsed_dates and len(parsed_dates) == len(allowed_dates):
+                cutoff_date = (min(parsed_dates) - timedelta(days=2)).strftime("%Y-%m-%d")
+
         jpath = getattr(self._journal, "_path", None)
-        if jpath is not None and Path(jpath).is_file():
-            with suppress(Exception):
-                for line in Path(jpath).read_text(encoding="utf-8").splitlines():
-                    if not line.strip():
-                        continue
-                    raw = json.loads(line)
-                    if not isinstance(raw, dict):
-                        continue
-                    kind = str(raw.get("kind") or "")
-                    ts = str(raw.get("ts") or "")
-                    payload = {k: v for k, v in raw.items() if k not in ("kind", "ts")}
-                    _consider(kind, ts, payload)
+        if jpath is not None:
+            path_obj = Path(jpath)
+            if path_obj.is_file():
+                with suppress(Exception), open(path_obj, "rb") as handle:
+                    file_size = path_obj.stat().st_size
+                    start_off = _find_journal_start_offset(handle, file_size, cutoff_date)
+                    if start_off < file_size:
+                        handle.seek(start_off)
+                        if start_off > 0:
+                            handle.readline()
+                        for raw_line in handle:
+                            if not raw_line.strip():
+                                continue
+                            if not any(marker in raw_line for marker in _PRESERVED_KIND_BYTES):
+                                continue
+                            raw = json.loads(raw_line)
+                            if not isinstance(raw, dict):
+                                continue
+                            kind = str(raw.get("kind") or "")
+                            if kind not in _PRESERVED_JOURNAL_KINDS:
+                                continue
+                            ts = str(raw.get("ts") or "")
+                            payload = {k: v for k, v in raw.items() if k not in ("kind", "ts")}
+                            _consider(kind, ts, payload)
         for entry in self._journal.entries:
             _consider(entry.kind, entry.timestamp, dict(entry.payload))
         rows.sort(key=lambda r: str(r.get("ts") or ""))

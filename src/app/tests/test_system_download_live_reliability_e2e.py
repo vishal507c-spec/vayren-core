@@ -665,3 +665,148 @@ def test_live_trading_service_dec1_unified_reconcile_on_open_reconnect_and_start
     remote = build_snapshot(snap_reconn)
     assert remote["reconciliation"]["status"] == "SYNCED"
     assert remote["positions"] == []
+
+
+def test_reconcile_all_shares_single_broker_pass_across_symbols(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Multi-symbol reconcile_all must reuse one broker read pass and never bloat journals."""
+    data_dir = tmp_path / "data"
+    strat_dir = tmp_path / "strats"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    strat_dir.mkdir(parents=True, exist_ok=True)
+    today = ist_session_date()
+    symbols = ["NSE:VIKRAN", "NSE:DCW", "NSE:SAGILITY", "NSE:KEC", "NSE:MOIL", "NSE:NOCIL"]
+
+    checkpoints: dict[str, Any] = {}
+    journal_sizes: dict[Path, int] = {}
+    for sym in symbols:
+        safe = sym.replace(":", "_")
+        jpath = data_dir / "live" / "sessions" / safe / "journal.jsonl"
+        jpath.parent.mkdir(parents=True, exist_ok=True)
+        jpath.write_text(
+            json.dumps(
+                {
+                    "kind": "BROKER_STREAM_ERROR",
+                    "ts": "2026-10-15T06:00:00+00:00",
+                    "reason": "old padding",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        journal_sizes[jpath] = jpath.stat().st_size
+        checkpoints[sym] = {
+            "session_date": today,
+            "positions": [
+                {"symbol": sym, "quantity": -1.0, "avg_price": 100.0, "realized_pnl": 0.0}
+            ],
+            "engine": {"orders": []},
+        }
+
+    live_store = data_dir / "live" / "live_session.json"
+    live_store.parent.mkdir(parents=True, exist_ok=True)
+    live_store.write_text(
+        json.dumps(
+            {
+                "config": {
+                    "strategy_name": "OBR",
+                    "symbols": symbols,
+                    "timeframe": "30m",
+                    "mode": "LIVE",
+                    "quantity": 1,
+                    "capital": 100000,
+                },
+                "checkpoints": checkpoints,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _CountingBroker:
+        def __init__(self) -> None:
+            self.name = "fyers"
+            self.connected = True
+            self.account_id = "XV29244"
+            self.capabilities = ("orders.market", "account.positions", "account.open_orders")
+            self.snap_calls = 0
+            self.trade_calls = 0
+            self.funds_calls = 0
+
+        def health(self) -> tuple[bool, str]:
+            return (True, "connected")
+
+        def reconciliation_snapshot(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            self.snap_calls += 1
+            return (
+                [
+                    {
+                        "symbol": f"{s}-EQ",
+                        "quantity": -1.0,
+                        "product": "INTRADAY",
+                        "account_id": "XV29244",
+                    }
+                    for s in symbols
+                ],
+                [],
+            )
+
+        def positions(self) -> list[dict[str, Any]]:
+            return self.reconciliation_snapshot()[0]
+
+        def open_orders(self) -> list[dict[str, Any]]:
+            return []
+
+        def trades(self) -> list[dict[str, Any]]:
+            self.trade_calls += 1
+            return []
+
+        def funds(self) -> dict[str, Any]:
+            self.funds_calls += 1
+            return {"available": 100_000.0}
+
+    broker = _CountingBroker()
+
+    class _Mgr:
+        def snapshot(self) -> dict[str, Any]:
+            return {
+                "active_broker": "fyers",
+                "brokers": [
+                    {
+                        "id": "fyers",
+                        "display": "FYERS",
+                        "connected": True,
+                        "status": "CONNECTED",
+                        "reason": "Connected",
+                        "account_id": "XV29244",
+                        "configured": True,
+                        "funds": {"available": 100_000.0},
+                    }
+                ],
+            }
+
+        def state(self, _name: str) -> dict[str, Any]:
+            return {"checks": {"account": "OK"}}
+
+        def is_connected(self, _name: str) -> bool:
+            return True
+
+        def read_only_adapter(self, _name: str) -> Any:
+            return broker
+
+    svc = LiveTradingService(data_dir=data_dir, strategy_dir=strat_dir)
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: today)
+    svc.attach_broker_view(
+        _Mgr(),
+        SimpleNamespace(current=lambda: SimpleNamespace(name="fyers", reason="user-selected")),
+    )
+    snap = svc.snapshot()
+    assert snap["reconciliation"]["status"] == "SYNCED"
+    assert len(snap["positions"]) == len(symbols)
+    # One shared pass across all 6 symbols (never 6x HTTP calls!)
+    assert broker.snap_calls == 1
+    assert broker.trade_calls <= 1
+    assert broker.funds_calls <= 1
+    # Idle inspection must not append journal entries to disk
+    for jpath, before_sz in journal_sizes.items():
+        assert jpath.stat().st_size == before_sz
