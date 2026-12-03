@@ -18,6 +18,7 @@ import {
     MarketSettingsRow,
     MarketPlotSeg,
     MarketMarker,
+    MarketStrategyStatus,
     MarketTradeContext,
     DlPlan,
     DlStatus,
@@ -87,6 +88,7 @@ export component MarketHostWindow inherits Window {
     in-out property <string> settings-name;
     in-out property <[MarketSettingsRow]> settings-rows;
     in-out property <string> active-label;
+    in-out property <MarketStrategyStatus> strategy-status;
     in-out property <MarketTradeContext> trade-context;
     in-out property <bool> wide: true;
     in-out property <bool> medium: true;
@@ -285,6 +287,7 @@ export component MarketHostWindow inherits Window {
         settings-name: root.settings-name;
         settings-rows: root.settings-rows;
         active-label: root.active-label;
+        strategy-status: root.strategy-status;
         trade-context: root.trade-context;
         wide: root.wide;
         medium: root.medium;

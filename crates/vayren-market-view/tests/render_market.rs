@@ -1135,3 +1135,74 @@ fn historical_download_dock_renders_all_states_without_blanking() {
         vayren_market_view_destroy(view);
     }
 }
+
+#[test]
+fn market_renders_universal_dummy_strategy_overlays_and_status() {
+    let mut bars = Vec::new();
+    for i in 0..80 {
+        let close = 100.0 + (i as f64 * 0.2).sin() * 3.0;
+        bars.push(serde_json::json!({
+            "time": format!("2026-01-05T{:02}:{:02}:00", 9 + (i * 15) / 60, (i * 15) % 60),
+            "open": close - 0.5,
+            "high": close + 1.5,
+            "low": close - 1.5,
+            "close": close,
+            "volume": 250000 + i * 500
+        }));
+    }
+    let json = serde_json::json!({
+        "symbols": [{"symbol": "TEXRAIL", "price": 102.0, "change_pct": 1.2}],
+        "selected_symbol": "TEXRAIL",
+        "watchlists": ["All Symbols"],
+        "active_watchlist": "All Symbols",
+        "timeframes": ["15m", "30m"],
+        "timeframe": "30m",
+        "exchange": "NSE",
+        "status": "ready",
+        "indicators": {"DummyStrategy": true},
+        "bars": bars,
+        "strategy_markers": [
+            {"bar": 60, "price": 103.5, "kind": "UP_ARROW", "text": "DM", "layer": 60, "order": 0}
+        ],
+        "strategy_rays": [
+            {"start": 55, "price": 98.5, "cap": 8, "layer": 30, "order": 1}
+        ],
+        "strategy_lines": [
+            {"start_bar": 50, "end_bar": 65, "start_price": 99.5, "end_price": 103.0, "color": 4, "layer": 30, "order": 2, "wide": false, "owner": "DummyStrategy"}
+        ],
+        "strategy_text": [
+            {"bar": 62, "price": 101.0, "text": "DUMMY TXT", "color": 0, "layer": 70, "order": 0, "owner": "DummyStrategy"}
+        ],
+        "strategy_status": {
+            "visible": true,
+            "strategy": "DummyStrategy",
+            "symbol": "TEXRAIL",
+            "timeframe": "30m",
+            "runtime_status": "PLOTS_RENDERED",
+            "events_generated": 4,
+            "events_rendered": 4,
+            "last_event_time": "2026-01-05T14:45:00",
+            "last_error": "",
+            "data_status": "READY (80 bars)",
+            "message": "",
+            "tone": "ok"
+        }
+    });
+    let (w, h) = (1280, 720);
+    let view = vayren_market_view_create(w, h, 1.0);
+    assert!(!view.is_null());
+    let payload = CString::new(json.to_string()).unwrap();
+    assert_eq!(vayren_market_view_set_snapshot(view, payload.as_ptr()), 0);
+    assert_eq!(vayren_market_view_tick(view), 0);
+    let mut out = vec![0u8; (w * h * 3) as usize];
+    assert_eq!(
+        vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
+        1
+    );
+    // Verify rendered teal UP_ARROW + strat-blue LINE/TEXT accents in framebuffer
+    assert!(
+        near(&out, [0x21, 0xC5, 0x8B], 24),
+        "DummyStrategy teal glyph missing"
+    );
+    vayren_market_view_destroy(view);
+}

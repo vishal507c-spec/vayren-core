@@ -26,12 +26,12 @@ use crate::{
     LivePipelineStep, LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat,
     LiveSymbolRow, LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle,
     MarketIndicator, MarketMarker, MarketPlotSeg, MarketPopupRow, MarketRayLevel,
-    MarketSettingsRow, MarketTick, MarketTimeframe, MarketTradeContext, MarketWatchRow,
-    PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition,
-    PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup,
-    ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv,
-    ResearchKvGroup, ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow,
-    ResearchTradeRow,
+    MarketSettingsRow, MarketStrategyStatus, MarketTick, MarketTimeframe, MarketTradeContext,
+    MarketWatchRow, PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder,
+    PortfolioPosition, PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow,
+    ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow,
+    ResearchField, ResearchKv, ResearchKvGroup, ResearchMetric, ResearchRobustRow,
+    ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -525,6 +525,20 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
             .collect(),
     ));
     ui.set_market_active_label(view.active_label.into());
+    ui.set_market_strategy_status(MarketStrategyStatus {
+        visible: view.strategy_status.visible,
+        strategy: view.strategy_status.strategy.into(),
+        symbol: view.strategy_status.symbol.into(),
+        timeframe: view.strategy_status.timeframe.into(),
+        runtime_status: view.strategy_status.runtime_status.into(),
+        events_generated: view.strategy_status.events_generated,
+        events_rendered: view.strategy_status.events_rendered,
+        last_event_time: view.strategy_status.last_event_time.into(),
+        last_error: view.strategy_status.last_error.into(),
+        data_status: view.strategy_status.data_status.into(),
+        message: view.strategy_status.message.into(),
+        tone: view.strategy_status.tone,
+    });
     ui.set_market_trade_context(MarketTradeContext {
         visible: view.trade_context.visible,
         trade: view.trade_context.trade.into(),
@@ -888,6 +902,16 @@ pub fn wire_market(
     fetch: Rc<dyn Fn(Option<String>, Option<String>)>,
     dispatch_download: Rc<dyn Fn(String)>,
 ) {
+    wire_market_with_indicator_dispatch(ui, state, fetch, dispatch_download, Rc::new(|_| {}));
+}
+
+pub fn wire_market_with_indicator_dispatch(
+    ui: &AppWindow,
+    state: Rc<RefCell<market::MarketState>>,
+    fetch: Rc<dyn Fn(Option<String>, Option<String>)>,
+    dispatch_download: Rc<dyn Fn(String)>,
+    dispatch_indicator: Rc<dyn Fn(String)>,
+) {
     fn refresh(ui: &AppWindow, state: &Rc<RefCell<market::MarketState>>) {
         apply_market(ui, &state.borrow());
     }
@@ -907,6 +931,22 @@ pub fn wire_market(
             dispatch(wire);
         }
     }
+    /// Route central `indicator:*` wires directly to Python so commands never
+    /// remain queued indefinitely.
+    fn flush_indicator_wires(
+        state: &Rc<RefCell<market::MarketState>>,
+        dispatch: &Rc<dyn Fn(String)>,
+    ) {
+        let (ind, keep): (Vec<String>, Vec<String>) = state
+            .borrow_mut()
+            .pending_actions
+            .drain(..)
+            .partition(|wire| wire.starts_with("indicator:"));
+        state.borrow_mut().pending_actions = keep;
+        for wire in ind {
+            dispatch(wire);
+        }
+    }
     /// Crosshair-only refresh: 9 scalar props, zero model rebuilds.
     fn refresh_hover(ui: &AppWindow, state: &Rc<RefCell<market::MarketState>>) {
         apply_market_hover(ui, &state.borrow());
@@ -919,9 +959,11 @@ pub fn wire_market(
         ($cb:ident, $wire:expr, $action:expr) => {{
             let strong = state.clone();
             let weak = ui.as_weak();
+            let dispatch_ind = dispatch_indicator.clone();
             ui.$cb(move || {
                 let Some(ui) = weak.upgrade() else { return };
                 strong.borrow_mut().interact($wire, $action);
+                flush_indicator_wires(&strong, &dispatch_ind);
                 refresh(&ui, &strong);
             });
         }};
@@ -930,10 +972,12 @@ pub fn wire_market(
         ($cb:ident, $make:expr) => {{
             let strong = state.clone();
             let weak = ui.as_weak();
+            let dispatch_ind = dispatch_indicator.clone();
             ui.$cb(move |text: slint::SharedString| {
                 let Some(ui) = weak.upgrade() else { return };
                 let (wire, action) = $make(text.to_string());
                 strong.borrow_mut().interact(&wire, action);
+                flush_indicator_wires(&strong, &dispatch_ind);
                 refresh(&ui, &strong);
             });
         }};
@@ -1474,6 +1518,7 @@ pub fn wire_market(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let dispatch_ind = dispatch_indicator.clone();
         ui.on_market_settings_save(move || {
             let Some(ui) = weak.upgrade() else { return };
             let payload = strong.borrow().settings_payload();
@@ -1482,6 +1527,7 @@ pub fn wire_market(
                     &format!("indicator:params:{name}:{json}"),
                     market::MarketAction::ApplyIndicatorSettings(name, json),
                 );
+                flush_indicator_wires(&strong, &dispatch_ind);
                 refresh(&ui, &strong);
             }
         });
@@ -1489,6 +1535,7 @@ pub fn wire_market(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let dispatch_ind = dispatch_indicator.clone();
         ui.on_market_settings_reset(move || {
             let name = strong.borrow().settings_name.clone();
             if name.is_empty() {
@@ -1499,6 +1546,7 @@ pub fn wire_market(
                 &format!("indicator:clear-params:{name}"),
                 market::MarketAction::ResetIndicatorSettings(name),
             );
+            flush_indicator_wires(&strong, &dispatch_ind);
             refresh(&ui, &strong);
         });
     }

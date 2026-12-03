@@ -150,6 +150,21 @@ export struct MarketTradeContext {
     r: string,
 }
 
+export struct MarketStrategyStatus {
+    visible: bool,
+    strategy: string,
+    symbol: string,
+    timeframe: string,
+    runtime-status: string,
+    events-generated: int,
+    events-rendered: int,
+    last-event-time: string,
+    last-error: string,
+    data-status: string,
+    message: string,
+    tone: int,
+}
+
 // â”€â”€ Historical-Download console bindings (mirrors Rust DownloadView) â”€â”€
 export struct DlPlan {
     stocks: string,
@@ -2529,6 +2544,7 @@ export component MarketScreen inherits Rectangle {
     in property <string> settings-name;
     in property <[MarketSettingsRow]> settings-rows;
     in property <string> active-label;
+    in property <MarketStrategyStatus> strategy-status;
     in property <MarketTradeContext> trade-context;
     in property <bool> wide: true;
     in property <bool> medium: true;
@@ -3016,7 +3032,7 @@ export component MarketScreen inherits Rectangle {
                                 root.popup-x = self.absolute-position.x;
                             }
                         }
-                        if root.active-label != "": Text {
+                        if root.active-label != "" && !root.strategy-status.visible: Text {
                             text: root.active-label;
                             color: VayrenPalette.faint;
                             font-size: VayrenDesign.fs-label;
@@ -3026,6 +3042,78 @@ export component MarketScreen inherits Rectangle {
                         Rectangle { horizontal-stretch: 1; background: transparent; }
                     }
                     Rectangle { height: 1px; background: VayrenPalette.hairline; }
+
+                    if root.strategy-status.visible: Rectangle {
+                        height: VayrenDesign.h-context;
+                        background: VayrenPalette.surface;
+                        HorizontalLayout {
+                            spacing: VayrenDesign.sp-md;
+                            padding-left: VayrenDesign.sp-lg;
+                            padding-right: VayrenDesign.sp-lg;
+                            Text {
+                                text: root.strategy-status.strategy != "" ? root.strategy-status.strategy : "Strategy";
+                                color: VayrenPalette.text-bright;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.strategy-status.symbol
+                                    + (root.strategy-status.timeframe != "" ? " · " + root.strategy-status.timeframe : "");
+                                color: VayrenPalette.accent;
+                                font-size: VayrenDesign.fs-label;
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.strategy-status.runtime-status;
+                                color: MarketTone.brush(root.strategy-status.tone);
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Gen " + root.strategy-status.events-generated
+                                    + " · Ren " + root.strategy-status.events-rendered;
+                                color: VayrenPalette.text;
+                                font-size: VayrenDesign.fs-label;
+                                vertical-alignment: center;
+                            }
+                            if root.strategy-status.last-event-time != "": Text {
+                                text: "Last " + root.strategy-status.last-event-time;
+                                color: VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                            if root.strategy-status.data-status != "": Text {
+                                text: "Data " + root.strategy-status.data-status;
+                                color: VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: root.strategy-status.last-error != ""
+                                    ? root.strategy-status.last-error
+                                    : root.strategy-status.message;
+                                color: root.strategy-status.last-error != ""
+                                    ? VayrenPalette.neg
+                                    : VayrenPalette.amber;
+                                font-size: VayrenDesign.fs-label;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                    if root.strategy-status.visible: Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
                     if root.trade-context.visible: Rectangle {
                         height: VayrenDesign.h-context;

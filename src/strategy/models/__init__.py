@@ -57,6 +57,8 @@ from strategy.models.market_data import (
 )
 from strategy.models.parameters import ParameterError, ParameterSpec, StrategyParameters
 from strategy.models.plot_event import (
+    PLOT_EVENT_SCHEMA_VERSION,
+    SUPPORTED_EVENT_KINDS,
     MarkerType,
     PlotEvent,
     PlotLifecycle,
@@ -125,6 +127,8 @@ __all__ = [
     "DISABLED",
     "FOUND",
     "PlotEvent",
+    "PLOT_EVENT_SCHEMA_VERSION",
+    "SUPPORTED_EVENT_KINDS",
     "PlotType",
     "MarkerType",
     "PlotLifecycle",

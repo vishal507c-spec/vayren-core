@@ -20,8 +20,30 @@ from strategy.instrument_registry import (
     reset_instrument_registry,
     resolve_instrument,
 )
-from strategy.manifest import strategy_manifest
+from strategy.manifest import (
+    ManifestValidationError,
+    StrategyManifest,
+    build_strategy_manifest,
+    strategy_manifest,
+)
 from strategy.market_data_router import MarketDataFeed, MarketDataRouter, RouterError
+from strategy.market_runtime import (
+    ALL_MARKET_PLOT_STATUSES,
+    DATA_LOADING,
+    EVENTS_GENERATED,
+    NO_EVENTS,
+    PLOT_ERROR,
+    PLOTS_RENDERED,
+    RUNNING,
+    STRATEGY_ERROR,
+    STRATEGY_LOADING,
+    STRATEGY_NOT_SELECTED,
+    TIMEFRAME_UNSUPPORTED,
+    WARMING_UP,
+    MarketPlotRunRecord,
+    MarketStrategyRunResult,
+    MarketStrategyRuntime,
+)
 from strategy.models.definition import StrategyDefinition
 from strategy.models.eligibility import (
     BLOCKED,
@@ -77,6 +99,8 @@ from strategy.models.parameters import (
     StrategyParameters,
 )
 from strategy.models.plot_event import (
+    PLOT_EVENT_SCHEMA_VERSION,
+    SUPPORTED_EVENT_KINDS,
     MarkerType,
     PlotEvent,
     PlotLifecycle,
@@ -101,6 +125,12 @@ from strategy.models.provider_instrument import (
 from strategy.models.signal import Signal, SignalKind
 from strategy.models.state import StrategyState
 from strategy.models.universe import StrategyUniverse, normalize_symbol, validate_symbols
+from strategy.plot_bus import (
+    SEMANTIC_STYLE_SPECS,
+    CompiledPlotOutput,
+    PlotCompiler,
+    PlotEventBus,
+)
 from strategy.provider_adapters import ProviderParseError
 from strategy.provider_mapping import (
     ImportReport,
@@ -227,6 +257,8 @@ __all__ = [
     "RouterConfig",
     "NormalizedMarketData",
     "PlotEvent",
+    "PLOT_EVENT_SCHEMA_VERSION",
+    "SUPPORTED_EVENT_KINDS",
     "PlotType",
     "MarkerType",
     "PlotLifecycle",
@@ -238,7 +270,29 @@ __all__ = [
     "StrategyLogic",
     "BarView",
     "ResearchDataset",
+    "StrategyManifest",
+    "ManifestValidationError",
+    "build_strategy_manifest",
     "strategy_manifest",
+    "MarketStrategyRuntime",
+    "MarketStrategyRunResult",
+    "MarketPlotRunRecord",
+    "PlotEventBus",
+    "PlotCompiler",
+    "CompiledPlotOutput",
+    "SEMANTIC_STYLE_SPECS",
+    "ALL_MARKET_PLOT_STATUSES",
+    "STRATEGY_NOT_SELECTED",
+    "STRATEGY_LOADING",
+    "DATA_LOADING",
+    "WARMING_UP",
+    "RUNNING",
+    "EVENTS_GENERATED",
+    "PLOTS_RENDERED",
+    "NO_EVENTS",
+    "TIMEFRAME_UNSUPPORTED",
+    "STRATEGY_ERROR",
+    "PLOT_ERROR",
     "StrategiesListed",
     "StrategySelected",
     "LabReset",

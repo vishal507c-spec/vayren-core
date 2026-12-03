@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from logging import getLogger
 from pathlib import Path
@@ -226,9 +226,10 @@ def _empty_market_snapshot(
     notice: str = "",
     strategies: list[str] | None = None,
     strategy_stocks: list[dict[str, Any]] | None = None,
+    overlay: dict[str, Any] | None = None,
 ) -> dict:
     """Honest-empty market snapshot (never invented bars)."""
-    return {
+    base = {
         "symbols": [],
         "selected_symbol": "",
         "timeframes": [],
@@ -237,8 +238,83 @@ def _empty_market_snapshot(
         "bars": [],
         "strategies": list(strategies or []),
         "strategy_stocks": list(strategy_stocks or []),
+        "strategy_markers": [],
+        "strategy_rays": [],
+        "strategy_lines": [],
+        "strategy_text": [],
+        "strategy_status": {
+            "visible": False,
+            "strategy": "",
+            "strategy_id": "",
+            "symbol": "",
+            "timeframe": "",
+            "runtime_status": "STRATEGY_NOT_SELECTED",
+            "events_generated": 0,
+            "events_rendered": 0,
+            "last_event_time": "",
+            "last_error": "",
+            "data_status": "EMPTY",
+            "message": "",
+            "tone": "info",
+        },
         "notice": notice,
     }
+    if overlay:
+        base.update(overlay)
+    return base
+
+
+def _merge_strategy_overlay(
+    snapshot: dict[str, Any],
+    *,
+    symbol: str,
+    timeframe: str,
+    bars: Sequence[Any],
+    strategy_dir: str,
+    command: dict,
+    strategy_service: Any | None = None,
+) -> dict[str, Any]:
+    """Attach compiled universal PlotEvent overlays and status to a snapshot."""
+    from app.services.market_strategy_service import MarketStrategyService
+
+    svc = strategy_service
+    ephemeral = False
+    explicit_strategy = str(command.get("strategy") or command.get("strategy_id") or "").strip()
+    explicit_action = str(command.get("indicator_action") or command.get("action") or "").strip()
+    explicit_multi = command.get("active_strategies")
+
+    if svc is None and (explicit_strategy or explicit_action or explicit_multi):
+        svc = MarketStrategyService(strategy_dir=strategy_dir)
+        ephemeral = True
+
+    if svc is not None:
+        if ephemeral:
+            if explicit_multi and isinstance(explicit_multi, (list, tuple)):
+                for item in explicit_multi:
+                    if str(item).strip():
+                        svc.dispatch(f"indicator:add:{item}", strategy_dir=strategy_dir)
+            if explicit_strategy:
+                svc.dispatch(f"indicator:add:{explicit_strategy}", strategy_dir=strategy_dir)
+            if explicit_action and explicit_action.startswith("indicator:"):
+                svc.dispatch(explicit_action, strategy_dir=strategy_dir)
+        vis_start = command.get("visible_start")
+        vis_end = command.get("visible_end")
+        overlay = svc.build_overlay(
+            symbol=symbol,
+            timeframe=timeframe,
+            bars=tuple(bars),
+            strategy_dir=strategy_dir,
+            visible_start=int(vis_start) if isinstance(vis_start, int) else None,
+            visible_end=int(vis_end) if isinstance(vis_end, int) else None,
+        )
+        # Keep non-strategy built-in indicators intact when no strategy was added or removed.
+        if not overlay.get("indicators") and not overlay.get("removed_indicators"):
+            overlay.pop("indicators", None)
+            overlay.pop("indicator_params", None)
+        if not overlay.get("removed_indicators"):
+            overlay.pop("removed_indicators", None)
+        snapshot.update(overlay)
+    return snapshot
 
 
 def _market_snapshot(
@@ -246,34 +322,61 @@ def _market_snapshot(
     command: dict,
     strategy_dir: str,
     data_dir: str | Path | None = None,
+    strategy_service: Any | None = None,
 ) -> dict:
     """Build the native Market snapshot from real SQLite data.
 
     Single round-trip feeding Rust ``apply_snapshot_json``: watchlist rows
     with live quotes, the selected symbol's bars (base or kernel-aggregated
-    timeframe), the detected timeframe ladder, and the strategy library names
-    the chart's INDICATORS popup lists under STRATEGIES. Honest emptiness with
-    an actionable ``notice`` when the store has nothing — never invented bars.
+    timeframe), the detected timeframe ladder, the strategy library names,
+    and read-only universal PlotEvent overlays + status from active strategies.
     """
     strategies = _strategy_names(strategy_dir)
     resolved_data_dir = data_dir or getattr(repository, "_data_dir", None)
     strategy_stocks = _strategy_stock_lists(strategy_dir, resolved_data_dir)
     if repository is None:
-        return _empty_market_snapshot(
+        snap = _empty_market_snapshot(
             "Data directory not found or unreadable", strategies, strategy_stocks
+        )
+        return _merge_strategy_overlay(
+            snap,
+            symbol=str(command.get("symbol") or "").strip().upper(),
+            timeframe=str(command.get("timeframe") or "").strip(),
+            bars=(),
+            strategy_dir=strategy_dir,
+            command=command,
+            strategy_service=strategy_service,
         )
     symbols = repository.list_symbols()
     if not symbols:
-        return _empty_market_snapshot("No symbols discovered", strategies, strategy_stocks)
+        snap = _empty_market_snapshot("No symbols discovered", strategies, strategy_stocks)
+        return _merge_strategy_overlay(
+            snap,
+            symbol=str(command.get("symbol") or "").strip().upper(),
+            timeframe=str(command.get("timeframe") or "").strip(),
+            bars=(),
+            strategy_dir=strategy_dir,
+            command=command,
+            strategy_service=strategy_service,
+        )
     requested = (command.get("symbol") or "").strip().upper()
     if requested and requested not in symbols:
         quotes = repository.get_quotes(symbols)
         notice = f"Unknown symbol {requested} ({len(symbols)} symbols available)"
-        return {
+        snap = {
             **_empty_market_snapshot(notice, strategies, strategy_stocks),
             "symbols": [_quote_to_dict(q) for q in quotes],
             "selected_symbol": requested,
         }
+        return _merge_strategy_overlay(
+            snap,
+            symbol=requested,
+            timeframe=str(command.get("timeframe") or "").strip(),
+            bars=(),
+            strategy_dir=strategy_dir,
+            command=command,
+            strategy_service=strategy_service,
+        )
     symbol = requested or symbols[0]
     limit = command.get("limit")
     if limit is not None:
@@ -286,53 +389,79 @@ def _market_snapshot(
     try:
         timeframes = list(repository.available_timeframes(symbol))
     except Exception as exc:  # noqa: BLE001
-        return {
+        snap = {
             **_empty_market_snapshot(str(exc), strategies, strategy_stocks),
             "selected_symbol": symbol,
         }
+        return _merge_strategy_overlay(
+            snap,
+            symbol=symbol,
+            timeframe=str(command.get("timeframe") or "").strip(),
+            bars=(),
+            strategy_dir=strategy_dir,
+            command=command,
+            strategy_service=strategy_service,
+        )
     timeframe = (command.get("timeframe") or "").strip() or repository.base_timeframe(symbol)
     if timeframe not in timeframes:
         notice = (
             f"Unsupported timeframe {timeframe} for {symbol} (available: {', '.join(timeframes)})"
         )
         quotes = repository.get_quotes(symbols)
-        return {
+        snap = {
+            **_empty_market_snapshot(notice, strategies, strategy_stocks),
             "symbols": [_quote_to_dict(q) for q in quotes],
             "selected_symbol": symbol,
             "timeframes": timeframes,
             "timeframe": timeframe,
-            "exchange": "",
-            "bars": [],
-            "strategies": strategies,
-            "strategy_stocks": strategy_stocks,
-            "notice": notice,
         }
+        return _merge_strategy_overlay(
+            snap,
+            symbol=symbol,
+            timeframe=timeframe,
+            bars=(),
+            strategy_dir=strategy_dir,
+            command=command,
+            strategy_service=strategy_service,
+        )
     quotes = repository.get_quotes(symbols)
     try:
         bars = repository.get_bars(symbol, timeframe, limit)
     except Exception as exc:  # noqa: BLE001
-        return {
+        snap = {
+            **_empty_market_snapshot(str(exc), strategies, strategy_stocks),
             "symbols": [_quote_to_dict(q) for q in quotes],
             "selected_symbol": symbol,
             "timeframes": timeframes,
             "timeframe": timeframe,
-            "exchange": "",
-            "bars": [],
-            "strategies": strategies,
-            "strategy_stocks": strategy_stocks,
-            "notice": str(exc),
         }
-    return {
+        return _merge_strategy_overlay(
+            snap,
+            symbol=symbol,
+            timeframe=timeframe,
+            bars=(),
+            strategy_dir=strategy_dir,
+            command=command,
+            strategy_service=strategy_service,
+        )
+    snap = {
+        **_empty_market_snapshot("", strategies, strategy_stocks),
         "symbols": [_quote_to_dict(q) for q in quotes],
         "selected_symbol": symbol,
         "timeframes": timeframes,
         "timeframe": timeframe,
         "exchange": "",
         "bars": [_bar_to_dict(bar) for bar in bars],
-        "strategies": strategies,
-        "strategy_stocks": strategy_stocks,
-        "notice": "",
     }
+    return _merge_strategy_overlay(
+        snap,
+        symbol=symbol,
+        timeframe=timeframe,
+        bars=bars,
+        strategy_dir=strategy_dir,
+        command=command,
+        strategy_service=strategy_service,
+    )
 
 
 def _credential_field_rows(record: dict, saved_keys: set | None = None) -> list:
@@ -2479,6 +2608,35 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Historical download service startup failed: %s", exc)
 
+    from app.services.market_strategy_service import MarketStrategyService
+
+    market_strategy_service = MarketStrategyService(strategy_dir=str(strategy_dir))
+
+    def _finalize_market_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+        svc = _ensure_download_service(data_dir, broker_manager)
+        market_syms = [
+            item["symbol"] if isinstance(item, dict) else str(item)
+            for item in (snap.get("symbols") or ())
+            if (isinstance(item, dict) and item.get("symbol"))
+            or (isinstance(item, str) and item.strip())
+        ]
+        entries = [
+            {"name": "All Symbols", "kind": "market", "symbols": market_syms},
+            *[
+                {
+                    "name": s["name"],
+                    "kind": "strategy",
+                    "symbols": s.get("symbols") or [],
+                }
+                for s in (snap.get("strategy_stocks") or ())
+                if isinstance(s, dict) and s.get("name")
+            ],
+        ]
+        if hasattr(svc, "sync_watchlists"):
+            svc.sync_watchlists(None, entries, preserve_custom=True)
+        snap["download"] = _download_snapshot()
+        return snap
+
     # Ready signal
     response = {
         "type": "ready",
@@ -2521,30 +2679,29 @@ def run_headless_backend(args: argparse.Namespace) -> int:
 
                 elif cmd_type == "get_market_snapshot":
                     snapshot = _market_snapshot(
-                        repository, command, str(strategy_dir), data_dir=str(data_dir)
+                        repository,
+                        command,
+                        str(strategy_dir),
+                        data_dir=str(data_dir),
+                        strategy_service=market_strategy_service,
                     )
-                    svc = _ensure_download_service(data_dir, broker_manager)
-                    market_syms = [
-                        item["symbol"] if isinstance(item, dict) else str(item)
-                        for item in (snapshot.get("symbols") or ())
-                        if (isinstance(item, dict) and item.get("symbol"))
-                        or (isinstance(item, str) and item.strip())
-                    ]
-                    entries = [
-                        {"name": "All Symbols", "kind": "market", "symbols": market_syms},
-                        *[
-                            {
-                                "name": s["name"],
-                                "kind": "strategy",
-                                "symbols": s.get("symbols") or [],
-                            }
-                            for s in (snapshot.get("strategy_stocks") or ())
-                            if isinstance(s, dict) and s.get("name")
-                        ],
-                    ]
-                    if hasattr(svc, "sync_watchlists"):
-                        svc.sync_watchlists(None, entries, preserve_custom=True)
-                    snapshot["download"] = _download_snapshot()
+                    _finalize_market_snapshot(snapshot)
+                    result = {"type": "market_snapshot", "data": snapshot}
+                    if not _emit(result):
+                        break
+
+                elif cmd_type == "market_action":
+                    action_str = str(command.get("action") or "").strip()
+                    if action_str.startswith("indicator:"):
+                        market_strategy_service.dispatch(action_str, strategy_dir=str(strategy_dir))
+                    snapshot = _market_snapshot(
+                        repository,
+                        command,
+                        str(strategy_dir),
+                        data_dir=str(data_dir),
+                        strategy_service=market_strategy_service,
+                    )
+                    _finalize_market_snapshot(snapshot)
                     result = {"type": "market_snapshot", "data": snapshot}
                     if not _emit(result):
                         break

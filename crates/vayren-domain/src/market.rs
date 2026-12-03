@@ -164,6 +164,67 @@ pub struct StrategyRay {
     pub order: i32,
 }
 
+/// One strategy-owned finite line segment or zone edge (`LINE` / `ZONE`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrategyLine {
+    pub start_bar: i32,
+    pub end_bar: i32,
+    pub start_price: f64,
+    pub end_price: f64,
+    pub layer: i32,
+    pub order: i32,
+    pub color: i32,
+    pub wide: bool,
+    pub owner: String,
+}
+
+/// One strategy-owned text annotation (`TEXT` event kind).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StrategyText {
+    pub bar: i32,
+    pub price: f64,
+    pub text: String,
+    pub layer: i32,
+    pub order: i32,
+    pub color: i32,
+    pub owner: String,
+}
+
+/// Compact runtime status summary for active MARKET chart strategies.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StrategyStatus {
+    pub visible: bool,
+    pub strategy: String,
+    pub strategy_id: String,
+    pub symbol: String,
+    pub timeframe: String,
+    pub runtime_status: String,
+    pub events_generated: i32,
+    pub events_rendered: i32,
+    pub last_event_time: String,
+    pub last_error: String,
+    pub data_status: String,
+    pub message: String,
+    pub tone: String,
+}
+
+/// Projected compact status bar bound into Slint `MarketStrategyStatus`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StrategyStatusView {
+    pub visible: bool,
+    pub strategy: String,
+    pub symbol: String,
+    pub timeframe: String,
+    pub runtime_status: String,
+    pub events_generated: i32,
+    pub events_rendered: i32,
+    pub last_event_time: String,
+    pub last_error: String,
+    pub data_status: String,
+    pub message: String,
+    pub tone: i32,
+}
+
 /// legacy `_PLOT_COLORS` rotation as Slint color codes
 /// (0 accent, 1 warn/amber, 2 pos, 3 neg, 4 blue, 5 purple, 6 orange).
 fn plot_color_code(position: usize) -> i32 {
@@ -328,6 +389,12 @@ pub enum MarketAction {
     /// renderer objects). The panel ROWS drive the bar, so a removed name
     /// cannot reappear on refresh / timeframe / symbol change.
     RemoveIndicator(String),
+    /// Explicitly show one indicator/strategy row (creating it if absent).
+    ShowIndicator(String),
+    /// Explicitly hide one indicator/strategy row while keeping it attached.
+    HideIndicator(String),
+    /// Clear all indicator/strategy rows and compiled strategy overlays.
+    ClearIndicators,
     /// Trade context strip prev/next/open (backend controller owns them).
     TradePrev,
     TradeNext,
@@ -517,6 +584,12 @@ pub struct MarketState {
     pub strategy_markers: Vec<StrategyMarker>,
     /// Strategy-owned rays (REF HIGH/LOW horizontals).
     pub strategy_rays: Vec<StrategyRay>,
+    /// Strategy-owned bounded line segments / zone outlines.
+    pub strategy_lines: Vec<StrategyLine>,
+    /// Strategy-owned text annotations.
+    pub strategy_text: Vec<StrategyText>,
+    /// Compact strategy runtime status strip facts.
+    pub strategy_status: StrategyStatus,
     pub trade_context: TradeContext,
     /// Density cap in candles for the current plot width (screen reports it;
     /// legacy computes it from its live geometry — same information source).
@@ -600,6 +673,9 @@ impl Default for MarketState {
             focused: None,
             strategy_markers: Vec::new(),
             strategy_rays: Vec::new(),
+            strategy_lines: Vec::new(),
+            strategy_text: Vec::new(),
+            strategy_status: StrategyStatus::default(),
             trade_context: TradeContext::default(),
             width_cap: MAX_VISIBLE_BARS,
             download: DownloadState::default(),
@@ -777,6 +853,8 @@ impl MarketState {
             self.plot_series.clear();
             self.strategy_rays.clear();
             self.strategy_markers.clear();
+            self.strategy_lines.clear();
+            self.strategy_text.clear();
             self.trade_markers.clear();
             self.focused = None;
             self.focused_trade = None;
@@ -1566,6 +1644,44 @@ impl MarketState {
                 self.indicators.retain(|e| e.name != key);
                 self.indicators.len() != before
             }
+            MarketAction::ShowIndicator(name) => {
+                let key = normalize_indicator_name(&name);
+                if let Some(entry) = self.indicators.iter_mut().find(|e| e.name == key) {
+                    entry.visible = true;
+                } else {
+                    self.indicators.push(IndicatorEntry {
+                        name: key,
+                        visible: true,
+                    });
+                }
+                true
+            }
+            MarketAction::HideIndicator(name) => {
+                let key = normalize_indicator_name(&name);
+                if let Some(entry) = self.indicators.iter_mut().find(|e| e.name == key) {
+                    entry.visible = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            MarketAction::ClearIndicators => {
+                let changed = !self.indicators.is_empty()
+                    || !self.strategy_markers.is_empty()
+                    || !self.strategy_rays.is_empty()
+                    || !self.strategy_lines.is_empty()
+                    || !self.strategy_text.is_empty();
+                self.indicators.clear();
+                self.settings_open = false;
+                self.settings_name.clear();
+                self.settings_rows.clear();
+                self.strategy_markers.clear();
+                self.strategy_rays.clear();
+                self.strategy_lines.clear();
+                self.strategy_text.clear();
+                self.strategy_status = StrategyStatus::default();
+                changed
+            }
             MarketAction::TradePrev | MarketAction::TradeNext | MarketAction::TradeOpen => true,
             MarketAction::CycleScaleMode => {
                 self.scale_mode = self.scale_mode.cycle();
@@ -1631,6 +1747,9 @@ impl MarketState {
                 | MarketAction::ApplyIndicatorSettings(_, _)
                 | MarketAction::ResetIndicatorSettings(_)
                 | MarketAction::RemoveIndicator(_)
+                | MarketAction::ShowIndicator(_)
+                | MarketAction::HideIndicator(_)
+                | MarketAction::ClearIndicators
                 | MarketAction::TradePrev
                 | MarketAction::TradeNext
                 | MarketAction::TradeOpen
@@ -2789,6 +2908,7 @@ pub struct MarketView {
     pub settings_name: String,
     pub settings_rows: Vec<SettingsRow>,
     pub active_label: String,
+    pub strategy_status: StrategyStatusView,
     pub trade_context: TradeContext,
     /// Chart display settings echo (Slint binds visibility + scale label).
     pub scale_mode: i32,
@@ -4009,6 +4129,81 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 label: sm.text.clone(),
             });
         }
+        let owner_visible = |owner: &str| -> bool {
+            if owner.is_empty() {
+                return true;
+            }
+            !state
+                .indicators
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(owner) && !e.visible)
+        };
+        // Strategy-owned bounded line segments / zone borders (`LINE` / `ZONE`).
+        for line in &state.strategy_lines {
+            if !owner_visible(&line.owner) {
+                continue;
+            }
+            if line.start_bar < 0 || line.end_bar < line.start_bar {
+                continue;
+            }
+            if (line.end_bar as f64 + 1.0) <= state.first
+                || line.start_bar as f64 >= state.first + count as f64
+            {
+                continue;
+            }
+            if !line.start_price.is_finite() || !line.end_price.is_finite() {
+                continue;
+            }
+            let x1 = state.x_of(line.start_bar as usize);
+            let x2 = state.x_of(line.end_bar as usize);
+            let y1 = norm(line.start_price);
+            let y2 = norm(line.end_price);
+            let color = if line.color > 0 {
+                line.color
+            } else {
+                store_color_code(line.layer, line.order)
+            };
+            plot_segments.push(PlotSegment {
+                x1,
+                y1,
+                x2,
+                y2,
+                color,
+                series: -2,
+                wide: line.wide,
+            });
+        }
+        // Strategy-owned standalone text annotations (`TEXT` event kind).
+        for st in &state.strategy_text {
+            if !owner_visible(&st.owner) || st.text.is_empty() {
+                continue;
+            }
+            if st.bar < 0
+                || (st.bar as f64 + 1.0) <= state.first
+                || st.bar as f64 >= state.first + count as f64
+                || !st.price.is_finite()
+            {
+                continue;
+            }
+            let x = state.x_of(st.bar as usize);
+            let y = norm(st.price);
+            let color = if st.color > 0 {
+                st.color
+            } else {
+                store_color_code(st.layer, st.order)
+            };
+            markers.push(MarkerGlyph {
+                x,
+                y,
+                kind: 6,
+                color,
+                pill: 1,
+                pill_solid: true,
+                tip: 0,
+                pill_w: pill_w(&st.text),
+                label: st.text.clone(),
+            });
+        }
     }
 
     let indicator_rows: Vec<IndicatorRow> = if viewport_only {
@@ -4125,6 +4320,31 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             .unwrap_or_default()
     };
 
+    let strategy_status = if viewport_only {
+        StrategyStatusView::default()
+    } else {
+        let tone = match state.strategy_status.tone.as_str() {
+            "ok" => 1,
+            "warn" => 2,
+            "error" => 3,
+            _ => 0,
+        };
+        StrategyStatusView {
+            visible: state.strategy_status.visible,
+            strategy: state.strategy_status.strategy.clone(),
+            symbol: state.strategy_status.symbol.clone(),
+            timeframe: state.strategy_status.timeframe.clone(),
+            runtime_status: state.strategy_status.runtime_status.clone(),
+            events_generated: state.strategy_status.events_generated,
+            events_rendered: state.strategy_status.events_rendered,
+            last_event_time: state.strategy_status.last_event_time.clone(),
+            last_error: state.strategy_status.last_error.clone(),
+            data_status: state.strategy_status.data_status.clone(),
+            message: state.strategy_status.message.clone(),
+            tone,
+        }
+    };
+
     let (_change_text, _change_tone) = last_change(&state.bars);
 
     // Viewport tier never reads the trade context, download console or
@@ -4213,6 +4433,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         settings_name,
         settings_rows,
         active_label,
+        strategy_status,
         trade_context,
         scale_mode: state.scale_mode.kind(),
         scale_label: state.scale_mode.label().to_string(),
@@ -4413,7 +4634,19 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
     // persisted) and applies the backend's flag to every row it does report.
     // Genuine removal still works: the panel has no delete gesture that does
     // not also drop the row locally first.
+    if let Some(removed) = snap_str_list(value, "removed_indicators") {
+        for raw in removed {
+            let key = normalize_indicator_name(&raw);
+            state.indicators.retain(|e| {
+                !e.name.eq_ignore_ascii_case(&key) && !e.name.eq_ignore_ascii_case(&raw)
+            });
+        }
+    }
+    let authoritative_indicators = snap_bool(value, "indicators_authoritative").unwrap_or(false);
     if let Some(map) = value.get("indicators").and_then(|v| v.as_object()) {
+        if authoritative_indicators {
+            state.indicators.clear();
+        }
         for (name, visible) in map {
             let name = normalize_indicator_name(name);
             let visible = visible.as_bool().unwrap_or(true);
@@ -4616,6 +4849,104 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
             .collect();
     } else if full_snapshot {
         state.strategy_rays.clear();
+    }
+    // Strategy-owned finite lines / zone borders (`LINE` / `ZONE`).
+    if let Some(rows) = value.get("strategy_lines").and_then(|v| v.as_array()) {
+        state.strategy_lines = rows
+            .iter()
+            .filter_map(|row| {
+                let start_bar = row.get("start_bar")?.as_i64()? as i32;
+                let end_bar = row
+                    .get("end_bar")
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v as i32)
+                    .unwrap_or(start_bar);
+                if start_bar < 0 || end_bar < start_bar {
+                    return None;
+                }
+                let start_price = row
+                    .get("start_price")
+                    .or_else(|| row.get("price"))
+                    .and_then(|v| v.as_f64())?;
+                let end_price = row
+                    .get("end_price")
+                    .or_else(|| row.get("price2"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(start_price);
+                if !start_price.is_finite() || !end_price.is_finite() {
+                    return None;
+                }
+                Some(StrategyLine {
+                    start_bar,
+                    end_bar,
+                    start_price,
+                    end_price,
+                    layer: row.get("layer").and_then(|v| v.as_i64()).unwrap_or(30) as i32,
+                    order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    color: row.get("color").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    wide: row.get("wide").and_then(|v| v.as_bool()).unwrap_or(false),
+                    owner: snap_str(row, "owner"),
+                })
+            })
+            .collect();
+    } else if full_snapshot {
+        state.strategy_lines.clear();
+    }
+    // Strategy-owned text annotations (`TEXT`).
+    if let Some(rows) = value.get("strategy_text").and_then(|v| v.as_array()) {
+        state.strategy_text = rows
+            .iter()
+            .filter_map(|row| {
+                let bar = row.get("bar")?.as_i64()? as i32;
+                if bar < 0 {
+                    return None;
+                }
+                let price = row.get("price")?.as_f64()?;
+                let text = snap_str(row, "text");
+                if !price.is_finite() || text.is_empty() {
+                    return None;
+                }
+                Some(StrategyText {
+                    bar,
+                    price,
+                    text,
+                    layer: row.get("layer").and_then(|v| v.as_i64()).unwrap_or(70) as i32,
+                    order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    color: row.get("color").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    owner: snap_str(row, "owner"),
+                })
+            })
+            .collect();
+    } else if full_snapshot {
+        state.strategy_text.clear();
+    }
+    // Compact strategy runtime status strip facts.
+    if let Some(st) = value.get("strategy_status") {
+        if st.is_object() {
+            state.strategy_status = StrategyStatus {
+                visible: snap_bool(st, "visible").unwrap_or(false),
+                strategy: snap_str(st, "strategy"),
+                strategy_id: snap_str(st, "strategy_id"),
+                symbol: snap_str(st, "symbol"),
+                timeframe: snap_str(st, "timeframe"),
+                runtime_status: snap_str(st, "runtime_status"),
+                events_generated: st
+                    .get("events_generated")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                events_rendered: st
+                    .get("events_rendered")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                last_event_time: snap_str(st, "last_event_time"),
+                last_error: snap_str(st, "last_error"),
+                data_status: snap_str(st, "data_status"),
+                message: snap_str(st, "message"),
+                tone: snap_str(st, "tone"),
+            };
+        }
+    } else if full_snapshot {
+        state.strategy_status = StrategyStatus::default();
     }
     // Trade context strip facts (pre-formatted labels from the retained legacy
     // panel — the bridge carries them verbatim).
@@ -7600,5 +7931,91 @@ mod tests {
             vec!["KAYNES", "ACUTAAS", "AARTIIND"]
         );
         assert_eq!(st.download.symbols, vec!["KAYNES", "ACUTAAS", "AARTIIND"]);
+    }
+
+    #[test]
+    fn universal_dummy_strategy_overlays_status_and_clearing() {
+        let mut st = MarketState::default();
+        let bars: Vec<serde_json::Value> = (0..10)
+            .map(|i| {
+                serde_json::json!({
+                    "time": format!("2026-01-05T09:{:02}:00", 15 + i * 3),
+                    "open": 100.0,
+                    "high": 105.0,
+                    "low": 98.0,
+                    "close": 102.0,
+                    "volume": 1000
+                })
+            })
+            .collect();
+        let snap = serde_json::json!({
+            "symbols": [{"symbol": "TEXRAIL", "price": 102.0, "change_pct": 0.5}],
+            "selected_symbol": "TEXRAIL",
+            "timeframes": ["15m", "30m"],
+            "timeframe": "30m",
+            "bars": bars,
+            "strategies": ["OBR C1C4", "DummyStrategy"],
+            "indicators": {"DummyStrategy": true},
+            "indicators_authoritative": true,
+            "strategy_markers": [
+                {"bar": 2, "price": 105.0, "kind": "UP_ARROW", "text": "DM", "layer": 60, "order": 0}
+            ],
+            "strategy_rays": [
+                {"start": 2, "price": 98.0, "cap": 4, "layer": 30, "order": 1}
+            ],
+            "strategy_lines": [
+                {"start_bar": 0, "end_bar": 2, "start_price": 102.0, "end_price": 104.0, "color": 4, "layer": 30, "order": 2, "wide": false, "owner": "DummyStrategy"}
+            ],
+            "strategy_text": [
+                {"bar": 2, "price": 102.0, "text": "DUMMY TXT", "color": 0, "layer": 70, "order": 0, "owner": "DummyStrategy"}
+            ],
+            "strategy_status": {
+                "visible": true,
+                "strategy": "DummyStrategy",
+                "symbol": "TEXRAIL",
+                "timeframe": "30m",
+                "runtime_status": "PLOTS_RENDERED",
+                "events_generated": 4,
+                "events_rendered": 4,
+                "last_event_time": "2026-01-05T09:21:00",
+                "last_error": "",
+                "data_status": "READY (10 bars)",
+                "message": "",
+                "tone": "ok"
+            }
+        });
+        apply_snapshot_json(&mut st, &snap);
+        let v = project(&st);
+        assert_eq!(st.strategy_markers.len(), 1);
+        assert_eq!(st.strategy_rays.len(), 1);
+        assert_eq!(st.strategy_lines.len(), 1);
+        assert_eq!(st.strategy_text.len(), 1);
+        assert!(v.plot_segments.len() >= 2, "ray + line segments rendered");
+        assert_eq!(v.markers.len(), 2, "marker + standalone text rendered");
+        assert!(v.strategy_status.visible);
+        assert_eq!(v.strategy_status.strategy, "DummyStrategy");
+        assert_eq!(v.strategy_status.events_generated, 4);
+        assert_eq!(v.strategy_status.events_rendered, 4);
+        assert_eq!(v.strategy_status.tone, 1);
+
+        // Hiding DummyStrategy hides its owned line + text in projection.
+        assert!(st.apply(MarketAction::HideIndicator("DummyStrategy".to_string())));
+        let hidden_v = project(&st);
+        assert_eq!(hidden_v.markers.len(), 1);
+
+        // Switching series (bars) clears stale lines/text/rays/markers.
+        st.set_bars("INFY", "15m", "NSE", Vec::new());
+        assert!(st.strategy_lines.is_empty());
+        assert!(st.strategy_text.is_empty());
+        assert!(st.strategy_rays.is_empty());
+        assert!(st.strategy_markers.is_empty());
+
+        // ClearIndicators resets indicators + overlays + status cleanly.
+        apply_snapshot_json(&mut st, &snap);
+        assert!(st.interact("indicator:clear", MarketAction::ClearIndicators));
+        assert!(st.indicators.is_empty());
+        assert!(st.strategy_lines.is_empty());
+        assert!(!st.strategy_status.visible);
+        assert_eq!(st.pending_actions, vec!["indicator:clear".to_string()]);
     }
 }

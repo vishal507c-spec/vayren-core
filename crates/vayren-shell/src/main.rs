@@ -1564,8 +1564,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let market_state = Rc::new(RefCell::new(market_state));
     let current_workspace = Rc::new(RefCell::new(connection_workspace));
+    let dispatch_indicator: Rc<dyn Fn(String)> = Rc::new({
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&market_seq);
+        let state = market_state.clone();
+        move |wire: String| {
+            let (symbol, timeframe) = {
+                let st = state.borrow();
+                let sym = (!st.selected_symbol.is_empty()).then(|| st.selected_symbol.clone());
+                let tf = (!st.timeframe.is_empty()).then(|| st.timeframe.clone());
+                (sym, tf)
+            };
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::MarketAction {
+                    action: wire,
+                    symbol,
+                    timeframe,
+                    limit: snapshot_limit,
+                },
+                move |data| FetchResult::Market(id, data),
+            );
+        }
+    });
     shell::apply_market(&ui, &market_state.borrow());
-    shell::wire_market(&ui, market_state.clone(), fetch_market, fetch_download);
+    shell::wire_market_with_indicator_dispatch(
+        &ui,
+        market_state.clone(),
+        fetch_market,
+        fetch_download,
+        dispatch_indicator,
+    );
     // Fetch-result pump: drains worker snapshots on the UI thread (50ms —
     // far below a frame budget, far above fetch latency). Latest-wins per
     // kind: a slow earlier request never overwrites a newer arrival.

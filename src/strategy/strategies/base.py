@@ -110,6 +110,20 @@ class PythonStrategy(StrategyLogic):
         self._plot_series: dict[str, dict[int, float]] = {}
         self._plot_meta: dict[str, dict[str, str]] = {}
         self._current_bar_index: int = 0
+        self._current_bar_symbol: str = ""
+        self._current_bar_timeframe: str = ""
+        self._current_bar_timestamp: str | None = None
+        self._bar_timestamps: dict[int, str] = {}
+        # Explicit plot capability (enabled only in visualization mode).
+        self._plot_enabled: bool = False
+        self._plot_run_id: str = ""
+        self._plot_strategy_id: str = ""
+        self._plot_strategy_version: str = "1.0"
+        self._plot_instance_id: str = ""
+        self._plot_symbol: str = ""
+        self._plot_timeframe: str = ""
+        self._plot_source: str = "strategy"
+        self._plot_sequence: int = 0
         # Universal strategy-owned plot events — event_id -> PlotEvent.
         # Trading API (buy/sell/...) never touches these; plot API never
         # touches trading state. Exact logical coordinates, unique per event
@@ -118,6 +132,35 @@ class PythonStrategy(StrategyLogic):
         self._plot_auto_seq: dict[str, int] = {}
         self._muted_signal_bars: set[int] = set()
         self._history_warned = False
+
+    @property
+    def plot_enabled(self) -> bool:
+        """Explicit plot capability flag (True only in visualization runs)."""
+        return bool(self._plot_enabled)
+
+    def set_plot_enabled(self, enabled: bool) -> None:
+        """Enable or disable PlotEvent emission explicitly."""
+        self._plot_enabled = bool(enabled)
+
+    def set_plot_context(
+        self,
+        *,
+        run_id: str = "",
+        strategy_id: str = "",
+        strategy_version: str = "1.0",
+        instance_id: str = "",
+        symbol: str = "",
+        timeframe: str = "",
+        source: str = "strategy",
+    ) -> None:
+        """Bind deterministic run/strategy identity stamped on emitted PlotEvents."""
+        self._plot_run_id = str(run_id or "")
+        self._plot_strategy_id = str(strategy_id or "")
+        self._plot_strategy_version = str(strategy_version or "1.0")
+        self._plot_instance_id = str(instance_id or "")
+        self._plot_symbol = str(symbol or "")
+        self._plot_timeframe = str(timeframe or "")
+        self._plot_source = str(source or "strategy")
 
     def warmup(self) -> int:
         """Derive warmup from indicator periods (slow/fast/RSI), default 20."""
@@ -150,6 +193,16 @@ class PythonStrategy(StrategyLogic):
         # bars until it fires (cleared below), so a time_exit() set on one bar
         # still exits on a later bar instead of being forgotten each bar.
         self._current_bar_index = view.index
+        self._current_bar_symbol = str(getattr(bar, "symbol", "") or self._plot_symbol or "")
+        self._current_bar_timeframe = str(
+            self._plot_timeframe
+            or getattr(bar, "timeframe", "")
+            or getattr(bar, "bar_size", "")
+            or ""
+        )
+        self._current_bar_timestamp = str(getattr(bar, "timestamp", "") or "") or None
+        if self._current_bar_timestamp:
+            self._bar_timestamps[view.index] = self._current_bar_timestamp
 
         signal = self.on_bar_logic(view)
 
@@ -233,6 +286,44 @@ class PythonStrategy(StrategyLogic):
         self._plot_auto_seq[key] = seq
         return base if seq == 1 else f"{base}#{seq}"
 
+    def _next_sequence_number(self) -> int:
+        seq = self._plot_sequence
+        self._plot_sequence += 1
+        return seq
+
+    def _resolve_bar_context(
+        self,
+        symbol: str,
+        timeframe: str,
+        timestamp: str | None,
+        bar_index: int | None = None,
+    ) -> tuple[str, str, str | None]:
+        eff_symbol = str(symbol or self._current_bar_symbol or "")
+        eff_timeframe = str(timeframe or self._current_bar_timeframe or "")
+        if timestamp is not None:
+            eff_ts: str | None = timestamp
+        elif bar_index is not None and bar_index in self._bar_timestamps:
+            eff_ts = self._bar_timestamps[bar_index]
+        else:
+            eff_ts = self._current_bar_timestamp
+        return eff_symbol, eff_timeframe, eff_ts
+
+    def _plot_identity_kwargs(self, semantic_style: str = "", label: str = "") -> dict[str, object]:
+        name = self._strategy_name()
+        strategy_id = self._plot_strategy_id or name
+        instance_id = self._plot_instance_id or strategy_id
+        return {
+            "run_id": self._plot_run_id,
+            "strategy_id": strategy_id,
+            "strategy_version": self._plot_strategy_version or "1.0",
+            "instance_id": instance_id,
+            "label": str(label or ""),
+            "semantic_style": str(semantic_style or ""),
+            "visibility": True,
+            "source": self._plot_source or "strategy",
+            "sequence_number": self._next_sequence_number(),
+        }
+
     def _store_plot_event(self, event: PlotEvent) -> str:
         """Store one plot event; same-bar events coexist (keyed by event_id).
 
@@ -262,27 +353,36 @@ class PythonStrategy(StrategyLogic):
         extend_bars: int | None = None,
         dependencies: tuple[str, ...] = (),
         timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
+        event_kind: str = "",
     ) -> str:
         name = self._strategy_name()
+        eff_symbol, eff_timeframe, eff_ts = self._resolve_bar_context(
+            symbol, timeframe, timestamp, bar_index=int(bar_index)
+        )
         base = plot_id or f"{plot_type.value.lower()}_{bar_index}"
         pid = base if plot_id else self._next_plot_id(base, bar_index)
-        event_id = make_event_id(name, symbol, timeframe, bar_index, pid)
+        event_id = make_event_id(name, eff_symbol, eff_timeframe, bar_index, pid)
+        ident = self._plot_identity_kwargs(semantic_style=semantic_style, label=label)
         event = PlotEvent(
             event_id=event_id,
             source_strategy=name,
             plot_id=pid,
             plot_type=plot_type,
-            symbol=symbol,
-            timeframe=timeframe,
+            event_kind=event_kind,
+            symbol=eff_symbol,
+            timeframe=eff_timeframe,
             bar_index=int(bar_index),
             price=float(price),
-            timestamp=timestamp,
+            timestamp=eff_ts,
             marker_type=marker_type,
             text=text,
             layer=layer if layer is not None else default_layer(plot_type),
             lifecycle=PlotLifecycle.ACTIVE,
             extend_bars=extend_bars,
             dependencies=tuple(dependencies),
+            **ident,  # type: ignore[arg-type]
         )
         return self._store_plot_event(event)
 
@@ -317,6 +417,8 @@ class PythonStrategy(StrategyLogic):
         timeframe: str = "",
         layer: RenderLayer | None = None,
         timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
     ) -> str:
         """Emit a generic marker (UP_ARROW/DOWN_ARROW/CIRCLE_X/...) at exact coords."""
         return self._emit_point(
@@ -330,6 +432,8 @@ class PythonStrategy(StrategyLogic):
             timeframe=timeframe,
             layer=layer,
             timestamp=timestamp,
+            semantic_style=semantic_style,
+            label=label,
         )
 
     def plot_line(
@@ -344,6 +448,8 @@ class PythonStrategy(StrategyLogic):
         layer: RenderLayer | None = None,
         extend_bars: int | None = None,
         timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
     ) -> str:
         """Emit a generic line segment (visual only)."""
         return self._emit_span(
@@ -358,6 +464,8 @@ class PythonStrategy(StrategyLogic):
             layer=layer,
             extend_bars=extend_bars,
             timestamp=timestamp,
+            semantic_style=semantic_style,
+            label=label,
         )
 
     def _emit_span(
@@ -373,27 +481,34 @@ class PythonStrategy(StrategyLogic):
         layer: RenderLayer | None = None,
         extend_bars: int | None = None,
         timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
     ) -> str:
         name = self._strategy_name()
+        eff_symbol, eff_timeframe, eff_ts = self._resolve_bar_context(
+            symbol, timeframe, timestamp, bar_index=int(start_bar)
+        )
         base = plot_id or f"{plot_type.value.lower()}_{start_bar}_{end_bar}"
         pid = base if plot_id else self._next_plot_id(base, int(start_bar))
-        event_id = make_event_id(name, symbol, timeframe, int(start_bar), pid)
+        event_id = make_event_id(name, eff_symbol, eff_timeframe, int(start_bar), pid)
+        ident = self._plot_identity_kwargs(semantic_style=semantic_style, label=label)
         return self._store_plot_event(
             PlotEvent(
                 event_id=event_id,
                 source_strategy=name,
                 plot_id=pid,
                 plot_type=plot_type,
-                symbol=symbol,
-                timeframe=timeframe,
+                symbol=eff_symbol,
+                timeframe=eff_timeframe,
                 start_bar=int(start_bar),
                 end_bar=int(end_bar),
                 start_price=float(start_price),
                 end_price=float(end_price),
-                timestamp=timestamp,
+                timestamp=eff_ts,
                 text=None,
                 layer=layer if layer is not None else default_layer(plot_type),
                 extend_bars=extend_bars,
+                **ident,  # type: ignore[arg-type]
             )
         )
 
@@ -407,26 +522,33 @@ class PythonStrategy(StrategyLogic):
         layer: RenderLayer | None = None,
         extend_bars: int | None = None,
         timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
     ) -> str:
         """Emit a generic ray (origin bar + price; extend_bars caps visual only)."""
         name = self._strategy_name()
+        eff_symbol, eff_timeframe, eff_ts = self._resolve_bar_context(
+            symbol, timeframe, timestamp, bar_index=int(start_bar)
+        )
         base = plot_id or f"ray_{start_bar}"
         pid = base if plot_id else self._next_plot_id(base, int(start_bar))
-        event_id = make_event_id(name, symbol, timeframe, int(start_bar), pid)
+        event_id = make_event_id(name, eff_symbol, eff_timeframe, int(start_bar), pid)
+        ident = self._plot_identity_kwargs(semantic_style=semantic_style, label=label)
         return self._store_plot_event(
             PlotEvent(
                 event_id=event_id,
                 source_strategy=name,
                 plot_id=pid,
                 plot_type=PlotType.RAY,
-                symbol=symbol,
-                timeframe=timeframe,
+                symbol=eff_symbol,
+                timeframe=eff_timeframe,
                 start_bar=int(start_bar),
                 start_price=float(start_price),
-                timestamp=timestamp,
+                timestamp=eff_ts,
                 text=None,
                 layer=layer if layer is not None else default_layer(PlotType.RAY),
                 extend_bars=extend_bars,
+                **ident,  # type: ignore[arg-type]
             )
         )
 
@@ -441,6 +563,8 @@ class PythonStrategy(StrategyLogic):
         timeframe: str = "",
         layer: RenderLayer | None = None,
         timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
     ) -> str:
         """Emit a generic bounded segment (exact start/end, no extension)."""
         return self._emit_span(
@@ -455,6 +579,8 @@ class PythonStrategy(StrategyLogic):
             layer=layer if layer is not None else RenderLayer.SL_LINE,
             extend_bars=None,
             timestamp=timestamp,
+            semantic_style=semantic_style,
+            label=label,
         )
 
     def plot_zone(
@@ -468,27 +594,34 @@ class PythonStrategy(StrategyLogic):
         timeframe: str = "",
         layer: RenderLayer | None = None,
         timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
     ) -> str:
         """Emit a generic price/time zone rectangle."""
         name = self._strategy_name()
+        eff_symbol, eff_timeframe, eff_ts = self._resolve_bar_context(
+            symbol, timeframe, timestamp, bar_index=int(start_bar)
+        )
         base = plot_id or f"zone_{start_bar}_{end_bar}"
         pid = base if plot_id else self._next_plot_id(base, int(start_bar))
-        event_id = make_event_id(name, symbol, timeframe, int(start_bar), pid)
+        event_id = make_event_id(name, eff_symbol, eff_timeframe, int(start_bar), pid)
+        ident = self._plot_identity_kwargs(semantic_style=semantic_style, label=label)
         return self._store_plot_event(
             PlotEvent(
                 event_id=event_id,
                 source_strategy=name,
                 plot_id=pid,
                 plot_type=PlotType.ZONE,
-                symbol=symbol,
-                timeframe=timeframe,
+                symbol=eff_symbol,
+                timeframe=eff_timeframe,
                 start_bar=int(start_bar),
                 end_bar=int(end_bar),
                 start_price=float(start_price),
                 end_price=float(end_price),
-                timestamp=timestamp,
+                timestamp=eff_ts,
                 text=None,
                 layer=layer if layer is not None else default_layer(PlotType.ZONE),
+                **ident,  # type: ignore[arg-type]
             )
         )
 
@@ -502,6 +635,7 @@ class PythonStrategy(StrategyLogic):
         timeframe: str = "",
         layer: RenderLayer | None = None,
         timestamp: str | None = None,
+        semantic_style: str = "",
     ) -> str:
         """Emit a generic text label (only labels carry text by default)."""
         return self._emit_point(
@@ -514,6 +648,68 @@ class PythonStrategy(StrategyLogic):
             timeframe=timeframe,
             layer=layer,
             timestamp=timestamp,
+            semantic_style=semantic_style,
+            label=str(text),
+        )
+
+    def plot_text(
+        self,
+        bar_index: int | None,
+        price: float,
+        text: str,
+        plot_id: str | None = None,
+        symbol: str = "",
+        timeframe: str = "",
+        layer: RenderLayer | None = None,
+        timestamp: str | None = None,
+        semantic_style: str = "",
+    ) -> str:
+        """Emit a TEXT PlotEvent (universal schema kind ``TEXT``)."""
+        return self._emit_point(
+            PlotType.TEXT,
+            self._current_bar_index if bar_index is None else int(bar_index),
+            float(price),
+            plot_id,
+            text=str(text),
+            symbol=symbol,
+            timeframe=timeframe,
+            layer=layer,
+            timestamp=timestamp,
+            semantic_style=semantic_style,
+            label=str(text),
+        )
+
+    def plot_signal(
+        self,
+        bar_index: int | None,
+        price: float,
+        direction: str = "SELL",
+        plot_id: str | None = None,
+        text: str | None = None,
+        symbol: str = "",
+        timeframe: str = "",
+        layer: RenderLayer | None = None,
+        timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
+    ) -> str:
+        """Emit a SIGNAL PlotEvent (read-only chart signal visual, never places orders)."""
+        dir_upper = str(direction or "SELL").strip().upper()
+        mtype = MarkerType.UP_ARROW if dir_upper == "BUY" else MarkerType.DOWN_ARROW
+        style = semantic_style or ("entry_buy" if dir_upper == "BUY" else "entry_sell")
+        return self._emit_point(
+            PlotType.SIGNAL,
+            self._current_bar_index if bar_index is None else int(bar_index),
+            float(price),
+            plot_id,
+            marker_type=mtype,
+            text=text,
+            symbol=symbol,
+            timeframe=timeframe,
+            layer=layer,
+            timestamp=timestamp,
+            semantic_style=style,
+            label=label or (text or dir_upper),
         )
 
     def plot_level(
@@ -527,28 +723,35 @@ class PythonStrategy(StrategyLogic):
         layer: RenderLayer | None = None,
         extend_bars: int | None = None,
         timestamp: str | None = None,
+        semantic_style: str = "",
+        label: str = "",
     ) -> str:
         """Emit a generic horizontal level (REF/SL style visuals, no semantics)."""
         name = self._strategy_name()
+        eff_symbol, eff_timeframe, eff_ts = self._resolve_bar_context(
+            symbol, timeframe, timestamp, bar_index=int(start_bar)
+        )
         base = plot_id or f"level_{start_bar}"
         pid = base if plot_id else self._next_plot_id(base, int(start_bar))
         last = int(end_bar) if end_bar is not None else int(start_bar)
-        event_id = make_event_id(name, symbol, timeframe, int(start_bar), pid)
+        event_id = make_event_id(name, eff_symbol, eff_timeframe, int(start_bar), pid)
+        ident = self._plot_identity_kwargs(semantic_style=semantic_style, label=label)
         return self._store_plot_event(
             PlotEvent(
                 event_id=event_id,
                 source_strategy=name,
                 plot_id=pid,
                 plot_type=PlotType.HORIZONTAL_LEVEL,
-                symbol=symbol,
-                timeframe=timeframe,
+                symbol=eff_symbol,
+                timeframe=eff_timeframe,
                 start_bar=int(start_bar),
                 end_bar=last,
                 start_price=float(price),
-                timestamp=timestamp,
+                timestamp=eff_ts,
                 text=None,
                 layer=layer if layer is not None else default_layer(PlotType.HORIZONTAL_LEVEL),
                 extend_bars=extend_bars,
+                **ident,  # type: ignore[arg-type]
             )
         )
 
@@ -573,6 +776,10 @@ class PythonStrategy(StrategyLogic):
             "end_price",
             "timestamp",
             "text",
+            "label",
+            "semantic_style",
+            "visibility",
+            "price2",
             "lifecycle",
             "extend_bars",
             "layer",

@@ -10,8 +10,10 @@ import math
 from collections.abc import Callable
 from dataclasses import replace
 from logging import getLogger
+from pathlib import Path
 from threading import RLock
 
+from strategy.manifest import StrategyManifest, build_strategy_manifest
 from strategy.models.definition import EXECUTION_MODE_LABELS, StrategyDefinition
 from strategy.models.parameters import ParameterSpec, StrategyParameters
 from strategy.runtime import StrategyLogic
@@ -41,7 +43,10 @@ class StrategyRegistry:
         self._lock = RLock()
         self._kinds: dict[str, StrategyFactory] = {}
         self._specs: dict[str, tuple[ParameterSpec, ...]] = {}
+        self._logic_classes: dict[str, type] = {}
         self._definitions: dict[str, StrategyDefinition] = {}
+        self._manifests: dict[str, StrategyManifest] = {}
+        self._synced_dirs: set[str] = set()
         # Load-path failures, keyed by strategy identity (storage ``id``, or
         # the built-in name when the record never parsed). Isolation surface:
         # a strategy that cannot be loaded stays VISIBLE with a reason instead
@@ -74,6 +79,7 @@ class StrategyRegistry:
         kind: str,
         factory: StrategyFactory,
         specs: tuple[ParameterSpec, ...],
+        logic_cls: type | None = None,
     ) -> None:
         """Register a strategy implementation under `kind`."""
         with self._lock:
@@ -81,6 +87,8 @@ class StrategyRegistry:
                 raise StrategyRegistryError(f"strategy kind already registered: {kind}")
             self._kinds[kind] = factory
             self._specs[kind] = tuple(specs)
+            if logic_cls is not None:
+                self._logic_classes[kind] = logic_cls
 
     def unregister_kind(self, kind: str) -> None:
         """Remove a registered kind (and its specs); unknown kind raises."""
@@ -89,12 +97,14 @@ class StrategyRegistry:
                 raise StrategyRegistryError(f"unknown strategy kind: {kind}")
             del self._kinds[kind]
             del self._specs[kind]
+            self._logic_classes.pop(kind, None)
 
     def update_kind(
         self,
         kind: str,
         factory: StrategyFactory,
         specs: tuple[ParameterSpec, ...],
+        logic_cls: type | None = None,
     ) -> None:
         """Replace the factory and specs of a registered kind."""
         with self._lock:
@@ -102,6 +112,8 @@ class StrategyRegistry:
                 raise StrategyRegistryError(f"unknown strategy kind: {kind}")
             self._kinds[kind] = factory
             self._specs[kind] = tuple(specs)
+            if logic_cls is not None:
+                self._logic_classes[kind] = logic_cls
 
     def has_kind(self, kind: str) -> bool:
         """True when `kind` is registered."""
@@ -130,7 +142,11 @@ class StrategyRegistry:
 
     # ── definitions ───────────────────────────────────────────────────
 
-    def register_definition(self, definition: StrategyDefinition) -> StrategyDefinition:
+    def register_definition(
+        self,
+        definition: StrategyDefinition,
+        manifest: StrategyManifest | None = None,
+    ) -> StrategyDefinition:
         """Add a configured strategy instance; rejects duplicate ids."""
         with self._lock:
             if definition.id in self._definitions:
@@ -140,11 +156,79 @@ class StrategyRegistry:
             validated = definition.with_params(
                 definition.params.validated(self._specs[definition.kind])
             )
-            self._definitions[definition.id] = validated
+            resolved_manifest = manifest or build_strategy_manifest(
+                validated,
+                self._logic_classes.get(validated.kind),
+            )
+            if resolved_manifest.strategy_id != validated.id:
+                raise ValueError(
+                    f"manifest strategy_id {resolved_manifest.strategy_id!r} "
+                    f"does not match definition id {validated.id!r}"
+                )
+            self._definitions[validated.id] = validated
+            self._manifests[validated.id] = resolved_manifest
             logger.info("Strategy registered: %s (%s)", validated.label, validated.kind)
             return validated
 
     register = register_definition
+
+    def register_manifest(self, manifest: StrategyManifest) -> StrategyManifest:
+        """Explicitly bind or update a validated StrategyManifest for a registered strategy."""
+        with self._lock:
+            defn = self.get(manifest.strategy_id)
+            if manifest.strategy_id != defn.id:
+                raise ValueError(
+                    f"manifest strategy_id {manifest.strategy_id!r} "
+                    f"does not match registered id {defn.id!r}"
+                )
+            self._manifests[defn.id] = manifest
+            return manifest
+
+    def get_manifest(self, strategy_id: str) -> StrategyManifest:
+        """Return the validated StrategyManifest for `strategy_id`."""
+        with self._lock:
+            defn = self.get(strategy_id)
+            manifest = self._manifests.get(defn.id)
+            if manifest is None:
+                manifest = build_strategy_manifest(defn, self._logic_classes.get(defn.kind))
+                self._manifests[defn.id] = manifest
+            return manifest
+
+    def list_manifests(self) -> tuple[StrategyManifest, ...]:
+        """All strategy manifests in registration order."""
+        with self._lock:
+            return tuple(self.get_manifest(defn.id) for defn in self._definitions.values())
+
+    def market_manifests(self) -> tuple[StrategyManifest, ...]:
+        """Manifests for MARKET discovery (never hard-coded in UI)."""
+        return self.list_manifests()
+
+    def create_logic(
+        self,
+        strategy_id: str,
+        param_overrides: StrategyParameters | dict[str, float] | None = None,
+        *,
+        plot_enabled: bool = False,
+    ) -> StrategyLogic:
+        """Instantiate validated strategy logic for `strategy_id`."""
+        with self._lock:
+            defn = self.get(strategy_id)
+            factory = self.factory(defn.kind)
+            specs = self.param_specs(defn.kind)
+            merged_values = dict(defn.params)
+            if param_overrides is not None:
+                merged_values.update({str(k): float(v) for k, v in dict(param_overrides).items()})
+            params = StrategyParameters(merged_values).validated(specs)
+        logic = factory(params)
+        owner_setter = getattr(logic, "set_owner_id", None)
+        if callable(owner_setter):
+            owner_setter(defn.name)
+        plot_setter = getattr(logic, "set_plot_enabled", None)
+        if callable(plot_setter):
+            plot_setter(bool(plot_enabled))
+        else:
+            logic._plot_enabled = bool(plot_enabled)  # type: ignore[attr-defined]
+        return logic
 
     def get(self, strategy_id: str) -> StrategyDefinition:
         """The definition for `strategy_id` (by id or display name)."""
@@ -156,6 +240,7 @@ class StrategyRegistry:
                 clean = clean[:-3].strip()
             target = clean.lower()
             target_norm = target.replace("_", "-").replace(" ", "-")
+            target_compact = target_norm.replace("-", "")
             for defn in self._definitions.values():
                 d_id_norm = defn.id.lower().replace("_", "-").replace(" ", "-")
                 d_name_norm = defn.name.lower().replace("_", "-").replace(" ", "-")
@@ -164,6 +249,8 @@ class StrategyRegistry:
                     or defn.name.lower() == target
                     or d_id_norm == target_norm
                     or d_name_norm == target_norm
+                    or d_id_norm.replace("-", "") == target_compact
+                    or d_name_norm.replace("-", "") == target_compact
                     or (target_norm == "obr-c1c4" and defn.id == "obr-c1c4")
                 ):
                     return defn
@@ -179,11 +266,15 @@ class StrategyRegistry:
                 clean = clean[:-3].strip()
             target = clean.lower()
             target_norm = target.replace("_", "-").replace(" ", "-")
+            target_compact = target_norm.replace("-", "")
             return any(
                 d.id.lower() == target
                 or d.name.lower() == target
                 or d.id.lower().replace("_", "-").replace(" ", "-") == target_norm
                 or d.name.lower().replace("_", "-").replace(" ", "-") == target_norm
+                or d.id.lower().replace("_", "").replace("-", "").replace(" ", "") == target_compact
+                or d.name.lower().replace("_", "").replace("-", "").replace(" ", "")
+                == target_compact
                 or (target_norm == "obr-c1c4" and d.id == "obr-c1c4")
                 for d in self._definitions.values()
             )
@@ -211,6 +302,7 @@ class StrategyRegistry:
         with self._lock:
             if strategy_id not in self._definitions:
                 raise StrategyRegistryError(f"unknown strategy: {strategy_id}")
+            self._manifests.pop(strategy_id, None)
             return self._definitions.pop(strategy_id)
 
     def set_enabled(self, strategy_id: str, enabled: bool) -> StrategyDefinition:
@@ -269,6 +361,9 @@ class StrategyRegistry:
                 last_error="",
             )
             self._definitions[copy.id] = copy
+            self._manifests[copy.id] = build_strategy_manifest(
+                copy, self._logic_classes.get(copy.kind)
+            )
             self._load_errors.pop(copy.id, None)
             logger.info("Strategy duplicated: %s → %s", source.id, copy.id)
             return copy
@@ -298,6 +393,9 @@ class StrategyRegistry:
         required_warmup_bars: int = 0,
         required_capabilities: tuple[str, ...] = (),
         supported_modes: tuple[str, ...] = EXECUTION_MODE_LABELS,
+        plot_capabilities: tuple[str, ...] | None = None,
+        market_visualization_supported: bool | None = None,
+        deterministic: bool | None = None,
     ) -> StrategyDefinition:
         """Create or update a strategy in the registry with automatic compiler registration."""
         from strategy.language.compiler import compile_strategy
@@ -311,9 +409,19 @@ class StrategyRegistry:
                 return compiled.create_logic(params, owner_id=name)
 
             if kind_name in self._kinds:
-                self.update_kind(kind_name, factory, compiled.param_specs)
+                self.update_kind(
+                    kind_name,
+                    factory,
+                    compiled.param_specs,
+                    logic_cls=compiled.strategy_class,
+                )
             else:
-                self.register_kind(kind_name, factory, compiled.param_specs)
+                self.register_kind(
+                    kind_name,
+                    factory,
+                    compiled.param_specs,
+                    logic_cls=compiled.strategy_class,
+                )
 
             strategy_slug = name.lower().replace(" ", "-")
             existing = None
@@ -354,6 +462,13 @@ class StrategyRegistry:
                 last_error="",
             )
             self._definitions[strat_id] = definition
+            self._manifests[strat_id] = build_strategy_manifest(
+                definition,
+                self._logic_classes.get(kind_name),
+                plot_capabilities=plot_capabilities,
+                market_visualization_supported=market_visualization_supported,
+                deterministic=deterministic,
+            )
             self._load_errors.pop(strat_id, None)
             return definition
 
@@ -365,6 +480,23 @@ class StrategyRegistry:
             self._definitions[defn.id] = updated
             return updated
 
+    @staticmethod
+    def _normalize_dir_key(data_dir=None) -> str:
+        if data_dir is None:
+            return "__default__"
+        try:
+            return str(Path(data_dir).expanduser().resolve())
+        except Exception:
+            return str(data_dir)
+
+    def sync_storage_if_needed(self, data_dir=None) -> None:
+        """Synchronize `data_dir` only if this registry has not yet synced it."""
+        dir_key = self._normalize_dir_key(data_dir)
+        with self._lock:
+            if dir_key in self._synced_dirs:
+                return
+        self.sync_storage(data_dir)
+
     def sync_storage(self, data_dir=None) -> None:
         """Synchronize file-backed storage and built-in strategies into canonical registry.
 
@@ -375,6 +507,8 @@ class StrategyRegistry:
         """
         from strategy.builtins import builtin_source, list_builtins
         from strategy.language.storage import list_strategy_records
+
+        dir_key = self._normalize_dir_key(data_dir)
 
         # 1. Sync built-in strategies
         for b in list_builtins():
@@ -419,9 +553,12 @@ class StrategyRegistry:
                     code=rec.code,
                     version=rec.version,
                     status=rec.status,
+                    timeframe=str(getattr(rec, "timeframe", "") or ""),
                 )
             except Exception as exc:
                 self._record_load_error(rec.id or rec.name, "strategy record load", exc)
+        with self._lock:
+            self._synced_dirs.add(dir_key)
 
 
 # ── Canonical OBR C1C4 Authority ──────────────────────────────────────
@@ -634,6 +771,8 @@ def get_strategy_registry(data_dir=None) -> StrategyRegistry:
             reg.register_definition(create_obr_c1c4_definition())
             reg.sync_storage(data_dir)
             _GLOBAL_REGISTRY = reg
+        elif data_dir is not None:
+            _GLOBAL_REGISTRY.sync_storage_if_needed(data_dir)
         return _GLOBAL_REGISTRY
 
 

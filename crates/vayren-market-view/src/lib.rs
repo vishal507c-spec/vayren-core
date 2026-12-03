@@ -273,6 +273,20 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
             .collect(),
     ));
     ui.set_active_label(view.active_label.into());
+    ui.set_strategy_status(MarketStrategyStatus {
+        visible: view.strategy_status.visible,
+        strategy: view.strategy_status.strategy.into(),
+        symbol: view.strategy_status.symbol.into(),
+        timeframe: view.strategy_status.timeframe.into(),
+        runtime_status: view.strategy_status.runtime_status.into(),
+        events_generated: view.strategy_status.events_generated,
+        events_rendered: view.strategy_status.events_rendered,
+        last_event_time: view.strategy_status.last_event_time.into(),
+        last_error: view.strategy_status.last_error.into(),
+        data_status: view.strategy_status.data_status.into(),
+        message: view.strategy_status.message.into(),
+        tone: view.strategy_status.tone,
+    });
     ui.set_trade_context(MarketTradeContext {
         visible: view.trade_context.visible,
         trade: view.trade_context.trade.into(),

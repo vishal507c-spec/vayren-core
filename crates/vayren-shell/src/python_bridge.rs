@@ -130,6 +130,17 @@ pub enum BackendCommand {
         timeframe: Option<String>,
         limit: Option<i64>,
     },
+    /// Route a central `indicator:*` chart action through MarketStrategyService
+    /// and return an updated read-only Market snapshot.
+    MarketAction {
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeframe: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<i64>,
+    },
     GetDownloadSnapshot,
     /// Forward SYSTEM's verified remote broker session to the local worker so
     /// Historical Download reads the exact same verified broker state/version.
@@ -1092,5 +1103,21 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(result.unwrap_err().0.contains("closed the stream"));
+    }
+
+    #[test]
+    fn market_action_command_serializes_cleanly() {
+        let cmd = BackendCommand::MarketAction {
+            action: "indicator:add:OBR C1C4".to_string(),
+            symbol: Some("TEXRAIL".to_string()),
+            timeframe: Some("30m".to_string()),
+            limit: Some(500),
+        };
+        let raw = serde_json::to_value(&cmd).expect("serialize");
+        assert_eq!(raw["type"], "market_action");
+        assert_eq!(raw["action"], "indicator:add:OBR C1C4");
+        assert_eq!(raw["symbol"], "TEXRAIL");
+        assert_eq!(raw["timeframe"], "30m");
+        assert_eq!(raw["limit"], 500);
     }
 }

@@ -1040,6 +1040,7 @@ class Strategy(PythonStrategy):
         )
         self.engine = OBREngine(self.cfg)
         self._ref_plotted_day = None
+        self._invalidation_plotted_day = None
 
     @property
     def slPrice(self) -> float | None:
@@ -1072,13 +1073,15 @@ class Strategy(PythonStrategy):
 
         # Reference-candle visual marking (mirrors the Pine indicator's
         # REF HIGH / REF LOW lines) through the Strategy Lab plot API.
-        if getattr(self, "_plot_enabled", False) and eng.refSet and eng.refBar == bar.bar_index:
+        if self.plot_enabled and eng.refSet and eng.refBar == bar.bar_index:
             self.plot_ray(
                 view.index,
                 float(cast(float, eng.refHigh)),
                 plot_id="ref_high",
                 symbol=view.bar.symbol,
                 extend_bars=self.extendBars,
+                semantic_style="reference_high",
+                label="REF H",
             )
             self.plot_ray(
                 view.index,
@@ -1086,6 +1089,8 @@ class Strategy(PythonStrategy):
                 plot_id="ref_low",
                 symbol=view.bar.symbol,
                 extend_bars=self.extendBars,
+                semantic_style="reference_low",
+                label="REF L",
             )
 
         # Same-bar entry+exit (Pine entered AND exited on this bar, e.g. the
@@ -1121,12 +1126,12 @@ class Strategy(PythonStrategy):
         # TradingView-like visuals. READ-ONLY: engine pulses/state only, and
         # driven by the RAW pulses (not the host-limited mapping above), so
         # the chart shows Pine events even for 0-hold same-bar round trips.
-        if getattr(self, "_plot_enabled", False):
-            self._plot_obr_visuals(view, eng)
+        if self.plot_enabled:
+            self._plot_obr_visuals(view, eng, bar)
 
         return entry_signal
 
-    def _plot_obr_visuals(self, view, eng):
+    def _plot_obr_visuals(self, view, eng, bar=None):
         """Emit universal PlotEvents for engine events (visuals only).
 
         Every coordinate below is an engine pulse/state field - no OBR
@@ -1156,6 +1161,7 @@ class Strategy(PythonStrategy):
                     plot_id=f"buy_{idx}",
                     symbol=symbol,
                     text=entry_text,
+                    semantic_style="entry_buy",
                 )
             elif eng.entryEventDir == SIGNAL_SELL:
                 self.plot_marker(
@@ -1165,6 +1171,7 @@ class Strategy(PythonStrategy):
                     plot_id=f"sell_{idx}",
                     symbol=symbol,
                     text=entry_text,
+                    semantic_style="entry_sell",
                 )
             # NOTE: SL has NO chart visual (spec: SL invisible) - the engine
             # still owns slPrice/SL detection/exits; only plotting is skipped.
@@ -1181,6 +1188,7 @@ class Strategy(PythonStrategy):
                         MarkerType.DIAMOND,
                         plot_id=f"time_{idx}",
                         symbol=symbol,
+                        semantic_style="exit_time",
                     )
                 else:
                     # EOD: blue up arrow with owner-supplied price + signed PnL.
@@ -1192,6 +1200,7 @@ class Strategy(PythonStrategy):
                         plot_id=f"eod_{idx}",
                         symbol=symbol,
                         text=(f"EOD {float(eng.exitEventVisPrice):.2f} {float(pnl):+.2f}"),
+                        semantic_style="exit_eod",
                     )
         if eng.ntEventNow:
             self.plot_marker(
@@ -1200,4 +1209,17 @@ class Strategy(PythonStrategy):
                 MarkerType.CIRCLE_X,
                 plot_id=f"no_trade_{idx}",
                 symbol=symbol,
+                semantic_style="no_trade",
+            )
+        if eng.ccInvalidated and bar is not None and self._invalidation_plotted_day != bar.date_key:
+            self._invalidation_plotted_day = bar.date_key
+            ref_h = float(eng.refHigh) if eng.refHigh is not None else float(bar.high)
+            self.plot_marker(
+                idx,
+                ref_h,
+                MarkerType.CIRCLE_X,
+                plot_id=f"invalidated_{idx}",
+                symbol=symbol,
+                semantic_style="invalidation",
+                label="INV",
             )
