@@ -282,12 +282,19 @@ def _merge_strategy_overlay(
     explicit_strategy = str(command.get("strategy") or command.get("strategy_id") or "").strip()
     explicit_action = str(command.get("indicator_action") or command.get("action") or "").strip()
     explicit_multi = command.get("active_strategies")
+    restore_payload = command.get("restore")
 
-    if svc is None and (explicit_strategy or explicit_action or explicit_multi):
+    if svc is None and (
+        explicit_strategy or explicit_action or explicit_multi or isinstance(restore_payload, dict)
+    ):
         svc = MarketStrategyService(strategy_dir=strategy_dir)
         ephemeral = True
 
     if svc is not None:
+        # One-shot authoritative restore runs before any explicit action on the
+        # same command, so a restored row and an add never double-apply.
+        if isinstance(restore_payload, dict):
+            svc.restore(restore_payload, strategy_dir=strategy_dir)
         if ephemeral:
             if explicit_multi and isinstance(explicit_multi, (list, tuple)):
                 for item in explicit_multi:

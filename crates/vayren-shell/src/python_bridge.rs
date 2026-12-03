@@ -129,6 +129,10 @@ pub enum BackendCommand {
         symbol: Option<String>,
         timeframe: Option<String>,
         limit: Option<i64>,
+        /// One-shot versioned `market_chart` restore payload. Omitted on all
+        /// subsequent fetches; the Python service treats it authoritatively.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<serde_json::Value>,
     },
     /// Route a central `indicator:*` chart action through MarketStrategyService
     /// and return an updated read-only Market snapshot.
@@ -140,6 +144,15 @@ pub enum BackendCommand {
         timeframe: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<i64>,
+        /// Explicit restore retry payload (normally only the startup snapshot
+        /// carries it). Idempotent: replaces, never appends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<serde_json::Value>,
+        /// Visible bar window for viewport-only recompiles (no strategy rerun).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible_start: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible_end: Option<i64>,
     },
     GetDownloadSnapshot,
     /// Forward SYSTEM's verified remote broker session to the local worker so
@@ -743,6 +756,7 @@ mod tests {
             symbol: Some("RELIANCE".to_string()),
             timeframe: None,
             limit: Some(150),
+            restore: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(
@@ -1112,6 +1126,9 @@ mod tests {
             symbol: Some("TEXRAIL".to_string()),
             timeframe: Some("30m".to_string()),
             limit: Some(500),
+            restore: None,
+            visible_start: None,
+            visible_end: None,
         };
         let raw = serde_json::to_value(&cmd).expect("serialize");
         assert_eq!(raw["type"], "market_action");

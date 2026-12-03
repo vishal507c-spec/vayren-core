@@ -157,6 +157,24 @@ class MarketPlotRunRecord:
         }
 
 
+@dataclass
+class _RuntimeSession:
+    """In-memory per-strategy execution session.
+
+    Holds the live logic instance plus the exact closed-bar prefix it has
+    already consumed, so an appended candle replays only the new bar instead
+    of the whole history. Truncation/reorder/param changes rebuild cleanly.
+    """
+
+    logic: Any
+    sim_state: StrategyState
+    closed_count: int
+    prefix_hash: str
+    last_bar: tuple[str, float]
+    warmup: int
+    validated_params: StrategyParameters
+
+
 @dataclass(frozen=True)
 class MarketStrategyRunResult:
     """Complete read-only MARKET strategy visualization outcome."""
@@ -194,6 +212,10 @@ class MarketStrategyRuntime:
         self._registry = registry
         self._run_history: deque[MarketPlotRunRecord] = deque(maxlen=max(1, int(max_history)))
         self._last_result: MarketStrategyRunResult | None = None
+        # Bounded session cache: key = (strategy_id, version, symbol, timeframe,
+        # config_hash). Reused only for a strict appended-candle prefix match.
+        self._sessions: dict[tuple[str, str, str, str, str], _RuntimeSession] = {}
+        self._max_sessions = 8
 
     @property
     def registry(self) -> StrategyRegistry:
@@ -518,24 +540,56 @@ class MarketStrategyRuntime:
             data_snapshot_ver,
         )
 
+        # Incremental session: an appended closed candle replays only the new
+        # bar. Any truncation, reorder, symbol/timeframe/param/version change
+        # falls through to a clean rebuild (never duplicate history).
+        session_key = (
+            manifest.strategy_id,
+            manifest.strategy_version,
+            clean_sym.upper(),
+            clean_tf.lower(),
+            config_hash,
+        )
+        session = self._sessions.get(session_key)
+        reuse = False
+        start_index = 0
+        if session is not None and session.closed_count <= len(closed_bars):
+            prefix = closed_bars[: session.closed_count]
+            prefix_ok = session.closed_count == 0 or (
+                session.prefix_hash == _hash_bars(prefix, clean_sym, clean_tf)
+                and session.last_bar == (prefix[-1].timestamp, float(prefix[-1].close))
+            )
+            if prefix_ok:
+                reuse = True
+                start_index = session.closed_count
+
         # Instantiate read-only strategy logic with explicit plot capability enabled.
         try:
-            logic = reg.create_logic(
-                definition.id,
-                param_overrides=validated_params,
-                plot_enabled=True,
-            )
-            ctx_setter = getattr(logic, "set_plot_context", None)
-            if callable(ctx_setter):
-                ctx_setter(
-                    run_id=run_id,
-                    strategy_id=manifest.strategy_id,
-                    strategy_version=manifest.strategy_version,
-                    instance_id=f"{manifest.strategy_id}:{clean_sym}:{clean_tf}",
-                    symbol=clean_sym,
-                    timeframe=clean_tf,
-                    source="market_runtime",
+            if reuse:
+                assert session is not None
+                logic = session.logic
+                sim_state = session.sim_state
+                warmup = session.warmup
+            else:
+                logic = reg.create_logic(
+                    definition.id,
+                    param_overrides=validated_params,
+                    plot_enabled=True,
                 )
+                ctx_setter = getattr(logic, "set_plot_context", None)
+                if callable(ctx_setter):
+                    ctx_setter(
+                        run_id=run_id,
+                        strategy_id=manifest.strategy_id,
+                        strategy_version=manifest.strategy_version,
+                        instance_id=f"{manifest.strategy_id}:{clean_sym}:{clean_tf}",
+                        symbol=clean_sym,
+                        timeframe=clean_tf,
+                        source="market_runtime",
+                    )
+                warmup = max(manifest.required_warmup_bars, max(0, int(logic.warmup() or 0)))
+                sim_state = StrategyState()
+                start_index = 0
         except Exception as exc:
             err = str(exc) or exc.__class__.__name__
             ended_iso = datetime.now(UTC).isoformat()
@@ -575,11 +629,10 @@ class MarketStrategyRuntime:
                 record=rec,
             )
 
-        # Replay bars in strict read-only order using BarView lookahead protection.
-        warmup = max(manifest.required_warmup_bars, max(0, int(logic.warmup() or 0)))
-        sim_state = StrategyState()
+        # Replay only unconsumed bars in strict read-only order using BarView
+        # lookahead protection.
         try:
-            for index in range(len(closed_bars)):
+            for index in range(start_index, len(closed_bars)):
                 view = BarView(
                     bars=closed_bars,
                     index=index,
@@ -596,6 +649,7 @@ class MarketStrategyRuntime:
                     ):
                         sim_state = StrategyState()
         except Exception as exc:
+            self._sessions.pop(session_key, None)
             err = str(exc) or exc.__class__.__name__
             ended_iso = datetime.now(UTC).isoformat()
             rec = MarketPlotRunRecord(
@@ -633,6 +687,22 @@ class MarketStrategyRuntime:
                 ),
                 record=rec,
             )
+
+        last_closed = closed_bars[-1]
+        # Reinsert so the active session is the most recently used (eviction
+        # below drops the oldest key first).
+        self._sessions.pop(session_key, None)
+        self._sessions[session_key] = _RuntimeSession(
+            logic=logic,
+            sim_state=sim_state,
+            closed_count=len(closed_bars),
+            prefix_hash=data_snapshot_ver,
+            last_bar=(last_closed.timestamp, float(last_closed.close)),
+            warmup=warmup,
+            validated_params=validated_params,
+        )
+        while len(self._sessions) > self._max_sessions:
+            self._sessions.pop(next(iter(self._sessions)))
 
         raw_events = tuple(getattr(logic, "get_plot_events", lambda: ())() or ())
         muted_bars = tuple(getattr(logic, "get_muted_signal_bars", lambda: ())() or ())

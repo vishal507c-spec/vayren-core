@@ -84,8 +84,12 @@ export struct MarketTimeframe {
 }
 
 export struct MarketIndicator {
+    id: string,
     name: string,
     visible: bool,
+    order: int,
+    available: bool,
+    error: string,
 }
 
 // One market-status row (legacy `MarketStatusPanel` grid parity): key + value
@@ -163,6 +167,13 @@ export struct MarketStrategyStatus {
     data-status: string,
     message: string,
     tone: int,
+    restore-status: string,
+    restored-count: int,
+    unavailable-count: int,
+    restore-message: string,
+    last-restore-error: string,
+    plot-revision: int,
+    plots-unchanged: bool,
 }
 
 // â”€â”€ Historical-Download console bindings (mirrors Rust DownloadView) â”€â”€
@@ -1014,6 +1025,8 @@ component IndicatorIconBtn inherits Rectangle {
 component IndicatorBarRow inherits Rectangle {
     in property <string> name;
     in property <bool> shown: true;
+    in property <bool> available: true;
+    in property <string> error: "";
     callback toggle();
     callback settings();
     callback remove();
@@ -1025,19 +1038,27 @@ component IndicatorBarRow inherits Rectangle {
         padding-right: VayrenDesign.sp-sm;
         Text {
             text: root.name;
-            color: root.shown ? VayrenPalette.text : VayrenPalette.muted;
+            color: root.available ? (root.shown ? VayrenPalette.text : VayrenPalette.muted)
+                : VayrenPalette.faint;
             font-size: VayrenDesign.fs-small;
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;
         }
-        // The ONLY three actions: eye Â· settings Â· delete.
-        IndicatorIconBtn {
+        if !root.available: Text {
+            text: "unavailable";
+            color: VayrenPalette.amber;
+            font-size: VayrenDesign.fs-label;
+            vertical-alignment: center;
+        }
+        // The ONLY three actions: eye Â· settings Â· delete. A saved id that
+        // cannot be resolved keeps the row visible but only delete is active.
+        if root.available: IndicatorIconBtn {
             kind: root.shown ? "eye" : "eye_off";
             active: root.shown;
             picked => { root.toggle(); }
         }
-        IndicatorIconBtn {
+        if root.available: IndicatorIconBtn {
             kind: "settings";
             picked => { root.settings(); }
         }
@@ -3077,6 +3098,21 @@ export component MarketScreen inherits Rectangle {
                                 min-width: 0px;
                                 overflow: elide;
                             }
+                            if root.strategy-status.restore-status != "": Text {
+                                text: root.strategy-status.restore-status
+                                    + (root.strategy-status.restored-count > 0
+                                        ? " " + root.strategy-status.restored-count : "")
+                                    + (root.strategy-status.unavailable-count > 0
+                                        ? " · " + root.strategy-status.unavailable-count + " unavailable" : "");
+                                color: root.strategy-status.restore-status == "RESTORE_ERROR"
+                                    ? VayrenPalette.neg
+                                    : root.strategy-status.restore-status == "UNAVAILABLE"
+                                        ? VayrenPalette.amber : VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                vertical-alignment: center;
+                                min-width: 0px;
+                                overflow: elide;
+                            }
                             Text {
                                 text: "Gen " + root.strategy-status.events-generated
                                     + " · Ren " + root.strategy-status.events-rendered;
@@ -3448,6 +3484,8 @@ export component MarketScreen inherits Rectangle {
                                     for ir in root.indicator-rows: IndicatorBarRow {
                                         name: ir.name;
                                         shown: ir.visible;
+                                        available: ir.available;
+                                        error: ir.error;
                                         toggle => { root.toggle-indicator-visible(ir.name); }
                                         settings => { root.settings-popup(true, ir.name); }
                                         remove => { root.remove-indicator(ir.name); }

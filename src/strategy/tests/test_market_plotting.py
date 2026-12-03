@@ -164,6 +164,34 @@ class WarmupStrategy(PythonStrategy):
         return None
 """
 
+# Text encodes the number of `on_bar_logic` calls at the time the bar was
+# processed. Replaying history therefore REWRITES earlier texts; a true
+# incremental append leaves every prefix text byte-identical.
+COUNTING_STRATEGY_SOURCE = """
+from strategy.models.plot_event import MarkerType
+from strategy.strategies.base import PythonStrategy
+
+
+class CountingStrategy(PythonStrategy):
+    MARKET_TIMEFRAMES = ("30m",)
+    PLOT_CAPABILITIES = ("MARKER",)
+    bars_seen = 0
+
+    def warmup(self):
+        return 0
+
+    def on_bar_logic(self, view):
+        type(self).bars_seen += 1
+        self.plot_marker(
+            view.index,
+            float(view.bar.close),
+            MarkerType.DOT,
+            plot_id=f"c_{view.index}",
+            text=f"{view.index}:{type(self).bars_seen}",
+        )
+        return None
+"""
+
 
 def _make_30m_bars(
     symbol: str = "TEXRAIL",
@@ -609,3 +637,87 @@ def test_15_16_17_read_only_exception_warmup_and_zero_events() -> None:
     warming = rt.run("warmup-strategy", "TEXRAIL", "30m", bars[:3])
     assert warming.status == WARMING_UP
     assert warming.events_generated == 0
+
+
+def _counting_runtime() -> tuple[MarketStrategyRuntime, str]:
+    reg = StrategyRegistry()
+    reg.create_or_update("CountingStrategy", COUNTING_STRATEGY_SOURCE, timeframe="30m")
+    return MarketStrategyRuntime(registry=reg), "counting-strategy"
+
+
+def test_14_identical_snapshot_reuses_session_without_replaying_bars() -> None:
+    bars = _make_30m_bars(days=1)
+    rt, sid = _counting_runtime()
+    first = rt.run(sid, "TEXRAIL", "30m", bars)
+    assert first.status == PLOTS_RENDERED
+    texts = [m["text"] for m in first.compiled.strategy_markers]
+    expected = [f"{index}:{index + 1}" for index in range(len(bars))]
+    assert texts == expected, "fresh run processes every bar exactly once"
+
+    second = rt.run(sid, "TEXRAIL", "30m", bars)
+    assert [m["text"] for m in second.compiled.strategy_markers] == texts
+    assert [e.event_id for e in second.events] == [e.event_id for e in first.events]
+    assert second.run_record is not None and first.run_record is not None
+    assert second.run_record.run_id == first.run_record.run_id
+
+
+def test_14b_appended_closed_candle_replays_only_the_new_bar() -> None:
+    bars = _make_30m_bars(days=2)
+    rt, sid = _counting_runtime()
+    first = rt.run(sid, "TEXRAIL", "30m", bars[:-1])
+    prefix = [m["text"] for m in first.compiled.strategy_markers]
+    assert len(prefix) == len(bars) - 1
+
+    second = rt.run(sid, "TEXRAIL", "30m", bars)
+    texts = [m["text"] for m in second.compiled.strategy_markers]
+    assert texts[: len(prefix)] == prefix, "consumed history must not replay"
+    assert len(texts) == len(bars)
+    assert texts[-1] == f"{len(bars) - 1}:{len(bars)}", "only the appended bar ran"
+    assert len({e.event_id for e in second.events}) == len(bars)
+
+
+def test_14c_truncation_and_reorder_rebuild_instead_of_reusing() -> None:
+    bars = _make_30m_bars(days=1)
+    rt, sid = _counting_runtime()
+    full = rt.run(sid, "TEXRAIL", "30m", bars)
+    full_first_text = full.compiled.strategy_markers[0]["text"]
+
+    truncated = rt.run(sid, "TEXRAIL", "30m", bars[:5])
+    assert truncated.status == PLOTS_RENDERED
+    assert len(truncated.compiled.strategy_markers) == 5
+    assert truncated.compiled.strategy_markers[0]["text"] != full_first_text, "rebuild ran history"
+
+    reordered = rt.run(sid, "TEXRAIL", "30m", (bars[2], bars[0], bars[1]))
+    assert reordered.status == PLOT_ERROR
+    assert reordered.events == ()
+
+    again = rt.run(sid, "TEXRAIL", "30m", bars)
+    assert len(again.events) == len(bars)
+    assert len({e.event_id for e in again.events}) == len(again.events)
+
+
+def test_14d_symbol_and_timeframe_changes_use_distinct_sessions() -> None:
+    bars = _make_30m_bars(days=1)
+    rt, sid = _counting_runtime()
+    tex = rt.run(sid, "TEXRAIL", "30m", bars)
+    infy_bars = _make_30m_bars(symbol="INFY", days=1)
+    infy = rt.run(sid, "INFY", "30m", infy_bars)
+    assert infy.status == PLOTS_RENDERED
+    assert all(e.symbol == "INFY" for e in infy.events)
+    assert infy.compiled.strategy_markers[0]["text"] == f"0:{len(bars) + 1}", "new key rebuilds"
+
+    tex_again = rt.run(sid, "TEXRAIL", "30m", bars)
+    assert [m["text"] for m in tex_again.compiled.strategy_markers] == [
+        m["text"] for m in tex.compiled.strategy_markers
+    ], "the original session was retained untouched"
+
+    # A timeframe-capable strategy uses a distinct 15m session, never mixing
+    # its bar indices into the 30m session.
+    rt.registry.create_or_update("DummyStrategy", DUMMY_STRATEGY_SOURCE, timeframe="30m")
+    fifteen_bars = _make_30m_bars(days=1, timeframe="15m")
+    fifteen = rt.run("dummy-strategy", "TEXRAIL", "15m", fifteen_bars)
+    assert fifteen.status == PLOTS_RENDERED
+    assert all(e.timeframe == "15m" for e in fifteen.events)
+    thirty = rt.run("dummy-strategy", "TEXRAIL", "30m", _make_30m_bars(days=1))
+    assert thirty.status == PLOTS_RENDERED
+    assert all(e.timeframe == "30m" for e in thirty.events)

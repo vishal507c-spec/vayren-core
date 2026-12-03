@@ -75,8 +75,17 @@ pub struct StrategyWatchlist {
 /// visible flag (crossed eye hides rendering, name stays).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndicatorEntry {
+    /// Canonical backend strategy/indicator id (empty until the first
+    /// authoritative snapshot confirms an optimistic add).
+    pub id: String,
     pub name: String,
     pub visible: bool,
+    /// Deterministic display order from the backend's authoritative rows.
+    pub order: i32,
+    /// False = saved id could not be resolved; the row stays visible so the
+    /// user can inspect/remove it without losing the rest of the chart.
+    pub available: bool,
+    pub error: String,
 }
 
 /// One editable indicator parameter as the native settings panel renders it.
@@ -206,6 +215,15 @@ pub struct StrategyStatus {
     pub data_status: String,
     pub message: String,
     pub tone: String,
+    /// Restore lifecycle facts (RESTORING/READY/UNAVAILABLE/RESTORE_ERROR).
+    pub restore_status: String,
+    pub restored_count: i32,
+    pub unavailable_count: i32,
+    pub restore_message: String,
+    pub last_restore_error: String,
+    /// Plot revision/diff contract: unchanged output must not replace arrays.
+    pub plot_revision: i64,
+    pub plots_unchanged: bool,
 }
 
 /// Projected compact status bar bound into Slint `MarketStrategyStatus`.
@@ -223,6 +241,13 @@ pub struct StrategyStatusView {
     pub data_status: String,
     pub message: String,
     pub tone: i32,
+    pub restore_status: String,
+    pub restored_count: i32,
+    pub unavailable_count: i32,
+    pub restore_message: String,
+    pub last_restore_error: String,
+    pub plot_revision: i64,
+    pub plots_unchanged: bool,
 }
 
 /// legacy `_PLOT_COLORS` rotation as Slint color codes
@@ -757,6 +782,18 @@ impl MarketState {
     /// bounds are exact — no integer rounding ever shifts the viewport.
     fn clamp_first(&self, first: f64) -> f64 {
         first.clamp(0.0, self.max_pan_first() as f64)
+    }
+
+    /// Apply saved viewport preferences after bars load. Follow-latest snaps to
+    /// the live edge; a pinned viewport is clamped into the real bar range.
+    pub fn restore_viewport(&mut self, first: f64, count: usize, follow_latest: bool) {
+        self.count = count.clamp(10, 10_000);
+        self.follow_latest = follow_latest;
+        self.first = if follow_latest {
+            self.max_first() as f64
+        } else {
+            self.clamp_first(first)
+        };
     }
 
     /// Leftmost whole bar index the viewport touches (`first` is fractional).
@@ -1562,8 +1599,12 @@ impl MarketState {
                     return true;
                 }
                 self.indicators.push(IndicatorEntry {
+                    id: String::new(),
                     name: key,
                     visible: true,
+                    order: self.indicators.len() as i32,
+                    available: true,
+                    error: String::new(),
                 });
                 true
             }
@@ -1611,6 +1652,26 @@ impl MarketState {
                 let key = normalize_indicator_name(&name);
                 let known = self.indicators.iter().any(|e| e.name == key);
                 if known {
+                    // Keep the retained parameter rows in lockstep with the
+                    // commit so the persistence snapshot is durable immediately
+                    // instead of waiting for the next backend snapshot.
+                    let mut rows = self
+                        .indicator_params
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| self.settings_rows.clone());
+                    for edited in &self.settings_rows {
+                        if let Some(row) = rows.iter_mut().find(|r| r.key == edited.key) {
+                            if edited.value.is_finite() {
+                                let lo = row.min.min(row.max);
+                                let hi = row.min.max(row.max);
+                                row.value = edited.value.clamp(lo, hi);
+                            }
+                        }
+                    }
+                    if !rows.is_empty() {
+                        self.indicator_params.insert(key.clone(), rows);
+                    }
                     self.settings_open = false;
                     self.settings_name.clear();
                     self.settings_rows.clear();
@@ -1626,8 +1687,11 @@ impl MarketState {
                 // rows with the strategy defaults). The local SPEC must
                 // survive: removing it emptied the panel and disabled SAVE
                 // until the next snapshot, so a parameter could not be set at
-                // all for the rest of the session.
+                // all for the rest of the session. Keep the open panel buffer,
+                // but drop the retained override rows so an immediate settings
+                // save records defaults rather than resurrecting the override.
                 self.settings_rows = self.indicator_params.get(&key).cloned().unwrap_or_default();
+                self.indicator_params.remove(&key);
                 true
             }
             MarketAction::RemoveIndicator(name) => {
@@ -1650,8 +1714,12 @@ impl MarketState {
                     entry.visible = true;
                 } else {
                     self.indicators.push(IndicatorEntry {
+                        id: String::new(),
                         name: key,
                         visible: true,
+                        order: self.indicators.len() as i32,
+                        available: true,
+                        error: String::new(),
                     });
                 }
                 true
@@ -2766,8 +2834,12 @@ pub struct AxisTick {
 /// One floating indicator-bar row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndicatorRow {
+    pub id: String,
     pub name: String,
     pub visible: bool,
+    pub order: i32,
+    pub available: bool,
+    pub error: String,
 }
 
 /// One popup row: section headers are non-selectable labels.
@@ -4213,8 +4285,12 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             .indicators
             .iter()
             .map(|e| IndicatorRow {
+                id: e.id.clone(),
                 name: e.name.clone(),
                 visible: e.visible,
+                order: e.order,
+                available: e.available,
+                error: e.error.clone(),
             })
             .collect()
     };
@@ -4342,6 +4418,13 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             data_status: state.strategy_status.data_status.clone(),
             message: state.strategy_status.message.clone(),
             tone,
+            restore_status: state.strategy_status.restore_status.clone(),
+            restored_count: state.strategy_status.restored_count,
+            unavailable_count: state.strategy_status.unavailable_count,
+            restore_message: state.strategy_status.restore_message.clone(),
+            last_restore_error: state.strategy_status.last_restore_error.clone(),
+            plot_revision: state.strategy_status.plot_revision,
+            plots_unchanged: state.strategy_status.plots_unchanged,
         }
     };
 
@@ -4479,6 +4562,9 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
     // section in that case is what left a stale ray/series drawn on the chart
     // after a reload whose payload had no overlay keys.
     let full_snapshot = value.get("bars").is_some();
+    // Diff contract: when the backend says plot output did not change, a full
+    // snapshot must keep the existing overlay arrays instead of clearing them.
+    let plots_unchanged = snap_bool(value, "plots_unchanged").unwrap_or(false);
     if let Some(rows) = value.get("symbols").and_then(|v| v.as_array()) {
         state.symbols = rows
             .iter()
@@ -4643,7 +4729,31 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
         }
     }
     let authoritative_indicators = snap_bool(value, "indicators_authoritative").unwrap_or(false);
-    if let Some(map) = value.get("indicators").and_then(|v| v.as_object()) {
+    // Ordered authoritative rows are the restore contract: they preserve
+    // display order and carry unavailable saved ids so a missing strategy
+    // never silently disappears (and never blocks the rest of the chart).
+    if let Some(rows) = value.get("indicator_rows").and_then(|v| v.as_array()) {
+        let mut entries: Vec<IndicatorEntry> = rows
+            .iter()
+            .filter_map(|row| {
+                let name = normalize_indicator_name(&snap_str(row, "name"));
+                let id = snap_str(row, "id");
+                if name.is_empty() && id.is_empty() {
+                    return None;
+                }
+                Some(IndicatorEntry {
+                    id,
+                    name,
+                    visible: snap_bool(row, "visible").unwrap_or(true),
+                    order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    available: snap_bool(row, "available").unwrap_or(true),
+                    error: snap_str(row, "error"),
+                })
+            })
+            .collect();
+        entries.sort_by_key(|entry| entry.order);
+        state.indicators = entries;
+    } else if let Some(map) = value.get("indicators").and_then(|v| v.as_object()) {
         if authoritative_indicators {
             state.indicators.clear();
         }
@@ -4652,7 +4762,44 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
             let visible = visible.as_bool().unwrap_or(true);
             match state.indicators.iter_mut().find(|e| e.name == name) {
                 Some(entry) => entry.visible = visible,
-                None => state.indicators.push(IndicatorEntry { name, visible }),
+                None => state.indicators.push(IndicatorEntry {
+                    id: String::new(),
+                    name,
+                    visible,
+                    order: state.indicators.len() as i32,
+                    available: true,
+                    error: String::new(),
+                }),
+            }
+        }
+    }
+    // Legacy/alternate unavailable list (rows normally already carry these).
+    if value.get("indicator_rows").is_none() {
+        if let Some(rows) = value
+            .get("unavailable_indicators")
+            .and_then(|v| v.as_array())
+        {
+            for row in rows {
+                let id = snap_str(row, "id");
+                let name = normalize_indicator_name(&snap_str(row, "name"));
+                if id.is_empty() && name.is_empty() {
+                    continue;
+                }
+                if state
+                    .indicators
+                    .iter()
+                    .any(|e| (!id.is_empty() && e.id == id) || (!name.is_empty() && e.name == name))
+                {
+                    continue;
+                }
+                state.indicators.push(IndicatorEntry {
+                    id,
+                    name,
+                    visible: false,
+                    order: state.indicators.len() as i32,
+                    available: false,
+                    error: snap_str(row, "error"),
+                });
             }
         }
     }
@@ -4687,7 +4834,11 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
         state.indicator_params = params;
     }
     // Strategy plot series: [{owner,title,points,extend,cap}]
-    if let Some(rows) = value.get("plot_series").and_then(|v| v.as_array()) {
+    if let Some(rows) = value
+        .get("plot_series")
+        .and_then(|v| v.as_array())
+        .filter(|_| !plots_unchanged)
+    {
         state.plot_series = rows
             .iter()
             .filter_map(|row| {
@@ -4727,7 +4878,7 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                 })
             })
             .collect();
-    } else if full_snapshot {
+    } else if full_snapshot && !plots_unchanged {
         state.plot_series.clear();
     }
     // Trade markers: chart positions resolved backend-side through chart
@@ -4774,7 +4925,7 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
             .get("focused_trade")
             .and_then(|v| v.as_u64())
             .map(|v| v as usize);
-    } else if full_snapshot {
+    } else if full_snapshot && !plots_unchanged {
         state.trade_markers.clear();
         state.focused_trade = None;
     }
@@ -4800,7 +4951,11 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
         })
     });
     // Strategy-owned marker visuals (entries, exits, EOD pills).
-    if let Some(rows) = value.get("strategy_markers").and_then(|v| v.as_array()) {
+    if let Some(rows) = value
+        .get("strategy_markers")
+        .and_then(|v| v.as_array())
+        .filter(|_| !plots_unchanged)
+    {
         state.strategy_markers = rows
             .iter()
             .filter_map(|row| {
@@ -4822,11 +4977,15 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                 })
             })
             .collect();
-    } else if full_snapshot {
+    } else if full_snapshot && !plots_unchanged {
         state.strategy_markers.clear();
     }
     // Strategy-owned rays (REF HIGH/LOW horizontals).
-    if let Some(rows) = value.get("strategy_rays").and_then(|v| v.as_array()) {
+    if let Some(rows) = value
+        .get("strategy_rays")
+        .and_then(|v| v.as_array())
+        .filter(|_| !plots_unchanged)
+    {
         state.strategy_rays = rows
             .iter()
             .filter_map(|row| {
@@ -4847,11 +5006,15 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                 })
             })
             .collect();
-    } else if full_snapshot {
+    } else if full_snapshot && !plots_unchanged {
         state.strategy_rays.clear();
     }
     // Strategy-owned finite lines / zone borders (`LINE` / `ZONE`).
-    if let Some(rows) = value.get("strategy_lines").and_then(|v| v.as_array()) {
+    if let Some(rows) = value
+        .get("strategy_lines")
+        .and_then(|v| v.as_array())
+        .filter(|_| !plots_unchanged)
+    {
         state.strategy_lines = rows
             .iter()
             .filter_map(|row| {
@@ -4889,11 +5052,15 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                 })
             })
             .collect();
-    } else if full_snapshot {
+    } else if full_snapshot && !plots_unchanged {
         state.strategy_lines.clear();
     }
     // Strategy-owned text annotations (`TEXT`).
-    if let Some(rows) = value.get("strategy_text").and_then(|v| v.as_array()) {
+    if let Some(rows) = value
+        .get("strategy_text")
+        .and_then(|v| v.as_array())
+        .filter(|_| !plots_unchanged)
+    {
         state.strategy_text = rows
             .iter()
             .filter_map(|row| {
@@ -4917,7 +5084,7 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                 })
             })
             .collect();
-    } else if full_snapshot {
+    } else if full_snapshot && !plots_unchanged {
         state.strategy_text.clear();
     }
     // Compact strategy runtime status strip facts.
@@ -4943,10 +5110,32 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                 data_status: snap_str(st, "data_status"),
                 message: snap_str(st, "message"),
                 tone: snap_str(st, "tone"),
+                restore_status: snap_str(st, "restore_status"),
+                restored_count: st
+                    .get("restored_count")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                unavailable_count: st
+                    .get("unavailable_count")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                restore_message: snap_str(st, "restore_message"),
+                last_restore_error: snap_str(st, "last_restore_error"),
+                plot_revision: st
+                    .get("plot_revision")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                plots_unchanged: snap_bool(st, "plots_unchanged").unwrap_or(false),
             };
         }
-    } else if full_snapshot {
+    } else if full_snapshot && !plots_unchanged {
         state.strategy_status = StrategyStatus::default();
+    }
+    if let Some(revision) = value.get("plot_revision").and_then(|v| v.as_i64()) {
+        state.strategy_status.plot_revision = revision;
+    }
+    if let Some(unchanged) = snap_bool(value, "plots_unchanged") {
+        state.strategy_status.plots_unchanged = unchanged;
     }
     // Trade context strip facts (pre-formatted labels from the retained legacy
     // panel — the bridge carries them verbatim).
@@ -5273,8 +5462,12 @@ mod tests {
             .collect();
         st.set_bars("TEST", "15m", "NSE", bars(3000));
         st.indicators = vec![IndicatorEntry {
+            id: String::new(),
             name: "SMA".to_string(),
             visible: true,
+            order: 0,
+            available: true,
+            error: String::new(),
         }];
         st.plot_series = vec![PlotSeries {
             owner: "SMA".to_string(),
@@ -5775,8 +5968,12 @@ mod tests {
         assert!(labels.contains(&"SELL"));
         // Hidden owner (eye off) drops the series (trade connections stay).
         st.indicators = vec![IndicatorEntry {
+            id: String::new(),
             name: "SMA".to_string(),
             visible: false,
+            order: 0,
+            available: true,
+            error: String::new(),
         }];
         let v = project(&st);
         assert!(v.plot_segments.iter().all(|s| s.series != 0));
@@ -7234,15 +7431,41 @@ mod tests {
             2,
             "RESET emptied the panel and disabled SAVE"
         );
+        // The retained override rows are dropped so an immediate persistence
+        // snapshot records the strategy defaults, not the value the user just
+        // reset. The panel buffer above survives for the rest of the session.
+        assert!(
+            st.indicator_params.get("SMA").is_none(),
+            "RESET must not keep the stale override in the persisted snapshot"
+        );
+        // The backend answers with a fresh snapshot that re-seeds the spec from
+        // the strategy defaults.
+        apply_snapshot_json(
+            &mut st,
+            &serde_json::json!({
+                "selected_symbol": "TEST", "timeframe": "15m",
+                "indicators": {"SMA": true},
+                "indicator_params": {"SMA": [
+                    {"key": "period", "label": "Period", "value": 20.0,
+                     "min": 2.0, "max": 200.0, "step": 1.0, "decimals": 0},
+                    {"key": "source", "label": "Source", "value": 1.0,
+                     "min": 0.0, "max": 2.0, "step": 1.0, "decimals": 0},
+                ]},
+            }),
+        );
         assert_eq!(
             st.indicator_params.get("SMA").map(|v| v.len()),
             Some(2),
-            "RESET dropped the parameter spec"
+            "a fresh snapshot re-seeds the parameter spec"
         );
-        // Reopening the panel still shows the rows.
+        // Reopening the panel shows the re-seeded rows.
         st.apply(MarketAction::SettingsPopup(false, String::new()));
         st.apply(MarketAction::SettingsPopup(true, "SMA".into()));
         assert_eq!(st.settings_rows.len(), 2);
+        assert_eq!(
+            st.settings_rows[0].value, 20.0,
+            "reset restored the default"
+        );
     }
 
     #[test]
@@ -7294,6 +7517,92 @@ mod tests {
             serde_json::from_str(r#"{"indicators":{"volume":true}}"#).unwrap();
         apply_snapshot_json(&mut st, &with_vol);
         assert!(st.indicators.iter().any(|e| e.name == "Vol"));
+    }
+
+    #[test]
+    fn indicator_rows_are_ordered_and_keep_unavailable_saved_ids() {
+        let mut st = MarketState::default();
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"bars":[{"time":"2024-01-02T09:15:00","open":100.0,"high":102.0,
+                "low":99.0,"close":101.5,"volume":1000.0}],
+               "indicator_rows":[
+                 {"id":"sma","name":"SMA","visible":true,"order":1,"available":true,"error":""},
+                 {"id":"gone_1","name":"Gone","visible":false,"order":0,"available":false,
+                  "error":"Unknown strategy: gone_1"}]}"#,
+        )
+        .unwrap();
+        apply_snapshot_json(&mut st, &value);
+        assert_eq!(st.indicators.len(), 2);
+        assert_eq!(st.indicators[0].id, "gone_1");
+        assert!(!st.indicators[0].available);
+        assert!(st.indicators[0].error.contains("Unknown"));
+        assert_eq!(st.indicators[1].id, "sma");
+        assert_eq!(st.indicators[1].order, 1);
+        let view = project(&st);
+        assert_eq!(view.indicator_rows.len(), 2);
+        assert_eq!(view.indicator_rows[0].name, "Gone");
+        assert!(!view.indicator_rows[0].available);
+    }
+
+    #[test]
+    fn plots_unchanged_keeps_existing_overlay_arrays() {
+        let mut st = MarketState::default();
+        // Seed the series first: a diff snapshot for the SAME series must keep
+        // the cached overlay arrays. (A series switch legitimately clears them
+        // before the diff gate is even consulted.)
+        st.set_bars("TEST", "15m", "", bars(3));
+        st.strategy_markers = vec![StrategyMarker {
+            bar: 0,
+            price: 100.0,
+            kind: "BUY".to_string(),
+            text: "BUY".to_string(),
+            layer: 60,
+            order: 0,
+        }];
+        let unchanged: serde_json::Value = serde_json::from_str(
+            r#"{"selected_symbol":"TEST","timeframe":"15m",
+               "bars":[{"time":"2024-01-02T09:15:00","open":100.0,"high":102.0,
+                "low":99.0,"close":101.5,"volume":1000.0}],
+               "plots_unchanged":true,"plot_revision":3,"strategy_markers":[]}"#,
+        )
+        .unwrap();
+        apply_snapshot_json(&mut st, &unchanged);
+        assert_eq!(
+            st.strategy_markers.len(),
+            1,
+            "unchanged diff never clears arrays"
+        );
+        assert_eq!(st.strategy_status.plot_revision, 3);
+        assert!(st.strategy_status.plots_unchanged);
+
+        let changed: serde_json::Value = serde_json::from_str(
+            r#"{"selected_symbol":"TEST","timeframe":"15m",
+               "bars":[{"time":"2024-01-02T09:15:00","open":100.0,"high":102.0,
+                "low":99.0,"close":101.5,"volume":1000.0}],
+               "plots_unchanged":false,"plot_revision":4,"strategy_markers":[]}"#,
+        )
+        .unwrap();
+        apply_snapshot_json(&mut st, &changed);
+        assert!(
+            st.strategy_markers.is_empty(),
+            "changed diff replaces arrays"
+        );
+        assert_eq!(st.strategy_status.plot_revision, 4);
+        assert!(!st.strategy_status.plots_unchanged);
+    }
+
+    #[test]
+    fn restore_viewport_clamps_saved_window_into_real_bars() {
+        let mut st = MarketState::default();
+        st.set_bars("S", "15m", "", bars(100));
+        st.restore_viewport(500.0, 5, false);
+        assert_eq!(st.first, 99.0, "pinned viewport clamps to the newest bar");
+        assert_eq!(st.count, 10, "minimum window is preserved");
+        assert!(!st.follow_latest);
+        st.restore_viewport(0.0, 5000, true);
+        assert!(st.follow_latest);
+        assert!(st.first <= 99.0);
+        assert_eq!(st.count, 5000);
     }
 
     #[test]

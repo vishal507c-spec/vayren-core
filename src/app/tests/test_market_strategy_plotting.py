@@ -7,6 +7,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -21,12 +22,16 @@ from strategy.market_runtime import (
     STRATEGY_NOT_SELECTED,
     TIMEFRAME_UNSUPPORTED,
     ZERO_EVENT_MESSAGE,
+    MarketStrategyRunResult,
+    MarketStrategyRuntime,
 )
-from strategy.registry import StrategyRegistry, reset_strategy_registry
+from strategy.registry import StrategyRegistry, get_strategy_registry, reset_strategy_registry
 from strategy.tests.test_market_plotting import (
+    COUNTING_STRATEGY_SOURCE,
     DUMMY_STRATEGY_SOURCE,
     RAISING_STRATEGY_SOURCE,
     SILENT_STRATEGY_SOURCE,
+    _make_30m_bars,
 )
 
 
@@ -391,4 +396,462 @@ def test_indicator_params_override_and_headless_ipc_market_action(
     assert snapshots[1]["strategy_status"]["runtime_status"] == STRATEGY_NOT_SELECTED
     assert snapshots[1]["strategy_rays"] == []
     assert "OBR C1C4" in snapshots[1]["removed_indicators"]
+    reset_strategy_registry()
+
+
+def _strat_row(
+    sid: str,
+    name: str,
+    *,
+    order: int = 0,
+    visible: bool = True,
+    parameters: dict[str, float] | None = None,
+) -> dict[str, object]:
+    return {
+        "id": sid,
+        "name": name,
+        "visible": visible,
+        "order": order,
+        "parameters": parameters or {},
+    }
+
+
+def _chart_payload(rows: list[dict[str, object]], **extra: object) -> dict[str, object]:
+    return {"schema_version": 1, "indicators": rows, **extra}
+
+
+class _SpyRuntime(MarketStrategyRuntime):
+    """Counts runtime executions so cache behavior is observable."""
+
+    def __init__(self, inner: MarketStrategyRuntime) -> None:
+        super().__init__(registry=inner.registry)
+        self.inner = inner
+        self.calls = 0
+
+    def run(self, *args: Any, **kwargs: Any) -> MarketStrategyRunResult:
+        self.calls += 1
+        return self.inner.run(*args, **kwargs)
+
+
+def _spy_service(
+    strategy_dir: str, *sources: tuple[str, str]
+) -> tuple[MarketStrategyService, _SpyRuntime, StrategyRegistry]:
+    reset_strategy_registry()
+    reg = get_strategy_registry(strategy_dir)
+    for name, code in sources:
+        reg.create_or_update(name, code, timeframe="30m")
+    spy = _SpyRuntime(MarketStrategyRuntime(registry=reg))
+    svc = MarketStrategyService(registry=reg, runtime=spy)
+    return svc, spy, reg
+
+
+def test_restore_recreates_parameters_and_order(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    payload = _chart_payload(
+        [_strat_row("obr-c1c4", "OBR C1C4", order=2, parameters={"extendBars": 7})]
+    )
+    summary = svc.restore(payload, strategy_dir=str(strat_dir))
+    assert summary["restore_status"] == "READY"
+    assert summary["restored_count"] == 1
+    assert svc.active_strategy_ids() == ("obr-c1c4",)
+
+    snap = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert snap["strategy_rays"]
+    assert snap["strategy_rays"][0]["cap"] == 7, "restored parameter drives the run"
+    rows = snap["indicator_rows"]
+    assert [row["id"] for row in rows] == ["obr-c1c4"]
+    assert rows[0]["order"] == 0 and rows[0]["available"] is True
+    assert snap["strategy_status"]["restore_status"] == "READY"
+    reset_strategy_registry()
+
+
+def test_restore_is_idempotent_across_reopen_and_restart(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    payload = _chart_payload([_strat_row("obr-c1c4", "OBR C1C4")])
+
+    svc1 = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc1.restore(payload, strategy_dir=str(strat_dir))
+    first = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc1,
+    )
+    svc1.restore(payload, strategy_dir=str(strat_dir))
+    again = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc1,
+    )
+    assert again["strategy_markers"] == first["strategy_markers"]
+    assert again["strategy_rays"] == first["strategy_rays"]
+    assert len(again["indicator_rows"]) == 1
+
+    # A brand-new service (app restart) restores the same authoritative rows.
+    svc2 = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc2.restore(payload, strategy_dir=str(strat_dir))
+    reopened = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc2,
+    )
+    assert reopened["strategy_markers"] == first["strategy_markers"]
+    assert reopened["strategy_rays"] == first["strategy_rays"]
+    reset_strategy_registry()
+
+
+def test_restore_replaces_runtime_state_instead_of_appending(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    reg = get_strategy_registry(str(strat_dir))
+    reg.create_or_update("DummyStrategy", DUMMY_STRATEGY_SOURCE, timeframe="30m")
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc.dispatch("indicator:add:DummyStrategy", strategy_dir=str(strat_dir))
+    before = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert len(before["strategy_markers"]) == 1 and len(before["strategy_text"]) == 1
+
+    svc.restore(
+        _chart_payload([_strat_row("obr-c1c4", "OBR C1C4")]),
+        strategy_dir=str(strat_dir),
+    )
+    after = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert svc.active_strategy_ids() == ("obr-c1c4",)
+    assert [row["id"] for row in after["indicator_rows"]] == ["obr-c1c4"]
+    assert after["strategy_text"] == [], "old strategy overlays are gone"
+    assert all("dummy" not in marker["event_id"] for marker in after["strategy_markers"])
+    reset_strategy_registry()
+
+
+def test_restore_unknown_id_stays_unavailable_without_blocking_others(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    summary = svc.restore(
+        _chart_payload(
+            [
+                _strat_row("ghost_9", "Ghost", order=0),
+                _strat_row("obr-c1c4", "OBR C1C4", order=1),
+            ]
+        ),
+        strategy_dir=str(strat_dir),
+    )
+    assert summary["restore_status"] == "UNAVAILABLE"
+    assert summary["restored_count"] == 1
+    assert summary["unavailable_count"] == 1
+
+    snap = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    rows = {row["id"]: row for row in snap["indicator_rows"]}
+    assert rows["ghost_9"]["available"] is False
+    assert rows["ghost_9"]["visible"] is False
+    assert "Unknown strategy" in rows["ghost_9"]["error"]
+    assert rows["obr-c1c4"]["available"] is True
+    assert snap["strategy_rays"], "one unavailable id never blocks valid strategies"
+    assert snap["strategy_status"]["restore_status"] == "UNAVAILABLE"
+    reset_strategy_registry()
+
+
+def test_restore_invalid_parameters_fall_back_with_warning(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc.restore(
+        _chart_payload([_strat_row("obr-c1c4", "OBR C1C4", parameters={"extendBars": -3})]),
+        strategy_dir=str(strat_dir),
+    )
+    snap = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert snap["strategy_rays"][0]["cap"] == 5, "invalid value falls back to default"
+    status = snap["strategy_status"]
+    assert status["restore_status"] == "READY"
+    assert "Invalid parameters" in status["last_restore_error"]
+    reset_strategy_registry()
+
+
+def test_restore_hidden_row_stays_hidden(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc.restore(
+        _chart_payload([_strat_row("obr-c1c4", "OBR C1C4", visible=False)]),
+        strategy_dir=str(strat_dir),
+    )
+    snap = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert snap["indicators"] == {"OBR C1C4": False}
+    assert snap["strategy_markers"] == [] and snap["strategy_rays"] == []
+    assert snap["indicator_rows"][0]["visible"] is False
+    assert snap["strategy_status"]["restore_status"] == "READY"
+    reset_strategy_registry()
+
+
+def test_restore_empty_payload_clears_previous_state(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc.dispatch("indicator:add:OBR C1C4", strategy_dir=str(strat_dir))
+    svc.restore(_chart_payload([]), strategy_dir=str(strat_dir))
+    snap = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert svc.active_strategy_ids() == ()
+    assert snap["indicator_rows"] == []
+    assert snap["strategy_markers"] == [] and snap["strategy_rays"] == []
+    assert snap["strategy_status"]["runtime_status"] == STRATEGY_NOT_SELECTED
+    assert snap["strategy_status"]["restore_status"] == "READY"
+    reset_strategy_registry()
+
+
+def test_restore_settings_quarantine_surfaces_restore_error(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc.restore(
+        {"schema_version": 1, "indicators": [], "restore_error": "corrupt settings quarantined"},
+        strategy_dir=str(strat_dir),
+    )
+    snap = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    status = snap["strategy_status"]
+    assert status["restore_status"] == "RESTORE_ERROR"
+    assert "quarantined" in status["last_restore_error"]
+    reset_strategy_registry()
+
+
+def test_unchanged_overlay_reports_plots_unchanged_with_stable_revision(tmp_path: Path) -> None:
+    svc, spy, _reg = _spy_service(str(tmp_path), ("DummyStrategy", DUMMY_STRATEGY_SOURCE))
+    svc.dispatch("indicator:add:DummyStrategy")
+    bars = _make_30m_bars(days=1)
+    first = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert spy.calls == 1
+    assert first["plots_unchanged"] is False
+    revision = first["plot_revision"]
+
+    second = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert spy.calls == 1, "unchanged snapshot never reruns strategy logic"
+    assert second["plots_unchanged"] is True
+    assert second["plot_revision"] == revision
+    assert second["strategy_markers"] == first["strategy_markers"]
+    assert second["removed_indicators"] == []
+    reset_strategy_registry()
+
+
+def test_viewport_change_recompiles_without_rerunning_logic(tmp_path: Path) -> None:
+    svc, spy, _reg = _spy_service(str(tmp_path), ("DummyStrategy", DUMMY_STRATEGY_SOURCE))
+    svc.dispatch("indicator:add:DummyStrategy")
+    bars = _make_30m_bars(days=1)
+    full = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert len(full["strategy_markers"]) == 1
+    revision = full["plot_revision"]
+
+    offscreen = svc.build_overlay(
+        symbol="TEXRAIL",
+        timeframe="30m",
+        bars=bars,
+        visible_start=0,
+        visible_end=1,
+    )
+    assert spy.calls == 1, "viewport-only change never reruns logic"
+    assert offscreen["strategy_markers"] == []
+    assert offscreen["plot_revision"] != revision
+
+    restored = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert spy.calls == 1
+    assert restored["strategy_markers"] == full["strategy_markers"]
+    reset_strategy_registry()
+
+
+def test_appended_candle_reaches_runtime_incrementally(tmp_path: Path) -> None:
+    svc, spy, _reg = _spy_service(str(tmp_path), ("CountingStrategy", COUNTING_STRATEGY_SOURCE))
+    svc.dispatch("indicator:add:CountingStrategy")
+    bars = _make_30m_bars(days=1)
+    first = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars[:-1])
+    texts = [m["text"] for m in first["strategy_markers"]]
+    assert len(texts) == len(bars) - 1
+    assert spy.calls == 1
+
+    second = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert spy.calls == 2, "appended candle invalidates the overlay cache"
+    new_texts = [m["text"] for m in second["strategy_markers"]]
+    assert new_texts[: len(texts)] == texts, "consumed history never replays"
+    assert len(new_texts) == len(bars)
+    assert len({m["event_id"] for m in second["strategy_markers"]}) == len(bars)
+    reset_strategy_registry()
+
+
+def test_parameter_change_invalidates_overlay_cache(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    reg = get_strategy_registry(str(tmp_path))
+    spy = _SpyRuntime(MarketStrategyRuntime(registry=reg))
+    svc = MarketStrategyService(registry=reg, runtime=spy)
+    svc.dispatch("indicator:add:OBR C1C4")
+    bars = _make_30m_bars(days=1)
+    default = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert default["strategy_rays"][0]["cap"] == 5
+    assert spy.calls == 1
+    revision = default["plot_revision"]
+
+    svc.dispatch('indicator:params:OBR C1C4:{"extendBars": 9}')
+    changed = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert spy.calls == 2
+    assert changed["strategy_rays"][0]["cap"] == 9
+    assert changed["plot_revision"] != revision
+    assert changed["plots_unchanged"] is False
+
+    repeated = svc.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert spy.calls == 2
+    assert repeated["plots_unchanged"] is True
+    reset_strategy_registry()
+
+
+def test_symbol_switch_keeps_configuration_and_returns_plots(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc.dispatch("indicator:add:OBR C1C4", strategy_dir=str(strat_dir))
+    tex = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert tex["strategy_rays"]
+
+    infy = hmod._market_snapshot(
+        repo,
+        {"symbol": "INFY", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert svc.active_strategy_ids() == ("obr-c1c4",), "switch never drops configuration"
+    assert [row["id"] for row in infy["indicator_rows"]] == ["obr-c1c4"]
+
+    back = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert back["strategy_rays"], "returning to the symbol restores its own plots"
+    assert all("INFY" not in marker["event_id"] for marker in back["strategy_markers"])
+    reset_strategy_registry()
+
+
+def test_restore_one_failure_does_not_stop_other_strategies(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    reg = get_strategy_registry(str(strat_dir))
+    reg.create_or_update("RaisingStrategy", RAISING_STRATEGY_SOURCE, timeframe="30m")
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    summary = svc.restore(
+        _chart_payload(
+            [
+                _strat_row("obr-c1c4", "OBR C1C4", order=0),
+                _strat_row("raising-strategy", "RaisingStrategy", order=1),
+            ]
+        ),
+        strategy_dir=str(strat_dir),
+    )
+    assert summary["restored_count"] == 2
+    snap = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m"},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert snap["strategy_rays"], "the healthy strategy still renders"
+    status = snap["strategy_status"]
+    assert status["runtime_status"] == STRATEGY_ERROR
+    assert "boom inside bar logic" in status["last_error"]
+    reset_strategy_registry()
+
+
+def test_restore_dummy_renders_all_kinds(tmp_path: Path) -> None:
+    svc, _spy, _reg = _spy_service(str(tmp_path), ("DummyStrategy", DUMMY_STRATEGY_SOURCE))
+    svc.restore(
+        _chart_payload([_strat_row("dummy-strategy", "DummyStrategy")]),
+        strategy_dir=str(tmp_path),
+    )
+    bars = _make_30m_bars(days=1)
+    overlay = svc.build_overlay(
+        symbol="TEXRAIL", timeframe="30m", bars=bars, strategy_dir=str(tmp_path)
+    )
+    assert len(overlay["strategy_markers"]) == 1
+    assert len(overlay["strategy_rays"]) == 1
+    assert len(overlay["strategy_lines"]) == 1
+    assert len(overlay["strategy_text"]) == 1
+    reset_strategy_registry()
+
+
+def test_restore_matches_manual_add_for_obr(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    bars = _make_30m_bars(days=1)
+    manual = MarketStrategyService(strategy_dir=str(tmp_path))
+    manual.dispatch("indicator:add:OBR C1C4", strategy_dir=str(tmp_path))
+    restored = MarketStrategyService(strategy_dir=str(tmp_path))
+    restored.restore(
+        _chart_payload([_strat_row("obr-c1c4", "OBR C1C4")]),
+        strategy_dir=str(tmp_path),
+    )
+    left = manual.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    right = restored.build_overlay(symbol="TEXRAIL", timeframe="30m", bars=bars)
+    assert right["strategy_markers"] == left["strategy_markers"]
+    assert right["strategy_rays"] == left["strategy_rays"]
+    assert (
+        right["strategy_status"]["events_generated"] == left["strategy_status"]["events_generated"]
+    )
     reset_strategy_registry()

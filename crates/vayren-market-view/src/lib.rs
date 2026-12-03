@@ -237,8 +237,12 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
         view.indicator_rows
             .into_iter()
             .map(|i| MarketIndicator {
+                id: i.id.into(),
                 name: i.name.into(),
                 visible: i.visible,
+                order: i.order,
+                available: i.available,
+                error: i.error.into(),
             })
             .collect(),
     ));
@@ -286,6 +290,13 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
         data_status: view.strategy_status.data_status.into(),
         message: view.strategy_status.message.into(),
         tone: view.strategy_status.tone,
+        restore_status: view.strategy_status.restore_status.into(),
+        restored_count: view.strategy_status.restored_count,
+        unavailable_count: view.strategy_status.unavailable_count,
+        restore_message: view.strategy_status.restore_message.into(),
+        last_restore_error: view.strategy_status.last_restore_error.into(),
+        plot_revision: view.strategy_status.plot_revision as i32,
+        plots_unchanged: view.strategy_status.plots_unchanged,
     });
     ui.set_trade_context(MarketTradeContext {
         visible: view.trade_context.visible,

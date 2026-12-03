@@ -80,6 +80,19 @@ pub fn screen_from_name(name: &str) -> Option<ShellScreen> {
     }
 }
 
+/// Persisted screen name (inverse of [`screen_from_name`]).
+pub fn screen_name(screen: ShellScreen) -> &'static str {
+    match screen {
+        ShellScreen::Chart => "chart",
+        ShellScreen::Lab => "lab",
+        ShellScreen::Research => "research",
+        ShellScreen::Portfolio => "portfolio",
+        ShellScreen::Live => "live",
+        ShellScreen::Broker => "broker",
+        ShellScreen::Data => "data",
+    }
+}
+
 /// Initial screen from CLI args (`--screen <name>` or `--screen=<name>`).
 /// Defaults to Lab; unknown values fall back to Lab (never guess, never
 /// invent a screen). Pure and headless-testable; `main` passes real argv.
@@ -489,8 +502,12 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
         view.indicator_rows
             .into_iter()
             .map(|i| MarketIndicator {
+                id: i.id.into(),
                 name: i.name.into(),
                 visible: i.visible,
+                order: i.order,
+                available: i.available,
+                error: i.error.into(),
             })
             .collect(),
     ));
@@ -538,6 +555,13 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
         data_status: view.strategy_status.data_status.into(),
         message: view.strategy_status.message.into(),
         tone: view.strategy_status.tone,
+        restore_status: view.strategy_status.restore_status.into(),
+        restored_count: view.strategy_status.restored_count,
+        unavailable_count: view.strategy_status.unavailable_count,
+        restore_message: view.strategy_status.restore_message.into(),
+        last_restore_error: view.strategy_status.last_restore_error.into(),
+        plot_revision: view.strategy_status.plot_revision as i32,
+        plots_unchanged: view.strategy_status.plots_unchanged,
     });
     ui.set_market_trade_context(MarketTradeContext {
         visible: view.trade_context.visible,
@@ -869,11 +893,59 @@ fn apply_flags_props(ui: &AppWindow, scale_mode: i32, scale_label: &str, cross: 
     ui.set_market_cross_visible(cross);
 }
 
-/// Persist MARKET watchlist, active list, selected symbol, and pins without
-/// clobbering `chart_timeframe` or unrecognized user settings keys.
-pub fn persist_market_settings(state: &market::MarketState) {
-    let path = ui_settings::default_settings_path();
-    let mut settings = ui_settings::UiSettings::load(&path);
+/// Build the versioned MARKET chart section from the current native state.
+/// Array order is the indicator order; parameters come from the backend's
+/// merged spec rows (never invented).
+pub fn market_chart_settings(state: &market::MarketState) -> ui_settings::MarketChartSettings {
+    let indicators = state
+        .indicators
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let parameters = state
+                .indicator_params
+                .get(&entry.name)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| (row.key.clone(), row.value))
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                })
+                .unwrap_or_default();
+            ui_settings::SavedIndicator {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                visible: entry.visible,
+                order: index as i32,
+                parameters,
+                extra: std::collections::BTreeMap::new(),
+            }
+        })
+        .collect();
+    ui_settings::MarketChartSettings {
+        schema_version: ui_settings::MARKET_CHART_SCHEMA_VERSION,
+        indicators,
+        scale_mode: Some(
+            match state.scale_mode {
+                market::ChartScaleMode::Regular => "regular",
+                market::ChartScaleMode::Percent => "percent",
+                market::ChartScaleMode::Logarithmic => "log",
+            }
+            .to_string(),
+        ),
+        panel_visible: Some(state.panel_visible),
+        viewport: Some(ui_settings::SavedViewport {
+            first: state.first,
+            count: state.count,
+            follow_latest: state.follow_latest,
+        }),
+        last_screen: None,
+        extra: std::collections::BTreeMap::new(),
+    }
+}
+
+/// Apply watchlist/symbol/chart preferences onto a settings snapshot without
+/// clobbering `chart_timeframe` or unrecognized user keys.
+pub fn apply_market_settings(settings: &mut ui_settings::UiSettings, state: &market::MarketState) {
     let (watchlists, active_watchlist, selected_symbol, pinned_symbols) =
         state.export_watchlist_settings();
     settings.watchlists = watchlists
@@ -891,9 +963,39 @@ pub fn persist_market_settings(state: &market::MarketState) {
         Some(selected_symbol)
     };
     settings.pinned_symbols = pinned_symbols;
-    if let Err(err) = settings.save_atomic(&path) {
-        eprintln!("Failed to persist market watchlist settings: {err}");
-    }
+    let last_screen = settings
+        .market_chart
+        .as_ref()
+        .and_then(|chart| chart.last_screen.clone());
+    let mut chart = market_chart_settings(state);
+    chart.last_screen = last_screen;
+    settings.market_chart = Some(chart);
+}
+
+/// Persist through a debounced writer (critical mutations call `store_now`
+/// through this helper, layout-only mutations use `schedule_market_settings`).
+pub fn persist_market_settings_with(
+    writer: &ui_settings::SettingsWriter,
+    state: &market::MarketState,
+) {
+    let mut settings = writer.settings();
+    apply_market_settings(&mut settings, state);
+    writer.store_now(settings);
+}
+
+/// Debounced persistence for high-frequency layout changes (viewport, scale,
+/// panel) — coalesced into one trailing atomic save.
+pub fn schedule_market_settings(writer: &ui_settings::SettingsWriter, state: &market::MarketState) {
+    let mut settings = writer.settings();
+    apply_market_settings(&mut settings, state);
+    writer.store(settings);
+}
+
+/// Backward-compatible synchronous entry point (tests and non-debounced
+/// callers). Production wiring uses [`persist_market_settings_with`].
+pub fn persist_market_settings(state: &market::MarketState) {
+    let writer = ui_settings::SettingsWriter::new(ui_settings::default_settings_path());
+    persist_market_settings_with(&writer, state);
 }
 
 pub fn wire_market(
@@ -911,6 +1013,28 @@ pub fn wire_market_with_indicator_dispatch(
     fetch: Rc<dyn Fn(Option<String>, Option<String>)>,
     dispatch_download: Rc<dyn Fn(String)>,
     dispatch_indicator: Rc<dyn Fn(String)>,
+) {
+    let writer = ui_settings::SettingsWriter::new(ui_settings::default_settings_path());
+    wire_market_with_settings(
+        ui,
+        state,
+        fetch,
+        dispatch_download,
+        dispatch_indicator,
+        Rc::new(|_, _| {}),
+        writer,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wire_market_with_settings(
+    ui: &AppWindow,
+    state: Rc<RefCell<market::MarketState>>,
+    fetch: Rc<dyn Fn(Option<String>, Option<String>)>,
+    dispatch_download: Rc<dyn Fn(String)>,
+    dispatch_indicator: Rc<dyn Fn(String)>,
+    dispatch_viewport: Rc<dyn Fn(usize, usize)>,
+    writer: ui_settings::SettingsWriter,
 ) {
     fn refresh(ui: &AppWindow, state: &Rc<RefCell<market::MarketState>>) {
         apply_market(ui, &state.borrow());
@@ -955,6 +1079,38 @@ pub fn wire_market_with_indicator_dispatch(
     fn refresh_viewport(ui: &AppWindow, state: &Rc<RefCell<market::MarketState>>) {
         apply_market_viewport(ui, &state.borrow());
     }
+    // Critical MARKET mutations are durable immediately; layout-only changes
+    // use the debounced `schedule_market_settings` path.
+    let persist: Rc<dyn Fn(&market::MarketState)> = {
+        let writer = writer.clone();
+        Rc::new(move |state| persist_market_settings_with(&writer, state))
+    };
+    let schedule_layout: Rc<dyn Fn(&market::MarketState)> = {
+        let writer = writer.clone();
+        Rc::new(move |state| schedule_market_settings(&writer, state))
+    };
+    // Viewport-only backend recompile: trailing 120 ms debounce so a drag
+    // never floods the worker; the host coalesces to one in-flight request.
+    let viewport_timer = std::rc::Rc::new(slint::Timer::default());
+    let schedule_viewport: Rc<dyn Fn()> = {
+        let timer = viewport_timer.clone();
+        let state = state.clone();
+        let dispatch = dispatch_viewport.clone();
+        Rc::new(move || {
+            let state = state.clone();
+            let dispatch = dispatch.clone();
+            timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(120),
+                move || {
+                    let st = state.borrow();
+                    let first = st.first.max(0.0).floor() as usize;
+                    let count = st.count.max(1);
+                    dispatch(first, count);
+                },
+            );
+        })
+    };
     macro_rules! act {
         ($cb:ident, $wire:expr, $action:expr) => {{
             let strong = state.clone();
@@ -982,6 +1138,26 @@ pub fn wire_market_with_indicator_dispatch(
             });
         }};
     }
+    // Indicator configuration mutations are durable: the row list/visibility
+    // is user preference and must survive a close/reopen even if it happens
+    // inside the debounce window.
+    macro_rules! act_ind {
+        ($cb:ident, $make:expr) => {{
+            let strong = state.clone();
+            let weak = ui.as_weak();
+            let dispatch_ind = dispatch_indicator.clone();
+            let persist = persist.clone();
+            ui.$cb(move |text: slint::SharedString| {
+                let Some(ui) = weak.upgrade() else { return };
+                let (wire, action) = $make(text.to_string());
+                if strong.borrow_mut().interact(&wire, action) {
+                    persist(&strong.borrow());
+                }
+                flush_indicator_wires(&strong, &dispatch_ind);
+                refresh(&ui, &strong);
+            });
+        }};
+    }
     macro_rules! act_bool {
         ($cb:ident, $make:expr) => {{
             let strong = state.clone();
@@ -999,10 +1175,14 @@ pub fn wire_market_with_indicator_dispatch(
         ($cb:ident, $wire:expr, $action:expr) => {{
             let strong = state.clone();
             let weak = ui.as_weak();
+            let schedule = schedule_layout.clone();
+            let schedule_vp = schedule_viewport.clone();
             ui.$cb(move || {
                 let Some(ui) = weak.upgrade() else { return };
                 strong.borrow_mut().interact($wire, $action);
                 refresh_viewport(&ui, &strong);
+                schedule(&strong.borrow());
+                schedule_vp();
             });
         }};
     }
@@ -1010,6 +1190,8 @@ pub fn wire_market_with_indicator_dispatch(
         ($cb:ident, $make:expr) => {{
             let strong = state.clone();
             let weak = ui.as_weak();
+            let schedule = schedule_layout.clone();
+            let schedule_vp = schedule_viewport.clone();
             ui.$cb(move |a: f32, b: f32| {
                 let Some(ui) = weak.upgrade() else { return };
                 let (wire, action) = $make(a, b);
@@ -1024,16 +1206,26 @@ pub fn wire_market_with_indicator_dispatch(
                         || st.price_manual != prev_manual
                     {
                         refresh_viewport(&ui, &strong);
+                        schedule(&st);
+                        schedule_vp();
                     }
                 }
             });
         }};
     }
-    act!(
-        on_market_panel_toggle,
-        "panel",
-        market::MarketAction::PanelToggle
-    );
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let schedule = schedule_layout.clone();
+        ui.on_market_panel_toggle(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            strong
+                .borrow_mut()
+                .interact("panel", market::MarketAction::PanelToggle);
+            refresh(&ui, &strong);
+            schedule(&strong.borrow());
+        });
+    }
     {
         // Geometry tier: the screen reports the live plot height; the domain
         // derives the height-aware price-label count from it
@@ -1083,13 +1275,14 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch = dispatch_download.clone();
+        let persist = persist.clone();
         ui.on_market_add_watchlist(move || {
             let Some(ui) = weak.upgrade() else { return };
             if strong
                 .borrow_mut()
                 .interact("watchlist:add", market::MarketAction::AddWatchlist)
             {
-                persist_market_settings(&strong.borrow());
+                persist(&strong.borrow());
                 if strong.borrow().download.open {
                     let sync_wire = strong.borrow().download_watchlist_sync_wire();
                     dispatch(sync_wire);
@@ -1102,13 +1295,14 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch = dispatch_download.clone();
+        let persist = persist.clone();
         ui.on_market_remove_watchlist(move || {
             let Some(ui) = weak.upgrade() else { return };
             if strong
                 .borrow_mut()
                 .interact("watchlist:remove", market::MarketAction::RemoveWatchlist)
             {
-                persist_market_settings(&strong.borrow());
+                persist(&strong.borrow());
                 if strong.borrow().download.open {
                     let sync_wire = strong.borrow().download_watchlist_sync_wire();
                     dispatch(sync_wire);
@@ -1135,13 +1329,14 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch = dispatch_download.clone();
+        let persist = persist.clone();
         ui.on_market_create_watchlist(move |name: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             if strong
                 .borrow_mut()
                 .interact("", market::MarketAction::CreateWatchlist(name.to_string()))
             {
-                persist_market_settings(&strong.borrow());
+                persist(&strong.borrow());
                 if strong.borrow().download.open {
                     let sync_wire = strong.borrow().download_watchlist_sync_wire();
                     dispatch(sync_wire);
@@ -1154,13 +1349,14 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch = dispatch_download.clone();
+        let persist = persist.clone();
         ui.on_market_toggle_pin_symbol(move |sym: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             if strong
                 .borrow_mut()
                 .interact("", market::MarketAction::TogglePinSymbol(sym.to_string()))
             {
-                persist_market_settings(&strong.borrow());
+                persist(&strong.borrow());
                 if strong.borrow().download.open {
                     let sync_wire = strong.borrow().download_watchlist_sync_wire();
                     dispatch(sync_wire);
@@ -1173,13 +1369,14 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch = dispatch_download.clone();
+        let persist = persist.clone();
         ui.on_market_remove_watchlist_symbol(move |sym: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             if strong.borrow_mut().interact(
                 "",
                 market::MarketAction::RemoveSymbolFromWatchlist(sym.to_string()),
             ) {
-                persist_market_settings(&strong.borrow());
+                persist(&strong.borrow());
                 if strong.borrow().download.open {
                     let sync_wire = strong.borrow().download_watchlist_sync_wire();
                     dispatch(sync_wire);
@@ -1222,13 +1419,14 @@ pub fn wire_market_with_indicator_dispatch(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let persist = persist.clone();
         ui.on_market_create_add_stocks_target(move |name: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             if strong.borrow_mut().interact(
                 "",
                 market::MarketAction::CreateAddStocksTarget(name.to_string()),
             ) {
-                persist_market_settings(&strong.borrow());
+                persist(&strong.borrow());
             }
             refresh(&ui, &strong);
         });
@@ -1254,13 +1452,14 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch = dispatch_download.clone();
+        let persist = persist.clone();
         ui.on_market_commit_add_stocks(move || {
             let Some(ui) = weak.upgrade() else { return };
             if strong
                 .borrow_mut()
                 .interact("", market::MarketAction::CommitAddStocks)
             {
-                persist_market_settings(&strong.borrow());
+                persist(&strong.borrow());
                 if strong.borrow().download.open {
                     let sync_wire = strong.borrow().download_watchlist_sync_wire();
                     dispatch(sync_wire);
@@ -1298,6 +1497,7 @@ pub fn wire_market_with_indicator_dispatch(
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let schedule = schedule_layout.clone();
         ui.on_market_chart_opt_picked(move |name: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             let name = name.to_string();
@@ -1310,6 +1510,9 @@ pub fn wire_market_with_indicator_dispatch(
                 .borrow_mut()
                 .interact(&format!("chart-opt:{name}"), action);
             refresh_viewport(&ui, &strong);
+            if name == "scale" {
+                schedule(&strong.borrow());
+            }
         });
     }
     act!(
@@ -1335,6 +1538,7 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch = dispatch_download.clone();
+        let persist = persist.clone();
         ui.on_market_select_watchlist(move |name: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             let name_str = name.to_string();
@@ -1342,7 +1546,7 @@ pub fn wire_market_with_indicator_dispatch(
                 &format!("watchlist:select:{name_str}"),
                 market::MarketAction::SelectWatchlist(name_str),
             ) {
-                persist_market_settings(&strong.borrow());
+                persist(&strong.borrow());
             }
             if strong.borrow().download.open {
                 let sync_wire = strong.borrow().download_watchlist_sync_wire();
@@ -1351,15 +1555,15 @@ pub fn wire_market_with_indicator_dispatch(
             refresh(&ui, &strong);
         });
     }
-    act_str!(on_market_add_indicator, |s| (
+    act_ind!(on_market_add_indicator, |s| (
         format!("indicator:add:{s}"),
         market::MarketAction::AddIndicator(s)
     ));
-    act_str!(on_market_toggle_indicator_visible, |s| (
+    act_ind!(on_market_toggle_indicator_visible, |s| (
         format!("indicator:vis:{s}"),
         market::MarketAction::ToggleIndicatorVisible(s)
     ));
-    act_str!(on_market_remove_indicator, |s| (
+    act_ind!(on_market_remove_indicator, |s| (
         format!("indicator:rm:{s}"),
         market::MarketAction::RemoveIndicator(s)
     ));
@@ -1408,6 +1612,7 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let fetch = fetch.clone();
+        let persist = persist.clone();
         ui.on_market_symbol_selected(move |name: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             let timeframe = strong.borrow().timeframe.clone();
@@ -1419,7 +1624,7 @@ pub fn wire_market_with_indicator_dispatch(
                 &format!("symbol:select:{name}"),
                 market::MarketAction::SelectSymbol(name.to_string()),
             );
-            persist_market_settings(&strong.borrow());
+            persist(&strong.borrow());
             refresh(&ui, &strong);
             fetch(Some(name.to_string()), Some(timeframe));
         });
@@ -1428,6 +1633,7 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let fetch = fetch.clone();
+        let writer = writer.clone();
         ui.on_market_timeframe_picked(move |timeframe: slint::SharedString| {
             let Some(ui) = weak.upgrade() else { return };
             let symbol = strong.borrow().selected_symbol.clone();
@@ -1437,15 +1643,13 @@ pub fn wire_market_with_indicator_dispatch(
             );
             refresh(&ui, &strong);
             // Persist the user's actual pick for the next start (desktop
-            // client side). Atomic temp-file + rename; validated against the
-            // supported set — anything else is never written.
+            // client side). Validated against the supported set — anything
+            // else is never written; the shared writer keeps the debounced
+            // pending state and the base snapshot in sync.
             if let Some(valid) = ui_settings::UiSettings::validate_chart_timeframe(&timeframe) {
-                let path = ui_settings::default_settings_path();
-                let mut settings = ui_settings::UiSettings::load(&path);
+                let mut settings = writer.settings();
                 settings.chart_timeframe = Some(valid);
-                if let Err(err) = settings.save_atomic(&path) {
-                    eprintln!("Failed to persist chart timeframe: {err}");
-                }
+                writer.store_now(settings);
             }
             fetch(Some(symbol), Some(timeframe.to_string()));
         });
@@ -1455,6 +1659,8 @@ pub fn wire_market_with_indicator_dispatch(
         // nothing — skip the scene rebuild entirely.
         let strong = state.clone();
         let weak = ui.as_weak();
+        let schedule = schedule_layout.clone();
+        let schedule_vp = schedule_viewport.clone();
         ui.on_market_wheel_pan(move |frac: f32| {
             let Some(ui) = weak.upgrade() else { return };
             if strong
@@ -1462,12 +1668,15 @@ pub fn wire_market_with_indicator_dispatch(
                 .interact("", market::MarketAction::WheelPanX(frac))
             {
                 refresh_viewport(&ui, &strong);
+                schedule(&strong.borrow());
+                schedule_vp();
             }
         });
     }
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let schedule_vp = schedule_viewport.clone();
         ui.on_market_price_zoom(move |steps: f32, y: f32| {
             let Some(ui) = weak.upgrade() else { return };
             if strong
@@ -1475,12 +1684,14 @@ pub fn wire_market_with_indicator_dispatch(
                 .interact("", market::MarketAction::PriceZoom(steps, y))
             {
                 refresh_viewport(&ui, &strong);
+                schedule_vp();
             }
         });
     }
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let schedule_vp = schedule_viewport.clone();
         ui.on_market_price_drag(move |notches: f32, anchor: f32| {
             let Some(ui) = weak.upgrade() else { return };
             if strong
@@ -1488,6 +1699,7 @@ pub fn wire_market_with_indicator_dispatch(
                 .interact("", market::MarketAction::PriceDrag(notches, anchor))
             {
                 refresh_viewport(&ui, &strong);
+                schedule_vp();
             }
         });
     }
@@ -1519,14 +1731,19 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch_ind = dispatch_indicator.clone();
+        let persist = persist.clone();
         ui.on_market_settings_save(move || {
             let Some(ui) = weak.upgrade() else { return };
             let payload = strong.borrow().settings_payload();
             if let Some((name, json)) = payload {
-                strong.borrow_mut().interact(
+                if strong.borrow_mut().interact(
                     &format!("indicator:params:{name}:{json}"),
                     market::MarketAction::ApplyIndicatorSettings(name, json),
-                );
+                ) {
+                    // Edited parameter values are already merged into the
+                    // retained spec rows, so this save is complete now.
+                    persist(&strong.borrow());
+                }
                 flush_indicator_wires(&strong, &dispatch_ind);
                 refresh(&ui, &strong);
             }
@@ -1536,16 +1753,21 @@ pub fn wire_market_with_indicator_dispatch(
         let strong = state.clone();
         let weak = ui.as_weak();
         let dispatch_ind = dispatch_indicator.clone();
+        let persist = persist.clone();
         ui.on_market_settings_reset(move || {
             let name = strong.borrow().settings_name.clone();
             if name.is_empty() {
                 return;
             }
             let Some(ui) = weak.upgrade() else { return };
-            strong.borrow_mut().interact(
+            if strong.borrow_mut().interact(
                 &format!("indicator:clear-params:{name}"),
                 market::MarketAction::ResetIndicatorSettings(name),
-            );
+            ) {
+                // The action drops the retained overrides; persist defaults now
+                // so a quick restart cannot resurrect the old inputs.
+                persist(&strong.borrow());
+            }
             flush_indicator_wires(&strong, &dispatch_ind);
             refresh(&ui, &strong);
         });
@@ -1740,6 +1962,23 @@ pub fn wire(ui: &AppWindow) {
     ui.on_nav_selected(move |screen| {
         if let Some(ui) = handle.upgrade() {
             select(&ui, screen);
+        }
+    });
+}
+
+/// Navigation handler that also persists the last screen through the debounced
+/// settings writer (reopening the app returns to the same surface).
+pub fn wire_with_settings(ui: &AppWindow, writer: ui_settings::SettingsWriter) {
+    let handle = ui.as_weak();
+    ui.on_nav_selected(move |screen| {
+        if let Some(ui) = handle.upgrade() {
+            select(&ui, screen);
+            let mut settings = writer.settings();
+            let chart = settings
+                .market_chart
+                .get_or_insert_with(ui_settings::MarketChartSettings::default);
+            chart.last_screen = Some(screen_name(screen).to_string());
+            writer.store(settings);
         }
     });
 }

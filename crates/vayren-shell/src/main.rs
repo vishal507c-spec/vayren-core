@@ -905,9 +905,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the state must be real, complete and render-ready.
     let explicit_symbol = arg_value(&argv, "--symbol");
     // Restore the user's last selected MARKET chart timeframe, symbol, watchlists,
-    // and pins from desktop settings BEFORE requesting chart data.
-    let saved_ui = vayren_shell::ui_settings::UiSettings::load(
-        &vayren_shell::ui_settings::default_settings_path(),
+    // and pins from desktop settings BEFORE requesting chart data. A corrupt
+    // main file that cannot recover from `.bak` is quarantined and its reason
+    // rides the one-shot restore payload so the chart shows RESTORE_ERROR
+    // instead of silently pretending settings were never saved.
+    let (saved_ui, settings_restore_report) =
+        vayren_shell::ui_settings::UiSettings::load_with_report(
+            &vayren_shell::ui_settings::default_settings_path(),
+        );
+    if let Some(report) = settings_restore_report.as_deref() {
+        eprintln!("UI settings restore error: {report}");
+    }
+    // One debounced writer owns every settings mutation for this process;
+    // critical indicator edits call `store_now`, layout/viewport writes trail.
+    let settings_writer = vayren_shell::ui_settings::SettingsWriter::with_base(
+        vayren_shell::ui_settings::default_settings_path(),
+        Some(saved_ui.clone()),
     );
     let snapshot_symbol = explicit_symbol
         .clone()
@@ -915,12 +928,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snapshot_timeframe =
         arg_value(&argv, "--timeframe").or_else(|| saved_ui.chart_timeframe.clone());
     println!("Requesting market snapshot...");
+    // One-shot authoritative restore: the saved versioned chart section rides
+    // on the very first snapshot only. Later fetches omit it, so a reopen can
+    // never append duplicate indicators/strategies.
+    let restore_payload = if let Some(report) = settings_restore_report {
+        Some(serde_json::json!({
+            "schema_version": 1,
+            "indicators": [],
+            "restore_error": report,
+        }))
+    } else {
+        saved_ui
+            .market_chart
+            .as_ref()
+            .and_then(|chart| serde_json::to_value(chart).ok())
+    };
     let mut market_state = match PythonBackend::lock_send(
         &backend,
         BackendCommand::GetMarketSnapshot {
             symbol: snapshot_symbol,
             timeframe: snapshot_timeframe.clone(),
             limit: snapshot_limit,
+            restore: restore_payload,
         },
     )? {
         BackendResponse::MarketSnapshot { data } => {
@@ -968,10 +997,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     symbol: Some(fallback),
                     timeframe: snapshot_timeframe,
                     limit: snapshot_limit,
+                    restore: None,
                 },
             ) {
                 market::apply_snapshot_json(&mut market_state, &data);
             }
+        }
+    }
+    // Restore the saved chart layout after bars are final: scale, panel and
+    // viewport are preferences (clamped into the real bar range), never data.
+    if let Some(chart) = saved_ui.market_chart.as_ref() {
+        if let Some(mode) = chart.scale_mode.as_deref() {
+            market_state.scale_mode = match mode {
+                "percent" => market::ChartScaleMode::Percent,
+                "log" => market::ChartScaleMode::Logarithmic,
+                _ => market::ChartScaleMode::Regular,
+            };
+        }
+        if let Some(panel) = chart.panel_visible {
+            market_state.panel_visible = panel;
+        }
+        if let Some(viewport) = chart.viewport.as_ref() {
+            market_state.restore_viewport(viewport.first, viewport.count, viewport.follow_latest);
         }
     }
     market_state.sync_download_from_market(true);
@@ -1051,6 +1098,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Debug)]
     enum FetchResult {
         Market(u64, Option<serde_json::Value>),
+        /// Viewport-only recompile answer. Coalesced by the viewport gate so
+        /// at most one request is in flight and the latest window always wins.
+        MarketViewport(u64, Option<serde_json::Value>),
         /// Historical-Download snapshot from the composition service.
         Download(u64, Option<serde_json::Value>),
         LabSelect(u64, Option<serde_json::Value>),
@@ -1383,7 +1433,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vayren_shell::remote_live::BrokerSessionVersionGuard::default(),
     ));
     let last_synced_broker_key: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-    shell::wire(&ui);
+    shell::wire_with_settings(&ui, settings_writer.clone());
     shell::wire_zoom(&ui, zoom.clone());
     shell::wire_lab(
         &ui,
@@ -1446,6 +1496,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     symbol,
                     timeframe,
                     limit: snapshot_limit,
+                    restore: None,
                 },
                 move |data| FetchResult::Market(id, data),
             );
@@ -1585,18 +1636,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     symbol,
                     timeframe,
                     limit: snapshot_limit,
+                    restore: None,
+                    visible_start: None,
+                    visible_end: None,
                 },
                 move |data| FetchResult::Market(id, data),
             );
         }
     });
+    // Viewport-only recompiles: debounced in the shell, gated here so exactly
+    // one request is in flight and the newest visible window always wins.
+    let viewport_in_flight = Arc::new(AtomicBool::new(false));
+    let viewport_pending = Arc::new(std::sync::Mutex::new(None::<(usize, usize)>));
+    let spawn_viewport: Rc<dyn Fn(usize, usize)> = {
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&market_seq);
+        let state = market_state.clone();
+        Rc::new(move |first: usize, count: usize| {
+            let (symbol, timeframe) = {
+                let st = state.borrow();
+                let sym = (!st.selected_symbol.is_empty()).then(|| st.selected_symbol.clone());
+                let tf = (!st.timeframe.is_empty()).then(|| st.timeframe.clone());
+                (sym, tf)
+            };
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let start = first as i64;
+            let end = first.saturating_add(count.max(1)) as i64;
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::MarketAction {
+                    action: String::new(),
+                    symbol,
+                    timeframe,
+                    limit: snapshot_limit,
+                    restore: None,
+                    visible_start: Some(start),
+                    visible_end: Some(end),
+                },
+                move |data| FetchResult::MarketViewport(id, data),
+            );
+        })
+    };
+    let dispatch_viewport: Rc<dyn Fn(usize, usize)> = {
+        let in_flight = viewport_in_flight.clone();
+        let pending = viewport_pending.clone();
+        let spawn = spawn_viewport.clone();
+        Rc::new(move |first: usize, count: usize| {
+            *pending.lock().unwrap() = Some((first, count));
+            if !in_flight.swap(true, Ordering::SeqCst) {
+                if let Some((f, c)) = pending.lock().unwrap().take() {
+                    spawn(f, c);
+                }
+            }
+        })
+    };
+    let viewport_finished: Rc<dyn Fn()> = {
+        let in_flight = viewport_in_flight.clone();
+        let pending = viewport_pending.clone();
+        let spawn = spawn_viewport.clone();
+        Rc::new(move || {
+            in_flight.store(false, Ordering::SeqCst);
+            if let Some((f, c)) = pending.lock().unwrap().take() {
+                if !in_flight.swap(true, Ordering::SeqCst) {
+                    spawn(f, c);
+                }
+            }
+        })
+    };
     shell::apply_market(&ui, &market_state.borrow());
-    shell::wire_market_with_indicator_dispatch(
+    shell::wire_market_with_settings(
         &ui,
         market_state.clone(),
         fetch_market,
         fetch_download,
         dispatch_indicator,
+        dispatch_viewport,
+        settings_writer.clone(),
     );
     // Fetch-result pump: drains worker snapshots on the UI thread (50ms —
     // far below a frame budget, far above fetch latency). Latest-wins per
@@ -1611,6 +1728,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let backend = backend.clone();
         let tx = fetch_tx.clone();
         let live_seq = Arc::clone(&live_seq);
+        let viewport_done = viewport_finished.clone();
         let mut last_market: u64 = 0;
         let mut last_download: u64 = 0;
         let mut last_live: u64 = 0;
@@ -2303,6 +2421,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut latest_market: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_download: Option<(u64, Option<serde_json::Value>)> = None;
+                let mut latest_market_viewport: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_lab_select: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_lab_run: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_lab_coverage: Option<(u64, Option<serde_json::Value>)> = None;
@@ -2326,6 +2445,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .map_or(true, |(prev_id, _)| id > *prev_id)
                             {
                                 latest_market = Some((id, data));
+                            }
+                        }
+                        FetchResult::MarketViewport(id, data) => {
+                            if id > last_market
+                                && latest_market_viewport
+                                    .as_ref()
+                                    .map_or(true, |(prev_id, _)| id > *prev_id)
+                            {
+                                latest_market_viewport = Some((id, data));
                             }
                         }
                         FetchResult::Download(id, data) => {
@@ -2507,6 +2635,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         market::apply_snapshot_json(&mut market_state.borrow_mut(), &data);
                         shell::apply_market(&ui, &market_state.borrow());
                     }
+                }
+                if let Some((id, data)) = latest_market_viewport {
+                    if id > last_market {
+                        last_market = id;
+                        if let Some(data) = data {
+                            market::apply_snapshot_json(&mut market_state.borrow_mut(), &data);
+                            shell::apply_market_viewport(&ui, &market_state.borrow());
+                        }
+                    }
+                    // Release the gate only after the newest viewport answer is
+                    // applied; a pending window then starts immediately.
+                    viewport_done();
                 }
                 if let Some((id, data)) = latest_download {
                     last_download = id;
@@ -3354,8 +3494,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     shell::apply_live(&ui, &live_state.borrow());
     // Cross-runtime entry point: `--screen <name>` preselects that screen;
     // default stays Lab in local mode, Live in remote mode.
-    let initial = if is_remote && !argv.iter().any(|a| a.starts_with("--screen")) {
+    let has_screen_arg = argv.iter().any(|a| a.starts_with("--screen"));
+    let initial = if is_remote && !has_screen_arg {
         shell::initial_screen(&["--screen".to_string(), "live".to_string()])
+    } else if !has_screen_arg {
+        saved_ui
+            .market_chart
+            .as_ref()
+            .and_then(|chart| chart.last_screen.as_deref())
+            .and_then(shell::screen_from_name)
+            .unwrap_or_else(|| shell::initial_screen(&argv))
     } else {
         shell::initial_screen(&argv)
     };
@@ -3363,7 +3511,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak_close = ui.as_weak();
         let market_close = market_state.clone();
+        let settings_close = settings_writer.clone();
         ui.window().on_close_requested(move || {
+            // Trailing layout writes must land even if the window closes inside
+            // the debounce window.
+            settings_close.flush();
             if market_close.borrow().download.is_active() {
                 let mut st = market_close.borrow_mut();
                 st.download.open = true;
@@ -3380,6 +3532,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("VAYREN UI ready - entering event loop");
     ui.run()?;
+    settings_writer.flush();
 
     // Shutdown backend
     println!("Shutting down Python backend...");
