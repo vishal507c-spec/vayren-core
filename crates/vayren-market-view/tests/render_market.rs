@@ -894,8 +894,11 @@ fn historical_download_dock_renders_all_states_without_blanking() {
             "watchlists": ["All Symbols", "OBR C1C4"],
             "watchlist_label": "OBR C1C4 (2 symbols)",
             "symbols_summary": "2 selected of 2",
-            "requested_range": "2025-01-01 → 2025-03-01",
+            "requested_range": "01 Jan 2025 → 01 Mar 2025",
             "local_coverage": "No candles in DB yet",
+            "downloadable_from_broker": "01 Jan 2025 → 01 Mar 2025",
+            "unavailable_from_broker": "None",
+            "remaining_rows": "~3,000 est. (40 trading days)",
             "missing_symbols_text": "2 (INFY, AVANTIFEED)",
             "remaining_symbols_text": "2 remaining",
             "universe": ["INFY", "AVANTIFEED"],
@@ -973,6 +976,37 @@ fn historical_download_dock_renders_all_states_without_blanking() {
                 "overall_pct": 100.0
             },
             "log": ["[FYERS] AVANTIFEED HTTP 422 Invalid input"]
+        }),
+        serde_json::json!({
+            "busy": false,
+            "run_state": "PARTIAL",
+            "phase_label": "PARTIAL",
+            "watchlist_name": "OBR C1C4",
+            "watchlists": ["All Symbols", "OBR C1C4"],
+            "requested_range": "01 Jan 2016 → 02 Dec 2026",
+            "local_coverage": "03 Jul 2017 → 02 Dec 2026",
+            "downloadable_from_broker": "03 Jul 2017 → 02 Dec 2026",
+            "unavailable_from_broker": "01 Jan 2016 → 02 Jul 2017",
+            "remaining_rows": "0",
+            "universe": ["INFY"],
+            "selected": ["INFY"],
+            "interval_items": ["15m"],
+            "interval_index": 0,
+            "from_display": "01 Jan 2016",
+            "to_display": "02 Dec 2026",
+            "plan": {"stocks": "1", "interval": "15m", "range": "01 Jan 2016 → 02 Dec 2026", "days": "0", "rows": "1,000 saved", "error": ""},
+            "symbol_rows": [
+                {"symbol": "INFY", "status": "Completed", "rows": "+0", "progress": "100%", "last_message": "Completed — broker-supported range saved"}
+            ],
+            "status": {
+                "mode": "complete",
+                "run_state": "PARTIAL",
+                "phase_label": "PARTIAL",
+                "saved_rows": "1,000",
+                "symbols_completed_text": "1 / 1",
+                "overall_pct": 100.0,
+                "progress_note": "Downloaded 0 candle(s) within FYERS limit. Older history unavailable from FYERS."
+            }
         }),
     ];
 

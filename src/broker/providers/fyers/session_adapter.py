@@ -23,12 +23,13 @@ import urllib.request
 import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
 from broker.capabilities import CapabilitySet, Caps, Domain, capability_set
 from broker.common.api_governance import APIGovernor, BrokerGateway, CallClass, CircuitOpenError
+from broker.interfaces.historical import HistoryRangeCapability, probe_history_capability
 from broker.order_tag import from_broker_tag, tag_registry, to_broker_tag
 from broker.providers.fyers.live_auth import (
     API_BASE,
@@ -320,6 +321,9 @@ class FyersSessionAdapter:
         #: caller's canonical symbol on fill events even across -EQ suffixing.
         self._order_symbols: dict[str, str] = {}
         self._cached_snapshot: tuple[dict[str, Any], ...] = ()
+        self._history_capability_cache: dict[
+            tuple[str, date], tuple[HistoryRangeCapability, bool]
+        ] = {}
 
         # Short-lived profile cache to avoid duplicate burst requests to /profile
         self._profile_cache: tuple[float, dict[str, Any]] | None = None
@@ -1729,6 +1733,25 @@ class FyersSessionAdapter:
             }
             for r in rows
         ]
+
+    def history_capability(
+        self,
+        interval: str,
+        *,
+        requested_from: datetime | None = None,
+        requested_to: datetime | None = None,
+        probe_symbol: str = "RELIANCE",
+    ) -> HistoryRangeCapability:
+        """Dynamically determine FYERS supported historical dates for ``interval``."""
+        return probe_history_capability(
+            self.fetch_candles,
+            broker_id="fyers",
+            interval=interval,
+            requested_from=requested_from,
+            requested_to=requested_to,
+            probe_symbol=probe_symbol,
+            cache=self._history_capability_cache,
+        )
 
     _NSE_CM_MASTER_URL = "https://public.fyers.in/sym_details/NSE_CM.csv"
 

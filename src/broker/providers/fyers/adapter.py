@@ -19,6 +19,7 @@ from broker.capabilities import CapabilitySet, Caps, Domain, capability_set
 from broker.common.credentials import CredentialField
 from broker.interfaces import (
     ERR_PROVIDER_UNAVAILABLE,
+    HistoryRangeCapability,
     ProviderError,
 )
 from broker.providers.fyers.credentials import (
@@ -141,6 +142,32 @@ class FyersProvider:
         if _shared_adapter is not None:
             return _shared_adapter.fetch_candles(symbol, interval, start, end)
         raise ProviderError("FYERS session not authenticated", ERR_PROVIDER_UNAVAILABLE)
+
+    def history_capability(
+        self,
+        interval: str,
+        *,
+        requested_from: datetime | None = None,
+        requested_to: datetime | None = None,
+        probe_symbol: str = "RELIANCE",
+    ) -> HistoryRangeCapability:
+        """Dynamically determine FYERS supported historical dates for ``interval``."""
+        from broker.providers.fyers.live_activation import _shared_adapter
+
+        if _shared_adapter is not None and hasattr(_shared_adapter, "history_capability"):
+            return _shared_adapter.history_capability(
+                interval,
+                requested_from=requested_from,
+                requested_to=requested_to,
+                probe_symbol=probe_symbol,
+            )
+        return HistoryRangeCapability(
+            broker_id="fyers",
+            interval=interval,
+            proven=False,
+            reason="Broker availability unknown (FYERS session not authenticated)",
+            source="session_unavailable",
+        )
 
     def new_session(self) -> None:
         raise ProviderError(_HISTORY_UNAVAILABLE, ERR_PROVIDER_UNAVAILABLE)

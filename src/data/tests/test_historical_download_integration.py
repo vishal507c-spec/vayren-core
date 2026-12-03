@@ -102,7 +102,8 @@ def test_degraded_order_ws_with_valid_auth_allows_historical_download() -> None:
     rows = shim.instruments("NSE")
     assert [r["tradingsymbol"] for r in rows] == ["AAATECH"]
     assert shim.chunk_days_for("15minute") == 90
-    assert shim.min_history_date("15minute") == datetime(2017, 7, 3, 9, 15)
+    # No universal 2017 floor: broker capability is resolved dynamically.
+    assert shim.min_history_date("15minute") is None
 
 
 def test_fyers_routes_symbols_and_candles_via_active_fyers_session(

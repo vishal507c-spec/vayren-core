@@ -23,8 +23,10 @@ from broker.interfaces.historical import (
     RATE_LIMITED,
     TOKEN_EXPIRED,
     HistoricalProviderError,
+    HistoryRangeCapability,
     Provider,
     ProviderError,
+    probe_history_capability,
 )
 
 __all__ = [
@@ -39,6 +41,7 @@ __all__ = [
     "FactoryPlugin",
     "HistoricalFace",
     "HistoricalProviderError",
+    "HistoryRangeCapability",
     "MarketDataFace",
     "PluginLike",
     "Provider",
@@ -48,4 +51,5 @@ __all__ = [
     "StaticPlugin",
     "TOKEN_EXPIRED",
     "TradingFace",
+    "probe_history_capability",
 ]

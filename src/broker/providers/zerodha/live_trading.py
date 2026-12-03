@@ -34,10 +34,12 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any
 
 from broker.capabilities import CapabilitySet, Caps, Domain, capability_set
+from broker.interfaces.historical import HistoryRangeCapability, probe_history_capability
 from broker.vocab import Environment
 
 TRADING_CAPABILITIES: CapabilitySet = capability_set(
@@ -138,6 +140,9 @@ class ZerodhaTradingAdapter:
         self._seen_client_ids: dict[str, str] = {}
         self._cached_snapshot: tuple[dict[str, Any], ...] = ()
         self._instruments_cache: dict[str, list[dict[str, Any]]] = {}
+        self._history_capability_cache: dict[
+            tuple[str, date], tuple[HistoryRangeCapability, bool]
+        ] = {}
 
     # ── contract surface ────────────────────────────────────────
 
@@ -463,6 +468,25 @@ class ZerodhaTradingAdapter:
                 code="INVALID_SYMBOL",
             )
         return self.historical_data(token, start, end, interval)
+
+    def history_capability(
+        self,
+        interval: str,
+        *,
+        requested_from: datetime | None = None,
+        requested_to: datetime | None = None,
+        probe_symbol: str = "RELIANCE",
+    ) -> HistoryRangeCapability:
+        """Dynamically determine Zerodha Kite supported historical dates for ``interval``."""
+        return probe_history_capability(
+            self.fetch_candles,
+            broker_id="zerodha",
+            interval=interval,
+            requested_from=requested_from,
+            requested_to=requested_to,
+            probe_symbol=probe_symbol,
+            cache=self._history_capability_cache,
+        )
 
     # ── internals ───────────────────────────────────────────────
 

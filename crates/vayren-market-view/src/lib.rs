@@ -455,6 +455,9 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
     ui.set_dl_symbols_summary(d.symbols_summary.clone().into());
     ui.set_dl_requested_range(d.requested_range.clone().into());
     ui.set_dl_local_coverage(d.local_coverage.clone().into());
+    ui.set_dl_downloadable_from_broker(d.downloadable_from_broker.clone().into());
+    ui.set_dl_unavailable_from_broker(d.unavailable_from_broker.clone().into());
+    ui.set_dl_remaining_rows(d.remaining_rows.clone().into());
     ui.set_dl_missing_range(d.missing_range.clone().into());
     ui.set_dl_missing_rows(d.missing_rows.clone().into());
     ui.set_dl_remaining_symbols(d.remaining_symbols_text.clone().into());

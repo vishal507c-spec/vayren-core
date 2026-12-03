@@ -812,11 +812,20 @@ class DatabaseScanner:
         self,
         symbols: List[Dict],
         min_history_fn: Optional[Callable[[str], Optional[datetime]]] = None,
+        *,
+        start_dt: Optional[datetime] = None,
+        end_dt: Optional[datetime] = None,
     ) -> List[SymbolInfo]:
         infos: List[SymbolInfo] = []
         for sym in symbols:
             min_dt = min_history_fn(sym["interval"]) if min_history_fn else None
-            info = self._scan_one(sym["trading_symbol"], sym["interval"], min_history_dt=min_dt)
+            info = self._scan_one(
+                sym["trading_symbol"],
+                sym["interval"],
+                min_history_dt=min_dt,
+                requested_start=start_dt,
+                requested_end=end_dt,
+            )
             infos.append(info)
         return infos
 
@@ -825,6 +834,9 @@ class DatabaseScanner:
         symbol: str,
         interval: str,
         min_history_dt: Optional[datetime] = None,
+        *,
+        requested_start: Optional[datetime] = None,
+        requested_end: Optional[datetime] = None,
     ) -> SymbolInfo:
         path = db_path(symbol, interval)
 
@@ -863,12 +875,16 @@ class DatabaseScanner:
                 trading_days=0,
             )
 
-        target = target_start_dt(min_history_dt)
-        today_end = today_end_dt()
-        target_td = MAX_HISTORY_YEARS * 252
+        target = requested_start if requested_start is not None else target_start_dt(min_history_dt)
+        today_end = requested_end if requested_end is not None else today_end_dt()
+        target_td = (
+            max(1, count_trading_days(target, today_end))
+            if (requested_start is not None or requested_end is not None)
+            else MAX_HISTORY_YEARS * 252
+        )
         cov_pct = min(100.0, trading_days / target_td * 100) if target_td else 0.0
 
-        head_td_gap = count_trading_days(target, earliest)
+        head_td_gap = count_trading_days(target, earliest) if earliest > target else 0
         missing_head = head_td_gap > HEAD_TOLERANCE_TRADING_DAYS
 
         # ── Listing-boundary check ────────────────────────────────────────────
@@ -939,6 +955,7 @@ class DownloadJob:
     from_dt: datetime
     to_dt: datetime
     reason: str
+    broker_clipped: bool = False
 
     @property
     def key(self) -> str:
@@ -951,13 +968,19 @@ class DownloadQueue:
     Rebuilt from DB scan on every startup — losing it costs nothing.
 
     Historical Remaining Coverage Rule:
-        Target Start = MAX_HISTORY_YEARS back from today
+        Target Start = authoritative user requested start (or MAX_HISTORY_YEARS fallback)
         If earliest DB candle is later than target → head gap exists.
-        Only missing ranges are queued — already downloaded data is NEVER re-fetched.
+        Only missing ranges within proven broker capability are queued — already downloaded data
+        is NEVER re-fetched and older unsupported ranges are recorded as unavailable.
     """
 
     def __init__(self):
         self._jobs: List[DownloadJob] = []
+        self._unavailable_ranges: List[Tuple[str, str, datetime, datetime, str]] = []
+
+    @property
+    def unavailable_ranges(self) -> List[Tuple[str, str, datetime, datetime, str]]:
+        return list(self._unavailable_ranges)
 
     def build_from_scan(
         self,
@@ -965,9 +988,16 @@ class DownloadQueue:
         token_map: Dict[str, int],
         min_history_fn: Optional[Callable[[str], Optional[datetime]]] = None,
         exclude_pairs: Optional[Set[Tuple[str, str]]] = None,
+        *,
+        start_dt: Optional[datetime] = None,
+        end_dt: Optional[datetime] = None,
+        broker_bounds_fn: Optional[
+            Callable[[str], Tuple[Optional[datetime], Optional[datetime]]]
+        ] = None,
     ):
         self._jobs = []
-        today_end = today_end_dt()
+        self._unavailable_ranges = []
+        default_end = end_dt if end_dt is not None else today_end_dt()
         excluded = exclude_pairs or set()
 
         # Priority: PARTIAL first, then NOT_STARTED, skip DOWNLOAD_COMPLETE
@@ -990,73 +1020,77 @@ class DownloadQueue:
                 log.warning(f"[Queue] {si.symbol} not in NSE instrument map — skip.")
                 continue
 
-            target = target_start_dt(min_history_fn(si.interval) if min_history_fn else None)
+            target = (
+                start_dt
+                if start_dt is not None
+                else target_start_dt(min_history_fn(si.interval) if min_history_fn else None)
+            )
+            b_from, b_to = broker_bounds_fn(si.interval) if broker_bounds_fn else (None, None)
+
+            def _enqueue_clipped(
+                gap_from: datetime,
+                gap_to: datetime,
+                reason: str,
+                _sym: str = si.symbol,
+                _iv: str = si.interval,
+                _bf: Optional[datetime] = b_from,
+                _bt: Optional[datetime] = b_to,
+            ) -> None:
+                if gap_from > gap_to:
+                    return
+                clipped = False
+                if _bf is not None and gap_from < _bf:
+                    u_end = min(gap_to, _bf - timedelta(seconds=1))
+                    if gap_from <= u_end:
+                        self._unavailable_ranges.append(
+                            (_sym, _iv, gap_from, u_end, "unavailable_from_broker")
+                        )
+                    clipped = True
+                if _bt is not None and gap_to > _bt:
+                    u_start = max(gap_from, _bt + timedelta(seconds=1))
+                    if u_start <= gap_to:
+                        self._unavailable_ranges.append(
+                            (_sym, _iv, u_start, gap_to, "beyond_broker_end")
+                        )
+                dl_from = max(gap_from, _bf) if _bf is not None else gap_from
+                dl_to = min(gap_to, _bt) if _bt is not None else gap_to
+                if dl_from <= dl_to:
+                    self._jobs.append(
+                        DownloadJob(
+                            symbol=_sym,
+                            interval=_iv,
+                            from_dt=dl_from,
+                            to_dt=dl_to,
+                            reason=reason,
+                            broker_clipped=clipped,
+                        )
+                    )
 
             if si.state == DLState.NOT_STARTED:
-                # Full historical range
-                self._jobs.append(
-                    DownloadJob(
-                        symbol=si.symbol,
-                        interval=si.interval,
-                        from_dt=target,
-                        to_dt=today_end,
-                        reason="NOT_STARTED: full history",
-                    )
-                )
+                _enqueue_clipped(target, default_end, "NOT_STARTED: full history")
 
             elif si.state == DLState.PARTIAL_DOWNLOAD:
                 # Head gap: target_start → earliest DB candle
                 # Skip entirely when LISTING_START boundary already verified.
                 if si.missing_head and not si.listing_start_verified:
                     if si.earliest:
-                        head_to = si.earliest - timedelta(minutes=1)
-                        if target <= head_to:
-                            self._jobs.append(
-                                DownloadJob(
-                                    symbol=si.symbol,
-                                    interval=si.interval,
-                                    from_dt=target,
-                                    to_dt=head_to,
-                                    reason="PARTIAL: missing head coverage",
-                                )
-                            )
+                        head_to = min(default_end, si.earliest - timedelta(minutes=1))
+                        _enqueue_clipped(target, head_to, "PARTIAL: missing head coverage")
                     else:
-                        self._jobs.append(
-                            DownloadJob(
-                                symbol=si.symbol,
-                                interval=si.interval,
-                                from_dt=target,
-                                to_dt=today_end,
-                                reason="PARTIAL: missing head (no earliest)",
-                            )
-                        )
+                        _enqueue_clipped(target, default_end, "PARTIAL: missing head (no earliest)")
 
-                # Tail gap: latest DB candle → today
+                # Tail gap: max(target, latest DB candle) → target_end
                 if si.missing_tail:
                     if si.latest:
-                        tail_from = si.latest + timedelta(minutes=1)
-                        if tail_from <= today_end:
-                            self._jobs.append(
-                                DownloadJob(
-                                    symbol=si.symbol,
-                                    interval=si.interval,
-                                    from_dt=tail_from,
-                                    to_dt=today_end,
-                                    reason="PARTIAL: missing tail coverage",
-                                )
-                            )
+                        tail_from = max(target, si.latest + timedelta(minutes=1))
+                        _enqueue_clipped(tail_from, default_end, "PARTIAL: missing tail coverage")
                     else:
-                        self._jobs.append(
-                            DownloadJob(
-                                symbol=si.symbol,
-                                interval=si.interval,
-                                from_dt=target,
-                                to_dt=today_end,
-                                reason="PARTIAL: missing tail (no latest)",
-                            )
-                        )
+                        _enqueue_clipped(target, default_end, "PARTIAL: missing tail (no latest)")
 
-        log.info(f"[DownloadQueue] Built {len(self._jobs)} job(s) from scan.")
+        log.info(
+            f"[DownloadQueue] Built {len(self._jobs)} job(s) from scan "
+            f"(unavailable={len(self._unavailable_ranges)})."
+        )
 
     def symbols_in_order(self) -> List[Tuple[str, str]]:
         seen: List[Tuple[str, str]] = []
@@ -1851,6 +1885,33 @@ class HistoricalDownloadEngine:
         self._failed_pairs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._last_failed_range: Dict[Tuple[str, str], Tuple[str, str]] = {}
         self._hb_stop: threading.Event = threading.Event()
+        self._requested_start_dt: Optional[datetime] = None
+        self._requested_end_dt: Optional[datetime] = None
+        self._broker_bounds_by_interval: Dict[
+            str, Tuple[Optional[datetime], Optional[datetime]]
+        ] = {}
+        self._unavailable_pairs: List[Dict[str, Any]] = []
+
+    def configure_range(
+        self,
+        *,
+        start_dt: Optional[datetime] = None,
+        end_dt: Optional[datetime] = None,
+        broker_bounds_by_interval: Optional[
+            Dict[str, Tuple[Optional[datetime], Optional[datetime]]]
+        ] = None,
+    ) -> None:
+        """Set authoritative user request dates and optional proven broker bounds."""
+        self._requested_start_dt = start_dt
+        self._requested_end_dt = end_dt
+        self._broker_bounds_by_interval = dict(broker_bounds_by_interval or {})
+
+    def _broker_bounds_for(self, interval: str) -> Tuple[Optional[datetime], Optional[datetime]]:
+        lbl = INTERVAL_LABEL.get(interval, interval)
+        for key in (interval, lbl):
+            if key in self._broker_bounds_by_interval:
+                return self._broker_bounds_by_interval[key]
+        return None, None
 
     def set_event_callback(self, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
         """Register structured progress callback for service/UI consumers."""
@@ -1886,17 +1947,6 @@ class HistoricalDownloadEngine:
         if callable(fn):
             try:
                 return cast(Optional[datetime], fn(interval))
-            except Exception:
-                pass
-        if _broker_context is not None:
-            try:
-                manager = _broker_context[0]
-                snap = manager.snapshot() if manager is not None else None
-                active = str((snap or {}).get("active_broker") or "").strip().lower()
-                if active and active != "paper":
-                    from data.download_broker_adapter import min_history_date_for
-
-                    return min_history_date_for(active, interval)
             except Exception:
                 pass
         return None
@@ -1950,7 +2000,12 @@ class HistoricalDownloadEngine:
         )
         symbols = load_symbols()
         self._symbols_ref = symbols
-        infos = self._scanner.scan(symbols, min_history_fn=self._min_history_for)
+        infos = self._scanner.scan(
+            symbols,
+            min_history_fn=self._min_history_for,
+            start_dt=self._requested_start_dt,
+            end_dt=self._requested_end_dt,
+        )
         cleanup_candle_dbs(infos)
 
         TARGET_TRADING_DAYS = MAX_HISTORY_YEARS * 252
@@ -2031,6 +2086,44 @@ class HistoricalDownloadEngine:
         if self._abort:
             return
 
+        # Pre-check against already-configured broker bounds: if no downloadable job exists
+        # inside supported bounds while older missing data is unavailable, stop cleanly with
+        # zero broker requests and preserve local DB untouched.
+        if self._broker_bounds_by_interval:
+            preview_queue = DownloadQueue()
+            preview_tokens = {si.symbol: idx + 1 for idx, si in enumerate(infos) if si.symbol}
+            preview_queue.build_from_scan(
+                infos,
+                preview_tokens,
+                min_history_fn=self._min_history_for,
+                start_dt=self._requested_start_dt,
+                end_dt=self._requested_end_dt,
+                broker_bounds_fn=self._broker_bounds_for,
+            )
+            if preview_queue.total() == 0 and preview_queue.unavailable_ranges:
+                unavail_payload = [
+                    {
+                        "symbol": s,
+                        "interval": INTERVAL_LABEL.get(iv, iv),
+                        "from_date": u_from.strftime("%Y-%m-%d"),
+                        "to_date": u_to.strftime("%Y-%m-%d"),
+                        "reason": reason,
+                    }
+                    for s, iv, u_from, u_to, reason in preview_queue.unavailable_ranges
+                ]
+                self._unavailable_pairs = unavail_payload
+                self._emit_event(
+                    {
+                        "type": "run_incomplete",
+                        "partial_broker_limit": True,
+                        "failed": [],
+                        "unavailable": unavail_payload,
+                        "message": "No downloadable range available from broker. Local data is unchanged.",
+                        "broker_requests": 0,
+                    }
+                )
+                return
+
         requested_syms = [si.symbol for si in initial_remaining if si.symbol]
 
         print("  Authenticating …", end="", flush=True)
@@ -2038,6 +2131,31 @@ class HistoricalDownloadEngine:
         broker_id = str(getattr(self._kite, "broker_id", "") or "").upper()
         self._emit_event({"type": "broker_ready", "broker": broker_id})
         print(" ✓")
+
+        # Resolve per-interval capability dynamically if adapter exposes it and bounds weren't pre-set.
+        cap_fn = getattr(self._kite, "history_capability", None)
+        if callable(cap_fn):
+            probe_sym = requested_syms[0] if requested_syms else "RELIANCE"
+            for iv in {si.interval for si in initial_remaining if si.interval}:
+                lbl = INTERVAL_LABEL.get(iv, iv)
+                if (
+                    iv not in self._broker_bounds_by_interval
+                    and lbl not in self._broker_bounds_by_interval
+                ):
+                    try:
+                        cap = cap_fn(
+                            lbl,
+                            requested_from=self._requested_start_dt,
+                            requested_to=self._requested_end_dt,
+                            probe_symbol=probe_sym,
+                        )
+                        if getattr(cap, "proven", False):
+                            self._broker_bounds_by_interval[iv] = (
+                                getattr(cap, "supported_from", None),
+                                getattr(cap, "supported_to", None),
+                            )
+                    except Exception:
+                        pass
 
         if self._abort:
             return
@@ -2056,13 +2174,19 @@ class HistoricalDownloadEngine:
 
         self._failed_pairs.clear()
         self._last_failed_range.clear()
+        self._unavailable_pairs = []
 
         for pass_num in range(1, self.MAX_PASSES + 1):
             log.info(f"[HistDL] === PASS {pass_num}/{self.MAX_PASSES} ===")
 
             if pass_num > 1:
                 print(f"  Scanning candle databases (pass {pass_num}) …", flush=True)
-                infos = self._scanner.scan(symbols, min_history_fn=self._min_history_for)
+                infos = self._scanner.scan(
+                    symbols,
+                    min_history_fn=self._min_history_for,
+                    start_dt=self._requested_start_dt,
+                    end_dt=self._requested_end_dt,
+                )
                 cleanup_candle_dbs(infos)
 
             _print_download_status(infos)
@@ -2074,11 +2198,15 @@ class HistoricalDownloadEngine:
                 and (si.symbol, si.interval) not in self._failed_pairs
             ]
             if not remaining:
-                if self._failed_pairs:
+                if self._failed_pairs or self._unavailable_pairs:
                     self._emit_event(
                         {
                             "type": "run_incomplete",
+                            "partial_broker_limit": bool(
+                                self._unavailable_pairs and not self._failed_pairs
+                            ),
                             "failed": list(self._failed_pairs.values()),
+                            "unavailable": list(self._unavailable_pairs),
                             "broker_requests": self._fetcher.request_count if self._fetcher else 0,
                         }
                     )
@@ -2100,8 +2228,14 @@ class HistoricalDownloadEngine:
             unresolved_infos = [si for si in remaining if token_map.get(si.symbol) is None]
             for si in unresolved_infos:
                 lbl = INTERVAL_LABEL.get(si.interval, si.interval)
-                t_start = target_start_dt(self._min_history_for(si.interval)).strftime("%Y-%m-%d")
-                t_end = today_end_dt().strftime("%Y-%m-%d")
+                t_start = (
+                    self._requested_start_dt
+                    if self._requested_start_dt is not None
+                    else target_start_dt(self._min_history_for(si.interval))
+                ).strftime("%Y-%m-%d")
+                t_end = (
+                    self._requested_end_dt if self._requested_end_dt is not None else today_end_dt()
+                ).strftime("%Y-%m-%d")
                 err_msg = (
                     f"Unsupported symbol: {si.symbol} was not found on {broker_id or 'broker'}."
                 )
@@ -2124,14 +2258,37 @@ class HistoricalDownloadEngine:
                 token_map,
                 min_history_fn=self._min_history_for,
                 exclude_pairs=set(self._failed_pairs),
+                start_dt=self._requested_start_dt,
+                end_dt=self._requested_end_dt,
+                broker_bounds_fn=self._broker_bounds_for,
             )
+            for s, iv, u_from, u_to, reason in queue.unavailable_ranges:
+                entry = {
+                    "symbol": s,
+                    "interval": INTERVAL_LABEL.get(iv, iv),
+                    "from_date": u_from.strftime("%Y-%m-%d"),
+                    "to_date": u_to.strftime("%Y-%m-%d"),
+                    "reason": reason,
+                }
+                if entry not in self._unavailable_pairs:
+                    self._unavailable_pairs.append(entry)
 
             if queue.total() == 0:
-                if self._failed_pairs:
+                if self._failed_pairs or self._unavailable_pairs:
                     self._emit_event(
                         {
                             "type": "run_incomplete",
+                            "partial_broker_limit": bool(
+                                self._unavailable_pairs and not self._failed_pairs
+                            ),
                             "failed": list(self._failed_pairs.values()),
+                            "unavailable": list(self._unavailable_pairs),
+                            "message": (
+                                f"Partial coverage saved: requested history before broker limit "
+                                f"is unavailable from {broker_id or 'broker'}."
+                                if self._unavailable_pairs and not self._failed_pairs
+                                else ""
+                            ),
                             "broker_requests": self._fetcher.request_count if self._fetcher else 0,
                         }
                     )
@@ -2157,13 +2314,22 @@ class HistoricalDownloadEngine:
                 break
 
         # Final scan
-        final_infos = self._scanner.scan(symbols, min_history_fn=self._min_history_for)
+        final_infos = self._scanner.scan(
+            symbols,
+            min_history_fn=self._min_history_for,
+            start_dt=self._requested_start_dt,
+            end_dt=self._requested_end_dt,
+        )
         _print_download_status(final_infos)
-        if not self._abort and self._failed_pairs:
+        if not self._abort and (self._failed_pairs or self._unavailable_pairs):
             self._emit_event(
                 {
                     "type": "run_incomplete",
+                    "partial_broker_limit": bool(
+                        self._unavailable_pairs and not self._failed_pairs
+                    ),
                     "failed": list(self._failed_pairs.values()),
+                    "unavailable": list(self._unavailable_pairs),
                     "broker_requests": self._fetcher.request_count if self._fetcher else 0,
                 }
             )
@@ -2219,7 +2385,10 @@ class HistoricalDownloadEngine:
 
             # Live summary after every symbol
             fresh_infos = self._scanner.scan(
-                self._symbols_ref, min_history_fn=self._min_history_for
+                self._symbols_ref,
+                min_history_fn=self._min_history_for,
+                start_dt=self._requested_start_dt,
+                end_dt=self._requested_end_dt,
             )
             _print_live_download_summary(fresh_infos)
 
@@ -2310,8 +2479,8 @@ class HistoricalDownloadEngine:
                     print()
                     return False
 
-                # ── Listing boundary: write when head sweep found nothing ──────
-                if is_head and all_chunks_zero:
+                # ── Listing boundary: write when head sweep found nothing at requested start ──────
+                if is_head and all_chunks_zero and not job.broker_clipped:
                     earliest_now = cdb.earliest()
                     if earliest_now is not None:
                         boundary_date = earliest_now.strftime("%Y-%m-%d")

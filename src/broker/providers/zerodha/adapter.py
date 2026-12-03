@@ -19,7 +19,7 @@ Behavior preserved from the previous integration:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from broker.capabilities import CapabilitySet, Caps, Domain, capability_set
@@ -29,7 +29,9 @@ from broker.interfaces import (
     ERR_INVALID_REQUEST,
     ERR_INVALID_SYMBOL,
     ERR_NETWORK_ERROR,
+    HistoryRangeCapability,
     ProviderError,
+    probe_history_capability,
 )
 from broker.providers.zerodha.auth import AuthEngine, AuthError
 from broker.providers.zerodha.credentials import (
@@ -79,6 +81,9 @@ class ZerodhaProvider:
         )
         self._resolver: InstrumentResolver | None = None
         self._fetcher: FetchEngine | None = None
+        self._history_capability_cache: dict[
+            tuple[str, date], tuple[HistoryRangeCapability, bool]
+        ] = {}
 
     # ── credential configuration (credentials manager surface) ──────────────
 
@@ -138,6 +143,25 @@ class ZerodhaProvider:
             raise ProviderError(str(exc), ERR_AUTHENTICATION_FAILED) from exc
         except Exception as exc:
             raise ProviderError(str(exc), ERR_NETWORK_ERROR) from exc
+
+    def history_capability(
+        self,
+        interval: str,
+        *,
+        requested_from: datetime | None = None,
+        requested_to: datetime | None = None,
+        probe_symbol: str = "RELIANCE",
+    ) -> HistoryRangeCapability:
+        """Dynamically determine Zerodha supported historical dates for ``interval``."""
+        return probe_history_capability(
+            self.fetch_candles,
+            broker_id="zerodha",
+            interval=interval,
+            requested_from=requested_from,
+            requested_to=requested_to,
+            probe_symbol=probe_symbol,
+            cache=self._history_capability_cache,
+        )
 
     def new_session(self) -> None:
         """Fresh fetch session — rate-limit bookkeeping reset, no re-auth."""

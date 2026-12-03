@@ -20,7 +20,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,14 +40,34 @@ _DISPLAY_TO_KITE = {
 }
 
 _QUICK_DAYS = {"1M": 30, "3M": 90, "6M": 180, "1Y": 365, "MAX": 3650}
-_BARS_PER_DAY = {"1m": 375, "5m": 75, "15m": 25, "30m": 13, "1h": 7}
+_BARS_PER_DAY = {"1m": 375, "5m": 75, "15m": 25, "30m": 13, "1h": 7, "1d": 1}
 
-# Display-only coverage reads one SQLite file per symbol. Opening hundreds of
+# Local DB coverage reads one SQLite file per symbol. Opening hundreds of
 # 8 MB DBs on every snapshot took ~55 s for a 3,143-symbol Select All, so large
 # selections (> 50 symbols) sample a bounded set; focused watchlists (<= 50)
 # inspect every selected symbol accurately. The engine always inspects full DBs.
 _COVERAGE_SAMPLE_LIMIT = 8
 _EXACT_SCAN_THRESHOLD = 50
+
+
+def _fmt_date(d: date) -> str:
+    return d.strftime("%d %b %Y")
+
+
+def _fmt_dt(dt: datetime) -> str:
+    return dt.strftime("%d %b %Y %H:%M")
+
+
+def _parse_user_date(raw: str) -> date | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%d %b %Y", "%d %B %Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def _format_count_preview(items: Sequence[str], limit: int = 3) -> str:
@@ -56,6 +76,111 @@ def _format_count_preview(items: Sequence[str], limit: int = 3) -> str:
     preview = ", ".join(items[:limit])
     suffix = "…" if len(items) > limit else ""
     return f"{len(items)} ({preview}{suffix})"
+
+
+def _as_date(value: date | datetime) -> date:
+    return value.date() if isinstance(value, datetime) else value
+
+
+def _overlap_bounds(
+    requested_from: datetime,
+    requested_to: datetime,
+    supported_from: datetime | None,
+    supported_to: datetime | None,
+) -> tuple[datetime, datetime] | None:
+    """Intersection of the user's request and the proven broker support window."""
+    if supported_from is None or supported_to is None:
+        return None
+    start = max(requested_from, supported_from)
+    end = min(requested_to, supported_to)
+    return (start, end) if start <= end else None
+
+
+def _missing_segments(
+    start: datetime,
+    end: datetime,
+    earliest: datetime | None,
+    latest: datetime | None,
+    listing_verified: bool,
+) -> list[tuple[datetime, datetime]]:
+    """Missing sub-ranges inside ``start..end`` using the engine's own tolerances."""
+    if start > end:
+        return []
+    if earliest is None or latest is None:
+        return [(start, end)]
+    if latest < start or earliest > end:
+        return [(start, end)]
+    segments: list[tuple[datetime, datetime]] = []
+    if earliest > start:
+        head_days = engine_module.count_trading_days(start, earliest)
+        if head_days > engine_module.HEAD_TOLERANCE_TRADING_DAYS and not listing_verified:
+            segments.append((start, min(end, earliest - timedelta(minutes=1))))
+    if latest < end:
+        tail_start = max(start, latest + timedelta(minutes=1))
+        if tail_start <= end:
+            tail_days = engine_module.count_trading_days(latest, end)
+            if tail_days > engine_module.TAIL_LAG_TOLERANCE_DAYS:
+                segments.append((tail_start, end))
+    return [(a, b) for a, b in segments if a <= b]
+
+
+def _trading_days_inclusive(start: datetime, end: datetime) -> int:
+    if end < start:
+        return 0
+    return engine_module.count_trading_days(start, end + timedelta(days=1))
+
+
+def _format_unavailable_ranges(items: Sequence[dict[str, Any]]) -> str:
+    spans: set[tuple[date, date]] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        start = _parse_user_date(str(item.get("from_date") or ""))
+        end = _parse_user_date(str(item.get("to_date") or ""))
+        if start is not None and end is not None and start <= end:
+            spans.add((start, end))
+    if not spans:
+        return "None"
+    parts = [f"{_fmt_date(start)} → {_fmt_date(end)}" for start, end in sorted(spans)[:3]]
+    if len(spans) > 3:
+        parts.append("…")
+    return "; ".join(parts)
+
+
+def _fmt_range(start: datetime, end: datetime) -> str:
+    return f"{_fmt_date(_as_date(start))} → {_fmt_date(_as_date(end))}"
+
+
+def _intersect_segments(
+    segments: Sequence[tuple[datetime, datetime]],
+    window: tuple[datetime, datetime],
+) -> list[tuple[datetime, datetime]]:
+    start, end = window
+    out: list[tuple[datetime, datetime]] = []
+    for seg_start, seg_end in segments:
+        lo = max(seg_start, start)
+        hi = min(seg_end, end)
+        if lo <= hi:
+            out.append((lo, hi))
+    return out
+
+
+def _subtract_segments(
+    segments: Sequence[tuple[datetime, datetime]],
+    window: tuple[datetime, datetime],
+) -> list[tuple[datetime, datetime]]:
+    """Parts of ``segments`` outside ``window`` (one-second boundary safe)."""
+    start, end = window
+    out: list[tuple[datetime, datetime]] = []
+    for seg_start, seg_end in segments:
+        if seg_end < start or seg_start > end:
+            out.append((seg_start, seg_end))
+            continue
+        if seg_start < start:
+            out.append((seg_start, min(seg_end, start - timedelta(seconds=1))))
+        if seg_end > end:
+            out.append((max(seg_start, end + timedelta(seconds=1)), seg_end))
+    return [(a, b) for a, b in out if a <= b]
 
 
 def _ordered_unique_symbols(raw: Sequence[Any]) -> list[str]:
@@ -202,8 +327,18 @@ class HistoricalDownloadService:
         self._coverage_cache: dict[str, tuple[int, int, tuple[int, str, str, bool] | None]] = {}
         self._interval_items: list[str] = list(_DISPLAY_TO_KITE)
         self._interval = "15m"
-        self._from_display = ""
-        self._to_display = ""
+        today_d = datetime.now().date()
+        self._from_date: date = today_d - timedelta(days=_QUICK_DAYS["MAX"])
+        self._to_date: date = today_d
+        self._from_display = _fmt_date(self._from_date)
+        self._to_display = _fmt_date(self._to_date)
+        self._date_error = ""
+        self._coverage_required = False
+        self._capability_cache: dict[tuple[str, str], broker_adapter.BrokerHistoryCapability] = {}
+        self._last_capability: tuple[str, str, broker_adapter.BrokerHistoryCapability] | None = None
+        self._partial_broker_limit = False
+        self._unavailable_ranges_run: list[dict[str, Any]] = []
+        self._unavailable_symbols: set[str] = set()
         self._busy = False
         self._chunks = 0
         self._log: deque[str] = deque(maxlen=200)
@@ -346,12 +481,20 @@ class HistoricalDownloadService:
         self._coverage_cache.clear()
 
     def _reset_idle_run_state_locked(self) -> None:
-        """Return to a clean IDLE state when switching lists/selections while inactive."""
+        """Return to a clean IDLE state when switching lists/selections/dates while inactive."""
         if self._busy:
             return
         self._run_state = "IDLE"
         self._phase_label = "IDLE"
         self._cancel_acknowledged = False
+        self._all_complete = False
+        self._partial_broker_limit = False
+        self._unavailable_ranges_run = []
+        self._unavailable_symbols = set()
+        self._committed_rows = 0
+        self._last_broker_requests = 0
+        self._run_symbols = []
+        self._completed_symbols = set()
         self._failed_symbols = []
         self._failed_symbol_errors = {}
         self._last_error = ""
@@ -365,6 +508,39 @@ class HistoricalDownloadService:
         self._symbol_new_rows = {}
         self._status = self._empty_status()
         self._sync_idle_symbol_states_locked()
+
+    def _requested_bounds(self) -> tuple[datetime, datetime]:
+        start_dt = datetime(
+            self._from_date.year, self._from_date.month, self._from_date.day, 0, 0, 0
+        )
+        end_dt = datetime(self._to_date.year, self._to_date.month, self._to_date.day, 23, 59, 59)
+        return start_dt, end_dt
+
+    def _apply_date_change_locked(self, new_from: date, new_to: date) -> None:
+        """Update authoritative user dates and clear all stale coverage/plan/progress state."""
+        self._from_date = new_from
+        self._to_date = new_to
+        self._from_display = _fmt_date(new_from)
+        self._to_display = _fmt_date(new_to)
+        self._coverage_cache.clear()
+        self._capability_cache.clear()
+        self._last_capability = None
+        self._unavailable_symbols.clear()
+        self._unavailable_ranges_run = []
+        self._remaining_symbols = []
+        self._coverage_required = True
+        self._reset_idle_run_state_locked()
+        if new_from > new_to:
+            self._date_error = "From date must be on or before To date."
+        else:
+            self._date_error = ""
+        self._status["progress_note"] = (
+            self._date_error or "Date range changed — click Check Coverage before downloading."
+        )
+        self._note(
+            f"Requested period updated to {self._from_display} → {self._to_display}. "
+            "Check Coverage required."
+        )
 
     def _sync_idle_symbol_states_locked(self) -> None:
         if self._busy or self._run_state != "IDLE":
@@ -646,10 +822,7 @@ class HistoricalDownloadService:
 
     def _incomplete_symbols_for(self, symbols: Sequence[str]) -> list[str]:
         """Filter symbols down to those not yet COMPLETE in local candle DBs."""
-        kite_iv = _DISPLAY_TO_KITE.get(self._interval, "15minute")
-        min_dt = broker_adapter.min_history_date_for(self._active_broker_hint(), kite_iv)
-        target_dt = engine_module.target_start_dt(min_dt)
-        today_end = engine_module.today_end_dt()
+        target_dt, today_end = self._requested_bounds()
         incomplete: list[str] = []
         for sym in symbols:
             path = self._verified_db_path(sym)
@@ -665,13 +838,74 @@ class HistoricalDownloadService:
             if earliest_dt is None or latest_dt is None:
                 incomplete.append(sym)
                 continue
-            head_gap = engine_module.count_trading_days(target_dt, earliest_dt)
+            head_gap = (
+                engine_module.count_trading_days(target_dt, earliest_dt)
+                if earliest_dt > target_dt
+                else 0
+            )
             missing_head = head_gap > engine_module.HEAD_TOLERANCE_TRADING_DAYS and not stats[3]
-            days_tail = (today_end.date() - latest_dt.date()).days
+            days_tail = max(0, (today_end.date() - latest_dt.date()).days)
             missing_tail = days_tail > engine_module.TAIL_LAG_TOLERANCE_DAYS
             if missing_head or missing_tail:
                 incomplete.append(sym)
         return incomplete
+
+    def _resolve_capability(
+        self,
+        *,
+        allow_network_probe: bool,
+        probe_symbol: str = "RELIANCE",
+    ) -> broker_adapter.BrokerHistoryCapability | None:
+        """Return dynamic per-interval broker capability (without guessing 2017-07-03)."""
+        bid = self._active_broker_hint()
+        if not bid:
+            return None
+        key = (bid, self._interval)
+        session_snap = None
+        if self._broker_manager is not None and hasattr(
+            self._broker_manager, "get_session_snapshot"
+        ):
+            try:
+                session_snap = self._broker_manager.get_session_snapshot(bid)
+            except Exception:
+                session_snap = None
+
+        cached = self._capability_cache.get(key)
+        req_from, req_to = self._requested_bounds()
+        if cached is not None and cached.proven and not allow_network_probe:
+            return cached
+
+        if not allow_network_probe:
+            if self._last_capability and self._last_capability[:2] == key:
+                return self._last_capability[2]
+            cap = broker_adapter.resolve_broker_history_capability(
+                None,
+                bid,
+                self._interval,
+                session_snapshot=session_snap,
+                adapter=None,
+                requested_from=req_from,
+                requested_to=req_to,
+                probe_symbol=probe_symbol,
+            )
+            self._last_capability = (bid, self._interval, cap)
+            if cap.proven:
+                self._capability_cache[key] = cap
+            return cap
+
+        cap = broker_adapter.resolve_broker_history_capability(
+            self._broker_manager,
+            bid,
+            self._interval,
+            session_snapshot=session_snap,
+            requested_from=req_from,
+            requested_to=req_to,
+            probe_symbol=probe_symbol,
+        )
+        self._last_capability = (bid, self._interval, cap)
+        if cap.proven:
+            self._capability_cache[key] = cap
+        return cap
 
     def start(
         self,
@@ -682,6 +916,13 @@ class HistoricalDownloadService:
         with self._lock:
             if self._busy:
                 return {"ok": False, "reason": "A download is already running."}
+            if self._date_error:
+                return {"ok": False, "reason": self._date_error}
+            if self._coverage_required:
+                return {
+                    "ok": False,
+                    "reason": "Date range changed — click Check Coverage before downloading.",
+                }
             run_symbols = list(symbols_override if symbols_override is not None else self._selected)
             if not run_symbols:
                 return {"ok": False, "reason": "Select at least one stock first."}
@@ -702,17 +943,27 @@ class HistoricalDownloadService:
             self._broker_id = broker_id
             self._broker_block = ""
 
-            # Configuration injection only: the engine's CODE is untouched.
-            # Using VAYREN's resolved data dir makes the UI and engine read the
-            # same per-symbol candle DBs (legacy local default is preserved by
-            # the engine when no data dir is supplied).
+            req_from, req_to = self._requested_bounds()
+            probe_sym = run_symbols[0] if run_symbols else "RELIANCE"
+            # Use a capability already proven by Check Coverage (or a session
+            # response). If it is still unknown, the engine resolves it on its
+            # own worker thread — never block this command loop with a probe.
+            cap = self._resolve_capability(allow_network_probe=False, probe_symbol=probe_sym)
+            pre_cov = self._collect_selection_coverage(run_symbols, cap=cap)
+            if cap is not None and cap.proven and pre_cov["no_downloadable_range"]:
+                msg = (
+                    f"No downloadable range available from {broker_id.upper()}. "
+                    "Local data is unchanged."
+                )
+                self._status["progress_note"] = msg
+                self._note(msg)
+                return {"ok": False, "reason": msg}
+
+            # Configuration injection only: the engine's directory paths.
             engine_module.DATA_FOLDER = self._data_dir
             engine_module.LOCK_FILE = os.path.join(self._data_dir, "hist_engine.lock")
             engine_module.SYMBOLS_CSV = os.path.join(self._data_dir, "symbols.csv")
             engine_module.configure_broker_context(self._broker_manager, self._data_dir)
-            # Legacy candle DBs predate the boundary columns the engine reads.
-            # Repair in place (with a one-time backup) BEFORE the engine opens
-            # them; the preserved engine itself is untouched.
             migration = schema_compat.ensure_download_schema(self._data_dir, symbols=run_symbols)
             if migration["repaired"] or migration["failed"]:
                 self._note(
@@ -730,6 +981,9 @@ class HistoricalDownloadService:
             self._rate_limit_status = "Normal"
             self._market_open_msg = ""
             self._all_complete = False
+            self._partial_broker_limit = False
+            self._unavailable_ranges_run = []
+            self._unavailable_symbols = set()
             self._committed_rows = 0
             self._last_broker_requests = 0
             kept_completed = set(preserve_completed or ()) - set(run_symbols)
@@ -782,11 +1036,7 @@ class HistoricalDownloadService:
             )
             broker_label = broker_id.upper()
             kite_iv = _DISPLAY_TO_KITE.get(self._interval, "15minute")
-            min_dt = broker_adapter.min_history_date_for(broker_id, kite_iv)
-            init_range = (
-                f"{engine_module.target_start_dt(min_dt).date().isoformat()} → "
-                f"{datetime.now().date().isoformat()}"
-            )
+            init_range = f"{_fmt_date(self._from_date)} → {_fmt_date(self._to_date)}"
             self._current_date_range = init_range
             run_sym = first_sym if len(run_symbols) == 1 else ", ".join(run_symbols[:6])
             self._status.update(
@@ -804,8 +1054,6 @@ class HistoricalDownloadService:
                     "run_coverage": init_cov,
                     "watchlist_label": f"{self._watchlist_name} ({len(self._universe)})",
                     "symbols_progress": f"{len(kept_completed)}/{total_run} completed",
-                    "local_coverage": init_cov,
-                    "missing_range": init_range,
                     "saved_rows": "0",
                     "rate_limit_status": "Normal",
                     "last_error": "None",
@@ -814,6 +1062,17 @@ class HistoricalDownloadService:
                 }
             )
             engine = engine_module.HistoricalDownloadEngine()
+            if hasattr(engine, "configure_range"):
+                bounds = (
+                    {kite_iv: (cap.supported_from, cap.supported_to)}
+                    if cap is not None and cap.proven
+                    else {}
+                )
+                engine.configure_range(
+                    start_dt=req_from,
+                    end_dt=req_to,
+                    broker_bounds_by_interval=bounds,
+                )
             if hasattr(engine, "set_event_callback"):
                 engine.set_event_callback(self._on_engine_event)
             self._engine = engine
@@ -902,6 +1161,20 @@ class HistoricalDownloadService:
                             )
                         else:
                             self._finish("COMPLETED", "Download complete")
+                    elif self._partial_broker_limit:
+                        b_name = broker_id.upper() if broker_id else "broker"
+                        if self._committed_rows > 0:
+                            msg = (
+                                f"Downloaded {self._committed_rows:,} candle(s) "
+                                f"within {b_name} limit. "
+                                f"Older history unavailable from {b_name}."
+                            )
+                        else:
+                            msg = (
+                                f"No downloadable range available from {b_name}. "
+                                "Local data is unchanged."
+                            )
+                        self._finish("PARTIAL", msg)
                     else:
                         reason = self._last_error or "Engine finished without completion proof"
                         self._finish("FAILED", _stopped_msg(reason))
@@ -1321,6 +1594,21 @@ class HistoricalDownloadService:
                 self._recompute_active_progress_locked()
             elif kind == "run_incomplete":
                 self._all_complete = False
+                if event.get("partial_broker_limit"):
+                    self._partial_broker_limit = True
+                for u_item in event.get("unavailable") or ():
+                    if not isinstance(u_item, dict):
+                        continue
+                    if u_item not in self._unavailable_ranges_run:
+                        self._unavailable_ranges_run.append(dict(u_item))
+                    u_sym = str(u_item.get("symbol") or "").strip().upper()
+                    if u_sym:
+                        self._unavailable_symbols.add(u_sym)
+                if self._partial_broker_limit:
+                    self._status["progress_note"] = str(
+                        event.get("message")
+                        or "Broker-supported range saved; older requested history is unavailable."
+                    )
                 failed_items = event.get("failed") or ()
                 for f_item in failed_items:
                     if isinstance(f_item, dict):
@@ -1469,6 +1757,10 @@ class HistoricalDownloadService:
             run_state = "CANCELLED"
         elif raw_upper == "COMPLETED_WITH_ERRORS":
             run_state = "COMPLETED_WITH_ERRORS"
+        elif raw_upper == "PARTIAL":
+            run_state = (
+                "PARTIAL" if (self._completed_symbols or self._committed_rows > 0) else "FAILED"
+            )
         elif raw_upper == "FAILED":
             run_state = (
                 "CANCELLED"
@@ -1478,9 +1770,10 @@ class HistoricalDownloadService:
         else:
             run_state = "COMPLETED" if mode == "complete" else "FAILED"
 
-        legacy_mode = "complete" if run_state == "COMPLETED" else "failed"
+        legacy_mode = "complete" if run_state in ("COMPLETED", "PARTIAL") else "failed"
         phase_map = {
             "COMPLETED": "COMPLETED",
+            "PARTIAL": "PARTIAL",
             "CANCELLED": "CANCELLED",
             "COMPLETED_WITH_ERRORS": "COMPLETED WITH ERRORS",
             "FAILED": "FAILED",
@@ -1503,6 +1796,18 @@ class HistoricalDownloadService:
                             rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
                             progress="100%",
                             last_message="Completed",
+                        )
+            elif run_state == "PARTIAL":
+                for sym in self._run_symbols:
+                    cur_st = self._symbol_states.get(sym, {}).get("status", "Pending")
+                    if cur_st not in ("Completed", "Failed"):
+                        rows_cnt = self._symbol_new_rows.get(sym, 0)
+                        self._update_symbol_row_locked(
+                            sym,
+                            status="Completed",
+                            rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
+                            progress="100%",
+                            last_message="Completed — broker-supported range saved",
                         )
             elif run_state == "CANCELLED":
                 for sym in self._run_symbols:
@@ -1545,6 +1850,11 @@ class HistoricalDownloadService:
             if run_state == "COMPLETED":
                 self._status["last_error"] = "None"
                 self._status["missing_range"] = "None — complete"
+            elif run_state == "PARTIAL":
+                self._status["last_error"] = "None"
+                self._status["missing_range"] = _format_unavailable_ranges(
+                    self._unavailable_ranges_run
+                )
             elif run_state in ("FAILED", "COMPLETED_WITH_ERRORS", "CANCELLED"):
                 self._status["error_line"] = self._simple_error or note
                 self._status["last_error"] = self._last_error or note
@@ -1704,17 +2014,31 @@ class HistoricalDownloadService:
                 except (ValueError, IndexError):
                     pass
             elif wire.startswith("dl:quick:"):
-                caption = wire.rsplit(":", 1)[-1]
+                caption = wire.rsplit(":", 1)[-1].strip().upper()
                 days = _QUICK_DAYS.get(caption)
                 if days:
-                    today = datetime.now()
-                    self._from_display = (today - timedelta(days=days)).strftime("%d %b %Y")
-                    self._to_display = today.strftime("%d %b %Y")
-                self._note(
-                    f"UI range {caption} is display-only; the engine derives its own coverage."
-                )
+                    today = date.today()
+                    self._apply_date_change_locked(
+                        today - timedelta(days=days),
+                        today,
+                    )
+                else:
+                    self._note(f"Unknown quick range {caption!r}; dates unchanged.")
             elif wire.startswith("dl:day:"):
-                self._note("UI date is display-only; the engine derives its own coverage.")
+                parts = wire.split(":")
+                if len(parts) == 6:
+                    field, raw_year, raw_month, raw_day = parts[2:]
+                    try:
+                        picked = date(int(raw_year), int(raw_month), int(raw_day))
+                    except ValueError:
+                        picked = None
+                    if picked is not None and field in ("from", "to"):
+                        if field == "from":
+                            self._apply_date_change_locked(picked, self._to_date)
+                        else:
+                            self._apply_date_change_locked(self._from_date, picked)
+                    else:
+                        self._note("Ignored invalid calendar date.")
             elif wire in ("dl:coverage", "dl:view-coverage"):
                 self._populate_coverage_status()
         return {"ok": True}
@@ -1757,16 +2081,52 @@ class HistoricalDownloadService:
         return row
 
     def _collect_selection_coverage(
-        self, symbols_override: Sequence[str] | None = None
+        self,
+        symbols_override: Sequence[str] | None = None,
+        *,
+        cap: broker_adapter.BrokerHistoryCapability | None = None,
     ) -> dict[str, Any]:
-        """Read-only coverage summary using the exact verified engine DB path."""
+        """Separate requested, local, broker-downloadable, and unavailable ranges.
+
+        The user's From/To dates are the only source of truth. Local DB facts and
+        the dynamically proven broker capability are projected independently so
+        an old local candle or a broker floor can never rewrite the request.
+        """
         selection = list(symbols_override if symbols_override is not None else self._selected)
-        kite_iv = _DISPLAY_TO_KITE.get(self._interval, "15minute")
-        min_dt = broker_adapter.min_history_date_for(self._active_broker_hint(), kite_iv)
-        target_dt = engine_module.target_start_dt(min_dt)
-        today_end = engine_module.today_end_dt()
-        target_from = target_dt.date().isoformat()
-        target_to = today_end.date().isoformat()
+        requested_from, requested_to = self._requested_bounds()
+        requested_label = _fmt_range(requested_from, requested_to)
+        if cap is None:
+            cap = self._resolve_capability(allow_network_probe=False)
+        cap_proven = bool(
+            cap is not None
+            and cap.proven
+            and cap.supported_from is not None
+            and cap.supported_to is not None
+        )
+        overlap = (
+            _overlap_bounds(
+                requested_from,
+                requested_to,
+                cap.supported_from,
+                cap.supported_to,
+            )
+            if cap_proven and cap is not None
+            else None
+        )
+        if cap_proven and overlap is not None:
+            downloadable_label = _fmt_range(*overlap)
+            unavailable_parts = _subtract_segments(
+                [(requested_from, requested_to)],
+                overlap,
+            )
+            unavailable_label = "; ".join(_fmt_range(a, b) for a, b in unavailable_parts) or "None"
+        elif cap_proven:
+            downloadable_label = "None"
+            unavailable_label = requested_label
+        else:
+            downloadable_label = "Broker availability unknown"
+            unavailable_label = "Broker availability unknown"
+
         paths: list[tuple[str, str]] = []
         for symbol in selection:
             path = self._verified_db_path(symbol)
@@ -1792,38 +2152,72 @@ class HistoricalDownloadService:
         last_ts = max((s[2] for s in stats_list), default="")
         all_head_verified = bool(stats_list) and all(s[3] for s in stats_list)
 
-        remaining_syms: list[str] = []
-        missing_td_total = 0
-        missing_ranges: list[str] = []
-        if not large_selection:
+        remaining_symbols: list[str] = []
+        missing_symbols: list[str] = []
+        remaining_td_total = 0
+        unavailable_missing = False
+        if not sampled:
             for sym in selection:
                 st = by_symbol.get(sym)
-                if st is None or st[0] <= 0:
-                    remaining_syms.append(sym)
-                    missing_td_total += engine_module.count_trading_days(target_dt, today_end)
-                    if len(missing_ranges) < 2:
-                        missing_ranges.append(f"{sym}: {target_from}..{target_to}")
-                    continue
-                e_dt = engine_module.parse_dt(st[1])
-                l_dt = engine_module.parse_dt(st[2])
-                if e_dt is None or l_dt is None:
-                    remaining_syms.append(sym)
-                    continue
-                head_gap = engine_module.count_trading_days(target_dt, e_dt)
-                m_head = head_gap > engine_module.HEAD_TOLERANCE_TRADING_DAYS and not st[3]
-                tail_days = (today_end.date() - l_dt.date()).days
-                m_tail = tail_days > engine_module.TAIL_LAG_TOLERANCE_DAYS
-                if m_head or m_tail:
-                    remaining_syms.append(sym)
-                if m_head:
-                    missing_td_total += head_gap
-                    if len(missing_ranges) < 3:
-                        missing_ranges.append(f"Head {target_from}..{e_dt.date().isoformat()}")
-                if m_tail:
-                    tail_td = engine_module.count_trading_days(l_dt + timedelta(days=1), today_end)
-                    missing_td_total += max(1, tail_td)
-                    if len(missing_ranges) < 3:
-                        missing_ranges.append(f"Tail {l_dt.date().isoformat()}..{target_to}")
+                earliest = latest = None
+                listing_verified = False
+                if st is not None and st[0] > 0:
+                    earliest = engine_module.parse_dt(st[1])
+                    latest = engine_module.parse_dt(st[2])
+                    listing_verified = bool(st[3])
+                missing = _missing_segments(
+                    requested_from,
+                    requested_to,
+                    earliest,
+                    latest,
+                    listing_verified,
+                )
+                if missing:
+                    missing_symbols.append(sym)
+                if cap_proven:
+                    if overlap is not None:
+                        downloadable_missing = _intersect_segments(missing, overlap)
+                        unavailable_missing_parts = _subtract_segments(missing, overlap)
+                    else:
+                        downloadable_missing = []
+                        unavailable_missing_parts = missing
+                else:
+                    downloadable_missing = missing
+                    unavailable_missing_parts = []
+                if downloadable_missing:
+                    remaining_symbols.append(sym)
+                    for seg_start, seg_end in downloadable_missing:
+                        remaining_td_total += _trading_days_inclusive(seg_start, seg_end)
+                if unavailable_missing_parts:
+                    unavailable_missing = True
+
+        bars_per_day = _BARS_PER_DAY.get(self._interval, 25)
+        remaining_rows = int(round(remaining_td_total * bars_per_day))
+        if sampled:
+            remaining_label = "Derived per symbol on start"
+        elif remaining_td_total > 0:
+            remaining_label = (
+                f"~{remaining_rows:,} est. ({int(remaining_td_total):,} trading day(s))"
+            )
+        else:
+            remaining_label = "0"
+
+        if not stats_list:
+            local_label = "No local candles"
+        else:
+            first_dt = engine_module.parse_dt(first_ts)
+            last_dt = engine_module.parse_dt(last_ts)
+            if first_dt is None or last_dt is None:
+                local_label = "No local candles"
+            elif len(selection) == 1:
+                local_label = _fmt_range(first_dt, last_dt)
+            else:
+                suffix = (
+                    f" (sample: first {len(sample_paths)} of {total_dbs} DBs)"
+                    if sampled
+                    else f" (min–max across {len(selection)} symbols)"
+                )
+                local_label = _fmt_range(first_dt, last_dt) + suffix
 
         if len(selection) == 1:
             single_path = self._verified_db_path(selection[0])
@@ -1832,8 +2226,15 @@ class HistoricalDownloadService:
             target_path = self._data_dir
         db_source = self._db_source_label(target_path)
         return {
-            "target_from": target_from,
-            "target_to": target_to,
+            "requested_from": requested_from,
+            "requested_to": requested_to,
+            "requested_label": requested_label,
+            "capability": cap,
+            "capability_proven": cap_proven,
+            "capability_reason": str(getattr(cap, "reason", "") or ""),
+            "downloadable_label": downloadable_label,
+            "unavailable_label": unavailable_label,
+            "local_label": local_label,
             "total_dbs": total_dbs,
             "sampled": sampled,
             "sample_count": len(sample_paths),
@@ -1843,9 +2244,15 @@ class HistoricalDownloadService:
             "head_verified": all_head_verified,
             "db_source": db_source,
             "large_selection": large_selection,
-            "remaining_symbols": remaining_syms,
-            "missing_td_total": missing_td_total,
-            "missing_ranges": missing_ranges,
+            "remaining_symbols": remaining_symbols,
+            "missing_symbols": missing_symbols,
+            "remaining_rows": remaining_rows,
+            "remaining_rows_label": remaining_label,
+            "remaining_td_total": int(remaining_td_total),
+            "missing_td_total": int(remaining_td_total),
+            "has_missing": bool(missing_symbols),
+            "has_unavailable_missing": unavailable_missing,
+            "no_downloadable_range": cap_proven and overlap is None,
         }
 
     def _populate_coverage_status(self) -> None:
@@ -1854,79 +2261,54 @@ class HistoricalDownloadService:
             self._status["cov_symbol"] = "None selected"
             self._status["cov_interval"] = self._interval
             self._status["cov_range"] = f"DB source: {self._db_source_label(self._data_dir)}"
-            self._status["cov_coverage"] = "Select at least one stock to check DB coverage."
+            self._status["cov_coverage"] = "Select at least one stock to check coverage."
             self._status["cov_rows"] = "0 saved rows"
-            self._note("Select at least one stock to check DB coverage.")
+            self._coverage_required = False
+            self._note("Select at least one stock to check coverage.")
             return
-        cov = self._collect_selection_coverage()
+        probe_symbol = self._selected[0]
+        cap = self._resolve_capability(
+            allow_network_probe=True,
+            probe_symbol=probe_symbol,
+        )
+        cov = self._collect_selection_coverage(cap=cap)
         sym_label = (
             self._selected[0]
             if len(self._selected) == 1
             else f"{len(self._selected)} selected (first: {self._selected[0]})"
         )
-        first_ts = cov["first_ts"]
-        last_ts = cov["last_ts"]
-        total_rows = cov["total_rows"]
-        if first_ts and last_ts:
-            earliest_d = first_ts[:10]
-            latest_d = last_ts[:10]
-            gaps: list[str] = []
-            if cov["target_from"] < earliest_d and not cov.get("head_verified"):
-                gaps.append(f"missing head {cov['target_from']}..{earliest_d}")
-            if latest_d < cov["target_to"]:
-                gaps.append(f"missing tail {latest_d}..{cov['target_to']}")
-            gap_note = f" ({', '.join(gaps)})" if gaps else " (complete)"
-            cov_text = f"First: {first_ts} | Last: {last_ts}{gap_note}"
-        else:
-            cov_text = "No candles in DB yet"
-        rows_label = f"{total_rows:,} saved rows"
+        rows_label = f"{cov['total_rows']:,} saved rows"
         if cov["sampled"]:
             rows_label += f" (first {cov['sample_count']} of {cov['total_dbs']} DBs)"
+        cov_text = f"Saved locally: {cov['local_label']} | Remaining: {cov['remaining_rows_label']}"
         self._status["mode"] = "coverage"
         self._status["cov_symbol"] = sym_label
         self._status["cov_interval"] = self._interval
         self._status["cov_range"] = (
-            f"DB source: {cov['db_source']} | Target: {cov['target_from']} → {cov['target_to']}"
+            f"Requested: {cov['requested_label']} | "
+            f"Downloadable from broker: {cov['downloadable_label']} | "
+            f"Unavailable from broker: {cov['unavailable_label']}"
         )
         self._status["cov_coverage"] = cov_text
         self._status["cov_rows"] = rows_label
+        self._coverage_required = bool(self._date_error)
         self._note(
-            f"[Coverage] {sym_label} [{self._interval}] | "
-            f"{cov['db_source']} | {rows_label} | {cov_text}"
+            f"[Coverage] {sym_label} [{self._interval}] | requested "
+            f"{cov['requested_label']} | saved {cov['local_label']} | "
+            f"downloadable {cov['downloadable_label']} | "
+            f"unavailable {cov['unavailable_label']} | {rows_label}"
         )
 
     def _coverage_text(self, cov: dict[str, Any] | None = None) -> str:
-        """Read-only, bounded projection of the range the engine will use."""
+        """Read-only projection of the four independent range facts."""
         if not self._selected:
-            return "Select stocks to see engine-derived coverage."
+            return "Select stocks to see requested, local, and broker coverage."
         info = cov if cov is not None else self._collect_selection_coverage()
-        target_from = info["target_from"]
-        target_to = info["target_to"]
-        scope = (
-            f" (sample: first {info['sample_count']} of {info['total_dbs']} "
-            "selected DBs; engine derives full coverage)"
-            if info["sampled"]
-            else ""
-        )
-        prefix = f"Engine-derived from candle DBs{scope}: target {target_from} to {target_to}"
-        if not info["first_ts"] or not info["last_ts"]:
-            return (
-                f"{prefix}; no candles yet. DB source: {info['db_source']}. "
-                "FROM/TO controls are display-only."
-            )
-        earliest = info["first_ts"][:10]
-        latest = info["last_ts"][:10]
-        head = (
-            f"; missing head {target_from}..{earliest}"
-            if target_from < earliest and not info.get("head_verified")
-            else ""
-        )
-        tail = f"; missing tail {latest}..{target_to}" if latest < target_to else ""
         return (
-            f"{prefix}; existing {earliest} to {latest}{head}{tail}. "
-            f"DB source: {info['db_source']}; saved {info['total_rows']:,} rows "
-            f"({info['first_ts']} → {info['last_ts']}). "
-            "FROM/TO controls are display-only."
+            f"Requested {info['requested_label']}; saved locally {info['local_label']}; "
+            f"downloadable from broker {info['downloadable_label']}; "
+            f"unavailable from broker {info['unavailable_label']}; "
+            f"remaining {info['remaining_rows_label']}."
         )
 
     # ── snapshot (exact contract consumed by apply_download_snapshot) ────────
@@ -1995,6 +2377,13 @@ class HistoricalDownloadService:
             source = self._universe_source
             catalog_error = self._universe_error
             active_job = self._run_state in ("RUNNING", "CANCELLING") or bool(self._busy)
+            cov = self._collect_selection_coverage() if selected else None
+            no_downloadable_msg = ""
+            if cov is not None and cov.get("no_downloadable_range") and not active_job:
+                broker_name = (self._broker_id or self._active_broker_hint() or "broker").upper()
+                no_downloadable_msg = (
+                    f"No downloadable range available from {broker_name}. Local data is unchanged."
+                )
             if not universe:
                 error = catalog_error or (
                     f"Watchlist {self._watchlist_name!r} has no symbols."
@@ -2002,9 +2391,19 @@ class HistoricalDownloadService:
                     else "NSE instrument master unavailable"
                 )
             elif active_job:
-                error = self._broker_block or ""
+                error = self._date_error or self._broker_block or ""
             else:
-                error = self._broker_block or ("" if selected else "Select at least one stock.")
+                error = (
+                    self._date_error
+                    or self._broker_block
+                    or ("" if selected else "Select at least one stock.")
+                    or no_downloadable_msg
+                    or (
+                        "Date range changed — click Check Coverage before downloading."
+                        if self._coverage_required
+                        else ""
+                    )
+                )
             universe_text = (
                 f"{len(universe)} in watchlist · {len(with_candles)} with local DB · "
                 f"{len(missing)} without DB"
@@ -2014,65 +2413,40 @@ class HistoricalDownloadService:
             )
             if universe and catalog_error:
                 universe_text += f" — {catalog_error}"
-            cov = self._collect_selection_coverage() if selected else None
             plan_rows = f"{cov['total_rows']:,} saved" if cov is not None else ""
             saved_rows_total = f"{cov['total_rows']:,}" if cov is not None else "0"
             if cov is None:
                 req_range = "Select stocks to calculate"
                 local_cov_str = "Select stocks"
-                missing_range_str = "Select stocks"
-                missing_rows_str = ""
+                downloadable_str = "Select stocks"
+                unavailable_str = "Select stocks"
+                remaining_rows_str = ""
                 missing_syms_summary = f"0 of {len(universe)}"
                 rem_syms_str = f"0 selected of {len(universe)}"
-            elif cov["large_selection"]:
-                req_range = f"{cov['target_from']} → {cov['target_to']}"
-                local_cov_str = (
-                    f"{cov['first_ts'][:16]} → {cov['last_ts'][:16]}"
-                    if cov["first_ts"] and cov["last_ts"]
-                    else "Sampled (engine inspects full DBs)"
-                )
-                missing_range_str = "Derived per symbol on start"
-                missing_rows_str = "Derived per symbol on start"
-                missing_syms_summary = f"{len(selected)} selected"
-                rem_syms_str = f"{len(selected)} selected (derived on run)"
             else:
-                req_range = f"{cov['target_from']} → {cov['target_to']}"
-                local_cov_str = (
-                    f"{cov['first_ts'][:16]} → {cov['last_ts'][:16]}"
-                    if cov["first_ts"] and cov["last_ts"]
-                    else "No candles in DB yet"
-                )
-                rem_list = list(cov["remaining_symbols"])
-                if not rem_list:
-                    missing_range_str = "None — local DB complete (0 broker requests)"
-                    missing_rows_str = "0"
-                    missing_syms_summary = "0"
-                    rem_syms_str = "0 remaining"
+                req_range = cov["requested_label"]
+                local_cov_str = cov["local_label"]
+                downloadable_str = cov["downloadable_label"]
+                unavailable_str = cov["unavailable_label"]
+                remaining_rows_str = cov["remaining_rows_label"]
+                if cov["sampled"]:
+                    missing_syms_summary = f"{len(selected)} selected"
+                    rem_syms_str = "Derived per symbol on start"
                 else:
-                    missing_range_str = (
-                        "; ".join(cov["missing_ranges"])
-                        or f"{cov['target_from']} → {cov['target_to']}"
-                    )
-                    bars_per_day = _BARS_PER_DAY.get(self._interval, 25)
-                    est_rows = int(cov["missing_td_total"]) * bars_per_day
-                    missing_rows_str = (
-                        f"~{est_rows:,} est. ({int(cov['missing_td_total']):,} trading day(s))"
-                    )
-                    missing_syms_summary = _format_count_preview(rem_list)
+                    missing_syms_summary = _format_count_preview(cov["missing_symbols"])
                     rem_syms_str = (
-                        f"{len(rem_list)} remaining ({', '.join(rem_list[:4])}"
-                        f"{'…' if len(rem_list) > 4 else ''})"
+                        f"{len(cov['remaining_symbols'])} remaining"
+                        if cov["remaining_symbols"]
+                        else "0 remaining"
                     )
             watchlist_label = f"{self._watchlist_name} ({len(universe)} symbols)"
             symbols_summary = f"{len(selected)} selected of {len(universe)}"
             plan = {
                 "stocks": str(len(selected)),
                 "interval": self._interval,
-                "range": self._coverage_text(cov),
+                "range": req_range,
                 "days": (
-                    str(cov["missing_td_total"])
-                    if cov is not None and not cov["large_selection"]
-                    else ""
+                    str(cov["remaining_td_total"]) if cov is not None and not cov["sampled"] else ""
                 ),
                 "rows": plan_rows,
                 "universe": universe_text,
@@ -2171,8 +2545,11 @@ class HistoricalDownloadService:
                 "symbols_summary": symbols_summary,
                 "requested_range": req_range,
                 "local_coverage": local_cov_str,
-                "missing_range": missing_range_str,
-                "missing_rows": missing_rows_str,
+                "downloadable_from_broker": downloadable_str,
+                "unavailable_from_broker": unavailable_str,
+                "remaining_rows": remaining_rows_str,
+                "missing_range": downloadable_str,
+                "missing_rows": remaining_rows_str,
                 "missing_symbols_text": missing_syms_summary,
                 "remaining_symbols_text": rem_syms_str,
                 "interval_items": list(self._interval_items),

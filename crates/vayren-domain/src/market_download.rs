@@ -144,6 +144,9 @@ pub struct DownloadState {
     pub symbols_summary: String,
     pub requested_range: String,
     pub local_coverage: String,
+    pub downloadable_from_broker: String,
+    pub unavailable_from_broker: String,
+    pub remaining_rows: String,
     pub missing_range: String,
     pub missing_rows: String,
     pub remaining_symbols_text: String,
@@ -192,6 +195,9 @@ impl Default for DownloadState {
             symbols_summary: String::new(),
             requested_range: String::new(),
             local_coverage: String::new(),
+            downloadable_from_broker: String::new(),
+            unavailable_from_broker: String::new(),
+            remaining_rows: String::new(),
             missing_range: String::new(),
             missing_rows: String::new(),
             remaining_symbols_text: String::new(),
@@ -593,6 +599,9 @@ pub struct DownloadView {
     pub symbols_summary: String,
     pub requested_range: String,
     pub local_coverage: String,
+    pub downloadable_from_broker: String,
+    pub unavailable_from_broker: String,
+    pub remaining_rows: String,
     pub missing_range: String,
     pub missing_rows: String,
     pub remaining_symbols_text: String,
@@ -738,12 +747,22 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
     } else if !state.from_display.is_empty() && !state.to_display.is_empty() {
         format!("{} → {}", state.from_display, state.to_display)
     } else {
-        "Derived from local DB".to_string()
+        "Select dates".to_string()
     };
     let local_coverage = if !state.local_coverage.is_empty() {
         state.local_coverage.clone()
     } else {
         "Select stocks to inspect local DB".to_string()
+    };
+    let downloadable_from_broker = if !state.downloadable_from_broker.is_empty() {
+        state.downloadable_from_broker.clone()
+    } else {
+        "Check Coverage".to_string()
+    };
+    let unavailable_from_broker = if !state.unavailable_from_broker.is_empty() {
+        state.unavailable_from_broker.clone()
+    } else {
+        "Check Coverage".to_string()
     };
     let missing_range = if !state.missing_range.is_empty() {
         state.missing_range.clone()
@@ -754,6 +773,11 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
         state.missing_rows.clone()
     } else {
         String::new()
+    };
+    let remaining_rows = if !state.remaining_rows.is_empty() {
+        state.remaining_rows.clone()
+    } else {
+        missing_rows.clone()
     };
     let remaining_symbols_text = if !state.remaining_symbols_text.is_empty() {
         state.remaining_symbols_text.clone()
@@ -893,6 +917,9 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
         symbols_summary,
         requested_range,
         local_coverage,
+        downloadable_from_broker,
+        unavailable_from_broker,
+        remaining_rows,
         missing_range,
         missing_rows,
         remaining_symbols_text,
@@ -1007,6 +1034,9 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
     state.symbols_summary = dl_str(value, "symbols_summary");
     state.requested_range = dl_str(value, "requested_range");
     state.local_coverage = dl_str(value, "local_coverage");
+    state.downloadable_from_broker = dl_str(value, "downloadable_from_broker");
+    state.unavailable_from_broker = dl_str(value, "unavailable_from_broker");
+    state.remaining_rows = dl_str(value, "remaining_rows");
     state.missing_range = dl_str(value, "missing_range");
     state.missing_rows = dl_str(value, "missing_rows");
     state.remaining_symbols_text = dl_str(value, "remaining_symbols_text");

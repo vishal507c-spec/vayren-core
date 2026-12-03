@@ -704,6 +704,9 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_dl_symbols_summary(dl.symbols_summary.clone().into());
     ui.set_market_dl_requested_range(dl.requested_range.clone().into());
     ui.set_market_dl_local_coverage(dl.local_coverage.clone().into());
+    ui.set_market_dl_downloadable_from_broker(dl.downloadable_from_broker.clone().into());
+    ui.set_market_dl_unavailable_from_broker(dl.unavailable_from_broker.clone().into());
+    ui.set_market_dl_remaining_rows(dl.remaining_rows.clone().into());
     ui.set_market_dl_missing_range(dl.missing_range.clone().into());
     ui.set_market_dl_missing_rows(dl.missing_rows.clone().into());
     ui.set_market_dl_remaining_symbols(dl.remaining_symbols_text.clone().into());

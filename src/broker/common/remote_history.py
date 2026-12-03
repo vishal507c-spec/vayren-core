@@ -20,8 +20,10 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
+
+from broker.interfaces.historical import HistoryRangeCapability, probe_history_capability
 
 _SUSPEND_REMOTE_PROXY: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "vayren_suspend_remote_proxy", default=False
@@ -455,6 +457,11 @@ def remote_broker_status(*, max_age_s: float = 2.0) -> tuple[str, str]:
 class RemoteBrokerHistoryAdapter:
     """Read-only proxy to EC2's connected broker for local desktop candle downloads."""
 
+    def __init__(self) -> None:
+        self._history_capability_cache: dict[
+            tuple[str, date], tuple[HistoryRangeCapability, bool]
+        ] = {}
+
     def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
         res = _remote_rpc("resolve_nse_symbols", symbols=list(symbols))
         if not res.get("ok"):
@@ -498,6 +505,46 @@ class RemoteBrokerHistoryAdapter:
                 }
             )
         return out
+
+    def history_capability(
+        self,
+        interval: str,
+        *,
+        requested_from: datetime | None = None,
+        requested_to: datetime | None = None,
+        probe_symbol: str = "RELIANCE",
+        broker_id: str = "",
+    ) -> HistoryRangeCapability:
+        """Dynamically determine EC2 remote broker history support for ``interval``."""
+        bid, err = remote_broker_status(max_age_s=0.0)
+        resolved_bid = str(broker_id or bid or "").strip().lower()
+        if err or not resolved_bid:
+            return HistoryRangeCapability(
+                broker_id=resolved_bid or "broker",
+                interval=str(interval or "15m"),
+                proven=False,
+                reason=f"Broker availability unknown ({err})"
+                if err
+                else "Broker availability unknown",
+                source="remote_unavailable",
+            )
+
+        def _reset_remote_circuit() -> None:
+            # EC2 _CommandCircuit trips after 3 consecutive broker_history errors;
+            # read-only op="status" succeeds and resets failure count during range probing.
+            with contextlib.suppress(Exception):
+                _remote_rpc("status")
+
+        return probe_history_capability(
+            self.fetch_candles,
+            broker_id=resolved_bid,
+            interval=interval,
+            requested_from=requested_from,
+            requested_to=requested_to,
+            probe_symbol=probe_symbol,
+            on_validation_error=_reset_remote_circuit,
+            cache=self._history_capability_cache,
+        )
 
 
 __all__ = [

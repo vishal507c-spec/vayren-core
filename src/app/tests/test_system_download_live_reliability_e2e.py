@@ -71,7 +71,7 @@ def test_local_db_first_coverage_offline_and_zero_duplicate_resume(tmp_path: Pat
     assert elapsed_ms < 250.0
     assert snap["plan"]["rows"] == "40 saved"
     assert "40 saved rows" in snap["status"]["cov_rows"]
-    assert "2026-11-20 09:15:00" in snap["status"]["cov_coverage"]
+    assert "20 Nov 2026" in snap["status"]["cov_coverage"]
 
     # Coverage check works offline with zero errors or LOGIN_REQUIRED
     svc.handle_wire("dl:check-coverage")

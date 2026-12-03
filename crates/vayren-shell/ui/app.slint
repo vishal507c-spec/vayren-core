@@ -495,6 +495,9 @@ export component AppWindow inherits Window {
     in-out property <string> market-dl-symbols-summary: "";
     in-out property <string> market-dl-requested-range: "";
     in-out property <string> market-dl-local-coverage: "";
+    in-out property <string> market-dl-downloadable-from-broker: "";
+    in-out property <string> market-dl-unavailable-from-broker: "";
+    in-out property <string> market-dl-remaining-rows: "";
     in-out property <string> market-dl-missing-range: "";
     in-out property <string> market-dl-missing-rows: "";
     in-out property <string> market-dl-remaining-symbols: "";
@@ -887,6 +890,9 @@ export component AppWindow inherits Window {
                     dl-symbols-summary: root.market-dl-symbols-summary;
                     dl-requested-range: root.market-dl-requested-range;
                     dl-local-coverage: root.market-dl-local-coverage;
+                    dl-downloadable-from-broker: root.market-dl-downloadable-from-broker;
+                    dl-unavailable-from-broker: root.market-dl-unavailable-from-broker;
+                    dl-remaining-rows: root.market-dl-remaining-rows;
                     dl-missing-range: root.market-dl-missing-range;
                     dl-missing-rows: root.market-dl-missing-rows;
                     dl-remaining-symbols: root.market-dl-remaining-symbols;

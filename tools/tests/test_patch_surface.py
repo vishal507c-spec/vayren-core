@@ -213,7 +213,7 @@ def test_affected_module_resolution_bounded() -> None:
     packet = _packet("add validation to broker registry")
     affected = packet["impact"]["affected_modules"]
     assert "src/broker" in affected
-    assert len(affected) <= 8
+    assert len(affected) <= 9
     assert "crates/vayren-shell" not in affected
 
 

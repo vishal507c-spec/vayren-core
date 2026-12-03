@@ -1697,8 +1697,10 @@ component DlStatusBadge inherits Rectangle {
         || root.label == "RETRYING"
         || root.label == "CANCELLING"
         || root.label == "COMPLETED WITH ERRORS"
+        || root.label == "PARTIAL"
         || root.run-state == "CANCELLING"
-        || root.run-state == "COMPLETED_WITH_ERRORS";
+        || root.run-state == "COMPLETED_WITH_ERRORS"
+        || root.run-state == "PARTIAL";
     property <bool> is-active: root.label == "RUNNING" || root.label == "SAVING" || root.run-state == "RUNNING";
     height: 22px;
     border-radius: 3px;
@@ -1806,6 +1808,9 @@ component DownloadDock inherits Rectangle {
     in property <string> symbols-summary: "";
     in property <string> requested-range: "";
     in property <string> local-coverage: "";
+    in property <string> downloadable-from-broker: "";
+    in property <string> unavailable-from-broker: "";
+    in property <string> remaining-rows: "";
     in property <string> missing-range: "";
     in property <string> missing-rows: "";
     in property <string> remaining-symbols: "";
@@ -1991,7 +1996,7 @@ component DownloadDock inherits Rectangle {
                         border-radius: 3px;
                         width: parent.width * Math.clamp(root.overall-pct, 0.0, 100.0) / 100.0;
                         background: root.run-state == "FAILED" ? VayrenPalette.neg
-                            : (root.run-state == "COMPLETED_WITH_ERRORS" || root.run-state == "CANCELLING" || root.status.stall-note != "") ? VayrenPalette.amber
+                            : (root.run-state == "COMPLETED_WITH_ERRORS" || root.run-state == "PARTIAL" || root.run-state == "CANCELLING" || root.status.stall-note != "") ? VayrenPalette.amber
                             : root.run-state == "COMPLETED" ? VayrenPalette.pos
                             : VayrenPalette.accent;
                     }
@@ -2073,19 +2078,12 @@ component DownloadDock inherits Rectangle {
                         padding: 10px;
                         spacing: 4px;
                         DlSection { label: "Run Overview"; }
-                        DlKVRow { caption: "Selected Watchlist"; value: root.watchlist-label; wrap: true; }
-                        DlKVRow { caption: "Symbols (Done / Total)"; value: root.symbols-completed-text; }
-                        DlKVRow { caption: "Interval"; value: root.plan.interval != "" ? root.plan.interval : root.interval-label; }
-                        DlKVRow { caption: "Requested Range"; value: root.requested-range; wrap: true; }
-                        DlKVRow { caption: "Local Coverage"; value: root.local-coverage; wrap: true; }
-                        DlKVRow { caption: "Missing Symbols"; value: root.missing-symbols-text; }
-                        DlKVRow { caption: "Saved Rows"; value: root.overview-saved-rows; }
-                        DlKVRow { caption: "Failed Symbols"; value: root.overview-failed; wrap: true; }
-                        if root.status.mode == "coverage" && root.status.cov-symbol != "": DlKVRow {
-                            caption: "Coverage Readout";
-                            value: root.status.cov-symbol + " (" + root.status.cov-coverage + ")";
-                            wrap: true;
-                        }
+                        DlKVRow { caption: "Requested period"; value: root.requested-range; wrap: true; }
+                        DlKVRow { caption: "Saved locally"; value: root.local-coverage; wrap: true; }
+                        DlKVRow { caption: "Downloadable from broker"; value: root.downloadable-from-broker; wrap: true; }
+                        DlKVRow { caption: "Unavailable from broker"; value: root.unavailable-from-broker; wrap: true; }
+                        DlKVRow { caption: "Saved rows"; value: root.overview-saved-rows; }
+                        DlKVRow { caption: "Remaining rows"; value: root.remaining-rows; wrap: true; }
                     }
                 }
 
@@ -2581,6 +2579,9 @@ export component MarketScreen inherits Rectangle {
     in property <string> dl-symbols-summary: "";
     in property <string> dl-requested-range: "";
     in property <string> dl-local-coverage: "";
+    in property <string> dl-downloadable-from-broker: "";
+    in property <string> dl-unavailable-from-broker: "";
+    in property <string> dl-remaining-rows: "";
     in property <string> dl-missing-range: "";
     in property <string> dl-missing-rows: "";
     in property <string> dl-remaining-symbols: "";
@@ -3822,6 +3823,9 @@ export component MarketScreen inherits Rectangle {
                 symbols-summary: root.dl-symbols-summary;
                 requested-range: root.dl-requested-range;
                 local-coverage: root.dl-local-coverage;
+                downloadable-from-broker: root.dl-downloadable-from-broker;
+                unavailable-from-broker: root.dl-unavailable-from-broker;
+                remaining-rows: root.dl-remaining-rows;
                 missing-range: root.dl-missing-range;
                 missing-rows: root.dl-missing-rows;
                 remaining-symbols: root.dl-remaining-symbols;

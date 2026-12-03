@@ -105,11 +105,25 @@ def test_selection_and_interval_wires_update_the_snapshot(
     assert service.snapshot()["selected"] == []
 
 
-def test_dates_are_display_only_and_engine_unchanged(service: HistoricalDownloadService) -> None:
+def test_quick_range_updates_authoritative_dates_and_requires_coverage(
+    service: HistoricalDownloadService,
+) -> None:
+    from datetime import date, timedelta
+
+    before = service.snapshot()
+    service.handle_wire("dl:select:KAYNES")
     service.handle_wire("dl:quick:1M")
     snap = service.snapshot()
-    assert snap["from_display"] and snap["to_display"]
-    assert "display-only" in snap["log"][-1]
+    today = date.today()
+    assert snap["from_display"] == (today - timedelta(days=30)).strftime("%d %b %Y")
+    assert snap["to_display"] == today.strftime("%d %b %Y")
+    assert snap["plan"]["range"] == f"{snap['from_display']} → {snap['to_display']}"
+    assert snap["plan"]["range"] != before["plan"]["range"]
+    assert snap["plan"]["error"] == "Date range changed — click Check Coverage before downloading."
+    assert service.start() == {
+        "ok": False,
+        "reason": "Date range changed — click Check Coverage before downloading.",
+    }
 
 
 def test_no_connected_broker_does_not_start_the_engine(
@@ -337,8 +351,10 @@ def test_large_selection_coverage_is_bounded_and_labelled(tmp_path: Path) -> Non
     snap = service.snapshot()
     first_ms = (time.monotonic() - started) * 1000.0
     assert len(snap["selected"]) == 1000
-    assert "sample: first 8 of 20 selected DBs" in snap["plan"]["range"]
-    assert "engine derives full coverage" in snap["plan"]["range"]
+    assert snap["plan"]["range"] == snap["requested_range"]
+    assert "sample: first 8 of 20 DBs" in snap["local_coverage"]
+    assert "Broker availability unknown" in snap["downloadable_from_broker"]
+    assert "Broker availability unknown" in snap["unavailable_from_broker"]
     assert first_ms < 2000.0, f"large selection snapshot took {first_ms:.0f}ms"
 
     # Repeats reuse the per-file cache and never exceed the first cold read.
@@ -487,7 +503,7 @@ def test_selection_count_tracks_exactly_checked_stocks(tmp_path: Path) -> None:
     assert snap["plan"]["stocks"] == "0"
 
 
-def test_engine_derived_coverage_is_real_and_dates_are_display_only(tmp_path: Path) -> None:
+def test_engine_derived_local_coverage_never_rewrites_requested_dates(tmp_path: Path) -> None:
     symbol = "TESTSYM"
     with sqlite3.connect(tmp_path / f"{symbol}.db") as conn:
         conn.execute("CREATE TABLE ohlcv (candle_time TEXT)")
@@ -502,10 +518,231 @@ def test_engine_derived_coverage_is_real_and_dates_are_display_only(tmp_path: Pa
     service.handle_wire(f"dl:select:{symbol}")
     snap = service.snapshot()
     assert snap["plan"]["stocks"] == "1"
-    rng = snap["plan"]["range"]
-    assert "2019-01-02" in rng and "2025-03-04" in rng
-    assert "missing head" in rng and "missing tail" in rng
-    assert "display-only" in rng
+    assert snap["plan"]["range"] == snap["requested_range"]
+    assert "02 Jan 2019" not in snap["plan"]["range"]
+    assert "02 Jan 2019" in snap["local_coverage"]
+    assert "04 Mar 2025" in snap["local_coverage"]
+    assert snap["downloadable_from_broker"] == "Broker availability unknown"
+    assert snap["unavailable_from_broker"] == "Broker availability unknown"
+
+
+def test_selected_2016_range_stays_authoritative_and_pre_2017_rows_survive(
+    tmp_path: Path,
+) -> None:
+    symbol = "OLDSYM"
+    db_file = tmp_path / f"{symbol}.db"
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
+            "low REAL, close REAL, volume INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO ohlcv VALUES (?, 10.0, 11.0, 9.0, 10.5, 100)",
+            [("2015-06-01 09:15:00",), ("2016-12-30 15:15:00",)],
+        )
+
+    service = HistoricalDownloadService(str(tmp_path), _Manager())
+    service.refresh_universe([symbol])
+    service.handle_wire(f"dl:select:{symbol}")
+    service.handle_wire("dl:day:from:2016:1:1")
+    service.handle_wire("dl:day:to:2016:12:31")
+
+    snap = service.snapshot()
+    assert snap["from_display"] == "01 Jan 2016"
+    assert snap["to_display"] == "31 Dec 2016"
+    assert snap["requested_range"] == "01 Jan 2016 → 31 Dec 2016"
+    assert snap["plan"]["range"] == "01 Jan 2016 → 31 Dec 2016"
+    assert "03 Jul 2017" not in snap["requested_range"]
+    assert "03 Jul 2017" not in snap["plan"]["range"]
+    assert "01 Jun 2015" in snap["local_coverage"]
+    assert "30 Dec 2016" in snap["local_coverage"]
+    assert snap["plan"]["error"] == "Date range changed — click Check Coverage before downloading."
+
+    with sqlite3.connect(db_file) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("caption", "days"),
+    [("1M", 30), ("3M", 90), ("6M", 180), ("1Y", 365), ("MAX", 3650)],
+)
+def test_quick_ranges_update_dates_and_clear_stale_plan(
+    service: HistoricalDownloadService, caption: str, days: int
+) -> None:
+    from datetime import date, timedelta
+
+    service.handle_wire("dl:select:KAYNES")
+    service.handle_wire("dl:coverage")
+    assert service.snapshot()["downloadable_from_broker"] == "Broker availability unknown"
+
+    with service._lock:
+        service._status["progress_note"] = "stale run note"
+        service._run_state = "COMPLETED"
+        service._overall_pct = 100.0
+        service._remaining_symbols = ["KAYNES"]
+        service._last_error = "stale error"
+        service._unavailable_symbols = {"KAYNES"}
+
+    service.handle_wire(f"dl:quick:{caption}")
+    snap = service.snapshot()
+    today = date.today()
+    expected_from = (today - timedelta(days=days)).strftime("%d %b %Y")
+    expected_to = today.strftime("%d %b %Y")
+    assert snap["from_display"] == expected_from
+    assert snap["to_display"] == expected_to
+    assert snap["requested_range"] == f"{expected_from} → {expected_to}"
+    assert snap["plan"]["range"] == snap["requested_range"]
+    assert snap["plan"]["error"] == "Date range changed — click Check Coverage before downloading."
+    assert snap["run_state"] == "IDLE"
+    assert snap["remaining_symbols"] == []
+    assert snap["downloadable_from_broker"] == "Broker availability unknown"
+    assert snap["unavailable_from_broker"] == "Broker availability unknown"
+    assert snap["status"]["progress_note"] == (
+        "Date range changed — click Check Coverage before downloading."
+    )
+    assert snap["status"]["last_error"] == "None"
+
+
+def test_symbols_can_have_different_local_ranges(tmp_path: Path) -> None:
+    for symbol, first, last in (
+        ("SYMA", "2018-01-01 09:15:00", "2018-12-31 15:15:00"),
+        ("SYMB", "2020-01-01 09:15:00", "2020-12-31 15:15:00"),
+    ):
+        with sqlite3.connect(tmp_path / f"{symbol}.db") as conn:
+            conn.execute("CREATE TABLE ohlcv (candle_time TEXT)")
+            conn.executemany("INSERT INTO ohlcv VALUES (?)", [(first,), (last,)])
+
+    service = HistoricalDownloadService(str(tmp_path), _Manager())
+    service.refresh_universe(["SYMA", "SYMB"])
+    service.handle_wire("dl:select:SYMA")
+    service.handle_wire("dl:select:SYMB")
+    snap = service.snapshot()
+    assert snap["local_coverage"] == "01 Jan 2018 → 31 Dec 2020 (min–max across 2 symbols)"
+    assert snap["plan"]["range"] == snap["requested_range"]
+    assert "01 Jan 2018" not in snap["plan"]["range"]
+
+
+def test_local_first_only_supported_missing_range_requested(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import date, datetime
+
+    _patch_fast_engine(monkeypatch, tmp_path)
+    symbol = "CAPSYM"
+    with sqlite3.connect(tmp_path / f"{symbol}.db") as conn:
+        conn.execute(
+            "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
+            "low REAL, close REAL, volume INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO ohlcv VALUES (?, 100.0, 101.0, 99.0, 100.5, 50)",
+            [("2017-07-03 09:15:00",), ("2018-12-31 15:15:00",)],
+        )
+
+    fetched: list[tuple[datetime, datetime]] = []
+
+    class _CapAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 11} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            fetched.append((start, end))
+            return [
+                {
+                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
+                    "open": 101.0,
+                    "high": 102.0,
+                    "low": 100.0,
+                    "close": 101.5,
+                    "volume": 60,
+                }
+            ]
+
+    class _CapMgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _CapAdapter()
+
+        def get_session_snapshot(self, broker_id: str) -> dict:
+            snapshot = super().get_session_snapshot(broker_id)
+            snapshot["history_capability"] = {
+                "15m": {
+                    "proven": True,
+                    "supported_from": "2017-07-03",
+                    "supported_to": date.today().isoformat(),
+                }
+            }
+            return snapshot
+
+    svc = HistoricalDownloadService(str(tmp_path), _CapMgr(broker_id="fyers"))
+    svc.refresh_universe([symbol])
+    svc.handle_wire(f"dl:select:{symbol}")
+    svc.handle_wire("dl:day:from:2016:1:1")
+    svc.handle_wire("dl:day:to:2019:12:31")
+    svc.handle_wire("dl:coverage")
+
+    snap = svc.snapshot()
+    assert snap["requested_range"] == "01 Jan 2016 → 31 Dec 2019"
+    assert snap["downloadable_from_broker"] == "03 Jul 2017 → 31 Dec 2019"
+    assert snap["unavailable_from_broker"] == "01 Jan 2016 → 02 Jul 2017"
+    assert "03 Jul 2017" in snap["local_coverage"]
+    assert "31 Dec 2018" in snap["local_coverage"]
+    assert snap["remaining_rows"] != "0"
+
+    progress: list[dict[str, Any]] = []
+    svc.set_progress_emitter(progress.append)
+    assert svc.start()["ok"] is True
+    done = _wait_done(progress)
+    assert done["run_state"] == "PARTIAL"
+    assert fetched
+    for start_dt, end_dt in fetched:
+        assert start_dt >= datetime(2017, 7, 3)
+        assert end_dt <= datetime(2019, 12, 31, 23, 59, 59)
+        assert not (
+            start_dt >= datetime(2017, 7, 3, 9, 15) and end_dt <= datetime(2018, 12, 31, 15, 15)
+        ), f"Existing local range was re-requested: {start_dt} → {end_dt}"
+
+
+def test_no_downloadable_range_disables_download_with_exact_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import date
+
+    class _OldOnlyMgr(_Manager):
+        def get_session_snapshot(self, broker_id: str) -> dict:
+            snapshot = super().get_session_snapshot(broker_id)
+            snapshot["history_capability"] = {
+                "15m": {
+                    "proven": True,
+                    "supported_from": "2020-01-01",
+                    "supported_to": date.today().isoformat(),
+                }
+            }
+            return snapshot
+
+    svc = HistoricalDownloadService(str(tmp_path), _OldOnlyMgr(broker_id="fyers"))
+    svc.refresh_universe(["OLDSYM"])
+    svc.handle_wire("dl:select:OLDSYM")
+    svc.handle_wire("dl:day:from:2015:1:1")
+    svc.handle_wire("dl:day:to:2015:12:31")
+    svc.handle_wire("dl:coverage")
+
+    expected = "No downloadable range available from FYERS. Local data is unchanged."
+    snap = svc.snapshot()
+    assert snap["downloadable_from_broker"] == "None"
+    assert snap["unavailable_from_broker"] == "01 Jan 2015 → 31 Dec 2015"
+    assert snap["plan"]["error"] == expected
+
+    constructed: list[str] = []
+    monkeypatch.setattr(
+        engine_module,
+        "HistoricalDownloadEngine",
+        lambda: constructed.append("engine"),
+    )
+    outcome = svc.start()
+    assert outcome == {"ok": False, "reason": expected}
+    assert constructed == []
 
 
 def test_engine_own_abort_is_reported_as_failure_not_success(
@@ -745,10 +982,6 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
     monkeypatch.setattr(engine_module, "is_market_open", lambda: False)
     monkeypatch.setattr(engine_module, "_jitter_sleep", lambda *_a, **_kw: True)
 
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    target_min = today - timedelta(days=200)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
-
     requested_windows: list[tuple[str, datetime, datetime]] = []
     first_chunk_committed = threading.Event()
 
@@ -812,6 +1045,7 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
     service = HistoricalDownloadService(str(tmp_path), manager)
     service.refresh_universe(["AAATECH"])
     service.handle_wire("dl:select:AAATECH")
+    _set_range_days(service, 200)
     progress: list[dict[str, Any]] = []
     service.set_progress_emitter(progress.append)
 
@@ -821,12 +1055,9 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
     time.sleep(0.05)
     assert service.handle_wire("dl:cancel")["ok"] is True
 
-    for _ in range(100):
-        if progress and progress[-1].get("kind") == "done":
-            break
-        time.sleep(0.05)
-    assert progress[-1]["mode"] == "failed"
-    assert "cancelled" in progress[-1]["note"].lower()
+    done1 = _wait_done(progress)
+    assert done1["mode"] == "failed"
+    assert "cancelled" in done1["note"].lower()
     snap1 = service.snapshot()["status"]
     assert snap1["run_broker"] == "FYERS"
     assert int(snap1["run_rows"].replace(",", "")) >= 1
@@ -840,11 +1071,8 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
     requested_windows.clear()
     res2 = service.handle_wire("dl:download")
     assert res2 == {"ok": True, "broker": "fyers"}
-    for _ in range(100):
-        if progress and progress[-1].get("kind") == "done":
-            break
-        time.sleep(0.05)
-    assert progress[-1]["mode"] == "complete"
+    done2 = _wait_done(progress)
+    assert done2["mode"] == "complete"
     assert requested_windows
     assert any(w[1].strftime("%Y-%m-%d %H:%M:%S") > committed_max for w in requested_windows)
 
@@ -866,8 +1094,6 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     prior_day = today - timedelta(days=10)
     head_day = today - timedelta(days=28)
-    target_min = today - timedelta(days=30)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
 
     db_file = tmp_path / "AAATECH.db"
     with sqlite3.connect(db_file) as conn:
@@ -937,13 +1163,12 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
 
         assert headless._download_action({"action": "dl:select:AAATECH"})["outcome"]["ok"] is True
         assert headless._download_action({"action": "dl:interval:2"})["outcome"]["ok"] is True
+        assert headless._download_action({"action": "dl:quick:1M"})["outcome"]["ok"] is True
+        assert headless._download_action({"action": "dl:coverage"})["outcome"]["ok"] is True
         dl_res = headless._download_action({"action": "dl:download"})
         assert dl_res["outcome"]["ok"] is True
 
-        for _ in range(100):
-            if progress and progress[-1].get("kind") == "done":
-                break
-            time.sleep(0.05)
+        _wait_done(progress)
 
         final_snap = svc.snapshot()
         with sqlite3.connect(db_file) as conn:
@@ -1026,12 +1251,14 @@ def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_ra
     svc.handle_wire(f"dl:select:{symbol}")
     svc.handle_wire("dl:interval:2")  # 15m
 
-    # 1) Plan shows DB source, saved rows, and first/last candle
-    plan = svc.snapshot()["plan"]
+    # 1) Plan keeps the user request; local DB facts stay in their own field.
+    snap = svc.snapshot()
+    plan = snap["plan"]
     assert plan["rows"] == "2 saved"
-    assert str(db_file) in plan["range"]
-    assert "2021-09-14 09:15:00" in plan["range"]
-    assert "2026-06-08 15:15:00" in plan["range"]
+    assert plan["range"] == snap["requested_range"]
+    assert "14 Sep 2021" not in plan["range"]
+    assert "14 Sep 2021" in snap["local_coverage"]
+    assert "08 Jun 2026" in snap["local_coverage"]
 
     # 2) Check Coverage uses the same verified DB store
     svc.handle_wire("dl:coverage")
@@ -1039,10 +1266,11 @@ def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_ra
     assert cov_status["mode"] == "coverage"
     assert cov_status["cov_symbol"] == symbol
     assert cov_status["cov_interval"] == "15m"
-    assert str(db_file) in cov_status["cov_range"]
+    assert "Requested:" in cov_status["cov_range"]
+    assert "14 Sep 2021" not in cov_status["cov_range"]
     assert cov_status["cov_rows"] == "2 saved rows"
-    assert "2021-09-14 09:15:00" in cov_status["cov_coverage"]
-    assert "2026-06-08 15:15:00" in cov_status["cov_coverage"]
+    assert "14 Sep 2021" in cov_status["cov_coverage"]
+    assert "08 Jun 2026" in cov_status["cov_coverage"]
 
     # 3) Actual download makes ZERO broker requests for [2021-09-14 .. 2026-06-08]
     progress: list[dict[str, Any]] = []
@@ -1089,10 +1317,20 @@ def test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback(
 def _wait_done(progress: list[dict[str, Any]], timeout_s: float = 5.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if progress and progress[-1].get("kind") == "done":
-            return progress[-1]
+        for entry in reversed(progress):
+            if entry.get("kind") == "done":
+                return entry
         time.sleep(0.02)
     raise AssertionError(f"Download did not finish within {timeout_s}s: {progress!r}")
+
+
+def _set_range_days(svc: HistoricalDownloadService, days: int) -> None:
+    """Apply a real user date range and re-check coverage through the public wires."""
+    from datetime import date, timedelta
+
+    today = date.today()
+    svc._apply_date_change_locked(today - timedelta(days=days), today)
+    assert svc.handle_wire("dl:coverage")["ok"] is True
 
 
 def _patch_fast_engine(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> None:
@@ -1160,7 +1398,6 @@ def test_complete_local_db_causes_zero_broker_requests(
     _patch_fast_engine(monkeypatch, tmp_path)
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=30)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
 
     for sym in ("SYM1", "SYM2"):
         db_file = tmp_path / f"{sym}.db"
@@ -1203,9 +1440,10 @@ def test_complete_local_db_causes_zero_broker_requests(
         preserve_custom=False,
     )
     svc.handle_wire("dl:select-all")
+    _set_range_days(svc, 30)
     plan_snap = svc.snapshot()
-    assert "None — local DB complete" in plan_snap["missing_range"]
-    assert plan_snap["missing_rows"] == "0"
+    assert plan_snap["plan"]["range"] == plan_snap["requested_range"]
+    assert plan_snap["remaining_rows"] == "0"
     assert plan_snap["remaining_symbols_text"] == "0 remaining"
 
     progress: list[dict[str, Any]] = []
@@ -1227,7 +1465,6 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=40)
     existing_last = today - timedelta(days=10)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
 
     db_file = tmp_path / "PARTSYM.db"
     with sqlite3.connect(db_file) as conn:
@@ -1290,6 +1527,7 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
     svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc.refresh_universe(["PARTSYM"])
     svc.handle_wire("dl:select:PARTSYM")
+    _set_range_days(svc, 40)
     progress: list[dict[str, Any]] = []
     svc.set_progress_emitter(progress.append)
     assert svc.handle_wire("dl:download")["ok"] is True
@@ -1317,9 +1555,6 @@ def test_crash_restart_resumes_from_last_checkpoint(
     from datetime import datetime, timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    target_min = today - timedelta(days=200)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
 
     mode = {"fail_second": True}
     calls: list[tuple[datetime, datetime]] = []
@@ -1361,6 +1596,7 @@ def test_crash_restart_resumes_from_last_checkpoint(
     svc1 = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc1.refresh_universe(["CRASHSYM"])
     svc1.handle_wire("dl:select:CRASHSYM")
+    _set_range_days(svc1, 200)
     prog1: list[dict[str, Any]] = []
     svc1.set_progress_emitter(prog1.append)
     assert svc1.start()["ok"] is True
@@ -1388,6 +1624,7 @@ def test_crash_restart_resumes_from_last_checkpoint(
     svc2 = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc2.refresh_universe(["CRASHSYM"])
     svc2.handle_wire("dl:select:CRASHSYM")
+    _set_range_days(svc2, 200)
     prog2: list[dict[str, Any]] = []
     svc2.set_progress_emitter(prog2.append)
     assert svc2.start()["ok"] is True
@@ -1405,7 +1642,6 @@ def test_rate_limit_retry_works_safely_and_updates_status(
     _patch_fast_engine(monkeypatch, tmp_path)
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=30)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
 
     attempts = {"n": 0}
     observed_rate_status: list[str] = []
@@ -1446,6 +1682,7 @@ def test_rate_limit_retry_works_safely_and_updates_status(
     svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc.refresh_universe(["RLSYM"])
     svc.handle_wire("dl:select:RLSYM")
+    _set_range_days(svc, 30)
     orig_event = svc._on_engine_event
 
     def _spy_event(ev: dict[str, Any]) -> None:
@@ -1466,14 +1703,11 @@ def test_rate_limit_retry_works_safely_and_updates_status(
 def test_http_422_invalid_range_classified_never_complete_and_all_error_categories(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import datetime
 
     from app.services.historical_download_service import _format_classified_error
 
     _patch_fast_engine(monkeypatch, tmp_path)
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    target_min = today - timedelta(days=30)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
 
     class _Http422Adapter:
         def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
@@ -1491,6 +1725,7 @@ def test_http_422_invalid_range_classified_never_complete_and_all_error_categori
     svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc.refresh_universe(["AVANTIFEED"])
     svc.handle_wire("dl:select:AVANTIFEED")
+    _set_range_days(svc, 30)
     prog: list[dict[str, Any]] = []
     svc.set_progress_emitter(prog.append)
     assert svc.start()["ok"] is True
@@ -1534,7 +1769,6 @@ def test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts
     _patch_fast_engine(monkeypatch, tmp_path)
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=30)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
 
     state = {"fail_sym": True}
     requested_symbols: list[str] = []
@@ -1581,6 +1815,7 @@ def test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts
         preserve_custom=False,
     )
     svc.handle_wire("dl:select-all")
+    _set_range_days(svc, 30)
 
     # Conflicting controls are rejected while active.
     svc._busy = True
@@ -1631,7 +1866,6 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
     _patch_fast_engine(monkeypatch, tmp_path)
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=30)
-    monkeypatch.setattr(engine_module, "target_start_dt", lambda _m=None: target_min)
     monkeypatch.setattr(engine_module.FetchEngine, "ABORT_INFLIGHT_TIMEOUT_S", 0.25)
 
     calls: list[str] = []

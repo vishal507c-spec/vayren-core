@@ -23,6 +23,9 @@ from broker.common.remote_history import (
     RemoteBrokerHistoryAdapter,
     remote_broker_status,
 )
+from broker.interfaces.historical import HistoryRangeCapability
+
+BrokerHistoryCapability = HistoryRangeCapability
 
 # Kite interval ids used by the historical engine -> canonical VAYREN intervals.
 _KITE_TO_CANONICAL: dict[str, str] = {
@@ -170,14 +173,152 @@ def classify_broker_error(exc: Exception) -> tuple[str, int | None, str, str, st
 
 
 def min_history_date_for(broker_id: str, interval: str) -> datetime | None:
-    """Earliest historical boundary supported by ``broker_id`` for ``interval``."""
-    bid = str(broker_id or "").strip().lower()
-    canon = _KITE_TO_CANONICAL.get(str(interval), str(interval).lower())
-    if bid == "fyers" and canon != "1d":
-        # 09:15 IST = 03:45 UTC on 2017-07-03; 00:00 IST maps to 2017-07-02 18:30 UTC
-        # which FYERS /data/history rejects with HTTP 422 Invalid input.
-        return datetime(2017, 7, 3, 9, 15)
+    """Return None: no universal hard-coded history start date is imposed."""
+    _ = (broker_id, interval)
     return None
+
+
+def _parse_cap_dt(value: Any, *, end_of_day: bool = False) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if len(text) == 10:
+        return (
+            dt.replace(hour=23, minute=59, second=59, microsecond=0)
+            if end_of_day
+            else dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        )
+    return dt
+
+
+def _capability_from_session(
+    broker_id: str, interval: str, session: dict[str, Any] | None
+) -> BrokerHistoryCapability | None:
+    if not isinstance(session, dict) or not session:
+        return None
+    raw = session.get("history_capability") or session.get("history_capabilities")
+    if not isinstance(raw, dict):
+        return None
+    entry = raw.get(interval) if isinstance(raw.get(interval), dict) else raw
+    if not isinstance(entry, dict) or entry.get("proven") is not True:
+        return None
+    sf = _parse_cap_dt(entry.get("supported_from"), end_of_day=False)
+    if sf is None:
+        return None
+    st = _parse_cap_dt(entry.get("supported_to"), end_of_day=True)
+    if st is None:
+        st = datetime.now().replace(hour=23, minute=59, second=59, microsecond=0)
+    return BrokerHistoryCapability(
+        broker_id=broker_id,
+        interval=interval,
+        proven=True,
+        supported_from=sf,
+        supported_to=st,
+        reason=str(entry.get("reason") or ""),
+        source=str(entry.get("source") or "session_capability"),
+    )
+
+
+def resolve_broker_history_capability(
+    broker_manager: Any,
+    broker_id: str = "",
+    interval: str = "15m",
+    *,
+    session_snapshot: dict[str, Any] | None = None,
+    adapter: Any = None,
+    requested_from: datetime | None = None,
+    requested_to: datetime | None = None,
+    probe_symbol: str = "RELIANCE",
+) -> BrokerHistoryCapability:
+    """Resolve dynamic historical-date capability per interval without guessing."""
+    canon = _KITE_TO_CANONICAL.get(str(interval or "15m"), str(interval or "15m").lower())
+    bid = str(broker_id or "").strip().lower()
+    if not bid and broker_manager is not None:
+        try:
+            bid = _selected_broker(broker_manager)
+        except Exception:
+            remote_bid, remote_err = remote_broker_status(max_age_s=0.0)
+            if not remote_bid:
+                return BrokerHistoryCapability(
+                    broker_id="broker",
+                    interval=canon,
+                    proven=False,
+                    reason=f"Broker availability unknown ({remote_err})"
+                    if remote_err
+                    else "Broker availability unknown",
+                    source="broker_disconnected",
+                )
+            bid = remote_bid
+
+    if not bid or bid == "paper":
+        return BrokerHistoryCapability(
+            broker_id=bid or "broker",
+            interval=canon,
+            proven=False,
+            reason="Broker availability unknown (no connected broker)",
+            source="broker_disconnected",
+        )
+
+    session = session_snapshot
+    if (
+        session is None
+        and broker_manager is not None
+        and hasattr(broker_manager, "get_session_snapshot")
+    ):
+        try:
+            session = broker_manager.get_session_snapshot(bid)
+        except Exception:
+            session = None
+
+    from_session = _capability_from_session(bid, canon, session)
+    if from_session is not None:
+        return from_session
+
+    resolved_adapter = adapter
+    if resolved_adapter is None and broker_manager is not None:
+        try:
+            resolved_adapter = broker_manager.read_only_adapter(bid)
+        except Exception:
+            resolved_adapter = None
+    if resolved_adapter is None:
+        remote_bid, _remote_err = remote_broker_status(max_age_s=0.0)
+        if remote_bid == bid:
+            resolved_adapter = RemoteBrokerHistoryAdapter()
+
+    if resolved_adapter is not None and callable(
+        getattr(resolved_adapter, "history_capability", None)
+    ):
+        try:
+            cap = resolved_adapter.history_capability(
+                canon,
+                requested_from=requested_from,
+                requested_to=requested_to,
+                probe_symbol=probe_symbol,
+            )
+            if isinstance(cap, BrokerHistoryCapability):
+                return cap
+        except Exception as exc:
+            return BrokerHistoryCapability(
+                broker_id=bid,
+                interval=canon,
+                proven=False,
+                reason=f"Broker availability unknown ({_redact_secret_text(str(exc))})",
+                source="probe_error",
+            )
+
+    return BrokerHistoryCapability(
+        broker_id=bid,
+        interval=canon,
+        proven=False,
+        reason="Broker availability unknown",
+        source="capability_unproven",
+    )
 
 
 def _universe_symbol_rows(symbols_csv: str) -> list[dict[str, Any]]:
@@ -246,8 +387,35 @@ class SelectedBrokerKite:
         return 200
 
     def min_history_date(self, interval: str) -> datetime | None:
-        """Earliest historical boundary supported by the active broker, or None."""
-        return min_history_date_for(self._broker_id, interval)
+        """Earliest supported history boundary only when dynamically proven, else None."""
+        _ = interval
+        return None
+
+    def history_capability(
+        self,
+        interval: str,
+        *,
+        requested_from: datetime | None = None,
+        requested_to: datetime | None = None,
+        probe_symbol: str = "RELIANCE",
+    ) -> BrokerHistoryCapability:
+        """Dynamically resolve historical support via the wrapped broker adapter."""
+        canon = _KITE_TO_CANONICAL.get(str(interval or "15m"), str(interval or "15m").lower())
+        adapter = self._active_adapter()
+        if adapter is not None and callable(getattr(adapter, "history_capability", None)):
+            return adapter.history_capability(
+                canon,
+                requested_from=requested_from,
+                requested_to=requested_to,
+                probe_symbol=probe_symbol,
+            )
+        return BrokerHistoryCapability(
+            broker_id=self._broker_id or "broker",
+            interval=canon,
+            proven=False,
+            reason="Broker availability unknown",
+            source="capability_unproven",
+        )
 
     def _active_adapter(self) -> Any:
         return self._provider if self._provider is not None else self._fyers

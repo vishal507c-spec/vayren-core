@@ -137,6 +137,9 @@ export component MarketHostWindow inherits Window {
     in-out property <string> dl-symbols-summary: "";
     in-out property <string> dl-requested-range: "";
     in-out property <string> dl-local-coverage: "";
+    in-out property <string> dl-downloadable-from-broker: "";
+    in-out property <string> dl-unavailable-from-broker: "";
+    in-out property <string> dl-remaining-rows: "";
     in-out property <string> dl-missing-range: "";
     in-out property <string> dl-missing-rows: "";
     in-out property <string> dl-remaining-symbols: "";
@@ -383,6 +386,9 @@ export component MarketHostWindow inherits Window {
         dl-symbols-summary: root.dl-symbols-summary;
         dl-requested-range: root.dl-requested-range;
         dl-local-coverage: root.dl-local-coverage;
+        dl-downloadable-from-broker: root.dl-downloadable-from-broker;
+        dl-unavailable-from-broker: root.dl-unavailable-from-broker;
+        dl-remaining-rows: root.dl-remaining-rows;
         dl-missing-range: root.dl-missing-range;
         dl-missing-rows: root.dl-missing-rows;
         dl-remaining-symbols: root.dl-remaining-symbols;
