@@ -112,22 +112,48 @@ def _missing_segments(
         return [(start, end)]
     segments: list[tuple[datetime, datetime]] = []
     if earliest > start:
-        head_days = engine_module.count_trading_days(start, earliest)
+        head_days = _trading_days_inclusive(start, earliest)
         if head_days > engine_module.HEAD_TOLERANCE_TRADING_DAYS and not listing_verified:
             segments.append((start, min(end, earliest - timedelta(minutes=1))))
     if latest < end:
         tail_start = max(start, latest + timedelta(minutes=1))
         if tail_start <= end:
-            tail_days = engine_module.count_trading_days(latest, end)
+            tail_days = _trading_days_inclusive(latest, end)
             if tail_days > engine_module.TAIL_LAG_TOLERANCE_DAYS:
                 segments.append((tail_start, end))
     return [(a, b) for a, b in segments if a <= b]
 
 
+def _weekdays_inclusive(first: date, last: date) -> int:
+    """Weekday count for an inclusive date span in O(1)."""
+    days = (last - first).days + 1
+    weeks, rem = divmod(days, 7)
+    count = weeks * 5
+    start_wd = first.weekday()
+    for i in range(rem):
+        if (start_wd + i) % 7 < 5:
+            count += 1
+    return count
+
+
 def _trading_days_inclusive(start: datetime, end: datetime) -> int:
+    """NSE trading days in an inclusive span without per-day strftime work.
+
+    ``count_trading_days`` walks the calendar one day at a time and formats a
+    string per day; that cost dominated coverage checks over multi-year ranges.
+    """
     if end < start:
         return 0
-    return engine_module.count_trading_days(start, end + timedelta(days=1))
+    first, last = start.date(), end.date()
+    count = _weekdays_inclusive(first, last)
+    for raw in engine_module.NSE_HOLIDAYS:
+        try:
+            holiday = date.fromisoformat(raw)
+        except ValueError:
+            continue
+        if first <= holiday <= last and holiday.weekday() < 5:
+            count -= 1
+    return max(0, count)
 
 
 def _format_unavailable_ranges(items: Sequence[dict[str, Any]]) -> str:
@@ -325,6 +351,17 @@ class HistoricalDownloadService:
         self._universe_source = ""
         self._universe_error = ""
         self._coverage_cache: dict[str, tuple[int, int, tuple[int, str, str, bool] | None]] = {}
+        # Range-scoped row statistics, keyed by (symbol, mtime, size, window).
+        # The whole-DB cache above cannot answer "how many candles for THIS
+        # selection and date range" — that mismatch is what showed unrelated
+        # database-wide rows as if they belonged to the chosen range.
+        self._range_cache: dict[tuple[str, int, int, str], tuple[int, str, str] | None] = {}
+        self._last_coverage: dict[str, Any] | None = None
+        self._coverage_verified = False
+        self._verification_note = ""
+        self._verified_present: set[str] = set()
+        self._verified_missing: set[str] = set()
+        self._broker_probe_pending = False
         self._interval_items: list[str] = list(_DISPLAY_TO_KITE)
         self._interval = "15m"
         today_d = datetime.now().date()
@@ -505,6 +542,10 @@ class HistoricalDownloadService:
         self._current_chunk_total = 0
         self._current_date_range = ""
         self._speed_text = "—"
+        self._coverage_verified = False
+        self._verification_note = ""
+        self._verified_present = set()
+        self._verified_missing = set()
         self._symbol_new_rows = {}
         self._status = self._empty_status()
         self._sync_idle_symbol_states_locked()
@@ -525,6 +566,8 @@ class HistoricalDownloadService:
         self._coverage_cache.clear()
         self._capability_cache.clear()
         self._last_capability = None
+        self._last_coverage = None
+        self._range_cache.clear()
         self._unavailable_symbols.clear()
         self._unavailable_ranges_run = []
         self._remaining_symbols = []
@@ -576,11 +619,13 @@ class HistoricalDownloadService:
     def refresh_universe_from_catalog(self) -> list[str]:
         """Re-read the NSE instrument master only when no MARKET watchlist is active."""
         with self._lock:
-            if self._watchlist_synced:
+            # A running download owns the selection; re-reading the catalog on
+            # every 400 ms poll only adds work without changing the universe.
+            if self._watchlist_synced or self._busy:
                 return list(self._universe)
         snap = self._universe_service.snapshot()
         with self._lock:
-            if self._watchlist_synced:
+            if self._watchlist_synced or self._busy:
                 return list(self._universe)
             self._universe_source = snap.source
             self._universe_error = snap.error
@@ -976,6 +1021,10 @@ class HistoricalDownloadService:
             self._cancel.clear()
             self._cancel_acknowledged = False
             self._chunks = 0
+            self._coverage_verified = False
+            self._verification_note = ""
+            self._verified_present = set()
+            self._verified_missing = set()
             self._last_error = ""
             self._simple_error = ""
             self._rate_limit_status = "Normal"
@@ -1102,7 +1151,29 @@ class HistoricalDownloadService:
                 try:
                     engine.run()
                     self._invalidate_selection_coverage()
-                    cov = self._collect_selection_coverage(run_symbols) if run_symbols else None
+                    # Verify the WHOLE run (including preserved symbols), not
+                    # just the subset engine.run() was asked to fetch.
+                    verify_symbols = list(self._run_symbols)
+                    verification = (
+                        self._verify_run(verify_symbols)
+                        if verify_symbols
+                        else {
+                            "verified": False,
+                            "cap_proven": False,
+                            "rows_in_range": 0,
+                            "present": [],
+                            "missing": [],
+                            "note": "No symbols selected.",
+                        }
+                    )
+                    self._verified_present = set(verification["present"])
+                    self._verified_missing = set(verification["missing"])
+                    self._coverage_verified = bool(verification["verified"])
+                    self._verification_note = str(verification["note"])
+                    cov = (
+                        self._collect_selection_coverage(verify_symbols) if verify_symbols else None
+                    )
+                    self._last_coverage = cov
                     total_db_rows = int((cov or {}).get("total_rows") or 0)
                     with self._lock:
                         self._remaining_symbols = [
@@ -1237,6 +1308,86 @@ class HistoricalDownloadService:
             return "No candles in DB yet"
         return f"{stats[1][:16]} → {stats[2][:16]}"
 
+    def _verify_run(self, run_symbols: Sequence[str]) -> dict[str, Any]:
+        """Read the exact candle DBs back after a run.
+
+        The progress bar is not evidence. Completion is only reported when the
+        requested (or broker-supported) window is actually present in the
+        local SQLite files for the selected symbols and interval.
+        """
+        req_from, req_to = self._requested_bounds()
+        cap = self._resolve_capability(allow_network_probe=False)
+        cap_proven = bool(
+            cap is not None
+            and cap.proven
+            and cap.supported_from is not None
+            and cap.supported_to is not None
+        )
+        overlap = (
+            _overlap_bounds(req_from, req_to, cap.supported_from, cap.supported_to)
+            if cap_proven and cap is not None
+            else None
+        )
+        target_from, target_to = overlap if overlap is not None else (req_from, req_to)
+        target_label = _fmt_range(target_from, target_to)
+        self._range_cache.clear()
+        present: list[str] = []
+        missing: list[str] = []
+        rows_in_range = 0
+        for sym in run_symbols:
+            path = self._verified_db_path(sym)
+            stats = (
+                self._range_stats(sym, path, target_from, target_to)
+                if path and os.path.isfile(path)
+                else None
+            )
+            if stats is None or stats[0] <= 0:
+                missing.append(sym)
+                continue
+            present.append(sym)
+            rows_in_range += stats[0]
+            earliest = engine_module.parse_dt(stats[1])
+            latest = engine_module.parse_dt(stats[2])
+            whole = self._coverage_of(sym, path)
+            listing_verified = bool(whole[3]) if whole is not None else False
+            gaps = _missing_segments(target_from, target_to, earliest, latest, listing_verified)
+            if gaps:
+                missing.append(sym)
+        verified = bool(present) and not missing
+        if not present:
+            note = (
+                f"No candles were saved for {', '.join(run_symbols[:4])} "
+                f"[{self._interval}] {target_label}. The broker returned no rows; "
+                "check the broker session, symbol availability, and date range."
+            )
+        elif missing:
+            note = (
+                f"Candles exist for {len(present)}/{len(run_symbols)} symbol(s), but "
+                f"{target_label} is still incomplete for {', '.join(missing[:4])}. "
+                "Click Download Data to resume the missing range."
+            )
+        elif cap_proven:
+            note = (
+                f"Verified {rows_in_range:,} candle(s) in {target_label} "
+                f"for {len(present)} symbol(s) · {self._interval}."
+            )
+        else:
+            note = (
+                f"{rows_in_range:,} candle(s) present in {target_label} "
+                f"for {len(present)} symbol(s) · {self._interval}. "
+                "Broker availability is unknown, so full range coverage is not "
+                "broker-verified."
+            )
+        return {
+            "verified": verified,
+            "cap_proven": cap_proven,
+            "rows_in_range": rows_in_range,
+            "present": present,
+            "missing": missing,
+            "note": note,
+            "target_label": target_label,
+        }
+
     def _populate_complete_stats(self) -> None:
         with self._lock:
             elapsed_s = max(0.0, time.monotonic() - self._run_started_monotonic)
@@ -1249,9 +1400,15 @@ class HistoricalDownloadService:
             )
             if cov and sym and "," not in str(sym):
                 self._status["run_coverage"] = cov
-            self._status["complete_status"] = "Download complete"
+            self._status["complete_status"] = (
+                "Download complete — verified in local DB"
+                if self._coverage_verified
+                else "Download stopped — selected range not fully verified"
+            )
             self._status["complete_rows"] = f"{self._committed_rows:,} new candle(s)"
-            self._status["complete_coverage"] = cov or "No candles in DB yet"
+            self._status["complete_coverage"] = (
+                self._verification_note or cov or "No candles in DB yet"
+            )
             self._status["complete_duration"] = f"{mins:02d}:{secs:02d}"
             self._status["complete_size"] = f"~{self._committed_rows * 64 / 1024:.1f} KB"
 
@@ -1770,6 +1927,17 @@ class HistoricalDownloadService:
         else:
             run_state = "COMPLETED" if mode == "complete" else "FAILED"
 
+        # The engine saying "done" is not proof. Completion is only shown when
+        # the exact selection/range is actually readable back from the local
+        # candle DBs. Otherwise the run is partial (some data saved, range not
+        # proven) or completed-with-errors (some symbols failed).
+        if run_state == "COMPLETED" and not self._coverage_verified:
+            run_state = "COMPLETED_WITH_ERRORS" if self._failed_symbols else "PARTIAL"
+            # The engine may have shouted 100% on its own; an unverified run
+            # must never leave the bar at 100.
+            self._overall_pct = min(self._overall_pct, 99.0)
+            self._chunk_pct = min(self._chunk_pct, 99.0)
+
         legacy_mode = "complete" if run_state in ("COMPLETED", "PARTIAL") else "failed"
         phase_map = {
             "COMPLETED": "COMPLETED",
@@ -1788,60 +1956,78 @@ class HistoricalDownloadService:
                 self._overall_pct = 100.0
                 self._chunk_pct = 100.0
                 for sym in self._run_symbols:
-                    if self._symbol_states.get(sym, {}).get("status") != "Completed":
-                        rows_cnt = self._symbol_new_rows.get(sym, 0)
-                        self._update_symbol_row_locked(
-                            sym,
-                            status="Completed",
-                            rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
-                            progress="100%",
-                            last_message="Completed",
-                        )
+                    rows_cnt = self._symbol_new_rows.get(sym, 0)
+                    self._update_symbol_row_locked(
+                        sym,
+                        status="Completed",
+                        rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
+                        progress="100%",
+                        last_message="Completed",
+                    )
             elif run_state == "PARTIAL":
                 for sym in self._run_symbols:
-                    cur_st = self._symbol_states.get(sym, {}).get("status", "Pending")
-                    if cur_st not in ("Completed", "Failed"):
-                        rows_cnt = self._symbol_new_rows.get(sym, 0)
-                        self._update_symbol_row_locked(
-                            sym,
-                            status="Completed",
-                            rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
-                            progress="100%",
-                            last_message="Completed — broker-supported range saved",
-                        )
+                    if self._symbol_states.get(sym, {}).get("status") == "Failed":
+                        continue
+                    # A symbol is "Completed" only when the exact range was
+                    # read back from SQLite — the engine's own flag is not proof.
+                    proven = sym in self._verified_present
+                    rows_cnt = self._symbol_new_rows.get(sym, 0)
+                    self._update_symbol_row_locked(
+                        sym,
+                        status="Completed" if proven else "Partial",
+                        rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
+                        progress="100%" if proven else None,
+                        last_message=(
+                            "Completed"
+                            if proven
+                            else (
+                                self._verification_note
+                                or "Saved — selected range is not fully verified"
+                            )
+                        ),
+                    )
             elif run_state == "CANCELLED":
                 for sym in self._run_symbols:
-                    cur_st = self._symbol_states.get(sym, {}).get("status", "Pending")
-                    if cur_st not in ("Completed", "Failed"):
-                        rows_cnt = self._symbol_new_rows.get(sym, 0)
-                        self._update_symbol_row_locked(
-                            sym,
-                            status="Cancelled",
-                            rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
-                            last_message=(
-                                "Cancelled — completed chunks saved"
-                                if rows_cnt > 0
-                                else "Cancelled"
-                            ),
-                        )
+                    if self._symbol_states.get(sym, {}).get("status") == "Failed":
+                        continue
+                    rows_cnt = self._symbol_new_rows.get(sym, 0)
+                    # Cancellation ends every unfinished symbol as Cancelled;
+                    # never leave an unproven row claiming completion.
+                    self._update_symbol_row_locked(
+                        sym,
+                        status="Cancelled",
+                        rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
+                        last_message=(
+                            "Cancelled — completed chunks saved" if rows_cnt > 0 else "Cancelled"
+                        ),
+                    )
             else:
                 for sym in self._run_symbols:
                     cur_st = self._symbol_states.get(sym, {}).get("status", "Pending")
-                    if cur_st in ("Running", "Waiting", "Retrying"):
-                        rows_cnt = self._symbol_new_rows.get(sym, 0)
-                        self._update_symbol_row_locked(
-                            sym,
-                            status="Failed",
-                            rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
-                            last_message=self._simple_error or "Stopped before completion",
-                        )
+                    if cur_st == "Failed":
                         if sym not in self._failed_symbols:
                             self._failed_symbols.append(sym)
                             self._failed_symbol_errors[sym] = self._last_error or note
+                        continue
+                    # Keep engine-completed rows only when verification proves
+                    # them; otherwise the row is Failed, not Completed.
+                    if cur_st == "Completed" and sym in self._verified_present:
+                        continue
+                    rows_cnt = self._symbol_new_rows.get(sym, 0)
+                    self._update_symbol_row_locked(
+                        sym,
+                        status="Failed",
+                        rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
+                        last_message=self._simple_error or "Stopped before completion",
+                    )
+                    if sym not in self._failed_symbols:
+                        self._failed_symbols.append(sym)
+                        self._failed_symbol_errors[sym] = self._last_error or note
 
             self._status["mode"] = legacy_mode
             self._status["run_state"] = run_state
             self._status["phase_label"] = self._phase_label
+            self._status["next_action"] = ""
             self._status["progress_pct"] = 100.0 if run_state == "COMPLETED" else self._overall_pct
             self._status["progress_note"] = note
             self._status["run_status"] = self._phase_label
@@ -2080,6 +2266,51 @@ class HistoricalDownloadService:
         self._coverage_cache[symbol] = (fingerprint[0], fingerprint[1], row)
         return row
 
+    def _range_stats(
+        self, symbol: str, path: str, start: datetime, end: datetime
+    ) -> tuple[int, str, str] | None:
+        """Cached (COUNT, MIN, MAX) for one DB restricted to ``start..end``.
+
+        The coverage card and the post-run verification must describe the
+        EXACT selected range — a database-wide ``COUNT(*)`` cannot prove that
+        the rows belong to the requested symbol/interval/period.
+        """
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        lo = start.strftime("%Y-%m-%d %H:%M:%S")
+        hi = end.strftime("%Y-%m-%d %H:%M:%S")
+        # One query can answer both facts when the requested window covers the
+        # whole stored span: the range count is then the known total. Avoiding
+        # the second SQLite pass keeps selection instant on loaded machines.
+        whole = self._coverage_of(symbol, path)
+        if whole is not None and whole[0] > 0 and whole[1] >= lo and whole[2] <= hi:
+            return (whole[0], whole[1], whole[2])
+        key = (symbol, stat.st_mtime_ns, stat.st_size, f"{lo}|{hi}")
+        if key in self._range_cache:
+            return self._range_cache[key]
+        row: tuple[int, str, str] | None = None
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            raw = conn.execute(
+                "SELECT COUNT(*), MIN(candle_time), MAX(candle_time) FROM ohlcv "
+                "WHERE candle_time >= ? AND candle_time <= ?",
+                (lo, hi),
+            ).fetchone()
+            if raw is not None:
+                row = (int(raw[0] or 0), str(raw[1] or ""), str(raw[2] or ""))
+        except sqlite3.Error:
+            row = None
+        finally:
+            if conn is not None:
+                conn.close()
+        if len(self._range_cache) > 512:
+            self._range_cache.clear()
+        self._range_cache[key] = row
+        return row
+
     def _collect_selection_coverage(
         self,
         symbols_override: Sequence[str] | None = None,
@@ -2146,8 +2377,36 @@ class HistoricalDownloadService:
                 ):
                     if item is not None:
                         by_symbol[sym_item] = item
+
+        # Exact-range statistics for the effective target: the broker-supported
+        # window when that is proven, otherwise the user's own request. These
+        # rows — never a database-wide COUNT — are what the coverage card and
+        # the post-run verification report.
+        effective_from, effective_to = (
+            overlap if (cap_proven and overlap is not None) else (requested_from, requested_to)
+        )
+        range_by_symbol: dict[str, tuple[int, str, str]] = {}
+        if sample_paths:
+            with ThreadPoolExecutor(max_workers=min(8, len(sample_paths))) as pool:
+                for sym_item, item in zip(
+                    (p[0] for p in sample_paths),
+                    pool.map(
+                        lambda pair: self._range_stats(
+                            pair[0], pair[1], effective_from, effective_to
+                        ),
+                        sample_paths,
+                    ),
+                    strict=True,
+                ):
+                    if item is not None:
+                        range_by_symbol[sym_item] = item
         stats_list = list(by_symbol.values())
-        total_rows = sum(s[0] for s in stats_list)
+        range_stats_list = [s for s in range_by_symbol.values() if s[0] > 0]
+        total_rows = sum(s[0] for s in range_stats_list)
+        db_total_rows = sum(s[0] for s in stats_list)
+        # The stored span describes what the DB holds for this symbol/interval
+        # (the coverage card's "Saved locally"). The selected-range row count
+        # above is a separate fact and must never be a database-wide total.
         first_ts = min((s[1] for s in stats_list), default="")
         last_ts = max((s[2] for s in stats_list), default="")
         all_head_verified = bool(stats_list) and all(s[3] for s in stats_list)
@@ -2159,12 +2418,14 @@ class HistoricalDownloadService:
         if not sampled:
             for sym in selection:
                 st = by_symbol.get(sym)
+                rs = range_by_symbol.get(sym)
                 earliest = latest = None
                 listing_verified = False
                 if st is not None and st[0] > 0:
-                    earliest = engine_module.parse_dt(st[1])
-                    latest = engine_module.parse_dt(st[2])
                     listing_verified = bool(st[3])
+                if rs is not None and rs[0] > 0:
+                    earliest = engine_module.parse_dt(rs[1])
+                    latest = engine_module.parse_dt(rs[2])
                 missing = _missing_segments(
                     requested_from,
                     requested_to,
@@ -2218,6 +2479,19 @@ class HistoricalDownloadService:
                     else f" (min–max across {len(selection)} symbols)"
                 )
                 local_label = _fmt_range(first_dt, last_dt) + suffix
+            if not range_stats_list:
+                local_label += f" · 0 candles in selected range (DB total: {db_total_rows:,})"
+
+        broker_known = bool(cap_proven)
+        broker_reason = str(getattr(cap, "reason", "") or "").strip()
+        broker_action = (
+            ""
+            if broker_known
+            else (
+                "Broker availability unknown — connect the broker in SYSTEM, then "
+                "click Check Coverage to verify what history it can serve."
+            )
+        )
 
         if len(selection) == 1:
             single_path = self._verified_db_path(selection[0])
@@ -2229,9 +2503,14 @@ class HistoricalDownloadService:
             "requested_from": requested_from,
             "requested_to": requested_to,
             "requested_label": requested_label,
+            "effective_from": effective_from,
+            "effective_to": effective_to,
             "capability": cap,
             "capability_proven": cap_proven,
-            "capability_reason": str(getattr(cap, "reason", "") or ""),
+            "capability_reason": broker_reason,
+            "broker_known": broker_known,
+            "broker_reason": broker_reason,
+            "broker_action": broker_action,
             "downloadable_label": downloadable_label,
             "unavailable_label": unavailable_label,
             "local_label": local_label,
@@ -2239,6 +2518,8 @@ class HistoricalDownloadService:
             "sampled": sampled,
             "sample_count": len(sample_paths),
             "total_rows": total_rows,
+            "db_total_rows": db_total_rows,
+            "range_rows": total_rows,
             "first_ts": first_ts,
             "last_ts": last_ts,
             "head_verified": all_head_verified,
@@ -2255,32 +2536,79 @@ class HistoricalDownloadService:
             "no_downloadable_range": cap_proven and overlap is None,
         }
 
-    def _populate_coverage_status(self) -> None:
+    def _populate_coverage_status(self, *, probe: bool = True) -> None:
+        """Project local coverage immediately, then probe the broker off-thread.
+
+        The old implementation called the broker capability probe while holding
+        the service lock, so the panel (and every progress event) waited for a
+        network round-trip before showing anything. Local facts are cheap and
+        are shown at once; the broker answer arrives asynchronously.
+        """
         if not self._selected:
+            self._coverage_verified = False
+            self._verification_note = ""
             self._status["mode"] = "coverage"
             self._status["cov_symbol"] = "None selected"
             self._status["cov_interval"] = self._interval
             self._status["cov_range"] = f"DB source: {self._db_source_label(self._data_dir)}"
             self._status["cov_coverage"] = "Select at least one stock to check coverage."
-            self._status["cov_rows"] = "0 saved rows"
+            self._status["cov_rows"] = "0 candles in range"
+            self._status["broker_known"] = False
+            self._status["broker_action"] = ""
+            self._status["next_action"] = "Select at least one stock."
             self._coverage_required = False
             self._note("Select at least one stock to check coverage.")
             return
         probe_symbol = self._selected[0]
         cap = self._resolve_capability(
-            allow_network_probe=True,
+            allow_network_probe=False,
             probe_symbol=probe_symbol,
         )
+        self._project_coverage_locked(cap, probe=probe)
+        if probe and not bool(getattr(cap, "proven", False)) and not self._broker_probe_pending:
+            self._broker_probe_pending = True
+            thread = threading.Thread(
+                target=self._probe_coverage_capability,
+                args=(probe_symbol,),
+                name="historical-download-coverage-probe",
+                daemon=True,
+            )
+            thread.start()
+
+    def _project_coverage_locked(
+        self,
+        cap: broker_adapter.BrokerHistoryCapability | None,
+        *,
+        probe: bool,
+        reset_verification: bool = True,
+    ) -> None:
         cov = self._collect_selection_coverage(cap=cap)
+        self._last_coverage = cov
+        # An explicit Check Coverage describes the CURRENT selection/range and
+        # retires any previous run's verification. A late async broker answer
+        # must not erase the verification of a run that finished meanwhile.
+        if reset_verification:
+            self._coverage_verified = False
+            self._verification_note = ""
+        selected_count = len(self._selected)
         sym_label = (
             self._selected[0]
-            if len(self._selected) == 1
-            else f"{len(self._selected)} selected (first: {self._selected[0]})"
+            if selected_count == 1
+            else f"{selected_count} selected (first: {self._selected[0]})"
         )
-        rows_label = f"{cov['total_rows']:,} saved rows"
+        rows_label = f"{cov['total_rows']:,} candles in selected range"
         if cov["sampled"]:
             rows_label += f" (first {cov['sample_count']} of {cov['total_dbs']} DBs)"
         cov_text = f"Saved locally: {cov['local_label']} | Remaining: {cov['remaining_rows_label']}"
+        next_action = ""
+        if cov["broker_action"]:
+            next_action = cov["broker_action"]
+        elif cov["has_missing"]:
+            next_action = "Next: click Download Data to fetch the remaining range."
+        else:
+            next_action = "Coverage check complete — local data already covers the selection."
+        if probe:
+            self._status["progress_note"] = "Checking broker availability…"
         self._status["mode"] = "coverage"
         self._status["cov_symbol"] = sym_label
         self._status["cov_interval"] = self._interval
@@ -2291,6 +2619,9 @@ class HistoricalDownloadService:
         )
         self._status["cov_coverage"] = cov_text
         self._status["cov_rows"] = rows_label
+        self._status["broker_known"] = cov["broker_known"]
+        self._status["broker_action"] = cov["broker_action"]
+        self._status["next_action"] = next_action
         self._coverage_required = bool(self._date_error)
         self._note(
             f"[Coverage] {sym_label} [{self._interval}] | requested "
@@ -2298,6 +2629,32 @@ class HistoricalDownloadService:
             f"downloadable {cov['downloadable_label']} | "
             f"unavailable {cov['unavailable_label']} | {rows_label}"
         )
+
+    def _probe_coverage_capability(self, probe_symbol: str) -> None:
+        """Resolve broker history capability off the command thread."""
+        try:
+            cap = self._resolve_capability(
+                allow_network_probe=True,
+                probe_symbol=probe_symbol,
+            )
+            with self._lock:
+                # A date change, a new selection, or a running job supersedes
+                # this probe; never overwrite newer state with an older answer.
+                if self._busy or not self._selected or self._coverage_required:
+                    return
+                if self._selected[0] != probe_symbol:
+                    return
+                self._project_coverage_locked(cap, probe=False, reset_verification=False)
+        except Exception as exc:  # broker probe must never crash the service
+            with self._lock:
+                self._status["broker_action"] = (
+                    f"Broker availability check failed: {exc}. Click Check Coverage to retry."
+                )
+        finally:
+            with self._lock:
+                self._broker_probe_pending = False
+            if self._progress is not None:
+                self._progress({"kind": "coverage_ready"})
 
     def _coverage_text(self, cov: dict[str, Any] | None = None) -> str:
         """Read-only projection of the four independent range facts."""
@@ -2365,6 +2722,13 @@ class HistoricalDownloadService:
             "cov_range": "",
             "cov_coverage": "",
             "cov_rows": "",
+            "broker_known": False,
+            "broker_action": "",
+            "next_action": "",
+            "coverage_verified": False,
+            "verification_note": "",
+            "range_rows": "",
+            "db_total_rows": "",
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -2377,7 +2741,19 @@ class HistoricalDownloadService:
             source = self._universe_source
             catalog_error = self._universe_error
             active_job = self._run_state in ("RUNNING", "CANCELLING") or bool(self._busy)
-            cov = self._collect_selection_coverage() if selected else None
+            if selected:
+                # While a job runs, the 400 ms snapshot poll must never re-scan
+                # the candle DBs: the worker owns those files and the live
+                # counters already arrive as structured events. Reuse the last
+                # authoritative projection instead.
+                if active_job and self._last_coverage is not None:
+                    cov = self._last_coverage
+                else:
+                    cov = self._collect_selection_coverage()
+                    self._last_coverage = cov
+            else:
+                cov = None
+
             no_downloadable_msg = ""
             if cov is not None and cov.get("no_downloadable_range") and not active_job:
                 broker_name = (self._broker_id or self._active_broker_hint() or "broker").upper()
@@ -2527,6 +2903,29 @@ class HistoricalDownloadService:
                 if (active_job and status.get("saved_rows"))
                 else saved_rows_total
             )
+            status["range_rows"] = saved_rows_total
+            status["db_total_rows"] = (
+                f"{cov['db_total_rows']:,}"
+                + (f" (sample {cov['sample_count']}/{cov['total_dbs']})" if cov["sampled"] else "")
+                if cov is not None
+                else "0"
+            )
+            status["coverage_verified"] = self._coverage_verified
+            status["verification_note"] = self._verification_note
+            if cov is not None:
+                status["broker_known"] = cov["broker_known"]
+                if not status.get("broker_action"):
+                    status["broker_action"] = cov["broker_action"]
+            if not status.get("next_action"):
+                status["next_action"] = (
+                    cov["broker_action"]
+                    if cov is not None and cov["broker_action"]
+                    else (
+                        "Next: click Download Data to fetch the remaining range."
+                        if cov is not None and cov["has_missing"]
+                        else ""
+                    )
+                )
             if not status.get("watchlist_label"):
                 status["watchlist_label"] = watchlist_label
             if not status.get("rate_limit_status"):

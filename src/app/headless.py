@@ -1677,7 +1677,19 @@ def _download_action(command: dict) -> dict:
     action = command.get("action")
     wire = action if isinstance(action, str) else str((action or {}).get("wire", ""))
     outcome = svc.handle_wire(str(wire).strip())
-    return {"snapshot": svc.snapshot(), "outcome": outcome}
+    snapshot = svc.snapshot()
+    # Rejections (already running, stale coverage, no selection, no
+    # downloadable range, broker unavailable) must reach the panel. The old
+    # path dropped ``outcome.reason``, so pressing Download could look like a
+    # silent no-op. The snapshot is mutated only in memory for this response.
+    if isinstance(outcome, dict) and outcome.get("ok") is False:
+        reason = str(outcome.get("reason") or "").strip()
+        if reason:
+            status = snapshot.setdefault("status", {})
+            if isinstance(status, dict):
+                status["progress_note"] = reason
+                status["next_action"] = reason
+    return {"snapshot": snapshot, "outcome": outcome}
 
 
 def _watch_for_cancel(_stdin) -> threading.Thread:

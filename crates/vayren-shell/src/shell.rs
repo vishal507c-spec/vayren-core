@@ -698,6 +698,13 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
         cov_range: dl_status.cov_range.clone().into(),
         cov_coverage: dl_status.cov_coverage.clone().into(),
         cov_rows: dl_status.cov_rows.clone().into(),
+        broker_known: dl_status.broker_known,
+        broker_action: dl_status.broker_action.clone().into(),
+        next_action: dl_status.next_action.clone().into(),
+        coverage_verified: dl_status.coverage_verified,
+        verification_note: dl_status.verification_note.clone().into(),
+        range_rows: dl_status.range_rows.clone().into(),
+        db_total_rows: dl_status.db_total_rows.clone().into(),
     });
     ui.set_market_dl_log(market_model(
         dl.log

@@ -240,6 +240,13 @@ export struct DlStatus {
     cov-range: string,
     cov-coverage: string,
     cov-rows: string,
+    broker-known: bool,
+    broker-action: string,
+    next-action: string,
+    coverage-verified: bool,
+    verification-note: string,
+    range-rows: string,
+    db-total-rows: string,
 }
 
 export struct DlCalDay {
@@ -1914,6 +1921,11 @@ component DownloadDock inherits Rectangle {
     property <string> bar-note: root.status.stall-note != "" ? root.status.stall-note
         : (root.status.progress-note != "" ? root.status.progress-note
             : (root.status.complete-status != "" ? root.status.complete-status : ""));
+    // Always-visible explanation for a disabled primary action / next step.
+    property <string> action-hint: root.plan.error != "" ? root.plan.error
+        : (root.status.next-action != "" ? root.status.next-action
+            : (root.status.broker-action != "" ? root.status.broker-action
+                : root.status.verification-note));
     property <bool> show-live-card: root.is-active || (root.status.symbol != "" && root.run-state != "IDLE");
     property <bool> show-error-card: root.status.failed-count > 0 || root.status.simple-error != "" || root.status.error-line != "";
     property <string> overview-saved-rows: root.status.saved-rows != "" ? root.status.saved-rows
@@ -2080,6 +2092,12 @@ component DownloadDock inherits Rectangle {
                         picked => { root.coverage(); }
                     }
                 }
+                if root.action-hint != "": Text {
+                    text: root.action-hint;
+                    color: root.plan.error != "" ? VayrenPalette.amber : VayrenPalette.faint;
+                    font-size: VayrenDesign.fs-label;
+                    wrap: word-wrap;
+                }
                 if root.can-retry-failed || root.show-error-card || root.log.length > 0 || root.details-visible: HorizontalLayout {
                     spacing: 6px;
                     if root.can-retry-failed: SmallButton {
@@ -2107,134 +2125,6 @@ component DownloadDock inherits Rectangle {
             body := VerticalLayout {
                 spacing: 10px;
                 padding: 12px;
-
-                // ── B. Single Run Overview Card ───────────────────────────
-                DlCard {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        DlSection { label: "Run Overview"; }
-                        DlKVRow { caption: "Requested period"; value: root.requested-range; wrap: true; }
-                        DlKVRow { caption: "Saved locally"; value: root.local-coverage; wrap: true; }
-                        DlKVRow { caption: "Downloadable from broker"; value: root.downloadable-from-broker; wrap: true; }
-                        DlKVRow { caption: "Unavailable from broker"; value: root.unavailable-from-broker; wrap: true; }
-                        DlKVRow { caption: "Saved rows"; value: root.overview-saved-rows; }
-                        DlKVRow { caption: "Remaining rows"; value: root.remaining-rows; wrap: true; }
-                    }
-                }
-
-                // ── C. Single Live Activity Card ──────────────────────────
-                if root.show-live-card: DlCard {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        DlSection { label: "Live Activity"; }
-                        DlKVRow { caption: "Current Symbol"; value: root.status.symbol != "" ? root.status.symbol : "\u{2014}"; strong: true; }
-                        DlKVRow { caption: "Current Chunk"; value: root.live-chunk-text != "" ? root.live-chunk-text : "\u{2014}"; wrap: true; }
-                        DlKVRow { caption: "Current Date Range"; value: root.live-date-range != "" ? root.live-date-range : "\u{2014}"; wrap: true; }
-                        DlKVRow { caption: "Rows Downloaded"; value: root.status.rows != "" ? root.status.rows : "0"; }
-                        DlKVRow { caption: "Chunk Progress"; value: root.chunk-progress-text; }
-                        Rectangle {
-                            height: 5px;
-                            border-radius: 2px;
-                            background: VayrenPalette.bg2;
-                            Rectangle {
-                                x: 0;
-                                y: 0;
-                                height: parent.height;
-                                border-radius: 2px;
-                                width: parent.width * Math.clamp(root.chunk-pct, 0.0, 100.0) / 100.0;
-                                background: VayrenPalette.accent;
-                            }
-                        }
-                        DlKVRow { caption: "Speed"; value: root.live-speed; }
-                        DlKVRow { caption: "Last Activity"; value: root.live-activity != "" ? root.live-activity : "\u{2014}"; wrap: true; }
-                    }
-                }
-
-                // ── D. Single Error Card (human-readable only) ────────────
-                if root.show-error-card: DlCard {
-                    border-color: VayrenPalette.neg;
-                    background: VayrenPalette.bg2;
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            spacing: 6px;
-                            DlSection { label: "Error Summary"; }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            if root.status.failed-count > 0: Text {
-                                text: root.status.failed-count + " failed";
-                                color: VayrenPalette.neg;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-                        }
-                        if root.status.failed-symbols-text != "": DlKVRow {
-                            caption: "Symbols";
-                            value: root.status.failed-symbols-text;
-                            wrap: true;
-                        }
-                        if root.error-simple-text != "": Text {
-                            text: root.error-simple-text;
-                            color: VayrenPalette.neg;
-                            font-size: VayrenDesign.fs-label;
-                            font-weight: 600;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            SmallButton {
-                                label: root.details-visible ? "Hide Details" : "View Details";
-                                picked => { root.error-details(); }
-                            }
-                            if root.can-retry-failed: SmallButton {
-                                label: root.retry-button-text;
-                                outlined: true;
-                                picked => { root.retry(); }
-                            }
-                        }
-                    }
-                }
-
-                // ── E. Symbol Status Table ────────────────────────────────
-                DlCard {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        DlSection { label: "Symbol Status"; }
-                        Rectangle {
-                            height: 20px;
-                            background: VayrenPalette.bg2;
-                            HorizontalLayout {
-                                spacing: 4px;
-                                padding-left: 6px;
-                                padding-right: 6px;
-                                Text { width: 82px; text: "Symbol"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
-                                Text { width: 64px; text: "Status"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
-                                Text { width: 44px; text: "Rows"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
-                                Text { width: 44px; text: "Prog"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
-                                Text { horizontal-stretch: 1; text: "Last Message"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
-                            }
-                        }
-                        if root.symbol-rows.length == 0: Text {
-                            text: "No symbols selected yet.";
-                            color: VayrenPalette.faint;
-                            font-size: VayrenDesign.fs-label;
-                        }
-                        if root.symbol-rows.length > 0: Rectangle {
-                            height: Math.min(200px, Math.max(48px, root.symbol-rows.length * 24px));
-                            ScrollView {
-                                viewport-width: self.width;
-                                VerticalLayout {
-                                    spacing: 0;
-                                    for sr in root.symbol-rows: DlSymbolStatusRow { entry: sr; }
-                                }
-                            }
-                        }
-                    }
-                }
 
                 // ── Configuration (Watchlist, Interval, Stocks, Dates) ────
                 DlCard {
@@ -2368,6 +2258,157 @@ component DownloadDock inherits Rectangle {
                         }
                     }
                 }
+
+                // ── B. Coverage Summary (exact selection + range) ─────────
+                DlCard {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        DlSection { label: "Coverage"; }
+                        if root.status.cov-symbol != "": DlKVRow {
+                            caption: "Selection";
+                            value: root.status.cov-symbol + " · " + root.status.cov-interval;
+                            strong: true;
+                            wrap: true;
+                        }
+                        DlKVRow { caption: "Requested period"; value: root.requested-range; wrap: true; }
+                        DlKVRow { caption: "Saved locally"; value: root.local-coverage; wrap: true; }
+                        DlKVRow { caption: "Broker history"; value: root.downloadable-from-broker; wrap: true; }
+                        DlKVRow { caption: "Unavailable from broker"; value: root.unavailable-from-broker; wrap: true; }
+                        DlKVRow {
+                            caption: "Candles in selected range";
+                            value: root.status.range-rows != "" ? root.status.range-rows : root.overview-saved-rows;
+                            strong: true;
+                        }
+                        if root.status.db-total-rows != "": DlKVRow {
+                            caption: "DB total (all dates)";
+                            value: root.status.db-total-rows;
+                        }
+                        DlKVRow { caption: "Remaining"; value: root.remaining-rows; wrap: true; }
+                        if root.status.verification-note != "": Text {
+                            text: root.status.verification-note;
+                            color: root.status.coverage-verified ? VayrenPalette.pos : VayrenPalette.amber;
+                            font-size: VayrenDesign.fs-label;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // ── C. Single Live Activity Card ──────────────────────────
+                if root.show-live-card: DlCard {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        DlSection { label: "Live Activity"; }
+                        DlKVRow { caption: "Current Symbol"; value: root.status.symbol != "" ? root.status.symbol : "\u{2014}"; strong: true; }
+                        DlKVRow { caption: "Interval"; value: root.status.interval != "" ? root.status.interval : root.status.cov-interval; }
+                        DlKVRow { caption: "Current Chunk"; value: root.live-chunk-text != "" ? root.live-chunk-text : "\u{2014}"; wrap: true; }
+                        DlKVRow { caption: "Current Date Range"; value: root.live-date-range != "" ? root.live-date-range : "\u{2014}"; wrap: true; }
+                        DlKVRow { caption: "Rows Downloaded"; value: root.status.rows != "" ? root.status.rows : "0"; }
+                        DlKVRow { caption: "Candles in DB"; value: root.status.saved-rows != "" ? root.status.saved-rows : "\u{2014}"; }
+                        DlKVRow { caption: "Chunk Progress"; value: root.chunk-progress-text; }
+                        Rectangle {
+                            height: 5px;
+                            border-radius: 2px;
+                            background: VayrenPalette.bg2;
+                            Rectangle {
+                                x: 0;
+                                y: 0;
+                                height: parent.height;
+                                border-radius: 2px;
+                                width: parent.width * Math.clamp(root.chunk-pct, 0.0, 100.0) / 100.0;
+                                background: VayrenPalette.accent;
+                            }
+                        }
+                        DlKVRow { caption: "Speed"; value: root.live-speed; }
+                        DlKVRow { caption: "Last Activity"; value: root.live-activity != "" ? root.live-activity : "\u{2014}"; wrap: true; }
+                    }
+                }
+
+                // ── D. Single Error Card (human-readable only) ────────────
+                if root.show-error-card: DlCard {
+                    border-color: VayrenPalette.neg;
+                    background: VayrenPalette.bg2;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            DlSection { label: "Error Summary"; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            if root.status.failed-count > 0: Text {
+                                text: root.status.failed-count + " failed";
+                                color: VayrenPalette.neg;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.status.failed-symbols-text != "": DlKVRow {
+                            caption: "Symbols";
+                            value: root.status.failed-symbols-text;
+                            wrap: true;
+                        }
+                        if root.error-simple-text != "": Text {
+                            text: root.error-simple-text;
+                            color: VayrenPalette.neg;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            SmallButton {
+                                label: root.details-visible ? "Hide Details" : "View Details";
+                                picked => { root.error-details(); }
+                            }
+                            if root.can-retry-failed: SmallButton {
+                                label: root.retry-button-text;
+                                outlined: true;
+                                picked => { root.retry(); }
+                            }
+                        }
+                    }
+                }
+
+                // ── E. Symbol Status Table ────────────────────────────────
+                DlCard {
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        DlSection { label: "Symbol Status"; }
+                        Rectangle {
+                            height: 20px;
+                            background: VayrenPalette.bg2;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text { width: 82px; text: "Symbol"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
+                                Text { width: 64px; text: "Status"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
+                                Text { width: 44px; text: "Rows"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { width: 44px; text: "Prog"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                                Text { horizontal-stretch: 1; text: "Last Message"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                        if root.symbol-rows.length == 0: Text {
+                            text: "No symbols selected yet.";
+                            color: VayrenPalette.faint;
+                            font-size: VayrenDesign.fs-label;
+                        }
+                        if root.symbol-rows.length > 0: Rectangle {
+                            height: Math.min(200px, Math.max(48px, root.symbol-rows.length * 24px));
+                            ScrollView {
+                                viewport-width: self.width;
+                                VerticalLayout {
+                                    spacing: 0;
+                                    for sr in root.symbol-rows: DlSymbolStatusRow { entry: sr; }
+                                }
+                            }
+                        }
+                    }
+                }
+
 
                 // ── Technical Details & Engine Log (collapsible via View Details)
                 if root.details-visible: DlCard {

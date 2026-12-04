@@ -104,6 +104,20 @@ pub struct StatusViewFacts {
     pub cov_range: String,
     pub cov_coverage: String,
     pub cov_rows: String,
+    /// Broker history capability was actually verified (not guessed).
+    pub broker_known: bool,
+    /// Plain-language next step when the broker answer is unknown/failed.
+    pub broker_action: String,
+    /// One-line "what to do next" for the coverage card.
+    pub next_action: String,
+    /// The completed run's exact selection/range was read back from SQLite.
+    pub coverage_verified: bool,
+    /// Human-readable verification result (rows present or what is missing).
+    pub verification_note: String,
+    /// Rows for the EXACT selection + requested range (never a DB-wide count).
+    pub range_rows: String,
+    /// Whole-DB row total, kept separate so the two facts never mix.
+    pub db_total_rows: String,
 }
 
 /// Full download-console state. `pending` wires are drained by the legacy host to
@@ -494,7 +508,13 @@ impl DownloadState {
                 }
                 Some("dl:download".to_string())
             }
-            DownloadAction::CheckCoverage => Some("dl:coverage".to_string()),
+            DownloadAction::CheckCoverage => {
+                // Paint the check immediately; the authoritative coverage
+                // snapshot replaces this within the round-trip.
+                self.status.mode = "coverage".to_string();
+                self.status.progress_note = "Checking coverage...".to_string();
+                Some("dl:coverage".to_string())
+            }
             DownloadAction::Cancel => None,
             DownloadAction::Retry => {
                 if self.status.failed_count <= 0 {
@@ -1162,6 +1182,13 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
         s.cov_range = dl_str(st, "cov_range");
         s.cov_coverage = dl_str(st, "cov_coverage");
         s.cov_rows = dl_str(st, "cov_rows");
+        s.broker_known = dl_bool(st, "broker_known");
+        s.broker_action = dl_str(st, "broker_action");
+        s.next_action = dl_str(st, "next_action");
+        s.coverage_verified = dl_bool(st, "coverage_verified");
+        s.verification_note = dl_str(st, "verification_note");
+        s.range_rows = dl_str(st, "range_rows");
+        s.db_total_rows = dl_str(st, "db_total_rows");
     } else {
         state.status.run_state =
             normalize_run_state(state.busy, &state.status.mode, &top_run_state);
@@ -1617,5 +1644,34 @@ mod tests {
             st.apply(DownloadAction::Retry).as_deref(),
             Some("dl:retry-failed")
         );
+    }
+
+    #[test]
+    fn snapshot_projects_truthful_coverage_and_verification() {
+        let mut st = DownloadState::default();
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "busy": false,
+                "status": {
+                    "mode": "coverage",
+                    "run_state": "IDLE",
+                    "range_rows": "2",
+                    "db_total_rows": "3",
+                    "broker_known": false,
+                    "broker_action": "Connect the broker in SYSTEM, then click Check Coverage.",
+                    "next_action": "Broker availability unknown.",
+                    "coverage_verified": true,
+                    "verification_note": "Verified 2 candles in 01 Jan 2025 → 31 Jan 2025."
+                }
+            }),
+        );
+        assert_eq!(st.status.range_rows, "2");
+        assert_eq!(st.status.db_total_rows, "3");
+        assert!(!st.status.broker_known);
+        assert!(st.status.broker_action.contains("Check Coverage"));
+        assert!(st.status.next_action.contains("unknown"));
+        assert!(st.status.coverage_verified);
+        assert!(st.status.verification_note.contains("Verified 2 candles"));
     }
 }

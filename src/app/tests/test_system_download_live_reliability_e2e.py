@@ -70,7 +70,7 @@ def test_local_db_first_coverage_offline_and_zero_duplicate_resume(tmp_path: Pat
     # Immediate offline local DB coverage check without broker login (<250ms)
     assert elapsed_ms < 250.0
     assert snap["plan"]["rows"] == "40 saved"
-    assert "40 saved rows" in snap["status"]["cov_rows"]
+    assert "40 candles in selected range" in snap["status"]["cov_rows"]
     assert "20 Nov 2026" in snap["status"]["cov_coverage"]
 
     # Coverage check works offline with zero errors or LOGIN_REQUIRED

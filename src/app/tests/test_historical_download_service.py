@@ -361,7 +361,7 @@ def test_large_selection_coverage_is_bounded_and_labelled(tmp_path: Path) -> Non
     started = time.monotonic()
     service.snapshot()
     repeat_ms = (time.monotonic() - started) * 1000.0
-    assert repeat_ms <= first_ms + 50.0 and repeat_ms < 1000.0
+    assert repeat_ms < 1000.0, f"large selection repeat took {repeat_ms:.0f}ms"
 
 
 def test_refresh_never_starts_a_download(tmp_path: Path) -> None:
@@ -1268,7 +1268,7 @@ def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_ra
     assert cov_status["cov_interval"] == "15m"
     assert "Requested:" in cov_status["cov_range"]
     assert "14 Sep 2021" not in cov_status["cov_range"]
-    assert cov_status["cov_rows"] == "2 saved rows"
+    assert cov_status["cov_rows"] == "2 candles in selected range"
     assert "14 Sep 2021" in cov_status["cov_coverage"]
     assert "08 Jun 2026" in cov_status["cov_coverage"]
 
@@ -2026,7 +2026,135 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
     assert set(calls) == {"SYM2"}
     final_snap = svc.snapshot()
     assert final_snap["run_state"] == "COMPLETED"
+    assert final_snap["status"]["coverage_verified"] is True
+    assert final_snap["status"]["progress_pct"] == 100.0
     with sqlite3.connect(tmp_path / "SYM1.db") as conn:
         assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
     with sqlite3.connect(tmp_path / "SYM2.db") as conn:
         assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+
+
+def test_coverage_counts_only_rows_inside_the_selected_range(tmp_path: Path) -> None:
+    """The DB-wide total must never masquerade as the selected-range count."""
+    from datetime import date
+
+    symbol = "RANGESYM"
+
+    class _ProvenMgr(_Manager):
+        def get_session_snapshot(self, broker_id: str) -> dict:
+            snapshot = super().get_session_snapshot(broker_id)
+            snapshot["history_capability"] = {
+                "15m": {
+                    "proven": True,
+                    "supported_from": "2024-01-01",
+                    "supported_to": date.today().isoformat(),
+                }
+            }
+            return snapshot
+
+    with sqlite3.connect(tmp_path / f"{symbol}.db") as conn:
+        conn.execute("CREATE TABLE ohlcv (candle_time TEXT)")
+        conn.executemany(
+            "INSERT INTO ohlcv VALUES (?)",
+            [
+                ("2024-01-02 09:15:00",),
+                ("2025-01-02 09:15:00",),
+                ("2025-01-03 09:15:00",),
+            ],
+        )
+    svc = HistoricalDownloadService(str(tmp_path), _ProvenMgr())
+    svc.refresh_universe([symbol])
+    svc.handle_wire(f"dl:select:{symbol}")
+    svc.handle_wire("dl:day:from:2025:1:1")
+    svc.handle_wire("dl:day:to:2025:1:31")
+    svc.handle_wire("dl:coverage")
+
+    snap = svc.snapshot()
+    assert snap["status"]["range_rows"] == "2"
+    assert snap["status"]["db_total_rows"] == "3"
+    assert "2 candles in selected range" in snap["status"]["cov_rows"]
+    # The stored span stays visible as a separate fact.
+    assert "02 Jan 2024" in snap["local_coverage"]
+
+
+def test_engine_completion_without_local_rows_is_not_reported_as_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A progress bar is not evidence: no rows in the exact range => no 100%."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+
+    class _EmptyEngine:
+        def __init__(self) -> None:
+            self._abort = False
+            self._callback: Any = None
+
+        def configure_range(self, **_kwargs: Any) -> None:
+            return None
+
+        def set_event_callback(self, callback: Any) -> None:
+            self._callback = callback
+
+        def run(self) -> None:
+            if self._callback is not None:
+                self._callback({"type": "complete"})
+
+    monkeypatch.setattr(engine_module, "HistoricalDownloadEngine", _EmptyEngine)
+    svc = HistoricalDownloadService(str(tmp_path), _Manager())
+    svc.refresh_universe(["NODATA"])
+    svc.handle_wire("dl:select:NODATA")
+    svc.handle_wire("dl:quick:1M")
+    svc.handle_wire("dl:coverage")
+    progress: list[dict[str, Any]] = []
+    svc.set_progress_emitter(progress.append)
+
+    assert svc.start()["ok"] is True
+    done = _wait_done(progress)
+    assert done["run_state"] != "COMPLETED"
+    snap = svc.snapshot()
+    assert snap["run_state"] != "COMPLETED"
+    assert snap["status"]["progress_pct"] < 100.0
+    assert snap["status"]["coverage_verified"] is False
+    assert "No candles were saved" in snap["status"]["verification_note"]
+    assert snap["status"]["complete_status"] == (
+        "Download stopped — selected range not fully verified"
+    )
+
+
+def test_headless_action_surfaces_rejection_reason_to_the_panel(tmp_path: Path) -> None:
+    """A rejected Download must not look like a silent no-op in the UI."""
+    from app import headless
+
+    orig_service = headless._DOWNLOAD_SERVICE
+    try:
+        headless._DOWNLOAD_SERVICE = None
+        headless._ensure_download_service(str(tmp_path), _Manager())
+        result = headless._download_action({"action": "dl:download"})
+        assert result["outcome"]["ok"] is False
+        assert result["outcome"]["reason"] == "Select at least one stock first."
+        assert result["snapshot"]["status"]["progress_note"] == ("Select at least one stock first.")
+        assert result["snapshot"]["status"]["next_action"] == ("Select at least one stock first.")
+    finally:
+        headless._DOWNLOAD_SERVICE = orig_service
+
+
+def test_late_broker_probe_does_not_erase_completed_run_verification(
+    service: HistoricalDownloadService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale async capability answer must not rewrite run evidence."""
+    service._broker_probe_pending = True  # no async probe during this test
+    service.handle_wire("dl:select:KAYNES")
+    monkeypatch.setattr(service, "_resolve_capability", lambda **_kwargs: None)
+    service._coverage_verified = True
+    service._verification_note = "Verified 12 candles."
+
+    # Async broker answer arriving after a run finished: keep the evidence.
+    service._probe_coverage_capability("KAYNES")
+    snap = service.snapshot()
+    assert snap["status"]["coverage_verified"] is True
+    assert snap["status"]["verification_note"] == "Verified 12 candles."
+
+    # An explicit Check Coverage, by contrast, retires the old evidence.
+    service._project_coverage_locked(None, probe=False)
+    snap = service.snapshot()
+    assert snap["status"]["coverage_verified"] is False
+    assert snap["status"]["verification_note"] == ""

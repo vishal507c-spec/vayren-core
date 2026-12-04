@@ -1709,7 +1709,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     shell::wire_market_with_settings(
         &ui,
         market_state.clone(),
-        fetch_market,
+        fetch_market.clone(),
         fetch_download,
         dispatch_indicator,
         dispatch_viewport,
@@ -1729,6 +1729,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tx = fetch_tx.clone();
         let live_seq = Arc::clone(&live_seq);
         let viewport_done = viewport_finished.clone();
+        // Reload the visible chart when a verified download completes so the
+        // candles that were just committed are the ones on screen.
+        let reload_market = fetch_market.clone();
         let mut last_market: u64 = 0;
         let mut last_download: u64 = 0;
         let mut last_live: u64 = 0;
@@ -2652,9 +2655,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     last_download = id;
                     if let Some(data) = data {
                         let mut st = market_state.borrow_mut();
+                        let was_complete = st.download.status.run_state == "COMPLETED";
                         market_download::apply_download_snapshot(&mut st.download, &data);
                         st.sync_download_from_market(false);
-                        shell::apply_market(&ui, &st);
+                        // A verified completion (never a progress bar) is the
+                        // only trigger for a chart reload. The panel's
+                        // run_state is COMPLETED only after the service read
+                        // the exact range back from SQLite.
+                        let completed_now = !was_complete
+                            && st.download.status.run_state == "COMPLETED";
+                        let symbol = st.selected_symbol.clone();
+                        let timeframe = st.timeframe.clone();
+                        drop(st);
+                        shell::apply_market(&ui, &market_state.borrow());
+                        if completed_now {
+                            reload_market(
+                                (!symbol.is_empty()).then_some(symbol),
+                                (!timeframe.is_empty()).then_some(timeframe),
+                            );
+                        }
                     }
                 }
                 if let Some((id, data)) = latest_lab_select {

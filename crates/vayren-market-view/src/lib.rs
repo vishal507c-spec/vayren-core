@@ -436,6 +436,13 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
         cov_range: s.cov_range.clone().into(),
         cov_coverage: s.cov_coverage.clone().into(),
         cov_rows: s.cov_rows.clone().into(),
+        broker_known: s.broker_known,
+        broker_action: s.broker_action.clone().into(),
+        next_action: s.next_action.clone().into(),
+        coverage_verified: s.coverage_verified,
+        verification_note: s.verification_note.clone().into(),
+        range_rows: s.range_rows.clone().into(),
+        db_total_rows: s.db_total_rows.clone().into(),
     });
     ui.set_dl_log(model(
         d.log
