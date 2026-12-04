@@ -3381,7 +3381,6 @@ pub struct WatchlistRowView {
     pub ref_low: String,
     pub break_low: String,
     pub entry: String,
-    pub stop: String,
     pub risk_share: String,
     pub qty: String,
     /// Per-stock rupee ceiling from the SAME engine every other size uses
@@ -5748,7 +5747,6 @@ pub fn project(state: &LiveState) -> LiveView {
             ref_low: row.ref_low.map_or("—".into(), |v| format!("{:.2}", v)),
             break_low: row.break_low.map_or("—".into(), |v| format!("{:.2}", v)),
             entry: row.entry_price.map_or("—".into(), |v| format!("{:.2}", v)),
-            stop: row.stop_price.map_or("—".into(), |v| format!("{:.2}", v)),
             risk_share: rps.map_or("—".into(), |v| format!("{:.2}", v)),
             qty: if capital_valid {
                 row.qty.map_or("—".into(), |v| v.to_string())
@@ -8120,7 +8118,6 @@ mod tests {
         assert_eq!(row.symbol, "KAYNES");
         assert_eq!(row.ltp, "1224.50");
         assert_eq!(row.entry, "1218.50");
-        assert_eq!(row.stop, "1245.00");
         assert_eq!(row.risk_share, "26.50");
         assert_eq!(row.qty, "22");
         assert_eq!(row.planned_risk, "₹583.00");

@@ -4930,7 +4930,6 @@ pub fn apply_live(ui: &AppWindow, state: &LiveState) {
             ref_low: r.ref_low.into(),
             break_low: r.break_low.into(),
             entry: r.entry.into(),
-            stop: r.stop.into(),
             risk_share: r.risk_share.into(),
             qty: r.qty.into(),
             max_allowed_risk: r.max_allowed_risk.into(),

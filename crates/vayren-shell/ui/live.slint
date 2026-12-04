@@ -228,7 +228,6 @@ export struct LiveWatchlistRow {
     ref-low: string,
     break-low: string,
     entry: string,
-    stop: string,
     risk-share: string,
     qty: string,
     max-allowed-risk: string,
@@ -1933,7 +1932,7 @@ property <string> expanded-order-id: "";
                                 border-radius: 4px;
                                 HorizontalLayout {
                                     x: wl-scroll.viewport-x;
-                                    width: Math.max(wl-scroll.width, 1200px);
+                                    width: Math.max(wl-scroll.width, 1140px);
                                     padding-left: 6px; padding-right: 6px; spacing: 4px; alignment: center;
                                     Text { width: 12px; text: ""; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; }
                                     Text { width: 76px; text: "SYMBOL"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; }
@@ -1946,7 +1945,6 @@ property <string> expanded-order-id: "";
                                     Text { width: 50px; text: "REF LO"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; horizontal-alignment: right; }
                                     Text { width: 58px; text: "BREAK LOW"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; horizontal-alignment: right; }
                                     Text { width: 56px; text: "ENTRY"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; horizontal-alignment: right; }
-                                    Text { width: 56px; text: "STOP"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; horizontal-alignment: right; }
                                     Text { width: 50px; text: "RISK/SH"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; horizontal-alignment: right; }
                                     Text { width: 38px; text: "QTY"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; horizontal-alignment: right; }
                                     Text { width: 58px; text: "MAX RISK"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; horizontal-alignment: right; }
@@ -1962,12 +1960,12 @@ property <string> expanded-order-id: "";
                             }
 
                             // The board rows: horizontally scrollable from
-                            // 1200px of columns, vertically scrollable rows.
+                            // 1140px of columns, vertically scrollable rows.
                             wl-scroll := ScrollView {
                                 width: 100%;
                                 min-width: 0px;
                                 vertical-stretch: 1;
-                                viewport-width: Math.max(self.width, 1200px);
+                                viewport-width: Math.max(self.width, 1140px);
                                 horizontal-scrollbar-policy: as-needed;
                                 vertical-scrollbar-policy: as-needed;
 
@@ -2022,7 +2020,6 @@ property <string> expanded-order-id: "";
                                                 Text { width: 50px; text: row.ref-low; color: row.ref-low == "—" ? VayrenPalette.live-ink-dim : VayrenPalette.text; font-size: 10.5px; horizontal-alignment: right; vertical-alignment: center; }
                                                 Text { width: 58px; text: row.break-low; color: row.break-low == "—" ? VayrenPalette.live-ink-dim : VayrenPalette.text; font-size: 10.5px; horizontal-alignment: right; vertical-alignment: center; }
                                                 Text { width: 56px; text: row.entry; color: row.entry == "—" ? VayrenPalette.live-ink-dim : VayrenPalette.text; font-size: 10.5px; horizontal-alignment: right; vertical-alignment: center; }
-                                                Text { width: 56px; text: row.stop; color: row.stop == "—" ? VayrenPalette.live-ink-dim : VayrenPalette.text; font-size: 10.5px; horizontal-alignment: right; vertical-alignment: center; }
                                                 Text { width: 50px; text: row.risk-share; color: row.risk-share == "—" ? VayrenPalette.live-ink-dim : VayrenPalette.muted; font-size: 10.5px; horizontal-alignment: right; vertical-alignment: center; }
                                                 Text { width: 38px; text: row.qty; color: row.qty == "—" ? VayrenPalette.live-ink-dim : VayrenPalette.text; font-size: 10.5px; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
                                                 Text { width: 58px; text: row.max-allowed-risk; color: row.max-allowed-risk == "—" ? VayrenPalette.live-ink-dim : VayrenPalette.muted; font-size: 10.5px; horizontal-alignment: right; vertical-alignment: center; }

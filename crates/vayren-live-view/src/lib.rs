@@ -438,7 +438,6 @@ fn apply_view(ui: &LiveHostWindow, state: &LiveState) {
                 ref_low: w.ref_low.into(),
                 break_low: w.break_low.into(),
                 entry: w.entry.into(),
-                stop: w.stop.into(),
                 risk_share: w.risk_share.into(),
                 qty: w.qty.into(),
                 max_allowed_risk: w.max_allowed_risk.into(),
