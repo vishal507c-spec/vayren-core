@@ -1,13 +1,10 @@
-"""Comprehensive verification of Live UI Strategy Synchronization & Dynamic Watchlist.
+"""Live UI strategy sync + watchlist, independent of the Strategy Lab universe.
 
-Verifies:
-1. Central Strategy Selection using canonical IDs from StrategyRegistry.
-2. Automatic NSE Stock Synchronization from StrategyUniverseStore (shared with Strategy Lab).
-3. Switching between strategies clears and replaces watchlist without leaking previous symbols.
-4. Restoring previously selected strategy universe when switching back.
-5. Empty universe strategy clears watchlist completely (no stale retention).
-6. Order safety: selecting a strategy NEVER auto-starts sessions or submits orders.
-7. Sizing and risk engine derive strictly from real capital facts (no fabricated prices or levels).
+The Lab owns the shared research Universe; LIVE owns its persisted deployment
+subscription. These tests prove LIVE keeps its own watchlist behavior and that
+a Lab save never silently rewrites a deployment subscription.
+
+Order safety: selecting a strategy NEVER auto-starts sessions or submits orders.
 """
 
 from __future__ import annotations
@@ -30,6 +27,18 @@ from app.services.live_trading_service import LiveTradingService  # noqa: E402
 from strategy.instrument_master import MIN_PLAUSIBLE_EQUITIES, refresh_catalog  # noqa: E402
 from strategy.instrument_registry import reset_instrument_registry  # noqa: E402
 from strategy.registry import get_strategy_registry, reset_strategy_registry  # noqa: E402
+from strategy.universe_store import StrategyUniverseStore  # noqa: E402
+
+
+def _deploy(dirs: tuple[str, str], strategy: str, symbols: list[str]) -> None:
+    """Persist a LIVE deployment subscription (its own store, not the Lab's)."""
+    StrategyUniverseStore(Path(dirs[0]) / "live" / "strategy_universes.json").save(
+        strategy,
+        [
+            symbol if symbol.upper().startswith("NSE:") else f"NSE:{symbol.upper()}"
+            for symbol in symbols
+        ],
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -90,35 +99,32 @@ def test_1_central_strategy_selection_canonical_ids(dirs: tuple[str, str]) -> No
         assert reg.contains(strat_name) or strat_name == "OBR"
 
 
-def test_2_strategy_lab_universe_syncs_to_live_ui(
+def test_2_strategy_lab_save_is_research_only_and_never_rewrites_live(
     dirs: tuple[str, str], lab: LabUniverseService
 ) -> None:
-    """Strategy Lab saved universe loads automatically when selected in Live."""
-    # Lab saves universe for OBR C1C4
+    """A Lab save updates the shared research selection, not the LIVE watchlist."""
+    for symbol in ("RELIANCE", "TCS"):
+        (Path(dirs[0]) / f"{symbol}.db").touch()
+    lab.shared_universe()
     res = lab.save("obr-c1c4", ["RELIANCE", "TCS"])
     assert res["state"] == SAVE_SAVED
+    assert lab.shared_snapshot()["selected"] == ["NSE:RELIANCE", "NSE:TCS"]
 
     live = LiveTradingService(dirs[0], dirs[1])
     live.configure(strategy_name="obr-c1c4")
 
-    # Symbols in Live must match exactly what Lab saved
-    assert live.config.symbols == ("NSE:RELIANCE", "NSE:TCS")
-    assert live.available_symbols() == ("NSE:RELIANCE", "NSE:TCS")
-
-    snap = live.snapshot()
-    assert snap["strategy"]["id"] == "obr-c1c4"
-    assert snap["available_symbols"] == ("NSE:RELIANCE", "NSE:TCS")
-    assert len(snap["quotes"]) == 2
-    assert snap["quotes"][0]["symbol"] == "NSE:RELIANCE"
-    assert snap["quotes"][1]["symbol"] == "NSE:TCS"
+    # No deployment subscription exists, so LIVE shows nothing: a research
+    # selection is not a deployment order.
+    assert live.config.symbols == ()
+    assert live.available_symbols() == ()
+    assert live.status == "STOPPED"
+    assert not live.armed
 
 
-def test_3_switching_between_strategies_clears_and_restores(
-    dirs: tuple[str, str], lab: LabUniverseService
-) -> None:
+def test_3_switching_between_strategies_clears_and_restores(dirs: tuple[str, str]) -> None:
     """Switching strategies replaces universe, clears stale symbols, and restores on switchback."""
-    lab.save("obr-c1c4", ["RELIANCE", "TCS"])
-    lab.save("sma-crossover", ["INFY", "SBIN", "HDFCBANK"])
+    _deploy(dirs, "obr-c1c4", ["RELIANCE", "TCS"])
+    _deploy(dirs, "sma-crossover", ["INFY", "SBIN", "HDFCBANK"])
 
     live = LiveTradingService(dirs[0], dirs[1])
 
@@ -147,11 +153,9 @@ def test_3_switching_between_strategies_clears_and_restores(
     assert quotes3_syms == ["NSE:RELIANCE", "NSE:TCS"]
 
 
-def test_4_empty_universe_strategy_clears_watchlist(
-    dirs: tuple[str, str], lab: LabUniverseService
-) -> None:
+def test_4_empty_universe_strategy_clears_watchlist(dirs: tuple[str, str]) -> None:
     """Selecting a strategy with no saved universe results in an empty watchlist."""
-    lab.save("obr-c1c4", ["RELIANCE"])
+    _deploy(dirs, "obr-c1c4", ["RELIANCE"])
 
     live = LiveTradingService(dirs[0], dirs[1])
     live.configure(strategy_name="obr-c1c4")
@@ -167,11 +171,9 @@ def test_4_empty_universe_strategy_clears_watchlist(
     assert snap["quotes"] == []
 
 
-def test_5_order_safety_selection_never_starts_or_submits(
-    dirs: tuple[str, str], lab: LabUniverseService
-) -> None:
+def test_5_order_safety_selection_never_starts_or_submits(dirs: tuple[str, str]) -> None:
     """Selecting or switching a strategy NEVER starts live trading or submits orders."""
-    lab.save("obr-c1c4", ["RELIANCE", "TCS"])
+    _deploy(dirs, "obr-c1c4", ["RELIANCE", "TCS"])
     live = LiveTradingService(dirs[0], dirs[1])
 
     # Initial state
@@ -192,11 +194,9 @@ def test_5_order_safety_selection_never_starts_or_submits(
     assert snap["fills"] == []
 
 
-def test_6_live_action_refresh_syncs_latest_saved_universe(
-    dirs: tuple[str, str], lab: LabUniverseService
-) -> None:
+def test_6_live_action_refresh_syncs_latest_saved_universe(dirs: tuple[str, str]) -> None:
     """Live action 'refresh' re-reads the selected strategy's universe from disk."""
-    lab.save("obr-c1c4", ["RELIANCE"])
+    _deploy(dirs, "obr-c1c4", ["RELIANCE"])
 
     # Configure strategy in Live via host action
     snap1 = headless._live_action(
@@ -208,7 +208,7 @@ def test_6_live_action_refresh_syncs_latest_saved_universe(
     assert snap1["selected_symbols"] == ("NSE:RELIANCE",)
 
     # Strategy Lab saves updated universe with more stocks
-    lab.save("obr-c1c4", ["RELIANCE", "TCS", "INFY"])
+    _deploy(dirs, "obr-c1c4", ["RELIANCE", "TCS", "INFY"])
 
     # Dispatch 'refresh' live action (triggered by refresh button)
     snap2 = headless._live_action(dirs[0], dirs[1], {"action": "refresh"})
@@ -217,12 +217,10 @@ def test_6_live_action_refresh_syncs_latest_saved_universe(
     assert snap2["action_note"] == "stocks refreshed from Strategy Lab"
 
 
-def test_7_live_strategy_switch_isolates_universes_via_live_action(
-    dirs: tuple[str, str], lab: LabUniverseService
-) -> None:
+def test_7_live_strategy_switch_isolates_universes_via_live_action(dirs: tuple[str, str]) -> None:
     """Switching strategies via live action strictly isolates universes with no leak."""
-    lab.save("obr-c1c4", ["RELIANCE", "TCS"])
-    lab.save("sma-crossover", ["INFY"])
+    _deploy(dirs, "obr-c1c4", ["RELIANCE", "TCS"])
+    _deploy(dirs, "sma-crossover", ["INFY"])
 
     # Select strategy A
     snap_a = headless._live_action(
@@ -265,11 +263,9 @@ def test_7_live_strategy_switch_isolates_universes_via_live_action(
     assert snap_a_restored["selected_symbols"] == ("NSE:RELIANCE", "NSE:TCS")
 
 
-def test_8_watchlist_selection_subset_preserves_saved_universe(
-    dirs: tuple[str, str], lab: LabUniverseService
-) -> None:
+def test_8_watchlist_selection_subset_preserves_saved_universe(dirs: tuple[str, str]) -> None:
     """Watchlist subset selection updates selected_symbols without altering saved universe."""
-    lab.save("obr-c1c4", ["RELIANCE", "TCS", "INFY"])
+    _deploy(dirs, "obr-c1c4", ["RELIANCE", "TCS", "INFY"])
 
     live = LiveTradingService(dirs[0], dirs[1])
     live.configure(strategy_name="obr-c1c4")

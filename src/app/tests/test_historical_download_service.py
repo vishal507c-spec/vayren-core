@@ -145,6 +145,34 @@ def test_no_connected_broker_does_not_start_the_engine(
     assert service.snapshot()["status"]["mode"] == "failed"
 
 
+def test_late_coverage_probe_does_not_overwrite_failed_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    release = threading.Event()
+
+    class SlowCapability:
+        proven = False
+
+    def slow_resolve(*_args: object, **_kwargs: object) -> Any:
+        release.wait(timeout=2.0)
+        return SlowCapability()
+
+    service = HistoricalDownloadService(str(tmp_path), _Manager(connected=False))
+    service.refresh_universe(["KAYNES"])
+    monkeypatch.setattr(service, "_resolve_capability", slow_resolve)
+    service.handle_wire("dl:select-all")  # starts the off-thread capability probe
+
+    outcome = service.start()
+    assert outcome["ok"] is False
+    assert "Connect broker in SYSTEM" in outcome["reason"]
+    release.set()
+    for _ in range(200):
+        if not service._broker_probe_pending:
+            break
+        time.sleep(0.01)
+    assert service.snapshot()["status"]["mode"] == "failed"
+
+
 def test_start_runs_preserved_engine_with_ui_selection(
     monkeypatch: pytest.MonkeyPatch, service: HistoricalDownloadService
 ) -> None:

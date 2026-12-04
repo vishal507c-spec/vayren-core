@@ -367,6 +367,138 @@ pub(crate) fn init_test_backend() {
     ONCE.call_once(i_slint_backend_testing::init_no_event_loop);
 }
 
+/// Test-only counters for the chart interaction fast path. They let a focused
+/// test prove that a wheel burst coalesces into one repaint and that a vertical
+/// drag sends no backend viewport request, without changing production code.
+#[cfg(test)]
+pub(crate) mod chart_counters {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VIEWPORT_REFRESHES: Cell<usize> = const { Cell::new(0) };
+        static VIEWPORT_DISPATCHES: Cell<usize> = const { Cell::new(0) };
+        static VIEWPORT_REQUESTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        VIEWPORT_REFRESHES.with(|c| c.set(0));
+        VIEWPORT_DISPATCHES.with(|c| c.set(0));
+        VIEWPORT_REQUESTS.with(|c| c.set(0));
+    }
+
+    pub fn note_refresh() {
+        VIEWPORT_REFRESHES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn note_dispatch() {
+        VIEWPORT_DISPATCHES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn refreshes() -> usize {
+        VIEWPORT_REFRESHES.with(Cell::get)
+    }
+
+    pub fn dispatches() -> usize {
+        VIEWPORT_DISPATCHES.with(Cell::get)
+    }
+
+    pub fn note_request() {
+        VIEWPORT_REQUESTS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn requests() -> usize {
+        VIEWPORT_REQUESTS.with(Cell::get)
+    }
+}
+
+/// Chart geometry in logical window coordinates: (x, y, width, height).
+type ChartGeometry = (f32, f32, f32, f32);
+
+/// Fraction of a chart geometry under a logical cursor position. Returns None
+/// when the cursor is outside the region (or the geometry is not laid out yet),
+/// so callers can fall back to the value Slint supplied.
+fn geometry_fraction(cursor: (f32, f32), geometry: ChartGeometry, vertical: bool) -> Option<f32> {
+    let (origin, size) = if vertical {
+        (geometry.1, geometry.3)
+    } else {
+        (geometry.0, geometry.2)
+    };
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let position = if vertical { cursor.1 } else { cursor.0 };
+    let fraction = (position - origin) / size;
+    if (-0.01..=1.01).contains(&fraction) {
+        Some(fraction.clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn GetCursorPos(point: *mut WinPoint) -> i32;
+    fn ClientToScreen(hwnd: *mut core::ffi::c_void, point: *mut WinPoint) -> i32;
+    fn GetForegroundWindow() -> *mut core::ffi::c_void;
+    fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, pid: *mut u32) -> u32;
+    fn GetCurrentProcessId() -> u32;
+}
+
+/// Physical screen origin of the app's client area. `Window::position()` is
+/// the OUTER frame position (title bar + borders), while Slint pointer
+/// coordinates are client-relative; using the outer origin biases the anchor
+/// by the non-client height. A wheel event reaches this process's foreground
+/// window, so its client origin is the right reference.
+#[cfg(windows)]
+fn client_screen_origin(ui: &AppWindow) -> (i32, i32) {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if !hwnd.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == GetCurrentProcessId() {
+                let mut origin = WinPoint { x: 0, y: 0 };
+                if ClientToScreen(hwnd, &mut origin) != 0 {
+                    return (origin.x, origin.y);
+                }
+            }
+        }
+    }
+    let outer = ui.window().position();
+    (outer.x, outer.y)
+}
+
+/// OS cursor in logical window coordinates. Slint/winit reuse the last
+/// `CursorMoved` position for wheel events, so a wheel without a prior move
+/// would otherwise anchor on a stale point.
+fn cursor_in_window(ui: &AppWindow) -> Option<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        let mut point = WinPoint { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return None;
+        }
+        let (origin_x, origin_y) = client_screen_origin(ui);
+        let scale = ui.window().scale_factor().max(0.01);
+        Some((
+            (point.x - origin_x) as f32 / scale,
+            (point.y - origin_y) as f32 / scale,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ui;
+        None
+    }
+}
+
 fn market_model<T: Clone + 'static>(rows: Vec<T>) -> slint::ModelRc<T> {
     Rc::new(slint::VecModel::from(rows)).into()
 }
@@ -865,6 +997,8 @@ pub fn apply_market_hover(ui: &AppWindow, state: &market::MarketState) {
 /// projection (same geometry helpers as the full path, list panels skipped),
 /// and the hover tags come from one `project_hover` call — never two.
 pub fn apply_market_viewport(ui: &AppWindow, state: &market::MarketState) {
+    #[cfg(test)]
+    chart_counters::note_refresh();
     let view = market::project_viewport(state);
     ui.set_market_plot_slots(view.plot_slots);
     ui.set_market_candles(candles_model(view.candles));
@@ -1096,8 +1230,47 @@ pub fn wire_market_with_settings(
         let writer = writer.clone();
         Rc::new(move |state| schedule_market_settings(&writer, state))
     };
-    // Viewport-only backend recompile: trailing 120 ms debounce so a drag
-    // never floods the worker; the host coalesces to one in-flight request.
+    let plot_geometry: Rc<RefCell<Option<ChartGeometry>>> = Rc::new(RefCell::new(None));
+    let price_axis_geometry: Rc<RefCell<Option<ChartGeometry>>> = Rc::new(RefCell::new(None));
+    {
+        let geometry = plot_geometry.clone();
+        ui.on_market_plot_geometry(move |x: f32, y: f32, w: f32, h: f32| {
+            *geometry.borrow_mut() = Some((x, y, w, h));
+        });
+    }
+    {
+        let geometry = price_axis_geometry.clone();
+        ui.on_market_price_axis_geometry(move |x: f32, y: f32, w: f32, h: f32| {
+            *geometry.borrow_mut() = Some((x, y, w, h));
+        });
+    }
+    // Wheel events arrive far faster than a display frame. State is applied
+    // immediately; only the expensive geometry-model replacement is folded
+    // into one repaint per frame. Drag moves stay synchronous (they must track
+    // the pointer without waiting for a timer).
+    let repaint_timer = Rc::new(slint::Timer::default());
+    let schedule_repaint: Rc<dyn Fn()> = {
+        let timer = repaint_timer.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        Rc::new(move || {
+            let state = state.clone();
+            let weak = weak.clone();
+            timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(16),
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        refresh_viewport(&ui, &state);
+                    }
+                },
+            );
+        })
+    };
+    // Viewport-only overlay recompile: trailing 120 ms debounce so a pan/zoom
+    // burst never floods the worker; the host coalesces to one in-flight
+    // request. A vertical-only price drag never schedules this path — it does
+    // not change the visible bar window the overlay is compiled for.
     let viewport_timer = std::rc::Rc::new(slint::Timer::default());
     let schedule_viewport: Rc<dyn Fn()> = {
         let timer = viewport_timer.clone();
@@ -1106,6 +1279,8 @@ pub fn wire_market_with_settings(
         Rc::new(move || {
             let state = state.clone();
             let dispatch = dispatch.clone();
+            #[cfg(test)]
+            chart_counters::note_dispatch();
             timer.start(
                 slint::TimerMode::SingleShot,
                 std::time::Duration::from_millis(120),
@@ -1113,6 +1288,8 @@ pub fn wire_market_with_settings(
                     let st = state.borrow();
                     let first = st.first.max(0.0).floor() as usize;
                     let count = st.count.max(1);
+                    #[cfg(test)]
+                    chart_counters::note_request();
                     dispatch(first, count);
                 },
             );
@@ -1186,10 +1363,28 @@ pub fn wire_market_with_settings(
             let schedule_vp = schedule_viewport.clone();
             ui.$cb(move || {
                 let Some(ui) = weak.upgrade() else { return };
+                let (prev_first, prev_count, prev_manual) = {
+                    let st = strong.borrow();
+                    (st.first, st.count, st.price_manual)
+                };
                 strong.borrow_mut().interact($wire, $action);
                 refresh_viewport(&ui, &strong);
+                let (visible_changed, after) = {
+                    let st = strong.borrow();
+                    (
+                        st.first != prev_first || st.count != prev_count,
+                        (st.first, st.count, st.price_manual),
+                    )
+                };
+                market::chart_trace(format!(
+                    "input cb={} before=({prev_first},{prev_count},{prev_manual:?}) after={after:?} \
+                     visible_changed={visible_changed}",
+                    stringify!($cb)
+                ));
                 schedule(&strong.borrow());
-                schedule_vp();
+                if visible_changed {
+                    schedule_vp();
+                }
             });
         }};
     }
@@ -1212,9 +1407,64 @@ pub fn wire_market_with_settings(
                         || st.count != prev_count
                         || st.price_manual != prev_manual
                     {
+                        // Price-only changes still paint now; only a changed
+                        // bar window triggers the backend overlay recompile.
                         refresh_viewport(&ui, &strong);
                         schedule(&st);
+                        if st.first != prev_first || st.count != prev_count {
+                            schedule_vp();
+                        }
+                        market::chart_trace(format!(
+                            "input cb={} a={a} b={b} before=({prev_first},{prev_count},{prev_manual:?}) \
+                             after=({},{},{:?})",
+                            stringify!($cb), st.first, st.count, st.price_manual
+                        ));
+                    }
+                }
+            });
+        }};
+    }
+    // Coalesced wheel variant: state changes land immediately, the geometry
+    // model replacement happens once per frame instead of once per notch.
+    macro_rules! act_vp2_wheel {
+        ($cb:ident, $make:expr) => {{
+            let strong = state.clone();
+            let weak = ui.as_weak();
+            let geometry = plot_geometry.clone();
+            let schedule = schedule_layout.clone();
+            let schedule_vp = schedule_viewport.clone();
+            let schedule_repaint = schedule_repaint.clone();
+            ui.$cb(move |passed_x: f32, b: f32| {
+                // Slint/winit reuse the last CursorMoved position for wheel
+                // events. Prefer the real OS cursor under the wheel, converted
+                // through the reported plot geometry; fall back only when the
+                // cursor is outside the plot (headless tests, off-window wheel).
+                let fresh_x = weak
+                    .upgrade()
+                    .and_then(|ui| {
+                        let cursor = cursor_in_window(&ui)?;
+                        let bounds = geometry.borrow().clone()?;
+                        geometry_fraction(cursor, bounds, false)
+                    })
+                    .unwrap_or(passed_x);
+                let (wire, action) = $make(fresh_x, b);
+                let (prev_first, prev_count) = {
+                    let st = strong.borrow();
+                    (st.first, st.count)
+                };
+                if strong.borrow_mut().interact(&wire, action) {
+                    let st = strong.borrow();
+                    if st.first != prev_first || st.count != prev_count {
+                        schedule(&st);
                         schedule_vp();
+                        schedule_repaint();
+                        market::chart_trace(format!(
+                            "input cb={} passed_x={passed_x} anchor_x={fresh_x} b={b} \
+                             before=({prev_first},{prev_count}) after=({},{}) repaint=coalesced",
+                            stringify!($cb),
+                            st.first,
+                            st.count
+                        ));
                     }
                 }
             });
@@ -1601,7 +1851,7 @@ pub fn wire_market_with_settings(
             }
         });
     }
-    act_vp2!(on_market_wheel_zoom, |x, steps| (
+    act_vp2_wheel!(on_market_wheel_zoom, |x, steps| (
         String::new(),
         market::MarketAction::WheelZoom(x, steps)
     ));
@@ -1663,42 +1913,49 @@ pub fn wire_market_with_settings(
     }
     {
         // No-op suppression: panning against the clamped edge changes
-        // nothing — skip the scene rebuild entirely.
+        // nothing — skip the scene rebuild entirely. Wheel pan is coalesced
+        // like wheel zoom: state lands now, geometry repaint once per frame.
         let strong = state.clone();
-        let weak = ui.as_weak();
         let schedule = schedule_layout.clone();
         let schedule_vp = schedule_viewport.clone();
+        let schedule_repaint = schedule_repaint.clone();
         ui.on_market_wheel_pan(move |frac: f32| {
-            let Some(ui) = weak.upgrade() else { return };
             if strong
                 .borrow_mut()
                 .interact("", market::MarketAction::WheelPanX(frac))
             {
-                refresh_viewport(&ui, &strong);
                 schedule(&strong.borrow());
                 schedule_vp();
+                schedule_repaint();
             }
         });
     }
     {
+        // Price-axis gestures change only the manual price range, never the
+        // visible bar window. Paint immediately; no backend overlay recompile.
         let strong = state.clone();
         let weak = ui.as_weak();
-        let schedule_vp = schedule_viewport.clone();
-        ui.on_market_price_zoom(move |steps: f32, y: f32| {
+        let geometry = price_axis_geometry.clone();
+        ui.on_market_price_zoom(move |steps: f32, passed_y: f32| {
             let Some(ui) = weak.upgrade() else { return };
+            let fresh_y = cursor_in_window(&ui)
+                .and_then(|cursor| geometry.borrow().clone().map(|g| (cursor, g)))
+                .and_then(|(cursor, g)| geometry_fraction(cursor, g, true))
+                .unwrap_or(passed_y);
             if strong
                 .borrow_mut()
-                .interact("", market::MarketAction::PriceZoom(steps, y))
+                .interact("", market::MarketAction::PriceZoom(steps, fresh_y))
             {
                 refresh_viewport(&ui, &strong);
-                schedule_vp();
+                market::chart_trace(format!(
+                    "price zoom passed_y={passed_y} anchor_y={fresh_y} steps={steps}"
+                ));
             }
         });
     }
     {
         let strong = state.clone();
         let weak = ui.as_weak();
-        let schedule_vp = schedule_viewport.clone();
         ui.on_market_price_drag(move |notches: f32, anchor: f32| {
             let Some(ui) = weak.upgrade() else { return };
             if strong
@@ -1706,7 +1963,6 @@ pub fn wire_market_with_settings(
                 .interact("", market::MarketAction::PriceDrag(notches, anchor))
             {
                 refresh_viewport(&ui, &strong);
-                schedule_vp();
             }
         });
     }
@@ -5328,6 +5584,23 @@ mod tests {
     }
 
     #[test]
+    fn wheel_anchor_uses_live_cursor_geometry_not_cached_mouse() {
+        // Plot starts at x=800, width=400. A wheel at cursor x=900 must anchor
+        // at 0.25 even if Slint's cached mouse-x was somewhere else entirely.
+        let geometry: ChartGeometry = (800.0, 200.0, 400.0, 500.0);
+        assert_eq!(
+            geometry_fraction((900.0, 500.0), geometry, false),
+            Some(0.25)
+        );
+        // Out-of-window cursors fall back to the value Slint supplied.
+        assert_eq!(geometry_fraction((100.0, 500.0), geometry, false), None);
+        // Price axis uses the vertical fraction of its own geometry.
+        let axis: ChartGeometry = (1200.0, 200.0, 64.0, 500.0);
+        assert_eq!(geometry_fraction((1210.0, 350.0), axis, true), Some(0.3));
+        assert_eq!(geometry_fraction((1210.0, 900.0), axis, true), None);
+    }
+
+    #[test]
     fn capability_projection_maps_status_kinds() {
         let panel = demo_snapshot();
         let rows = capability_rows(&panel);
@@ -6212,6 +6485,84 @@ mod tests {
 
         select(&ui, ShellScreen::Broker);
         assert!(!ui.get_screen_pending());
+
+        // Chart interaction fast path (same single window: Slint's testing
+        // backend owns one process-global clock/platform). A vertical drag
+        // paints locally without an overlay recompile; a horizontal pan still
+        // requests one; a wheel burst changes state synchronously without
+        // per-notch geometry churn.
+        {
+            let mut chart_state = market::MarketState::default();
+            let bars: Vec<market::MarketBar> = (0..400)
+                .map(|i| market::MarketBar {
+                    time: format!("2024-01-02T09:{:02}:00", i % 60),
+                    open: 100.0 + i as f64 * 0.01,
+                    high: 101.0 + i as f64 * 0.01,
+                    low: 99.0 + i as f64 * 0.01,
+                    close: 100.5 + i as f64 * 0.01,
+                    volume: 1000.0,
+                })
+                .collect();
+            chart_state.set_bars("TEST", "15m", "NSE", bars);
+            let chart_state = Rc::new(RefCell::new(chart_state));
+            let noop_fetch = Rc::new(|_: Option<String>, _: Option<String>| {})
+                as Rc<dyn Fn(Option<String>, Option<String>)>;
+            let noop_string = Rc::new(|_: String| {}) as Rc<dyn Fn(String)>;
+            let writer = ui_settings::SettingsWriter::new(
+                std::env::temp_dir().join("vayren-chart-interaction-test.json"),
+            );
+            wire_market_with_settings(
+                &ui,
+                chart_state.clone(),
+                noop_fetch,
+                noop_string.clone(),
+                noop_string,
+                Rc::new(|_: usize, _: usize| {}) as Rc<dyn Fn(usize, usize)>,
+                writer,
+            );
+
+            chart_counters::reset();
+            ui.invoke_market_drag_start(0.5, 0.5);
+            ui.invoke_market_drag_move(0.5, 0.3);
+            ui.invoke_market_drag_end();
+            assert!(chart_state.borrow().price_manual.is_some());
+            assert_eq!(chart_counters::refreshes(), 2);
+            assert_eq!(
+                chart_counters::dispatches(),
+                0,
+                "vertical-only drag must not recompile overlays"
+            );
+
+            chart_counters::reset();
+            ui.invoke_market_drag_start(0.5, 0.3);
+            ui.invoke_market_drag_move(0.65, 0.3);
+            ui.invoke_market_drag_end();
+            assert_ne!(chart_state.borrow().first, 0.0);
+            assert!(
+                chart_counters::dispatches() >= 1,
+                "horizontal pan must refresh backend overlays"
+            );
+
+            chart_counters::reset();
+            let before_count = chart_state.borrow().count;
+            let before_first = chart_state.borrow().first;
+            // Six alternating notches: every input lands, and the round trip
+            // restores the exact anchor/window (no lost or doubled delta).
+            for steps in [1.0f32, -1.0, 1.0, -1.0, 1.0, -1.0] {
+                ui.invoke_market_wheel_zoom(0.5, steps);
+            }
+            assert_eq!(chart_state.borrow().count, before_count);
+            assert!((chart_state.borrow().first - before_first).abs() < 1e-6);
+            assert_eq!(
+                chart_counters::refreshes(),
+                0,
+                "wheel state lands without synchronous geometry churn"
+            );
+            assert!(
+                chart_counters::dispatches() >= 1,
+                "a wheel burst still schedules one debounced overlay recompile"
+            );
+        }
     }
     #[test]
     fn lab_run_request_gathers_backend_echoes() {

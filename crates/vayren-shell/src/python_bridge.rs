@@ -134,6 +134,18 @@ pub enum BackendCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restore: Option<serde_json::Value>,
     },
+    /// Pure viewport change: recompile the overlay for a new visible bar
+    /// window WITHOUT re-sending bars, watchlist quotes or download state.
+    /// The backend echoes symbol/timeframe/generation so a stale answer can
+    /// be dropped before it touches the current chart.
+    ViewportUpdate {
+        symbol: Option<String>,
+        timeframe: Option<String>,
+        limit: Option<i64>,
+        visible_start: i64,
+        visible_end: i64,
+        generation: u64,
+    },
     /// Route a central `indicator:*` chart action through MarketStrategyService
     /// and return an updated read-only Market snapshot.
     MarketAction {
@@ -252,10 +264,11 @@ pub enum BackendCommand {
         prompt: String,
         name: String,
     },
-    /// Replace ONE strategy's NSE stock universe. Never touches strategy code.
+    /// Save the shared research selection. Strategy is correlation/display only.
     SaveLabUniverse {
         strategy: String,
         symbols: Vec<String>,
+        expected_revision: u64,
     },
     Shutdown,
 }
@@ -267,6 +280,7 @@ pub enum BackendResponse {
     Ready { data: ReadyData },
     SymbolsListed { data: SymbolsData },
     MarketSnapshot { data: serde_json::Value },
+    ViewportUpdate { data: serde_json::Value },
     DownloadSnapshot { data: serde_json::Value },
     SystemSnapshot { data: serde_json::Value },
     PortfolioSnapshot { data: serde_json::Value },
@@ -942,11 +956,12 @@ mod tests {
         let cmd = BackendCommand::SaveLabUniverse {
             strategy: "OBR".to_string(),
             symbols: vec!["RELIANCE".to_string(), "TCS".to_string()],
+            expected_revision: 3,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"save_lab_universe","strategy":"OBR","symbols":["RELIANCE","TCS"]}"#
+            r#"{"type":"save_lab_universe","strategy":"OBR","symbols":["RELIANCE","TCS"],"expected_revision":3}"#
         );
     }
 

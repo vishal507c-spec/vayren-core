@@ -7,8 +7,10 @@ instances) are registered explicitly — no scanning, no magic.
 """
 
 import math
+import os
 from collections.abc import Callable
 from dataclasses import replace
+from functools import lru_cache
 from logging import getLogger
 from pathlib import Path
 from threading import RLock
@@ -21,6 +23,17 @@ from strategy.runtime import StrategyLogic
 logger = getLogger(__name__)
 
 StrategyFactory = Callable[[StrategyParameters], StrategyLogic]
+
+
+@lru_cache(maxsize=256)
+def _resolved_dir_key(absolute_path: str) -> str:
+    """Resolve one absolute storage path once per process (bounded cache).
+
+    The resolved string is only ever used as a dict key for "have we synced
+    this directory yet"; caching it removes a stat/canonical-name round trip
+    from every snapshot poll that asks the registry for facts.
+    """
+    return str(Path(absolute_path).resolve())
 
 
 class StrategyRegistryError(KeyError):
@@ -482,10 +495,18 @@ class StrategyRegistry:
 
     @staticmethod
     def _normalize_dir_key(data_dir=None) -> str:
+        """Stable cache key for one storage directory.
+
+        ``Path.resolve`` is a filesystem call (2 stats + 2 canonical-name
+        lookups on Windows) and callers ask for the same key on every
+        snapshot poll. Resolving once per directory keeps the registry
+        lookup read-only and cheap.
+        """
         if data_dir is None:
             return "__default__"
         try:
-            return str(Path(data_dir).expanduser().resolve())
+            raw = os.path.abspath(os.path.expanduser(str(data_dir)))
+            return _resolved_dir_key(raw)
         except Exception:
             return str(data_dir)
 

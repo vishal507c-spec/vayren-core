@@ -208,3 +208,82 @@ fn bench_apply_tiers_single_window() {
     assert_eq!(st.bars.len(), 20_000);
     eprintln!("PERF tier-gain hover-vs-full: {full_mean:.3}ms -> {hover_mean:.3}ms per refresh");
 }
+
+#[test]
+#[ignore = "perf benchmark: run with `cargo test -p vayren-shell --lib -- --ignored --nocapture`"]
+fn bench_wheel_burst_repaint_coalescing() {
+    // BEFORE: every wheel notch replaced the whole visible Slint geometry.
+    // AFTER: state still updates per notch, but geometry is repainted once per
+    // frame. Both numbers are measured on the SAME machine in this one test.
+    use crate::shell::{chart_counters, init_test_backend, wire_market_with_settings};
+    use crate::ui_settings::SettingsWriter;
+    use crate::AppWindow;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    init_test_backend();
+    let ui = AppWindow::new().unwrap();
+    let st = loaded_state(20_000);
+    let state = Rc::new(RefCell::new(st));
+
+    let noop_fetch = Rc::new(|_: Option<String>, _: Option<String>| {})
+        as Rc<dyn Fn(Option<String>, Option<String>)>;
+    let noop_string = Rc::new(|_: String| {}) as Rc<dyn Fn(String)>;
+    let noop_viewport = Rc::new(|_: usize, _: usize| {}) as Rc<dyn Fn(usize, usize)>;
+    let writer =
+        SettingsWriter::new(std::env::temp_dir().join("vayren-wheel-coalescing-perf.json"));
+    wire_market_with_settings(
+        &ui,
+        state.clone(),
+        noop_fetch,
+        noop_string.clone(),
+        noop_string,
+        noop_viewport,
+        writer,
+    );
+
+    chart_counters::reset();
+    let mut before = Stats::default();
+    for i in 0..100 {
+        state.borrow_mut().apply(MarketAction::WheelZoom(
+            0.5,
+            if i % 2 == 0 { 1.0 } else { -1.0 },
+        ));
+        let t = Instant::now();
+        crate::shell::apply_market_viewport(&ui, &state.borrow());
+        before.push(t.elapsed());
+    }
+    let (before_mean, _, _) = before.report("wheel BEFORE 100 synchronous repaints");
+    assert_eq!(chart_counters::refreshes(), 100);
+
+    // AFTER: twenty bursts of five notches; state lands on every notch, the
+    // model replacement fires once per advanced frame.
+    chart_counters::reset();
+    let after_start = Instant::now();
+    for burst in 0..20 {
+        for notch in 0..5 {
+            ui.invoke_market_wheel_zoom(0.5, if (burst + notch) % 2 == 0 { 1.0 } else { -1.0 });
+        }
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+        slint::platform::update_timers_and_animations();
+    }
+    let after_total = after_start.elapsed();
+    let after_refreshes = chart_counters::refreshes();
+    eprintln!(
+        "PERF wheel AFTER 100 notches: refreshes={after_refreshes} wall={:.3}ms",
+        after_total.as_secs_f64() * 1000.0
+    );
+    eprintln!(
+        "PERF wheel coalescing gain: {:.3}ms/refresh x {} avoided = {:.3}ms of repaint work",
+        before_mean,
+        100 - after_refreshes,
+        before_mean * (100 - after_refreshes) as f64
+    );
+    assert!(
+        after_refreshes <= 25,
+        "wheel repaints {after_refreshes} > one per frame"
+    );
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(150));
+    slint::platform::update_timers_and_animations();
+    assert_eq!(chart_counters::requests(), 1);
+}

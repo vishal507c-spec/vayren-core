@@ -743,7 +743,8 @@ mod universe_action_tests {
             parsed,
             Some((
                 "OBR".to_string(),
-                vec!["RELIANCE".to_string(), "TCS".to_string()]
+                vec!["RELIANCE".to_string(), "TCS".to_string()],
+                0
             ))
         );
     }
@@ -751,7 +752,7 @@ mod universe_action_tests {
     #[test]
     fn empty_universe_is_a_valid_clear() {
         let parsed = parse_universe_action(r#"universe:{"strategy_id":"OBR","symbols":[]}"#);
-        assert_eq!(parsed, Some(("OBR".to_string(), vec![])));
+        assert_eq!(parsed, Some(("OBR".to_string(), vec![], 0)));
     }
 
     #[test]
@@ -776,7 +777,7 @@ mod universe_action_tests {
 /// Parse one queued `universe:{"strategy_id":..,"symbols":[..]}` action.
 /// Returns None for anything without a non-empty strategy ID, so a universe
 /// can never be saved to an unnamed or wrong strategy.
-fn parse_universe_action(raw: &str) -> Option<(String, Vec<String>)> {
+fn parse_universe_action(raw: &str) -> Option<(String, Vec<String>, u64)> {
     let body = raw.strip_prefix("universe:")?;
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let strategy = value.get("strategy_id")?.as_str()?.trim().to_string();
@@ -789,7 +790,64 @@ fn parse_universe_action(raw: &str) -> Option<(String, Vec<String>)> {
         .iter()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    Some((strategy, symbols))
+    let expected_revision = value
+        .get("expected_revision")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Some((strategy, symbols, expected_revision))
+}
+
+/// Identity of one market fetch. The reply carries the same identity so a
+/// late answer can be checked against the CURRENT chart selection/viewport
+/// instead of blindly overwriting newer local state.
+#[derive(Debug, Clone)]
+struct MarketFetchMeta {
+    id: u64,
+    generation: u64,
+    symbol: Option<String>,
+    timeframe: Option<String>,
+}
+
+/// Reject a reply that belongs to a different symbol/timeframe than the one
+/// the user is looking at now. `expected` comes from the request; `current`
+/// is the optimistic local selection. A full snapshot reports
+/// `selected_symbol`; a viewport reply reports `symbol`.
+fn market_reply_context_matches(
+    data: &Option<serde_json::Value>,
+    meta: &MarketFetchMeta,
+    current_symbol: &str,
+    current_timeframe: &str,
+) -> bool {
+    let Some(data) = data else { return true };
+    let response_symbol = data
+        .get("symbol")
+        .and_then(|v| v.as_str())
+        .or_else(|| data.get("selected_symbol").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let response_timeframe = data.get("timeframe").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(expected) = meta.symbol.as_deref() {
+        if !response_symbol.is_empty() && response_symbol != expected {
+            return false;
+        }
+    }
+    if let Some(expected) = meta.timeframe.as_deref() {
+        if !response_timeframe.is_empty() && response_timeframe != expected {
+            return false;
+        }
+    }
+    if !current_symbol.is_empty()
+        && !response_symbol.is_empty()
+        && response_symbol != current_symbol
+    {
+        return false;
+    }
+    if !current_timeframe.is_empty()
+        && !response_timeframe.is_empty()
+        && response_timeframe != current_timeframe
+    {
+        return false;
+    }
+    true
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1097,10 +1155,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // requests — latest state wins, obsolete renders never happen.
     #[derive(Debug)]
     enum FetchResult {
-        Market(u64, Option<serde_json::Value>),
-        /// Viewport-only recompile answer. Coalesced by the viewport gate so
-        /// at most one request is in flight and the latest window always wins.
-        MarketViewport(u64, Option<serde_json::Value>),
+        Market(MarketFetchMeta, Option<serde_json::Value>),
+        /// Viewport-only overlay answer. Coalesced by the viewport gate so at
+        /// most one request is in flight and the latest generation wins.
+        MarketViewport(MarketFetchMeta, Option<serde_json::Value>),
         /// Historical-Download snapshot from the composition service.
         Download(u64, Option<serde_json::Value>),
         LabSelect(u64, Option<serde_json::Value>),
@@ -1108,7 +1166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         LabCoverage(u64, Option<serde_json::Value>),
         /// Result of one stock-universe save: `(strategy_id, saved, error)`.
         /// The domain drops a reply whose strategy is no longer selected.
-        LabUniverse(String, bool, String),
+        LabUniverse(String, bool, String, Option<u64>),
         /// A measured progress event, applied on the UI thread as it arrives.
         /// The run sequence rides along so a progress event from a SUPERSEDED
         /// run can be dropped: without it, a run that was cancelled and
@@ -1148,6 +1206,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let data = match PythonBackend::lock_send(&backend, command) {
                 Ok(response) => match response {
                     BackendResponse::MarketSnapshot { data }
+                    | BackendResponse::ViewportUpdate { data }
                     | BackendResponse::DownloadSnapshot { data }
                     | BackendResponse::LabSnapshot { data }
                     | BackendResponse::LabCoverage { data }
@@ -1489,6 +1548,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let seq = Arc::clone(&market_seq);
         move |symbol: Option<String>, timeframe: Option<String>| {
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let meta = MarketFetchMeta {
+                id,
+                generation: 0,
+                symbol: symbol.clone(),
+                timeframe: timeframe.clone(),
+            };
             spawn_fetch(
                 &backend,
                 &tx,
@@ -1498,7 +1563,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     limit: snapshot_limit,
                     restore: None,
                 },
-                move |data| FetchResult::Market(id, data),
+                move |data| FetchResult::Market(meta, data),
             );
         }
     });
@@ -1628,6 +1693,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (sym, tf)
             };
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let meta = MarketFetchMeta {
+                id,
+                generation: 0,
+                symbol: symbol.clone(),
+                timeframe: timeframe.clone(),
+            };
             spawn_fetch(
                 &backend,
                 &tx,
@@ -1640,20 +1711,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     visible_start: None,
                     visible_end: None,
                 },
-                move |data| FetchResult::Market(id, data),
+                move |data| FetchResult::Market(meta, data),
             );
         }
     });
-    // Viewport-only recompiles: debounced in the shell, gated here so exactly
-    // one request is in flight and the newest visible window always wins.
+    // Viewport-only overlay recompiles: debounced in the shell, gated here so
+    // exactly one request is in flight. Every dispatch advances a generation;
+    // a reply whose generation is older than the latest gesture is dropped.
     let viewport_in_flight = Arc::new(AtomicBool::new(false));
-    let viewport_pending = Arc::new(std::sync::Mutex::new(None::<(usize, usize)>));
-    let spawn_viewport: Rc<dyn Fn(usize, usize)> = {
+    let viewport_generation = Arc::new(AtomicU64::new(0));
+    let viewport_pending = Arc::new(std::sync::Mutex::new(None::<(usize, usize, u64)>));
+    let spawn_viewport: Rc<dyn Fn(usize, usize, u64)> = {
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&market_seq);
         let state = market_state.clone();
-        Rc::new(move |first: usize, count: usize| {
+        Rc::new(move |first: usize, count: usize, generation: u64| {
             let (symbol, timeframe) = {
                 let st = state.borrow();
                 let sym = (!st.selected_symbol.is_empty()).then(|| st.selected_symbol.clone());
@@ -1661,33 +1734,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (sym, tf)
             };
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let start = first as i64;
-            let end = first.saturating_add(count.max(1)) as i64;
+            let meta = MarketFetchMeta {
+                id,
+                generation,
+                symbol: symbol.clone(),
+                timeframe: timeframe.clone(),
+            };
             spawn_fetch(
                 &backend,
                 &tx,
-                BackendCommand::MarketAction {
-                    action: String::new(),
+                BackendCommand::ViewportUpdate {
                     symbol,
                     timeframe,
                     limit: snapshot_limit,
-                    restore: None,
-                    visible_start: Some(start),
-                    visible_end: Some(end),
+                    visible_start: first as i64,
+                    visible_end: first.saturating_add(count.max(1)) as i64,
+                    generation,
                 },
-                move |data| FetchResult::MarketViewport(id, data),
+                move |data| FetchResult::MarketViewport(meta, data),
             );
         })
     };
     let dispatch_viewport: Rc<dyn Fn(usize, usize)> = {
         let in_flight = viewport_in_flight.clone();
         let pending = viewport_pending.clone();
+        let generation = viewport_generation.clone();
         let spawn = spawn_viewport.clone();
         Rc::new(move |first: usize, count: usize| {
-            *pending.lock().unwrap() = Some((first, count));
+            let gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
+            *pending.lock().unwrap() = Some((first, count, gen));
             if !in_flight.swap(true, Ordering::SeqCst) {
-                if let Some((f, c)) = pending.lock().unwrap().take() {
-                    spawn(f, c);
+                if let Some((f, c, g)) = pending.lock().unwrap().take() {
+                    spawn(f, c, g);
                 }
             }
         })
@@ -1698,9 +1776,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let spawn = spawn_viewport.clone();
         Rc::new(move || {
             in_flight.store(false, Ordering::SeqCst);
-            if let Some((f, c)) = pending.lock().unwrap().take() {
+            if let Some((f, c, g)) = pending.lock().unwrap().take() {
                 if !in_flight.swap(true, Ordering::SeqCst) {
-                    spawn(f, c);
+                    spawn(f, c, g);
                 }
             }
         })
@@ -1729,6 +1807,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tx = fetch_tx.clone();
         let live_seq = Arc::clone(&live_seq);
         let viewport_done = viewport_finished.clone();
+        let viewport_generation = viewport_generation.clone();
         // Reload the visible chart when a verified download completes so the
         // candles that were just committed are the ones on screen.
         let reload_market = fetch_market.clone();
@@ -1816,15 +1895,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let universe_actions = lab_state.borrow_mut().drain_universe_actions();
                 for raw in universe_actions {
                     match parse_universe_action(&raw) {
-                        Some((strategy, symbols)) => {
+                        Some((strategy, symbols, expected_revision)) => {
                             let backend = Arc::clone(&backend);
                             let tx = tx.clone();
                             std::thread::spawn(move || {
                                 let command = BackendCommand::SaveLabUniverse {
                                     strategy: strategy.clone(),
                                     symbols,
+                                    expected_revision,
                                 };
-                                let (saved, error) =
+                                let (saved, error, revision) =
                                     match PythonBackend::lock_send(&backend, command) {
                                         Ok(BackendResponse::LabUniverse { data }) => {
                                             let ok = data
@@ -1836,15 +1916,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("")
                                                 .to_string();
-                                            (ok, err)
+                                            let revision = data.get("revision").and_then(|v| v.as_u64());
+                                            (ok, err, revision)
                                         }
                                         Ok(other) => (
                                             false,
                                             format!("unexpected universe response ({other:?})"),
+                                            None,
                                         ),
-                                        Err(err) => (false, format!("universe save failed: {err}")),
+                                        Err(err) => (
+                                            false,
+                                            format!("universe save failed: {err}"),
+                                            None,
+                                        ),
                                     };
-                                let _ = tx.send(FetchResult::LabUniverse(strategy, saved, error));
+                                let _ = tx.send(FetchResult::LabUniverse(
+                                    strategy,
+                                    saved,
+                                    error,
+                                    revision,
+                                ));
                             });
                         }
                         None => eprintln!("lab: ignoring malformed universe action: {raw}"),
@@ -2422,15 +2513,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     next_live_poll = std::time::Instant::now() + std::time::Duration::from_secs(1);
                 }
-                let mut latest_market: Option<(u64, Option<serde_json::Value>)> = None;
+                let mut latest_market: Option<(MarketFetchMeta, Option<serde_json::Value>)> = None;
                 let mut latest_download: Option<(u64, Option<serde_json::Value>)> = None;
-                let mut latest_market_viewport: Option<(u64, Option<serde_json::Value>)> = None;
+                let mut latest_market_viewport: Option<(MarketFetchMeta, Option<serde_json::Value>)> =
+                    None;
+                // Set by the last full snapshot. A viewport reply carrying a
+                // different revision means bars changed and overlays must not
+                // be applied until a fresh full snapshot arrives.
+                let mut current_bars_revision = String::new();
                 let mut latest_lab_select: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_lab_run: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_lab_coverage: Option<(u64, Option<serde_json::Value>)> = None;
                 // Every universe reply applies (none may be coalesced away: each
                 // one is a distinct save outcome for its own strategy).
-                let mut lab_universe_results: Vec<(String, bool, String)> = Vec::new();
+                let mut lab_universe_results: Vec<(String, bool, String, Option<u64>)> =
+                    Vec::new();
                 let mut latest_system: Option<Option<serde_json::Value>> = None;
                 // The gateway link, if any, owns the broker panel's facts.
                 let has_gateway_link = remote_rx.is_some();
@@ -2441,22 +2538,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 for result in fetch_rx.try_iter() {
                     match result {
-                        FetchResult::Market(id, data) => {
-                            if id > last_market
+                        FetchResult::Market(meta, data) => {
+                            let (current_symbol, current_timeframe) = {
+                                let st = market_state.borrow();
+                                (st.selected_symbol.clone(), st.timeframe.clone())
+                            };
+                            let accepted = market_reply_context_matches(
+                                &data,
+                                &meta,
+                                &current_symbol,
+                                &current_timeframe,
+                            );
+                            market::chart_trace(format!(
+                                "response type=market id={} gen={} req_sym={:?} req_tf={:?} \
+                                 current_sym={current_symbol} current_tf={current_timeframe} \
+                                 context_ok={accepted} revision={:?}",
+                                meta.id,
+                                meta.generation,
+                                meta.symbol,
+                                meta.timeframe,
+                                data.as_ref()
+                                    .and_then(|v| v.get("bars_revision"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                            ));
+                            if accepted
+                                && meta.id > last_market
                                 && latest_market
                                     .as_ref()
-                                    .map_or(true, |(prev_id, _)| id > *prev_id)
+                                    .map_or(true, |(prev, _)| meta.id > prev.id)
                             {
-                                latest_market = Some((id, data));
+                                latest_market = Some((meta, data));
                             }
                         }
-                        FetchResult::MarketViewport(id, data) => {
-                            if id > last_market
+                        FetchResult::MarketViewport(meta, data) => {
+                            let current_generation = viewport_generation.load(Ordering::SeqCst);
+                            market::chart_trace(format!(
+                                "response type=viewport id={} gen={} current_gen={current_generation} \
+                                 req_sym={:?} req_tf={:?} revision={:?}",
+                                meta.id,
+                                meta.generation,
+                                meta.symbol,
+                                meta.timeframe,
+                                data.as_ref()
+                                    .and_then(|v| v.get("bars_revision"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                            ));
+                            if meta.generation < current_generation {
+                                market::chart_trace("viewport response DROPPED stale generation");
+                                continue; // a newer gesture already superseded it
+                            }
+                            let (current_symbol, current_timeframe) = {
+                                let st = market_state.borrow();
+                                (st.selected_symbol.clone(), st.timeframe.clone())
+                            };
+                            let accepted = market_reply_context_matches(
+                                &data,
+                                &meta,
+                                &current_symbol,
+                                &current_timeframe,
+                            );
+                            if accepted
+                                && meta.id > last_market
                                 && latest_market_viewport
                                     .as_ref()
-                                    .map_or(true, |(prev_id, _)| id > *prev_id)
+                                    .map_or(true, |(prev, _)| meta.id > prev.id)
                             {
-                                latest_market_viewport = Some((id, data));
+                                latest_market_viewport = Some((meta, data));
                             }
                         }
                         FetchResult::Download(id, data) => {
@@ -2502,8 +2651,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 latest_lab_select = Some((id, data));
                             }
                         }
-                        FetchResult::LabUniverse(strategy, saved, error) => {
-                            lab_universe_results.push((strategy, saved, error));
+                        FetchResult::LabUniverse(strategy, saved, error, revision) => {
+                            lab_universe_results.push((strategy, saved, error, revision));
                         }
                         FetchResult::LabRun(id, data) => {
                             if id > last_run
@@ -2632,23 +2781,110 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
 
-                if let Some((id, data)) = latest_market {
-                    last_market = id;
+                if let Some((meta, data)) = latest_market {
+                    last_market = meta.id;
                     if let Some(data) = data {
+                        let before = {
+                            let st = market_state.borrow();
+                            (st.first, st.count, st.price_manual)
+                        };
+                        if let Some(rev) = data.get("bars_revision").and_then(|v| v.as_str()) {
+                            current_bars_revision = rev.to_string();
+                        }
+                        let t0 = std::time::Instant::now();
                         market::apply_snapshot_json(&mut market_state.borrow_mut(), &data);
+                        let t1 = std::time::Instant::now();
                         shell::apply_market(&ui, &market_state.borrow());
+                        let t2 = std::time::Instant::now();
+                        let after = {
+                            let st = market_state.borrow();
+                            (st.first, st.count, st.price_manual)
+                        };
+                        market::chart_trace(format!(
+                            "apply market id={} before={before:?} after={after:?} \
+                             apply_ms={:.3} repaint_ms={:.3}",
+                            meta.id,
+                            t1.duration_since(t0).as_secs_f64() * 1000.0,
+                            t2.duration_since(t1).as_secs_f64() * 1000.0
+                        ));
                     }
                 }
-                if let Some((id, data)) = latest_market_viewport {
-                    if id > last_market {
-                        last_market = id;
+                if let Some((meta, data)) = latest_market_viewport {
+                    let mut applied = false;
+                    if meta.id > last_market
+                        && meta.generation >= viewport_generation.load(Ordering::SeqCst)
+                    {
+                        last_market = meta.id;
                         if let Some(data) = data {
-                            market::apply_snapshot_json(&mut market_state.borrow_mut(), &data);
-                            shell::apply_market_viewport(&ui, &market_state.borrow());
+                            let revision = data
+                                .get("bars_revision")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let (symbol, timeframe) = {
+                                let st = market_state.borrow();
+                                (st.selected_symbol.clone(), st.timeframe.clone())
+                            };
+                            let before = {
+                                let st = market_state.borrow();
+                                (st.first, st.count, st.price_manual)
+                            };
+                            // An empty revision means "no authoritative full
+                            // snapshot yet" (e.g. an honest-empty backend
+                            // reply). Treating it as a mismatch would make
+                            // every viewport answer trigger another full
+                            // snapshot — a refresh loop with no new data.
+                            let revision_mismatch = !revision.is_empty()
+                                && !current_bars_revision.is_empty()
+                                && revision != current_bars_revision;
+                            if revision_mismatch {
+                                market::chart_trace(format!(
+                                    "viewport bars_revision MISMATCH response={revision} \
+                                     current={current_bars_revision} -> full reload"
+                                ));
+                                // Bars changed under this overlay. Never style
+                                // stale geometry: ask for the authoritative
+                                // full snapshot instead.
+                                reload_market(
+                                    (!symbol.is_empty()).then_some(symbol),
+                                    (!timeframe.is_empty()).then_some(timeframe),
+                                );
+                            } else {
+                                let matches = market_reply_context_matches(
+                                    &Some(data.clone()),
+                                    &meta,
+                                    &symbol,
+                                    &timeframe,
+                                );
+                                if matches {
+                                    let t0 = std::time::Instant::now();
+                                    market::apply_snapshot_json(
+                                        &mut market_state.borrow_mut(),
+                                        &data,
+                                    );
+                                    let t1 = std::time::Instant::now();
+                                    shell::apply_market_viewport(&ui, &market_state.borrow());
+                                    let t2 = std::time::Instant::now();
+                                    let after = {
+                                        let st = market_state.borrow();
+                                        (st.first, st.count, st.price_manual)
+                                    };
+                                    market::chart_trace(format!(
+                                        "apply viewport id={} gen={} before={before:?} \
+                                         after={after:?} apply_ms={:.3} repaint_ms={:.3}",
+                                        meta.id,
+                                        meta.generation,
+                                        t1.duration_since(t0).as_secs_f64() * 1000.0,
+                                        t2.duration_since(t1).as_secs_f64() * 1000.0
+                                    ));
+                                    applied = true;
+                                }
+                            }
                         }
                     }
-                    // Release the gate only after the newest viewport answer is
-                    // applied; a pending window then starts immediately.
+                    let _ = applied;
+                    // Release the gate after the newest viewport answer is
+                    // handled (applied or deliberately rejected); a pending
+                    // window then starts immediately.
                     viewport_done();
                 }
                 if let Some((id, data)) = latest_download {
@@ -2703,13 +2939,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if !lab_universe_results.is_empty() {
                     let mut any_saved = false;
-                    for (strategy, saved, error) in lab_universe_results {
+                    for (strategy, saved, error, revision) in lab_universe_results {
                         if saved {
                             any_saved = true;
                         }
                         lab_state
                             .borrow_mut()
-                            .apply_universe_result(&strategy, saved, &error);
+                            .apply_universe_result_with_revision(&strategy, saved, &error, revision);
                     }
                     shell::apply_lab(&ui, &lab_state.borrow());
                     if any_saved && !is_remote {
@@ -4879,5 +5115,37 @@ mod tests {
             extract_host_label("wss://ip-172-31-12-198.taila678c5.ts.net/vayren/v1"),
             "ip-172-31-12-198"
         );
+    }
+
+    #[test]
+    fn market_reply_context_rejects_stale_symbol_and_timeframe() {
+        let meta = MarketFetchMeta {
+            id: 7,
+            generation: 3,
+            symbol: Some("AAA".into()),
+            timeframe: Some("15m".into()),
+        };
+        let current = serde_json::json!({"symbol": "AAA", "timeframe": "15m"});
+        assert!(market_reply_context_matches(
+            &Some(current),
+            &meta,
+            "AAA",
+            "15m"
+        ));
+        // A late reply for the previous stock cannot revert the new header.
+        let stale = serde_json::json!({"symbol": "BBB", "timeframe": "15m"});
+        assert!(!market_reply_context_matches(
+            &Some(stale),
+            &meta,
+            "AAA",
+            "15m"
+        ));
+        let stale_tf = serde_json::json!({"symbol": "AAA", "timeframe": "1h"});
+        assert!(!market_reply_context_matches(
+            &Some(stale_tf),
+            &meta,
+            "AAA",
+            "15m"
+        ));
     }
 }

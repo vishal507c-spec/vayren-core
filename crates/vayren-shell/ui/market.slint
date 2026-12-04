@@ -2757,6 +2757,10 @@ export component MarketScreen inherits Rectangle {
     // every resize; the shell feeds it to `MarketState::set_plot_metrics`
     // so the right price axis scales its label count with the pixels.
     callback plot-metrics(length);
+    // Geometry needed to convert a real OS cursor position into a chart-local
+    // fraction at wheel time (Slint/winit reuse the last CursorMoved position).
+    callback plot-geometry(length, length, length, length);
+    callback price-axis-geometry(length, length, length, length);
 
     // â”€â”€ local presentation state (menus, drag) â”€â”€
     // Menu state is in-out (not internal) so the Slint viewer and the
@@ -3271,7 +3275,17 @@ export component MarketScreen inherits Rectangle {
                             // Report height changes (including the first
                             // layout settle) to the engine for the height-aware
                             // price-label count.
-                            changed height => { root.plot-metrics(self.height); }
+                            changed width => {
+                                root.plot-geometry(
+                                    self.absolute-position.x, self.absolute-position.y,
+                                    self.width, self.height);
+                            }
+                            changed height => {
+                                root.plot-metrics(self.height);
+                                root.plot-geometry(
+                                    self.absolute-position.x, self.absolute-position.y,
+                                    self.width, self.height);
+                            }
 
                             // TradingView-grade chart grid: hairline guides
                             // sit UNDER candles and overlays and derive from
@@ -3609,6 +3623,16 @@ export component MarketScreen inherits Rectangle {
                         price-axis := Rectangle {
                             width: root.price-strip;
                             background: VayrenPalette.bg1;
+                            changed width => {
+                                root.price-axis-geometry(
+                                    self.absolute-position.x, self.absolute-position.y,
+                                    self.width, self.height);
+                            }
+                            changed height => {
+                                root.price-axis-geometry(
+                                    self.absolute-position.x, self.absolute-position.y,
+                                    self.width, self.height);
+                            }
                             property <length> grid-h: self.height;
                             property <length> tick-h: 16px;
                             property <length> tag-h: 19px;

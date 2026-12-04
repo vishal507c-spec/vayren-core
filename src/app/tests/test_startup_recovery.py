@@ -27,6 +27,7 @@ from app.services.session_recovery import (
     fetch_and_validate_session_candles,
     is_trading_day,
 )
+from execution.events import CandleEvent
 from execution.market_data.broker_feed import BrokerFeedProvider
 from execution.models.intent import StrategySignal
 from execution.modes import ExecutionMode, LiveArm, ModeGates
@@ -539,8 +540,8 @@ def test_8_expired_historical_signals_do_not_create_stale_entries() -> None:
     assert reason_ok == "VALID"
 
 
-def test_9_valid_recovered_signal_executes_through_session(tmp_path) -> None:
-    """9. Valid unexpired recovered signal executes through normal order safety pipeline."""
+def test_9_catchup_suppresses_historical_entries_fresh_tick_executes(tmp_path) -> None:
+    """9. Recovery never re-submits a historical entry; only a fresh tick trades."""
     session_dir = tmp_path / "session_exec"
     session_dir.mkdir(parents=True)
 
@@ -577,7 +578,7 @@ def test_9_valid_recovered_signal_executes_through_session(tmp_path) -> None:
 
         def on_bar(self, view):
             self.count += 1
-            if self.count == 2:
+            if self.count >= 2:
                 from strategy.models.signal import Signal, SignalKind
 
                 return Signal(
@@ -652,7 +653,36 @@ def test_9_valid_recovered_signal_executes_through_session(tmp_path) -> None:
     )
 
     assert replayed == 2
-    # Order was submitted!
+    # The recovered signal is audited, then suppressed: no historical entry.
+    assert len(session.journal.of_kind("RECOVERED_SIGNAL_VALIDATED")) == 1
+    assert len(session.journal.of_kind("RECOVERED_SIGNAL_SUPPRESSED")) == 1
+    assert broker.placed_orders == []
+
+    # Replaying the same history is idempotent: no duplicate signal or order.
+    again = session.catchup_session_candles(
+        [bar1, bar2], now_epoch=float(now_epoch), current_quote=99.5
+    )
+    assert again == 0
+    assert len(session.journal.of_kind("RECOVERED_SIGNAL_SUPPRESSED")) == 1
+    assert broker.placed_orders == []
+
+    # A genuinely fresh post-recovery candle is a new decision and may trade.
+    fresh = CandleEvent(
+        symbol="KAYNES",
+        timestamp="2026-10-28 10:15:00",
+        seq=3,
+        source="test-live",
+        open=99.0,
+        high=100.0,
+        low=96.0,
+        close=97.0,
+        volume=1200,
+        timeframe="30m",
+        is_closed=True,
+    )
+    session._on_event(fresh, float(_make_epoch("2026-10-28 10:20:00")))
+
+    assert len(session.journal.of_kind("SIGNAL_GENERATED")) == 1
     assert len(broker.placed_orders) == 1
     plan, client_order_id = broker.placed_orders[0]
     assert plan.symbol == "KAYNES"

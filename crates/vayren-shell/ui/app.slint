@@ -240,6 +240,8 @@ export component AppWindow inherits Window {
     callback market-price-drag-end();
     callback market-price-reset();
     callback market-plot-metrics(length);
+    callback market-plot-geometry(length, length, length, length);
+    callback market-price-axis-geometry(length, length, length, length);
     callback market-indicator-popup(bool);
     callback market-indicator-query(string);
     callback market-indicator-category(string);
@@ -943,6 +945,8 @@ export component AppWindow inherits Window {
                     price-drag-end() => { root.market-price-drag-end(); }
                     price-reset() => { root.market-price-reset(); }
                     plot-metrics(h) => { root.market-plot-metrics(h); }
+                    plot-geometry(x, y, w, h) => { root.market-plot-geometry(x, y, w, h); }
+                    price-axis-geometry(x, y, w, h) => { root.market-price-axis-geometry(x, y, w, h); }
                     indicator-popup(o) => { root.market-indicator-popup(o); }
                     indicator-query(s) => { root.market-indicator-query(s); }
                     indicator-category(s) => { root.market-indicator-category(s); }

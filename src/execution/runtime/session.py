@@ -51,6 +51,8 @@ from execution.market_data.health_policy import (
     DEFAULT_SESSION_START,
     MarketDataHealthPolicy,
     is_pre_session_candle,
+    session_interval_index,
+    venue_datetime,
 )
 from execution.market_data.normalizer import NormalizerConfig, StreamNormalizer
 from execution.market_data.provider import MarketDataProvider
@@ -90,7 +92,7 @@ from execution.runtime.strategy_runtime import (
     parse_iso_epoch,
 )
 from execution.safety import SafetySnapshot, SlProtectionTracker, build_safety_snapshot
-from market import Bar
+from market import Bar, timeframe_seconds
 from risk import KillSwitch, RiskEngine, RiskPolicy, RiskRequest
 from risk.sizing import (
     BrokerCapital,
@@ -142,6 +144,67 @@ def _candle_key(symbol: str, timeframe: str, timestamp: str) -> tuple[str, str, 
         str(timeframe or "").strip().lower(),
         normalize_stamp(str(timestamp)),
     )
+
+
+def _interval_clock_label(session_start: str, interval_seconds: float, slot: int) -> str:
+    """Human-readable exchange-clock label for one session interval slot."""
+    try:
+        hour_text, minute_text = session_start.split(":", 1)
+        start_seconds = int(hour_text) * 3600 + int(minute_text) * 60
+    except (AttributeError, TypeError, ValueError):
+        return f"slot {slot}"
+    total = start_seconds + int(slot * interval_seconds)
+    return f"{total // 3600:02d}:{(total % 3600) // 60:02d}"
+
+
+def _validated_session_history(
+    bars: Sequence[Bar],
+    *,
+    session_start: str,
+    interval_seconds: float,
+    ref_index: int,
+    session_date: str,
+) -> tuple[list[Bar], str]:
+    """Return interval-aligned session bars, or ``([], reason)`` if a required anchor is missing.
+
+    Selection is by exchange-session interval, never by received ordinal. A
+    missing C1/reference/C4 slot is reported and never replaced by a later
+    candle; a gap after C4 is tolerated (the reference is already locked).
+    Validation is per symbol so a late-starting symbol can never be fed as if
+    its first candle were C1.
+    """
+    by_symbol: dict[str, dict[int, Bar]] = {}
+    for bar in bars:
+        stamp = venue_datetime(bar.timestamp)
+        if stamp is None or stamp.date().isoformat() != session_date:
+            continue
+        if is_pre_session_candle(bar.timestamp, session_start):
+            continue
+        slot = session_interval_index(
+            bar.timestamp, session_start=session_start, interval_seconds=interval_seconds
+        )
+        if slot is None:
+            continue
+        by_symbol.setdefault(bar.symbol, {}).setdefault(slot, bar)
+    if not by_symbol:
+        return [], "no completed exchange-session candles recovered"
+    for symbol, slots_by_index in by_symbol.items():
+        last_slot = max(slots_by_index)
+        required_through = min(last_slot, max(0, ref_index))
+        missing = [slot for slot in range(required_through + 1) if slot not in slots_by_index]
+        if missing:
+            labels = ", ".join(
+                _interval_clock_label(session_start, interval_seconds, slot) for slot in missing
+            )
+            return (
+                [],
+                f"missing required exchange-session candle(s) for {symbol}: {labels}",
+            )
+    ordered = sorted(
+        (bar for slots_by_index in by_symbol.values() for bar in slots_by_index.values()),
+        key=lambda b: (parse_iso_epoch(b.timestamp), str(b.timestamp), b.symbol),
+    )
+    return ordered, ""
 
 
 def _symbol_parts(symbol: str) -> tuple[str, str]:
@@ -634,6 +697,22 @@ class LiveSession:
         self._processed_signals: set[tuple[str, int]] = set()
         self._seen_candle_stamps: dict[str, str] = {}
         self._seen_candle_keys: set[tuple[str, str, str]] = set()
+        # Incremental exchange-slot cache for the ordinary per-candle
+        # alignment check. Rebuilt once at recovery/day rollover; updated per
+        # accepted candle so normal ticks never rescan the bar window.
+        self._session_slots: dict[str, set[int]] = {}
+        self._session_slots_date: str = ""
+        # Checkpoint ownership: only the strategy-owning live session may
+        # persist candle windows / replay progress / strategy state. An
+        # inspection session rebuilt for broker reconciliation is
+        # execution-only and must never clobber those fields.
+        self._checkpoint_authoritative: bool = True
+        self._checkpoint_seq: int = 0
+        # Recovery consistency: a checkpoint whose seen candles are not
+        # backed by its candle window cannot be trusted as preserved state.
+        self._recovery_consistency: dict[str, str] = {}
+        self._rebuild_pending: bool = False
+        self._entry_block_reason: str = ""
         self._last_reconcile_epoch: float = 0.0
         # Last entry intent per symbol (drives stop-protection tracker keys).
         self._entry_intents: dict[str, str] = {}
@@ -1079,6 +1158,25 @@ class LiveSession:
                 seq=event.seq,
             )
             return
+        if self._rebuild_pending:
+            # Strategy candle state is untrusted until the validated-history
+            # rebuild completes; feeding more candles would compound ordinals.
+            # Entries are already blocked with an explicit recovery reason.
+            return
+        misalignment = self._interval_alignment_reason([(event.symbol, event.timestamp)])
+        if misalignment:
+            self._rebuild_pending = True
+            reason = f"candle interval alignment failed: {misalignment}"
+            if self._entry_block_reason != reason:
+                self._entry_block_reason = reason
+                self._journal.record(
+                    "CANDLE_INTERVAL_MISALIGNED",
+                    symbol=event.symbol,
+                    timestamp=event.timestamp,
+                    reason=misalignment,
+                )
+            return
+        self._note_session_slot(event.symbol, event.timestamp)
         self._seen_candle_stamps[event.symbol] = event.timestamp
         self._seen_candle_keys.add(c_key)
         regime = self._regime.update(event.close, float(event.volume))
@@ -1475,6 +1573,14 @@ class LiveSession:
                 effective_side = "SELL"
                 is_entry = True
         else:
+            return
+
+        if is_entry and self._entry_block_reason:
+            self._journal.record(
+                "ENTRY_BLOCKED_RECOVERY",
+                symbol=signal.symbol,
+                reason=self._entry_block_reason,
+            )
             return
 
         context.intent_seq += 1
@@ -3192,8 +3298,16 @@ class LiveSession:
         Includes the engine idempotency snapshot (FINAL §K) so a restart
         rebuilds known order/intent state and reconciles before submitting.
         """
+        self._checkpoint_seq += 1
         return {
             "mode": self._mode.value,
+            "checkpoint_seq": self._checkpoint_seq,
+            "checkpoint_authoritative": self._checkpoint_authoritative,
+            "recovery": {
+                "entry_block_reason": self._entry_block_reason,
+                "consistency": dict(self._recovery_consistency),
+                "rebuild_pending": self._rebuild_pending,
+            },
             "windows": {
                 key: [
                     {
@@ -3499,6 +3613,206 @@ class LiveSession:
                     self._stop_protection.pop(sym, None)
                     self._sl_attention.discard(sym)
 
+    def _session_interval_seconds(self) -> float:
+        """Best-known candle interval before/after the health policy exists."""
+        if self._health_policy is not None:
+            return float(self._health_policy.interval_seconds)
+        for context in self._contexts.values():
+            for bar in reversed(context.bars):
+                seconds = timeframe_seconds(bar.bar_size)
+                if seconds:
+                    return float(seconds)
+        return 1800.0
+
+    def _refresh_session_slots(self) -> None:
+        """Rebuild the exchange-slot cache once (recovery / day rollover)."""
+        today = ist_session_date()
+        interval = self._session_interval_seconds()
+        session_start = self._config.session_start or DEFAULT_SESSION_START
+        slots: dict[str, set[int]] = {}
+        for context in self._contexts.values():
+            for bar in context.bars:
+                slot = self._session_slot(bar.timestamp, today, session_start, interval)
+                if slot is not None:
+                    slots.setdefault(bar.symbol, set()).add(slot)
+        self._session_slots = slots
+        self._session_slots_date = today
+
+    def _session_slot(
+        self, timestamp: object, today: str, session_start: str, interval: float
+    ) -> int | None:
+        stamp = venue_datetime(timestamp)
+        if stamp is None or stamp.date().isoformat() != today:
+            return None
+        if is_pre_session_candle(timestamp, session_start):
+            return None
+        return session_interval_index(
+            timestamp, session_start=session_start, interval_seconds=interval
+        )
+
+    def _note_session_slot(self, symbol: str, timestamp: object) -> None:
+        """Record an accepted candle without rescanning the whole window."""
+        today = ist_session_date()
+        if self._session_slots_date != today:
+            self._refresh_session_slots()
+        slot = self._session_slot(
+            timestamp,
+            today,
+            self._config.session_start or DEFAULT_SESSION_START,
+            self._session_interval_seconds(),
+        )
+        if slot is not None:
+            self._session_slots.setdefault(symbol, set()).add(slot)
+
+    def _interval_alignment_reason(self, entries: Sequence[tuple[str, object]]) -> str:
+        """Reject a candle stream that would shift strategy ordinals.
+
+        The strategy's C1/reference/C4 slots are exchange intervals, not the
+        order in which candles were received. A jump (lost C1 or a mid-session
+        hole) must be rebuilt from history, never fed as if the later candle
+        were the reference. Uses the incremental slot cache so ordinary ticks
+        parse only the incoming candle, never the retained window.
+        """
+        if self._health_policy is None or not entries:
+            return ""
+        today = ist_session_date()
+        if self._session_slots_date != today:
+            self._refresh_session_slots()
+        interval = self._session_interval_seconds()
+        session_start = self._config.session_start or DEFAULT_SESSION_START
+        slots_by_symbol: dict[str, set[int]] = {}
+        for symbol, timestamp in entries:
+            symbol_text = str(symbol)
+            slots = slots_by_symbol.setdefault(
+                symbol_text, set(self._session_slots.get(symbol_text, ()))
+            )
+            slot = self._session_slot(timestamp, today, session_start, interval)
+            if slot is not None:
+                slots.add(slot)
+
+        for symbol, slots in slots_by_symbol.items():
+            if not slots:
+                continue
+            if 0 not in slots:
+                return (
+                    f"session candles for {symbol} start after the first interval; "
+                    "C1/reference cannot be anchored"
+                )
+            if slots != set(range(max(slots) + 1)):
+                missing = sorted(set(range(max(slots) + 1)) - slots)
+                labels = ", ".join(
+                    _interval_clock_label(session_start, interval, slot) for slot in missing
+                )
+                return f"missing session interval(s) for {symbol}: {labels}"
+        return ""
+
+    def _detect_checkpoint_inconsistency(
+        self, checkpoint: dict[str, Any], windows: Any
+    ) -> dict[str, str]:
+        """Name symbols whose retained candle window cannot explain seen progress.
+
+        Seen-candle keys alone are not proof that strategy state survived: the
+        window must still contain the session slots those keys claim to have
+        processed. A window that begins late, has a mid-session gap, or is
+        empty while today's keys exist forces a rebuild from validated
+        history — it is never resumed by received ordinal.
+        """
+        cp_date = str(checkpoint.get("session_date") or "")
+        if cp_date != ist_session_date():
+            return {}
+        session_start = self._config.session_start or DEFAULT_SESSION_START
+        window_times: dict[str, list[datetime]] = {}
+        if isinstance(windows, dict):
+            for raw_bars in windows.values():
+                if not isinstance(raw_bars, (list, tuple)):
+                    continue
+                for raw in raw_bars:
+                    if not isinstance(raw, dict):
+                        continue
+                    sym = str(raw.get("symbol") or "")
+                    stamp = venue_datetime(raw.get("timestamp"))
+                    if not sym or stamp is None or stamp.date().isoformat() != cp_date:
+                        continue
+                    if is_pre_session_candle(raw.get("timestamp"), session_start):
+                        continue
+                    window_times.setdefault(sym, []).append(stamp)
+
+        seen_times: dict[str, list[datetime]] = {}
+        raw_keys = checkpoint.get("seen_candle_keys", [])
+        if isinstance(raw_keys, list):
+            for item in raw_keys:
+                if not isinstance(item, (list, tuple)) or len(item) != 3:
+                    continue
+                sym = str(item[0])
+                stamp = venue_datetime(item[2])
+                if stamp is None or stamp.date().isoformat() != cp_date:
+                    continue
+                if is_pre_session_candle(item[2], session_start):
+                    continue
+                seen_times.setdefault(sym, []).append(stamp)
+        raw_stamps = checkpoint.get("seen_candle_stamps", {})
+        if isinstance(raw_stamps, dict):
+            for sym, raw_stamp in raw_stamps.items():
+                stamp = venue_datetime(raw_stamp)
+                if stamp is None or stamp.date().isoformat() != cp_date:
+                    continue
+                if is_pre_session_candle(raw_stamp, session_start):
+                    continue
+                seen_times.setdefault(str(sym), []).append(stamp)
+
+        issues: dict[str, str] = {}
+        for sym, ordered in ((s, sorted(t)) for s, t in window_times.items()):
+            timeframe = ""
+            for raw_bars in windows.values() if isinstance(windows, dict) else ():
+                for raw in raw_bars if isinstance(raw_bars, (list, tuple)) else ():
+                    if (
+                        isinstance(raw, dict)
+                        and str(raw.get("symbol") or "") == sym
+                        and str(raw.get("bar_size") or "") not in ("", "live")
+                    ):
+                        timeframe = str(raw.get("bar_size"))
+                        break
+                if timeframe:
+                    break
+            interval = timeframe_seconds(timeframe or "30m") or 1800.0
+            slots: list[int] = []
+            for stamp in ordered:
+                slot = session_interval_index(
+                    stamp.isoformat(),
+                    session_start=session_start,
+                    interval_seconds=interval,
+                )
+                if slot is not None:
+                    slots.append(slot)
+            slots = sorted(set(slots))
+            if slots and slots[0] != 0:
+                issues[sym] = (
+                    "retained candle window starts after the session's first interval "
+                    f"({ordered[0].strftime('%H:%M')}); rebuild from session history required"
+                )
+            # A window is a contiguous feed. A hole is lost state, not eviction:
+            # eviction can only remove the oldest prefix (handled above).
+            if slots and slots != list(range(slots[0], slots[-1] + 1)):
+                issues[sym] = (
+                    "candle window has a mid-session gap; rebuild from session history required"
+                )
+        for sym, times in seen_times.items():
+            window = window_times.get(sym, [])
+            first_seen = min(times)
+            if not window:
+                issues.setdefault(
+                    sym,
+                    "candle window is empty while today's seen candles exist; "
+                    "rebuild from session history required",
+                )
+            elif first_seen < min(window):
+                issues.setdefault(
+                    sym,
+                    "seen progress predates the retained candle window; "
+                    "rebuild from session history required",
+                )
+        return issues
+
     def recover(self, checkpoint: dict[str, Any]) -> None:
         """Restore windows for re-warm (logic state rebuilds via warmup)."""
         if self._lifecycle.state == LifecycleState.RUNNING:
@@ -3506,12 +3820,20 @@ class LiveSession:
             self._lifecycle.transition(LifecycleState.STOPPED, reason="recover requested")
         if self._lifecycle.state != LifecycleState.RECOVERING:
             self._lifecycle.transition(LifecycleState.RECOVERING, reason="recover requested")
+        # Recovery replaces state from the checkpoint. Clear derived/replay
+        # markers first so a repeated recovery converges instead of layering
+        # candles/seen keys on top of the previous attempt.
         windows = checkpoint.get("windows", {})
+        self._seen_candle_stamps.clear()
+        self._seen_candle_keys.clear()
+        self._recovery_consistency = {}
+        self._rebuild_pending = False
+        self._entry_block_reason = ""
         for key, ctx in self._contexts.items():
             # Fresh operational lifecycle; data comes from the checkpoint.
             # Position state rebuilds from fills (ledger is the truth).
             ctx.lifecycle = StrategyLifecycle()
-            ctx.state = StrategyState()
+            self._reset_derived_strategy_state(ctx)
             raw = windows.get(key, [])
             bars = tuple(
                 Bar(
@@ -3530,17 +3852,51 @@ class LiveSession:
         today_date_str = ist_session_date()
         cp_date = str(checkpoint.get("session_date") or "")
         is_same_day = cp_date == today_date_str
+        try:
+            self._checkpoint_seq = int(checkpoint.get("checkpoint_seq", 0) or 0)
+        except (TypeError, ValueError):
+            self._checkpoint_seq = 0
 
-        # Seed seen candle timestamps and stable keys
+        # A checkpoint is only resumable when its seen progress is backed by
+        # the retained candle window. Otherwise the strategy state must be
+        # rebuilt from validated history, never resumed by ordinal.
+        self._recovery_consistency = self._detect_checkpoint_inconsistency(checkpoint, windows)
+        inconsistent_symbols = set(self._recovery_consistency)
+        if inconsistent_symbols:
+            self._rebuild_pending = True
+            if not self._entry_block_reason:
+                self._entry_block_reason = (
+                    "checkpoint candle state is inconsistent; strategy state rebuild pending"
+                )
+            for ctx in self._contexts.values():
+                if any(b.symbol in inconsistent_symbols for b in ctx.bars):
+                    # The restored window was fed through the logic before it
+                    # was rejected; recreate the logic rather than trust or
+                    # half-clear candle-derived state.
+                    self._reset_derived_strategy_state(ctx)
+            for sym, reason in self._recovery_consistency.items():
+                self._journal.record(
+                    "CHECKPOINT_INCONSISTENT",
+                    symbol=sym,
+                    reason=reason,
+                )
+
+        # Seed seen candle timestamps and stable keys. Symbols whose retained
+        # window disagrees with their seen progress are deliberately excluded:
+        # catchup must replay their validated history through the rebuild path.
         if is_same_day:
             raw_stamps = checkpoint.get("seen_candle_stamps", {})
             if isinstance(raw_stamps, dict):
                 for sym, stamp in raw_stamps.items():
+                    if str(sym) in inconsistent_symbols:
+                        continue
                     self._seen_candle_stamps[str(sym)] = str(stamp)
             raw_keys = checkpoint.get("seen_candle_keys", [])
             if isinstance(raw_keys, list):
                 for item in raw_keys:
                     if isinstance(item, (list, tuple)) and len(item) == 3:
+                        if str(item[0]) in inconsistent_symbols:
+                            continue
                         self._seen_candle_keys.add((str(item[0]), str(item[1]), str(item[2])))
 
         # Always seed seen_candle_stamps and seen_candle_keys from ctx.bars
@@ -3551,6 +3907,7 @@ class LiveSession:
                 curr = self._seen_candle_stamps.get(b.symbol)
                 if curr is None or not is_older_or_equal(b.timestamp, curr):
                     self._seen_candle_stamps[b.symbol] = b.timestamp
+        self._refresh_session_slots()
 
         if is_same_day:
             self._orders_today = int(checkpoint.get("orders_today", 0))
@@ -3825,6 +4182,131 @@ class LiveSession:
                     }
         # Ends at RECOVERING; start() moves RECOVERING -> VALIDATING explicitly.
 
+    def _reset_derived_strategy_state(self, context: StrategyContext) -> None:
+        """Drop candle-derived logic state before a history rebuild.
+
+        A rejected window may already have been fed through ``restore_window``
+        (or an older stream may have been partially processed). That logic
+        instance encodes the wrong C1/reference ordinals; clearing ``bars``
+        alone would NOT undo it. Recreate the logic from its registered factory
+        so the rebuild is equivalent to an uninterrupted run fed the same
+        history. Execution-owned order/position/ledger records are untouched.
+        """
+        key = f"{context.strategy_id}:{context.strategy_version}"
+        registration = self._registrations.get(key)
+        fresh: StrategyLogic | None = None
+        if registration is not None:
+            with suppress(Exception):
+                fresh = registration.logic_factory()
+        if fresh is not None:
+            context.logic = fresh
+        context.bars.clear()
+        context.state = StrategyState()
+
+    def _rebuild_from_session_history(self, bars: Sequence[Bar]) -> int:
+        """Reconstruct strategy state from validated history without trading.
+
+        Fed through the driver's warmup path, so recovered historical signals
+        are evaluated for state only and never submitted as new live orders.
+        Entries stay blocked until broker reconciliation succeeds; existing
+        positions and protective exits are untouched.
+        """
+        session_start = self._config.session_start or DEFAULT_SESSION_START
+        interval = 1800.0
+        if self._health_policy is not None:
+            interval = float(self._health_policy.interval_seconds)
+        elif bars:
+            interval = float(timeframe_seconds(bars[0].bar_size) or 1800.0)
+        ref_index = 3
+        for context in self._contexts.values():
+            cfg = getattr(getattr(context.logic, "engine", None), "cfg", None)
+            with suppress(TypeError, ValueError):
+                ref_index = max(ref_index, int(getattr(cfg, "refIndex", ref_index) or ref_index))
+        combined: dict[tuple[str, str], Bar] = {}
+        for context in self._contexts.values():
+            for bar in context.bars:
+                stamp = venue_datetime(bar.timestamp)
+                combined[(bar.symbol, stamp.isoformat() if stamp else str(bar.timestamp))] = bar
+        for bar in bars:
+            stamp = venue_datetime(bar.timestamp)
+            combined[(bar.symbol, stamp.isoformat() if stamp else str(bar.timestamp))] = bar
+        today = ist_session_date()
+        # Prior-day warmup is not part of today's C1/reference sequence, but
+        # the engine derives prevDayClose/metaLabel from it. Keep that context
+        # across the rebuild so recovered state matches an uninterrupted run.
+        carryover = sorted(
+            (
+                bar
+                for bar in combined.values()
+                if (stamp := venue_datetime(bar.timestamp)) is not None
+                and stamp.date().isoformat() < today
+            ),
+            key=lambda b: (parse_iso_epoch(b.timestamp), str(b.timestamp), b.symbol),
+        )
+        aligned, reason = _validated_session_history(
+            list(combined.values()),
+            session_start=session_start,
+            interval_seconds=interval,
+            ref_index=ref_index,
+            session_date=today,
+        )
+        if reason:
+            self._entry_block_reason = f"strategy state rebuild blocked: {reason}"
+            self._journal.record("STRATEGY_REBUILD_BLOCKED", reason=reason)
+            return 0
+
+        fed = 0
+        for context in self._contexts.values():
+            # The rejected/partial stream may already sit inside the current
+            # logic instance. Rebuild from a clean instance so ordinals match
+            # an uninterrupted run instead of layering history on corruption.
+            self._reset_derived_strategy_state(context)
+            history = (*carryover, *aligned)
+            fed = max(fed, LiveStrategyDriver(context).warmup(history))
+        self._refresh_session_slots()
+
+        # Seen progress must describe exactly what the rebuilt window holds;
+        # never carry stale keys forward and never invent a candleCount.
+        symbols = {b.symbol for b in aligned}
+        for key in list(self._seen_candle_keys):
+            if key[0] not in symbols:
+                continue
+            stamp = venue_datetime(key[2])
+            if stamp is not None and stamp.date().isoformat() == today:
+                self._seen_candle_keys.discard(key)
+        for bar in aligned:
+            self._seen_candle_keys.add(_candle_key(bar.symbol, bar.bar_size, bar.timestamp))
+            self._seen_candle_stamps[bar.symbol] = bar.timestamp
+
+        self._rebuild_pending = False
+        if self._broker is not None:
+            try:
+                reconciliation = self.reconcile_truth()
+                if reconciliation.blocks_live:
+                    self._entry_block_reason = (
+                        "strategy state rebuilt; broker reconciliation still blocks entries"
+                    )
+                else:
+                    self._entry_block_reason = ""
+                    self._journal.record("RECOVERY_RECONCILED", candles=fed)
+            except Exception as exc:  # noqa: BLE001 - recovery must not fake readiness
+                self._entry_block_reason = (
+                    f"strategy state rebuilt; broker reconciliation failed: {exc}"
+                )
+        else:
+            self._entry_block_reason = (
+                "strategy state rebuilt; broker reconciliation pending before entries"
+            )
+        self._journal.record(
+            "STRATEGY_STATE_REBUILT",
+            candles=len(aligned),
+            fed=fed,
+            entry_blocked=bool(self._entry_block_reason),
+            reason=self._entry_block_reason,
+        )
+        self._persist_checkpoint_now()
+        return len(aligned)
+
     def catchup_session_candles(
         self,
         bars: Sequence[Bar],
@@ -3833,16 +4315,17 @@ class LiveSession:
     ) -> int:
         """Feed recovered completed session candles through strategy in chronological order.
 
-                Reconstructs the strategy state (candleCount, reference range, breakout state)
-                and detects any signals generated while offline.
+        Reconstructs the strategy state (candleCount, reference range, breakout state)
+        and detects any signals generated while offline. Validates each recovered
+        signal against current market conditions, expiry (SL breach, session time
+        cutoff, adverse drift), and existing positions/broker state (idempotency).
 
-        '        Validates any recovered signal against:
-                - Current market conditions
-                - Signal expiry (SL breach, session time cutoff, adverse drift)
-                - Existing positions and broker orderbook/tradebook (idempotency)
-
-                Expired signals are recorded as SIGNAL_EXPIRED with exact reason.
-                Valid signals are executed through the normal risk and order pipeline.
+        Expired signals are recorded as SIGNAL_EXPIRED with the exact reason.
+        Historical bars are a state-restoration and audit path: a validated entry
+        is journaled (RECOVERED_SIGNAL_VALIDATED) but never submitted as a new live
+        order (RECOVERED_SIGNAL_SUPPRESSED). Only fresh ticks after recovery/READY
+        may open a position. Exits that reduce an already-restored position still
+        flow through the normal pipeline.
         """
         from execution.recovery import VENUE_TZ, evaluate_recovered_signal
 
@@ -3868,6 +4351,18 @@ class LiveSession:
             valid_bars,
             key=lambda b: (parse_iso_epoch(b.timestamp), str(b.timestamp), b.symbol),
         )
+        if not self._rebuild_pending:
+            misalignment = self._interval_alignment_reason(
+                [(b.symbol, b.timestamp) for b in sorted_bars]
+            )
+            if misalignment:
+                self._rebuild_pending = True
+                self._journal.record(
+                    "CATCHUP_INTERVAL_MISALIGNED",
+                    reason=misalignment,
+                )
+        if self._rebuild_pending:
+            return self._rebuild_from_session_history(sorted_bars)
         for idx, bar in enumerate(sorted_bars):
             c_key = _candle_key(bar.symbol, bar.bar_size, bar.timestamp)
             last_ts = self._seen_candle_stamps.get(bar.symbol)
@@ -3883,6 +4378,7 @@ class LiveSession:
                 continue
             self._seen_candle_stamps[bar.symbol] = bar.timestamp
             self._seen_candle_keys.add(c_key)
+            self._note_session_slot(bar.symbol, bar.timestamp)
 
             event = CandleEvent(
                 symbol=bar.symbol,
@@ -3961,6 +4457,27 @@ class LiveSession:
                     price=signal.price,
                 )
                 self._working_memory.note_signal(signal.signal_id, signal.side)
+                ledger_qty, _, _ = self._ledger.strategy_state_for(signal.symbol)
+                raw_side = str(getattr(signal, "side", "")).upper()
+                is_exit = (
+                    (raw_side == "CLOSE" and ledger_qty != 0)
+                    or (raw_side == "SELL" and ledger_qty > 0)
+                    or (raw_side == "BUY" and ledger_qty < 0)
+                )
+                if not is_exit:
+                    # Historical bars restore state and audit would-be signals;
+                    # they never become new live orders. Entries are only taken
+                    # from fresh post-recovery ticks, after the session is READY
+                    # and broker reconciliation has cleared.
+                    self._journal.record(
+                        "RECOVERED_SIGNAL_SUPPRESSED",
+                        strategy_id=signal.strategy_id,
+                        signal_id=signal.signal_id,
+                        side=signal.side,
+                        candle_timestamp=bar.timestamp,
+                        reason="historical entry is not re-submitted as a live order",
+                    )
+                    continue
                 try:
                     self._handle_signal(context, signal, now_ts)
                 except Exception as exc:
@@ -4100,6 +4617,11 @@ class LiveSession:
             "pnl": snapshot.day_pnl,
             "journal": kinds,
             "reconciliation": {"blocks_live": self._reconciliation.blocks_live},
+            "recovery": {
+                "entry_block_reason": self._entry_block_reason,
+                "consistency": dict(self._recovery_consistency),
+                "rebuild_pending": self._rebuild_pending,
+            },
             "uncertain_orders": list(self._uncertain_orders.values()),
             "order_stream": stream_health,
             "stop_protection": {

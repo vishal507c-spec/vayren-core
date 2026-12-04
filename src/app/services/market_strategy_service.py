@@ -703,8 +703,18 @@ class MarketStrategyService:
         strategy_dir: str | None = None,
         visible_start: int | None = None,
         visible_end: int | None = None,
+        bar_count: int | None = None,
+        first_timestamp: str | None = None,
+        last_timestamp: str | None = None,
+        bars_revision: str | None = None,
     ) -> dict[str, Any]:
-        """Execute active strategies read-only and compile MARKET snapshot overlays."""
+        """Execute active strategies read-only and compile MARKET snapshot overlays.
+
+        ``bar_count``/timestamps/revision are an optional compact context for a
+        viewport-only reply: it carries NO bars, yet the overlay cache key must
+        still match the full snapshot's series, and the status must report the
+        real bar count. No strategy is rerun on this path.
+        """
         self._last_strategy_dir = strategy_dir
         reg = self._get_registry(strategy_dir)
         manifests = reg.market_manifests()
@@ -712,10 +722,17 @@ class MarketStrategyService:
 
         clean_sym = str(symbol or "").strip()
         clean_tf = str(timeframe or "").strip()
-        date_range = (str(bars[0].timestamp), str(bars[-1].timestamp)) if bars else ("", "")
-        bar_sig = hashlib.sha256(
-            f"{clean_sym}|{clean_tf}|{len(bars)}|{date_range[0]}|{date_range[1]}".encode()
-        ).hexdigest()[:12]
+        count = len(bars) if bars else int(bar_count or 0)
+        if bars:
+            date_range = (str(bars[0].timestamp), str(bars[-1].timestamp))
+        elif first_timestamp is not None or last_timestamp is not None:
+            date_range = (str(first_timestamp or ""), str(last_timestamp or ""))
+        else:
+            date_range = ("", "")
+        # A real OHLCV revision (when provided) beats the count/timestamp-only
+        # signature: an in-place candle edit keeps both count and timestamps.
+        identity = bars_revision or f"{count}|{date_range[0]}|{date_range[1]}"
+        bar_sig = hashlib.sha256(f"{clean_sym}|{clean_tf}|{identity}".encode()).hexdigest()[:12]
         series_key = (clean_sym.upper(), clean_tf.lower(), bar_sig)
         if series_key != self._last_series_key:
             self._bus.clear()
@@ -762,7 +779,7 @@ class MarketStrategyService:
                 "events_rendered": 0,
                 "last_event_time": "",
                 "last_error": self._last_action_error,
-                "data_status": f"READY ({len(bars)} bars)" if bars else "NO_DATA",
+                "data_status": f"READY ({count} bars)" if count else "NO_DATA",
                 "message": self._last_action_error,
                 "tone": "error",
                 **self._restore_fields(),
@@ -803,7 +820,7 @@ class MarketStrategyService:
                 "events_rendered": 0,
                 "last_event_time": "",
                 "last_error": "",
-                "data_status": f"READY ({len(bars)} bars)" if bars else "NO_DATA",
+                "data_status": f"READY ({count} bars)" if count else "NO_DATA",
                 "message": "",
                 "tone": "info",
                 **self._restore_fields(),
@@ -845,9 +862,7 @@ class MarketStrategyService:
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()[:16]
-        data_sig = hashlib.sha256(
-            f"{clean_sym}|{clean_tf}|{len(bars)}|{date_range[0]}|{date_range[1]}".encode()
-        ).hexdigest()[:12]
+        data_sig = hashlib.sha256(f"{clean_sym}|{clean_tf}|{identity}".encode()).hexdigest()[:12]
         cache_key = (
             *self._active_ids,
             clean_sym.upper(),
@@ -876,7 +891,7 @@ class MarketStrategyService:
                 cached.events,
                 visible_start=visible_start,
                 visible_end=visible_end,
-                total_bars=len(bars),
+                total_bars=count,
             )
             last_err = ""
             for res in cached.run_results:
@@ -982,7 +997,7 @@ class MarketStrategyService:
             collected,
             visible_start=visible_start,
             visible_end=visible_end,
-            total_bars=len(bars),
+            total_bars=count,
         )
 
         payload, output_sig = self._payload_from_compiled(

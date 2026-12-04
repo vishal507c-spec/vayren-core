@@ -12,7 +12,13 @@ if str(ROOT / "src") not in sys.path:
 
 import pytest  # noqa: E402
 
-from app.headless import _empty_market_snapshot, _market_snapshot, _strategy_names  # noqa: E402
+from app.headless import (  # noqa: E402
+    _bars_revision,
+    _empty_market_snapshot,
+    _market_snapshot,
+    _strategy_names,
+    _viewport_update,
+)
 from app.services.market_data_service import MarketDataService  # noqa: E402
 
 
@@ -97,3 +103,67 @@ def test_market_snapshot_carries_trend_and_strategy_stocks_readonly(
     assert "OBR C1C4" in by_name
     assert "KAYNES" in by_name["OBR C1C4"]
     assert not (store / "live" / "strategy_universes.json").exists()
+
+
+def test_bars_revision_tracks_real_candle_changes() -> None:
+    from market import Bar
+
+    one = Bar("AAA", 9.0, 11.0, 8.0, 10.0, 500, "2026-01-05T09:15:00", "15m")
+    same = Bar("AAA", 9.0, 11.0, 8.0, 10.0, 500, "2026-01-05T09:15:00", "15m")
+    changed = Bar("AAA", 9.0, 11.0, 8.0, 10.5, 500, "2026-01-05T09:15:00", "15m")
+    appended = Bar("AAA", 10.0, 12.0, 9.0, 11.0, 600, "2026-01-05T09:30:00", "15m")
+    assert _bars_revision((one,)) == _bars_revision((same,))
+    assert _bars_revision((one,)) != _bars_revision((changed,))
+    assert _bars_revision((one,)) != _bars_revision((one, appended))
+
+
+def test_viewport_update_uses_cached_context_without_reloading_history(
+    store: Path, library: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = MarketDataService(store)
+    full = _market_snapshot(service, {"symbol": "AAA", "timeframe": "15m"}, str(library))
+
+    def _must_not_reload(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("viewport update must not re-read the full bar history")
+
+    monkeypatch.setattr(service, "get_bars", _must_not_reload)
+    light = _viewport_update(
+        service,
+        {
+            "symbol": "AAA",
+            "timeframe": "15m",
+            "generation": 2,
+            "visible_start": 0,
+            "visible_end": 2,
+        },
+        str(library),
+    )
+    assert light["bars_revision"] == full["bars_revision"]
+    assert light["status"] == "ready"
+
+
+def test_viewport_update_is_light_but_carries_matching_context(store: Path, library: Path) -> None:
+    service = MarketDataService(store)
+    full = _market_snapshot(service, {"symbol": "AAA", "timeframe": "15m"}, str(library))
+    light = _viewport_update(
+        service,
+        {
+            "symbol": "AAA",
+            "timeframe": "15m",
+            "generation": 9,
+            "visible_start": 0,
+            "visible_end": 2,
+        },
+        str(library),
+    )
+    assert "bars" not in light
+    assert "download" not in light
+    assert "symbols" not in light
+    assert light["status"] == "ready"
+    assert light["symbol"] == "AAA"
+    assert light["timeframe"] == "15m"
+    assert light["generation"] == 9
+    assert light["visible_start"] == 0
+    assert light["visible_end"] == 2
+    assert light["bars_revision"] == full["bars_revision"]
+    assert full["bars_revision"]

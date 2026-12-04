@@ -4933,7 +4933,21 @@ pub fn project(state: &LiveState) -> LiveView {
             && state.venue_gates_ready(),
         confirmed_live: state.live_confirmed && !stale_or_unverified,
         confirm_dialog_open: state.confirm_dialog_open,
-        blockers: LiveState::deduplicate_blockers(&blockers, &state.status_reason),
+        blockers: {
+            let mut merged = LiveState::deduplicate_blockers(&blockers, &state.status_reason);
+            // The banner prints only the first line. In ERROR the service's
+            // own failure reason is the primary truth, even when a venue
+            // blocker (e.g. broker auth) was listed first - otherwise a
+            // missing-history recovery failure is hidden behind it.
+            let reason = state.status_reason.trim();
+            if state.session == SessionStatus::Error && !reason.is_empty() {
+                if let Some(pos) = merged.iter().position(|b| b.trim() == reason) {
+                    let line = merged.remove(pos);
+                    merged.insert(0, line);
+                }
+            }
+            merged
+        },
         venue_blockers: blockers
             .iter()
             .filter(|b| !LiveState::is_confirmation_blocker(b))
@@ -6329,6 +6343,32 @@ mod tests {
                 "quantity must be positive".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn error_status_reason_leads_the_banner_over_venue_blockers() {
+        let mut st = configured(LiveState::default());
+        st.host_mode = true;
+        st.bridge_wired = true;
+        st.session = SessionStatus::Error;
+        st.backend_start_blockers = Some(vec![
+            "iso-fake is not authenticated (broker session: UNKNOWN)".to_string(),
+        ]);
+        st.status_reason =
+            "Missing required session candle(s) for NSE:KAYNES: expected 3, recovered 2. Missing stamps: ['2026-12-04 10:15:00']"
+                .to_string();
+
+        let view = project(&st);
+
+        // The single-line banner must explain the ERROR, not only the venue.
+        assert!(view.setup.blockers[0].contains("Missing required session candle"));
+        assert!(view.setup.blockers[0].contains("10:15:00"));
+        // The venue blocker is not discarded, only demoted.
+        assert!(view
+            .setup
+            .blockers
+            .iter()
+            .any(|b| b.contains("not authenticated")));
     }
 
     #[test]

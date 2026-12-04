@@ -200,6 +200,22 @@ def _run(store: Path, tmp_path: Path, **overrides):
     return run_backtest(**args)
 
 
+def _shared_lab_universe(store: Path) -> None:
+    """Seed the shared Lab Universe with the test symbol (no production fallback)."""
+    from strategy.instrument_registry import reset_instrument_registry
+    from strategy.research_universe import ResearchUniverseStore
+
+    reset_instrument_registry(seed=("NSE:TREND",))
+    ResearchUniverseStore(store).commit(
+        member_ids=("NSE:EQUITY:TREND",),
+        members=("NSE:TREND",),
+        selected_ids=("NSE:EQUITY:TREND",),
+        selected=("NSE:TREND",),
+        expected_revision=0,
+        source="test",
+    )
+
+
 def test_cost_none_keeps_default_commission(store: Path, tmp_path: Path) -> None:
     defaulted = _run(store, tmp_path)
     explicit = _run(store, tmp_path, cost_pct=0.03)
@@ -229,6 +245,7 @@ def test_lab_run_applies_full_command_config(store: Path, tmp_path: Path) -> Non
     from app.headless import _lab_run
     from app.services.market_data_service import MarketDataService
 
+    _shared_lab_universe(store)
     repository = MarketDataService(store)
     symbols = repository.list_symbols()
     assert "TREND" in symbols
@@ -264,6 +281,7 @@ def test_lab_run_defaults_capital_to_ten_thousand(store: Path, tmp_path: Path) -
     from app.headless import _lab_run
     from app.services.market_data_service import MarketDataService
 
+    _shared_lab_universe(store)
     repository = MarketDataService(store)
     first, last = repository.date_range("TREND")
     command = {

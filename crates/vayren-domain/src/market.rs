@@ -643,6 +643,21 @@ pub struct MarketState {
     pub price_tick_max: usize,
 }
 
+/// Optional diagnostic trace for live desktop reproduction. Set
+/// `VAYREN_CHART_TRACE=1` and redirect stderr to a file; normal runs never
+/// write anything and pay only one `OnceLock` check.
+static CHART_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub fn chart_trace_enabled() -> bool {
+    *CHART_TRACE.get_or_init(|| std::env::var_os("VAYREN_CHART_TRACE").is_some())
+}
+
+pub fn chart_trace(message: impl std::fmt::Display) {
+    if chart_trace_enabled() {
+        eprintln!("CHART_TRACE {message}");
+    }
+}
+
 impl Default for MarketState {
     fn default() -> Self {
         Self {
@@ -839,6 +854,9 @@ impl MarketState {
         exchange: &str,
         bars: Vec<MarketBar>,
     ) {
+        let before_manual = self.price_manual;
+        let before_first = self.first;
+        let before_count = self.count;
         let mut clean = bars;
         clean.retain(|b| {
             b.open.is_finite()
@@ -876,8 +894,14 @@ impl MarketState {
             self.timeframes.push(self.timeframe.clone());
         }
         self.hover = None;
-        self.price_manual = None;
         if !same_series {
+            // A manual price scale belongs to a SERIES, not to one bar batch.
+            // Clearing it on every same-series snapshot (or on a changed
+            // history length) made a released drag/price-zoom snap back to
+            // auto-fit as soon as the next viewport response arrived. Only a
+            // genuine symbol/timeframe switch may drop it; explicit Reset View
+            // and Price Reset clear it through their own actions.
+            self.price_manual = None;
             // Overlays index into a specific series' bars (positions are bar
             // indices into the OLD window). Carrying them onto a new symbol
             // or timeframe paints stale levels with no live source — the
@@ -896,6 +920,17 @@ impl MarketState {
             self.focused = None;
             self.focused_trade = None;
         }
+        chart_trace(format!(
+            "set_bars symbol={symbol} tf={timeframe} same_series={same_series} \
+             prev_series={previous_series:?} incoming_series={} \
+             total={} before(first={before_first},count={before_count},manual={before_manual:?}) \
+             after(first={},count={},manual={:?})",
+            self.bars_series,
+            self.bars.len(),
+            self.first,
+            self.count,
+            self.price_manual
+        ));
         self.bars = clean;
         if !self.bars.is_empty() {
             self.notice.clear();
@@ -935,6 +970,10 @@ impl MarketState {
             }
             self.status = MarketStatus::Ready;
         }
+        chart_trace(format!(
+            "set_bars_final same_series={same_series} first={} count={} follow={} manual={:?}",
+            self.first, self.count, self.follow_latest, self.price_manual
+        ));
     }
 
     fn initial_count(&self, total: usize) -> usize {
@@ -1445,6 +1484,11 @@ impl MarketState {
                 {
                     return false;
                 }
+                chart_trace(format!(
+                    "WheelZoom x={x_frac} steps={steps} before(first={prev_first},count={prev_count}) \
+                     after(first={},count={})",
+                    self.first, self.count
+                ));
                 self.refresh_crosshair();
                 true
             }
@@ -1484,6 +1528,12 @@ impl MarketState {
                 true
             }
             MarketAction::DragMove(x, y) => {
+                let before = (
+                    self.first,
+                    self.count,
+                    self.follow_latest,
+                    self.price_manual,
+                );
                 let Some((origin_x, origin_y, drag_first, (low, high))) = self.drag_origin else {
                     return false;
                 };
@@ -1505,6 +1555,11 @@ impl MarketState {
                     let shift = span * (f64::from(y) - f64::from(origin_y));
                     self.price_manual = Some((low + shift, high + shift));
                 }
+                chart_trace(format!(
+                    "DragMove pointer=({x},{y}) origin=({origin_x},{origin_y}) \
+                     before={before:?} after=({},{},{},{:?})",
+                    self.first, self.count, self.follow_latest, self.price_manual
+                ));
                 true
             }
             MarketAction::DragEnd => {
@@ -1518,6 +1573,7 @@ impl MarketState {
                 true
             }
             MarketAction::PriceZoom(steps, y_frac) => {
+                let before = self.price_manual;
                 // No-op contract (see WheelZoom): zero/invalid steps or a
                 // degenerate range change nothing and must not rebuild.
                 if !steps.is_finite() || steps == 0.0 || !y_frac.is_finite() {
@@ -1535,6 +1591,10 @@ impl MarketState {
                 let new_span = (span * factor).max(span * 0.01);
                 let new_low = anchor - fraction * new_span;
                 self.price_manual = Some((new_low, new_low + new_span));
+                chart_trace(format!(
+                    "PriceZoom steps={steps} y={y_frac} before={before:?} after={:?}",
+                    self.price_manual
+                ));
                 self.price_manual != prev_manual
             }
             MarketAction::PriceDrag(notches, anchor_frac) => {
@@ -1566,6 +1626,11 @@ impl MarketState {
                 let new_span = (span * factor).max(span * 0.01);
                 let new_low = anchor - fraction * new_span;
                 self.price_manual = Some((new_low, new_low + new_span));
+                chart_trace(format!(
+                    "PriceDrag notches={notches} anchor={anchor_frac} step={step} \
+                     before={prev_manual:?} after={:?}",
+                    self.price_manual
+                ));
                 self.price_drag_active != prev_active || self.price_manual != prev_manual
             }
             MarketAction::PriceDragEnd => {
@@ -5753,6 +5818,96 @@ mod tests {
         assert!(st.apply(MarketAction::PriceZoom(1.0, 0.5)));
         assert!(st.price_manual.is_some());
         assert!(st.apply(MarketAction::PriceReset));
+    }
+
+    #[test]
+    fn same_series_snapshots_keep_manual_price_scale() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(3000));
+        assert!(st.apply(MarketAction::PriceDrag(0.4, 0.5)));
+        let manual = st.price_manual.unwrap();
+        // Normal refresh, one new candle and a changed history length are all
+        // the SAME series: none of them may drop the user's price position.
+        st.set_bars("TEST", "15m", "NSE", bars(3000));
+        assert_eq!(st.price_manual, Some(manual));
+        st.set_bars("TEST", "15m", "NSE", bars(3001));
+        assert_eq!(st.price_manual, Some(manual));
+        st.set_bars("TEST", "15m", "NSE", bars(1200));
+        assert_eq!(st.price_manual, Some(manual));
+    }
+
+    #[test]
+    fn viewport_only_reply_does_not_clear_manual_price_scale() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(3000));
+        assert!(st.apply(MarketAction::PriceDrag(0.4, 0.5)));
+        let manual = st.price_manual.unwrap();
+        apply_snapshot_json(
+            &mut st,
+            &serde_json::json!({
+                "symbol": "TEST", "timeframe": "15m", "status": "ready",
+                "bars_revision": "abc123", "plots_unchanged": true
+            }),
+        );
+        assert_eq!(st.price_manual, Some(manual));
+        assert_eq!(st.bars.len(), 3000);
+    }
+
+    fn bars_json(n: usize) -> serde_json::Value {
+        serde_json::Value::Array(
+            bars(n)
+                .into_iter()
+                .map(|b| {
+                    serde_json::json!({
+                        "time": b.time,
+                        "open": b.open,
+                        "high": b.high,
+                        "low": b.low,
+                        "close": b.close,
+                        "volume": b.volume,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn delayed_full_snapshot_after_drag_keeps_manual_price_scale() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(3000));
+        assert!(st.apply(MarketAction::PriceDrag(0.4, 0.5)));
+        let manual = st.price_manual.unwrap();
+        // A late full snapshot (e.g. the delayed response that used to wipe the
+        // gesture) carries bars but is still the SAME series.
+        let snapshot = serde_json::json!({
+            "selected_symbol": "TEST", "timeframe": "15m", "exchange": "NSE",
+            "status": "ready",
+            "bars": bars_json(3001),
+            "bars_revision": "late-same-series"
+        });
+        apply_snapshot_json(&mut st, &snapshot);
+        assert_eq!(st.price_manual, Some(manual));
+        assert_eq!(st.bars.len(), 3001);
+    }
+
+    #[test]
+    fn symbol_timeframe_and_explicit_resets_clear_manual_price_scale() {
+        let mut st = MarketState::default();
+        st.set_bars("AAA", "15m", "NSE", bars(3000));
+        assert!(st.apply(MarketAction::PriceZoom(1.0, 0.5)));
+        assert!(st.price_manual.is_some());
+        st.set_bars("BBB", "15m", "NSE", bars(3000));
+        assert!(st.price_manual.is_none());
+        st.set_bars("BBB", "1h", "NSE", bars(3000));
+        assert!(st.apply(MarketAction::PriceZoom(1.0, 0.5)));
+        assert!(st.price_manual.is_some());
+        st.set_bars("BBB", "1h", "NSE", bars(3000));
+        assert!(st.price_manual.is_some());
+        assert!(st.apply(MarketAction::PriceReset));
+        assert!(st.price_manual.is_none());
+        assert!(st.apply(MarketAction::PriceZoom(1.0, 0.5)));
+        assert!(st.apply(MarketAction::ResetView));
+        assert!(st.price_manual.is_none());
     }
 
     #[test]

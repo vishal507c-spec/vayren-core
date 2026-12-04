@@ -641,6 +641,10 @@ pub struct LabState {
     pub saved_universe_symbols: Vec<String>,
     pub saved_universe_status: SavedUniverseStatus,
     pub saved_universe_error: String,
+    /// Revision used as the compare-and-swap base for shared-universe writes.
+    pub universe_revision: u64,
+    /// A stale/corrupt shared snapshot blocks run and write actions.
+    pub universe_read_only: bool,
     /// Selector panel open + working draft (draft mirrors the echo while
     /// closed; edits stay local until Apply — same precedent as search).
     pub sym_open: bool,
@@ -682,15 +686,11 @@ impl LabState {
             return false;
         }
         if self.selected != Some(index) {
-            // A switch must never carry the previous strategy's universe or
-            // save status onto the new one. The next snapshot restores the
-            // new strategy's persisted universe.
-            self.saved_universe_symbols.clear();
-            self.saved_universe_status = SavedUniverseStatus::Missing;
-            self.saved_universe_error.clear();
-            self.universe_state = UniverseSaveState::Clean;
-            self.universe_selected.clear();
-            self.sym_draft.clear();
+            // The available list and applied selection are shared across
+            // strategies. Keep an open selector draft isolated from snapshots.
+            if !self.sym_open {
+                self.sym_draft = self.universe_selected.clone();
+            }
         }
         self.selected = Some(index);
         self.tab = 0;
@@ -778,10 +778,17 @@ impl LabState {
             return;
         }
         if self.is_universe_dirty() {
+            if self.universe_read_only {
+                self.universe_state = UniverseSaveState::Error(
+                    "Shared Universe is read-only; save refused".to_string(),
+                );
+                return;
+            }
             self.universe_state = UniverseSaveState::Pending;
             let action = serde_json::json!({
                 "strategy_id": strategy_id,
                 "symbols": self.universe_selected,
+                "expected_revision": self.universe_revision,
             });
             self.queue_action(format!("universe:{action}"));
         }
@@ -1233,9 +1240,6 @@ impl LabState {
     /// toggles and search stay local; Apply updates the draft selection and marks
     /// the strategy dirty for review before saving.
     pub fn interaction_symopen(&mut self) {
-        if self.universe_selected.is_empty() && !self.saved_universe_symbols.is_empty() {
-            self.universe_selected = self.saved_universe_symbols.clone();
-        }
         self.sym_draft = self.universe_selected.clone();
         self.sym_search.clear();
         self.sym_open = true;
@@ -1320,6 +1324,11 @@ impl LabState {
         if self.is_universe_dirty() {
             self.universe_state = UniverseSaveState::Clean;
         }
+        if self.universe_read_only {
+            self.universe_state = UniverseSaveState::Error(
+                "Shared Universe is read-only; restore a valid revision first".to_string(),
+            );
+        }
     }
 
     /// Chip ×: drop one symbol from the draft selection. The removal is committed
@@ -1353,23 +1362,28 @@ impl LabState {
     /// Record the backend's answer for one strategy's universe save. A reply
     /// for a strategy that is no longer selected is ignored (no cross-talk).
     pub fn apply_universe_result(&mut self, strategy_id: &str, saved: bool, error: &str) {
-        let current = self
-            .selected_strategy()
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        if current.is_empty()
-            || (!current.eq_ignore_ascii_case(strategy_id)
-                && current.replace(' ', "-").to_lowercase()
-                    != strategy_id.replace(' ', "-").to_lowercase())
-        {
-            return;
-        }
+        self.apply_universe_result_with_revision(strategy_id, saved, error, None);
+    }
+
+    pub fn apply_universe_result_with_revision(
+        &mut self,
+        strategy_id: &str,
+        saved: bool,
+        error: &str,
+        revision: Option<u64>,
+    ) {
+        // Replies describe the single shared selection and are independent of
+        // whichever strategy happens to be selected when the write completes.
+        let _ = strategy_id;
         self.universe_state = if saved {
             UniverseSaveState::Saved
         } else {
             UniverseSaveState::Error(error.to_string())
         };
         if saved {
+            // The backend persists canonical identities; mirror that in the
+            // optimistic echo so chips never show a different value than the
+            // revision the next snapshot will load.
             self.saved_universe_symbols = self
                 .universe_selected
                 .iter()
@@ -1377,6 +1391,8 @@ impl LabState {
                 .map(|s| normalize_to_canonical_nse(s))
                 .collect();
             self.universe_selected = self.saved_universe_symbols.clone();
+            self.universe_revision =
+                revision.unwrap_or_else(|| self.universe_revision.saturating_add(1));
             self.saved_universe_status = if self.saved_universe_symbols.is_empty() {
                 SavedUniverseStatus::Empty
             } else {
@@ -1482,6 +1498,10 @@ impl LabState {
 
     pub fn start_run(&mut self) -> bool {
         if !self.engine_wired || self.selected.is_none() {
+            return false;
+        }
+        // No valid shared snapshot (missing, stale, read-only) means no run.
+        if self.universe_read_only || self.universe_selected.is_empty() {
             return false;
         }
         self.run = RunState::Running;
@@ -3690,12 +3710,17 @@ mod tests {
     }
 
     #[test]
-    fn reply_for_a_different_strategy_is_ignored() {
+    fn reply_for_a_different_strategy_still_describes_the_shared_selection() {
         let mut st = two_strategy_state();
         st.apply_universe_result("OBR", true, "");
         st.selected = Some(1);
+        // The reply describes ONE shared selection, so a strategy switch while
+        // the write is in flight must not lose its outcome.
         st.apply_universe_result("OBR", false, "late reply");
-        assert_eq!(st.universe_save_state(), &UniverseSaveState::Saved);
+        assert_eq!(
+            st.universe_save_state(),
+            &UniverseSaveState::Error("late reply".into())
+        );
     }
 
     #[test]
@@ -3713,27 +3738,26 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_restores_each_strategys_saved_universe_on_switch() {
+    fn every_strategy_sees_the_same_shared_universe_after_switch() {
         let mut st = two_strategy_state();
-        let alpha = r#"{"saved_universe":{"state":"ok","symbols":["NSE:RELIANCE"],"error":""}}"#;
-        let beta =
-            r#"{"saved_universe":{"state":"ok","symbols":["NSE:INFY","NSE:TCS"],"error":""}}"#;
-        apply_snapshot_json(&mut st, &serde_json::from_str(alpha).unwrap());
-        assert_eq!(st.saved_universe_symbols, vec!["NSE:RELIANCE".to_string()]);
-        assert_eq!(st.saved_universe_status, SavedUniverseStatus::Ok);
-
-        st.select(1);
-        assert!(
-            st.saved_universe_symbols.is_empty(),
-            "switch must not carry Alpha's chips"
-        );
-        apply_snapshot_json(&mut st, &serde_json::from_str(beta).unwrap());
+        let shared =
+            r#"{"saved_universe":{"state":"ok","symbols":["NSE:RELIANCE","NSE:TCS"],"error":""}}"#;
+        apply_snapshot_json(&mut st, &serde_json::from_str(shared).unwrap());
         assert_eq!(
             st.saved_universe_symbols,
-            vec!["NSE:INFY".to_string(), "NSE:TCS".to_string()]
+            vec!["NSE:RELIANCE".to_string(), "NSE:TCS".to_string()]
         );
+        assert_eq!(st.saved_universe_status, SavedUniverseStatus::Ok);
+
+        // A strategy switch must not swap or clear the shared selection.
+        st.select(1);
+        assert_eq!(
+            st.saved_universe_symbols,
+            vec!["NSE:RELIANCE".to_string(), "NSE:TCS".to_string()]
+        );
+        assert_eq!(st.universe_selected, vec!["NSE:RELIANCE", "NSE:TCS"]);
         let view = project(&st);
-        assert_eq!(view.saved_universe_chips, vec!["NSE:INFY", "NSE:TCS"]);
+        assert_eq!(view.saved_universe_chips, vec!["NSE:RELIANCE", "NSE:TCS"]);
         assert_eq!(view.universe_count_line, "2 stocks saved");
     }
 
@@ -3834,23 +3858,34 @@ mod tests {
         );
         assert_eq!(saved_view.universe_exchange, "NSE");
 
-        // 5. Switching to Strategy 1 keeps universes isolated (no leak)
+        // 5. Switching strategy keeps the ONE shared selection visible.
         st.select(1);
-        assert!(st.saved_universe_symbols.is_empty());
-        assert!(st.universe_selected.is_empty());
+        assert_eq!(st.saved_universe_symbols, vec!["NSE:RELIANCE", "NSE:TCS"]);
+        assert_eq!(st.universe_selected, vec!["NSE:RELIANCE", "NSE:TCS"]);
         assert!(!st.is_dirty());
         let strat1_view = project(&st);
-        assert_eq!(strat1_view.universe_count_line, "No stocks saved");
-        assert!(strat1_view.saved_universe_chips.is_empty());
+        assert_eq!(strat1_view.universe_count_line, "2 stocks saved");
+        assert_eq!(
+            strat1_view.saved_universe_chips,
+            vec!["NSE:RELIANCE", "NSE:TCS"]
+        );
 
-        // 6. Loading Strategy 1's saved universe
-        let beta = r#"{"saved_universe":{"state":"ok","symbols":["NSE:INFY"],"error":""}}"#;
-        apply_snapshot_json(&mut st, &serde_json::from_str(beta).unwrap());
-        assert_eq!(st.saved_universe_symbols, vec!["NSE:INFY".to_string()]);
-        assert_eq!(st.universe_selected, vec!["NSE:INFY".to_string()]);
+        // 6. The next snapshot carries the same shared list, never a
+        //    strategy-local copy.
+        let echoed_shared =
+            r#"{"saved_universe":{"state":"ok","symbols":["NSE:RELIANCE","NSE:TCS"],"error":""}}"#;
+        apply_snapshot_json(&mut st, &serde_json::from_str(echoed_shared).unwrap());
+        assert_eq!(
+            st.saved_universe_symbols,
+            vec!["NSE:RELIANCE".to_string(), "NSE:TCS".to_string()]
+        );
+        assert_eq!(st.universe_selected, vec!["NSE:RELIANCE", "NSE:TCS"]);
         let strat1_saved_view = project(&st);
-        assert_eq!(strat1_saved_view.universe_count_line, "1 stock saved");
-        assert_eq!(strat1_saved_view.saved_universe_chips, vec!["NSE:INFY"]);
+        assert_eq!(strat1_saved_view.universe_count_line, "2 stocks saved");
+        assert_eq!(
+            strat1_saved_view.saved_universe_chips,
+            vec!["NSE:RELIANCE", "NSE:TCS"]
+        );
     }
 
     #[test]
@@ -3888,6 +3923,53 @@ mod tests {
         assert_eq!(st.universe_save_state(), &UniverseSaveState::Saved);
         assert_eq!(st.saved_universe_symbols, vec!["NSE:TCS".to_string()]);
         assert!(!st.is_dirty());
+    }
+
+    #[test]
+    fn save_sends_the_base_revision_and_adopts_the_reply_revision() {
+        let mut st = two_strategy_state();
+        let snap = r#"{"universe":{"symbols":["RELIANCE","TCS","INFY"],"selected":["RELIANCE"],"revision":4}}"#;
+        apply_snapshot_json(&mut st, &serde_json::from_str(snap).unwrap());
+        assert_eq!(st.universe_revision, 4);
+
+        st.interaction_symopen();
+        st.interaction_symtoggle("TCS");
+        st.interaction_symapply();
+        st.interaction_save();
+        let actions = st.drain_universe_actions();
+        assert!(actions[0].contains(r#""expected_revision":4"#));
+
+        st.apply_universe_result_with_revision("OBR", true, "", Some(5));
+        assert_eq!(st.universe_revision, 5);
+        assert_eq!(st.universe_save_state(), &UniverseSaveState::Saved);
+    }
+
+    #[test]
+    fn stale_shared_snapshot_blocks_run_and_save_until_recovered() {
+        let mut st = two_strategy_state();
+        st.engine_wired = true;
+        let snap = r#"{"universe":{"symbols":["RELIANCE"],"selected":["RELIANCE"],"revision":2,"read_only":true,"error":"current.json is corrupt"}}"#;
+        apply_snapshot_json(&mut st, &serde_json::from_str(snap).unwrap());
+        assert!(st.universe_read_only);
+        assert!(!st.start_run());
+        assert_eq!(st.run, RunState::Ready);
+
+        st.interaction_symopen();
+        st.interaction_symtoggle("RELIANCE");
+        st.interaction_symapply();
+        st.interaction_save();
+        assert!(st.drain_universe_actions().is_empty());
+        assert!(matches!(
+            st.universe_save_state(),
+            UniverseSaveState::Error(_)
+        ));
+
+        // A healthy snapshot clears the block.
+        let recovered =
+            r#"{"universe":{"symbols":["RELIANCE"],"selected":["RELIANCE"],"revision":3}}"#;
+        apply_snapshot_json(&mut st, &serde_json::from_str(recovered).unwrap());
+        assert!(!st.universe_read_only);
+        assert!(st.start_run());
     }
 
     #[test]
@@ -4174,6 +4256,7 @@ mod tests {
         let mut st = state_with_obr();
         st.select(0);
         st.engine_wired = true;
+        st.universe_selected = vec!["RELIANCE".into()];
         assert!(st.start_run());
         assert_eq!(project(&st).state_label, "● RUNNING…");
         st.apply_result(results());
@@ -4638,11 +4721,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_universe_echo_never_wipes_the_local_selection() {
-        // The bridge only re-sends symbols on a strategy SELECT, so every
-        // other snapshot echoes an empty universe. Adopting it would drop the
-        // user's picks and the next RUN would gather no symbols at all
-        // (a failed run with an empty ranking table).
+    fn explicit_empty_universe_echo_is_a_clear_but_absence_is_not() {
+        // The shared snapshot always carries `selected`, including an
+        // intentional empty selection. An ABSENT field is the only case that
+        // must preserve the local echo (older/partial payloads).
         let mut st = state_with_obr();
         st.universe_symbols = vec!["RELIANCE".into(), "TCS".into()];
         st.interaction_symopen();
@@ -4656,10 +4738,10 @@ mod tests {
         )
         .unwrap();
         apply_snapshot_json(&mut st, &empty_echo);
-        assert_eq!(st.universe_selected, vec!["RELIANCE".to_string()]);
-        assert_eq!(st.cfg_universe_csv, "RELIANCE");
-        assert_eq!(st.sym_draft, vec!["RELIANCE".to_string()]);
-        // A NON-empty echo is the backend truth and still wins.
+        assert!(st.universe_selected.is_empty());
+        assert!(st.cfg_universe_csv.is_empty());
+        assert!(st.sym_draft.is_empty());
+        // A non-empty echo is the backend truth and wins.
         let real_echo: serde_json::Value = serde_json::from_str(
             r#"{"cfg_edit":{"universe_csv":"TCS"},
                 "universe":{"symbols":["RELIANCE","TCS"],"selected":["TCS"]}}"#,
@@ -4668,7 +4750,13 @@ mod tests {
         apply_snapshot_json(&mut st, &real_echo);
         assert_eq!(st.universe_selected, vec!["TCS".to_string()]);
         assert_eq!(st.cfg_universe_csv, "TCS");
-        // An explicit local clear still clears (absence is not a clear).
+        // No `selected` key at all: keep what is already applied.
+        let absent_echo: serde_json::Value =
+            serde_json::from_str(r#"{"universe":{"symbols":["RELIANCE","TCS"]}}"#).unwrap();
+        apply_snapshot_json(&mut st, &absent_echo);
+        assert_eq!(st.universe_selected, vec!["TCS".to_string()]);
+        assert_eq!(st.cfg_universe_csv, "TCS");
+        // An explicit local clear still clears.
         st.interaction_symopen();
         st.interaction_symclear();
         st.interaction_symapply();
@@ -5117,7 +5205,10 @@ mod tests {
         st.interaction_save();
         assert_eq!(
             st.pending_actions,
-            vec![r#"universe:{"strategy_id":"OBR","symbols":["TCS","INFY"]}"#.to_string()]
+            vec![
+                r#"universe:{"expected_revision":0,"strategy_id":"OBR","symbols":["TCS","INFY"]}"#
+                    .to_string()
+            ]
         );
         // Close discards local edits back to the (newly applied) echo.
         st.interaction_symopen();
@@ -6634,8 +6725,8 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
                     .collect()
             })
             .unwrap_or_default();
-        // Same rule as cfg_edit.universe_csv: an empty `selected` echo is
-        // absence (the backend was never told), never a clear.
+        // Shared snapshots always contain selected, including an intentional
+        // empty selection. Preserve compatibility only when the field is absent.
         let echoed_selected: Vec<String> = universe
             .get("selected")
             .and_then(|v| v.as_array())
@@ -6646,9 +6737,27 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
                     .collect()
             })
             .unwrap_or_default();
-        if !echoed_selected.is_empty() {
+        if universe
+            .get("selected")
+            .and_then(|v| v.as_array())
+            .is_some()
+        {
             state.universe_selected = echoed_selected;
+            state.cfg_universe_csv = state.universe_selected.join(",");
+            state.cfg_universe_count = state.universe_selected.len();
         }
+        state.universe_revision = universe
+            .get("revision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(state.universe_revision);
+        state.universe_read_only = universe
+            .get("read_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || universe
+                .get("stale")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         // Draft tracks the applied echo while the panel is closed, so the
         // selector always opens on the truth (never stale).
         if !state.sym_open {
@@ -6695,9 +6804,11 @@ fn apply_saved_universe_json(state: &mut LabState, value: &serde_json::Value) {
     let was_dirty = state.is_universe_dirty();
     state.saved_universe_symbols = symbols;
     if state.universe_state != UniverseSaveState::Pending && !was_dirty {
-        state.universe_selected = state.saved_universe_symbols.clone();
-        state.cfg_universe_csv = state.universe_selected.join(",");
-        state.cfg_universe_count = state.universe_selected.len();
+        if value.get("universe").is_none() {
+            state.universe_selected = state.saved_universe_symbols.clone();
+            state.cfg_universe_csv = state.universe_selected.join(",");
+            state.cfg_universe_count = state.universe_selected.len();
+        }
         if !state.sym_open {
             state.sym_draft = state.universe_selected.clone();
         }

@@ -1,8 +1,4 @@
-"""Strategy Lab snapshot restores each strategy's SAVED NSE universe.
-
-Exercises the real ``headless._lab_snapshot`` against a real strategy library
-directory and the real universe store. Nothing here runs a backtest or trades.
-"""
+"""Lab snapshot: one shared stock list for every strategy (no per-strategy copy)."""
 
 from __future__ import annotations
 
@@ -16,13 +12,17 @@ if str(ROOT / "src") not in sys.path:
 
 import pytest  # noqa: E402
 
-import app.headless as headless  # noqa: E402
+from app import headless  # noqa: E402
 from app.services.lab_universe_service import LabUniverseService  # noqa: E402
 from strategy.instrument_master import MIN_PLAUSIBLE_EQUITIES, refresh_catalog  # noqa: E402
 from strategy.instrument_registry import reset_instrument_registry  # noqa: E402
 
 STRATEGY_SOURCE = """
-from strategy.models import *  # noqa
+class Alpha:
+    name = "Alpha"
+
+    def on_bar(self, view, state):
+        return None
 """
 
 
@@ -58,6 +58,8 @@ def dirs(tmp_path: Path) -> tuple[str, str]:
     strategy_dir = tmp_path / "strategies"
     data_dir.mkdir()
     strategy_dir.mkdir()
+    for symbol in ("RELIANCE", "TCS", "INFY"):
+        (data_dir / f"{symbol}.db").touch()
     (strategy_dir / "Alpha.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
     (strategy_dir / "Beta.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
     return str(data_dir), str(strategy_dir)
@@ -67,6 +69,7 @@ def dirs(tmp_path: Path) -> tuple[str, str]:
 def lab(dirs: tuple[str, str]) -> LabUniverseService:
     svc = LabUniverseService(dirs[0])
     refresh_catalog(svc._catalog_path, fetch=_master_payload)
+    svc.shared_universe()
     return svc
 
 
@@ -75,62 +78,75 @@ def _snap(dirs: tuple[str, str], name: str) -> dict:
     return headless._lab_snapshot(strategy_dir, {"strategy": name}, None, data_dir=data_dir)
 
 
-def test_missing_universe_reports_missing_not_a_global_list(dirs):
+def test_missing_shared_universe_is_not_a_fallback_list(tmp_path):
+    data_dir = tmp_path / "empty"
+    data_dir.mkdir()
+    strategy_dir = tmp_path / "strategies"
+    strategy_dir.mkdir()
+    (strategy_dir / "Alpha.py").write_text(STRATEGY_SOURCE, encoding="utf-8")
+    snap = headless._lab_snapshot(
+        str(strategy_dir), {"strategy": "Alpha"}, None, data_dir=str(data_dir)
+    )
+    assert snap["saved_universe"]["state"] == "missing"
+    assert snap["saved_universe"]["symbols"] == []
+    assert snap["universe"]["symbols"] == []
+    assert snap["shared_universe"]["read_only"] is False
+
+
+def test_every_strategy_sees_the_same_list_and_selection(dirs, lab):
+    lab.save("Alpha", ["RELIANCE", "TCS"])
+
+    alpha = _snap(dirs, "Alpha")
+    beta = _snap(dirs, "Beta")
+    assert alpha["universe"]["symbols"] == beta["universe"]["symbols"]
+    assert (
+        alpha["universe"]["selected"]
+        == beta["universe"]["selected"]
+        == [
+            "NSE:RELIANCE",
+            "NSE:TCS",
+        ]
+    )
+    # Selected/available never become the run echo of another strategy.
+    assert alpha["config"]["universe"] == "NSE:RELIANCE, NSE:TCS"
+
+
+def test_explicit_empty_selection_is_a_real_state(dirs, lab):
+    lab.save("Alpha", ["RELIANCE"])
+    lab.save("Alpha", [])
+    snap = _snap(dirs, "Alpha")
+    assert snap["saved_universe"]["state"] == "ok"
+    assert snap["universe"]["selected"] == []
+    assert snap["config"]["universe"] == "NO UNIVERSE"
+
+
+def test_corrupt_revision_pointer_is_read_only_for_every_strategy(dirs, lab):
+    lab.save("Alpha", ["RELIANCE"])
+    current = Path(dirs[0]) / "live" / "research_universe" / "current.json"
+    current.write_text("{not json", encoding="utf-8")
+    snap = _snap(dirs, "Alpha")
+    assert snap["universe"]["read_only"] is True
+    assert snap["universe"]["error"]
+    assert snap["saved_universe"]["read_only"] is True
+
+
+def test_unreadable_shared_store_reports_error_state(dirs, monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("store offline")
+
+    monkeypatch.setattr(
+        "app.services.lab_universe_service.LabUniverseService.shared_snapshot", boom
+    )
     snap = _snap(dirs, "Alpha")
     assert snap["saved_universe"]["state"] == "missing"
     assert snap["saved_universe"]["symbols"] == []
 
 
-def test_switching_strategies_restores_each_saved_universe(dirs, lab):
-    lab.save("Alpha", ["RELIANCE"])
-    lab.save("Beta", ["INFY", "TCS"])
-
-    alpha = _snap(dirs, "Alpha")
-    assert alpha["selected_name"] == "Alpha"
-    assert alpha["saved_universe"]["symbols"] == ["NSE:RELIANCE"]
-
-    beta = _snap(dirs, "Beta")
-    assert beta["selected_name"] == "Beta"
-    assert beta["saved_universe"]["symbols"] == ["NSE:INFY", "NSE:TCS"]
-
-    back = _snap(dirs, "Alpha")
-    assert back["saved_universe"]["symbols"] == ["NSE:RELIANCE"]
-
-
-def test_cleared_universe_is_empty_state(dirs, lab):
-    lab.save("Alpha", ["RELIANCE"])
-    lab.save("Alpha", [])
-    snap = _snap(dirs, "Alpha")
-    assert snap["saved_universe"]["state"] == "empty"
-    assert snap["saved_universe"]["symbols"] == []
-
-
-def test_corrupt_store_reports_empty_not_another_strategy(dirs, lab):
-    lab.save("Alpha", ["RELIANCE"])
-    store_path = Path(dirs[0]) / "live" / "strategy_universes.json"
-    store_path.write_text("{not json", encoding="utf-8")
-    snap = _snap(dirs, "Alpha")
-    assert snap["saved_universe"]["symbols"] == []
-    assert snap["saved_universe"]["state"] in ("missing", "error", "empty")
-
-
-def test_unreadable_service_reports_error_state(dirs, monkeypatch):
-    def boom(*_args, **_kwargs):
-        raise RuntimeError("store offline")
-
-    monkeypatch.setattr("app.services.lab_universe_service.LabUniverseService.saved_universe", boom)
-    snap = _snap(dirs, "Alpha")
-    assert snap["saved_universe"]["state"] == "error"
-    assert "store offline" in snap["saved_universe"]["error"]
-    assert snap["saved_universe"]["symbols"] == []
-
-
-def test_code_save_never_overwrites_the_universe(dirs, lab):
+def test_code_save_never_overwrites_the_shared_universe(dirs, lab):
     lab.save("Alpha", ["RELIANCE", "TCS"])
-    store_path = Path(dirs[0]) / "live" / "strategy_universes.json"
+    store_path = Path(dirs[0]) / "live" / "research_universe" / "current.json"
     before = store_path.read_text(encoding="utf-8")
 
-    # Strategy code is written through the save_lab_strategy command path.
     strategy_dir = Path(dirs[1])
     (strategy_dir / "Alpha.py").write_text(STRATEGY_SOURCE + "# edited\n", encoding="utf-8")
     headless._LAB_ROWS_CACHE.clear()
@@ -138,7 +154,7 @@ def test_code_save_never_overwrites_the_universe(dirs, lab):
 
     assert store_path.read_text(encoding="utf-8") == before
     snap = _snap(dirs, "Alpha")
-    assert snap["saved_universe"]["symbols"] == ["NSE:RELIANCE", "NSE:TCS"]
+    assert snap["universe"]["selected"] == ["NSE:RELIANCE", "NSE:TCS"]
 
 
 def test_code_save_branch_never_touches_the_universe_store():
@@ -148,12 +164,14 @@ def test_code_save_branch_never_touches_the_universe_store():
     branch = source[start:end]
     assert "write_text" in branch
     assert "universe" not in branch.lower()
-    assert "StrategyUniverseStore" not in branch
+    assert "ResearchUniverseStore" not in branch
 
 
-def test_store_file_is_versioned_and_strategy_keyed(dirs, lab):
+def test_shared_store_file_is_versioned_and_not_per_strategy(dirs, lab):
     lab.save("Alpha", ["RELIANCE"])
-    store_path = Path(dirs[0]) / "live" / "strategy_universes.json"
+    store_path = Path(dirs[0]) / "live" / "research_universe" / "revisions" / "000002.json"
     data = json.loads(store_path.read_text(encoding="utf-8"))
-    assert data["kind"] == "vayren.strategy_universes"
-    assert list(data["universes"]) == ["Alpha"]
+    assert data["kind"] == "vayren.research_universe"
+    assert data["version"] == 1
+    assert data["selected"] == ["NSE:RELIANCE"]
+    assert "universes" not in data

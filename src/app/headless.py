@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -143,6 +144,44 @@ def _bar_to_dict(bar) -> dict:
     }
 
 
+def _bars_revision(bars: Sequence[Any]) -> str:
+    """Compact identity of one bar series, shared by full and viewport replies.
+
+    A viewport-only answer carries no bars, so the native side needs a cheap
+    proof that the cached series it is styling is still the series the backend
+    sees. Hashing every OHLCV field (not just ``len(bars)``) means a rewritten
+    or appended candle can never be silently skipped by a viewport refresh.
+    The hash is computed from the already-loaded tuple — no extra SQLite read
+    and no JSON serialization.
+    """
+    if not bars:
+        return ""
+    digest = hashlib.blake2b(digest_size=8)
+    digest.update(str(len(bars)).encode("ascii"))
+    for bar in bars:
+        digest.update(
+            f"|{bar.timestamp!r}|{bar.open!r}|{bar.high!r}|{bar.low!r}|"
+            f"{bar.close!r}|{bar.volume!r}".encode()
+        )
+    return digest.hexdigest()
+
+
+# Compact identity of the last full bar snapshot, reused by viewport-only
+# replies. Key: (symbol, timeframe, limit). No bars are stored here.
+_MARKET_BARS_CONTEXT: dict[tuple[str, str, int | None], dict[str, Any]] = {}
+
+
+def _store_market_bars_context(
+    symbol: str, timeframe: str, limit: int | None, bars: Sequence[Any]
+) -> None:
+    _MARKET_BARS_CONTEXT[(symbol.upper(), timeframe.lower(), limit)] = {
+        "count": len(bars),
+        "first": str(bars[0].timestamp) if bars else "",
+        "last": str(bars[-1].timestamp) if bars else "",
+        "revision": _bars_revision(bars),
+    }
+
+
 def _market_repository(data_dir: str | Path) -> Any | None:
     """Resolve the canonical market-data service, or None when unavailable.
 
@@ -236,6 +275,7 @@ def _empty_market_snapshot(
         "timeframe": "",
         "exchange": "",
         "bars": [],
+        "bars_revision": "",
         "strategies": list(strategies or []),
         "strategy_stocks": list(strategy_stocks or []),
         "strategy_markers": [],
@@ -273,6 +313,10 @@ def _merge_strategy_overlay(
     strategy_dir: str,
     command: dict,
     strategy_service: Any | None = None,
+    bar_count: int | None = None,
+    first_timestamp: str | None = None,
+    last_timestamp: str | None = None,
+    bars_revision: str | None = None,
 ) -> dict[str, Any]:
     """Attach compiled universal PlotEvent overlays and status to a snapshot."""
     from app.services.market_strategy_service import MarketStrategyService
@@ -313,6 +357,10 @@ def _merge_strategy_overlay(
             strategy_dir=strategy_dir,
             visible_start=int(vis_start) if isinstance(vis_start, int) else None,
             visible_end=int(vis_end) if isinstance(vis_end, int) else None,
+            bar_count=bar_count,
+            first_timestamp=first_timestamp,
+            last_timestamp=last_timestamp,
+            bars_revision=bars_revision,
         )
         # Keep non-strategy built-in indicators intact when no strategy was added or removed.
         if not overlay.get("indicators") and not overlay.get("removed_indicators"):
@@ -322,6 +370,73 @@ def _merge_strategy_overlay(
             overlay.pop("removed_indicators", None)
         snapshot.update(overlay)
     return snapshot
+
+
+def _viewport_update(
+    repository: Any,
+    command: dict,
+    strategy_dir: str,
+    strategy_service: Any | None = None,
+) -> dict[str, Any]:
+    """Light answer to a pure viewport change.
+
+    No bars, no watchlist quotes and no download/broker state: only the
+    overlay diff compiled for the requested visible window plus enough
+    context for the native side to reject a stale reply. A real bar-data
+    change is signalled through ``bars_revision`` and makes the host issue
+    a full snapshot instead of trusting these overlays.
+    """
+    symbol = str(command.get("symbol") or "").strip().upper()
+    timeframe = str(command.get("timeframe") or "").strip()
+    limit = command.get("limit")
+    try:
+        limit = int(limit) if limit is not None else None
+    except (TypeError, ValueError):
+        limit = None
+    context = _MARKET_BARS_CONTEXT.get((symbol.upper(), timeframe.lower(), limit))
+    if context is not None:
+        # The authoritative full snapshot already loaded and hashed these bars.
+        # A viewport change must NOT re-read or re-sort the whole history.
+        bar_count = int(context["count"])
+        first_ts = str(context["first"])
+        last_ts = str(context["last"])
+        revision = str(context["revision"])
+        bars: Sequence[Any] = ()
+    else:
+        bars = ()
+        if repository is not None and symbol:
+            try:
+                bars = repository.get_bars(symbol, timeframe, limit)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Viewport bars unavailable for %s %s: %s", symbol, timeframe, exc)
+        _store_market_bars_context(symbol, timeframe, limit, bars)
+        context = _MARKET_BARS_CONTEXT[(symbol.upper(), timeframe.lower(), limit)]
+        bar_count = int(context["count"])
+        first_ts = str(context["first"])
+        last_ts = str(context["last"])
+        revision = str(context["revision"])
+    overlay = _merge_strategy_overlay(
+        {},
+        symbol=symbol,
+        timeframe=timeframe,
+        bars=bars,
+        strategy_dir=strategy_dir,
+        command=command,
+        strategy_service=strategy_service,
+        bar_count=bar_count,
+        first_timestamp=first_ts,
+        last_timestamp=last_ts,
+        bars_revision=revision,
+    )
+    overlay.pop("run_record", None)
+    overlay["status"] = "ready" if bar_count else "empty"
+    overlay["bars_revision"] = revision
+    overlay["symbol"] = symbol
+    overlay["timeframe"] = timeframe
+    overlay["generation"] = int(command.get("generation") or 0)
+    overlay["visible_start"] = command.get("visible_start")
+    overlay["visible_end"] = command.get("visible_end")
+    return overlay
 
 
 def _market_snapshot(
@@ -459,7 +574,9 @@ def _market_snapshot(
         "timeframe": timeframe,
         "exchange": "",
         "bars": [_bar_to_dict(bar) for bar in bars],
+        "bars_revision": _bars_revision(bars),
     }
+    _store_market_bars_context(symbol, timeframe, limit, bars)
     return _merge_strategy_overlay(
         snap,
         symbol=symbol,
@@ -1834,6 +1951,7 @@ def _lab_workspace(
     command: dict,
     rows: list[dict] | None = None,
     repository: Any = None,
+    data_dir: str | None = None,
 ) -> dict:
     """Workspace detail for the selected strategy (parity keys for LabState).
 
@@ -1856,16 +1974,24 @@ def _lab_workspace(
     registry = get_strategy_registry()
     strat_def = registry.get(selected) if (selected and registry.contains(selected)) else None
 
-    # Universe: the selected strategy's configured symbols are the authority
-    if strat_def and strat_def.symbols:
-        universe_symbols = list(strat_def.symbols)
-        universe_error = ""
-    else:
-        universe_symbols, universe_error = _lab_universe(repository)
+    # The shared Lab Universe is the sole authority. Strategy definitions and
+    # the legacy per-strategy LIVE store are deliberately not fallbacks.
+    shared = {"symbols": [], "selected": [], "error": "shared Universe unavailable"}
+    if data_dir:
+        try:
+            from app.services.lab_universe_service import LabUniverseService
+
+            shared = LabUniverseService(data_dir).shared_snapshot()
+        except Exception as exc:  # noqa: BLE001
+            shared["error"] = f"shared Universe unavailable: {exc}"
+    universe_symbols = list(shared.get("symbols") or [])
+    universe_error = str(shared.get("error") or "")
 
     universe_upper = {str(s).strip().upper() for s in universe_symbols}
     universe_clean = {s.split(":")[-1] for s in universe_upper}
-    requested_symbols = command.get("symbols") or []
+    requested_symbols = command.get("symbols")
+    if requested_symbols is None:
+        requested_symbols = shared.get("selected") or []
     if isinstance(requested_symbols, str):
         requested_symbols = [s.strip() for s in requested_symbols.split(",") if s.strip()]
     normalized = [str(s).strip().upper() for s in requested_symbols if str(s).strip()]
@@ -1959,7 +2085,18 @@ def _lab_workspace(
             "capital": capital_value,
             "config_error": "; ".join(notes),
         },
-        "universe": {"symbols": universe_symbols, "selected": selected_symbols},
+        "universe": {
+            "symbols": universe_symbols,
+            "selected": selected_symbols,
+            "revision": int(shared.get("revision") or 0),
+            "fingerprint": str(shared.get("fingerprint") or ""),
+            "selection_fingerprint": str(shared.get("selection_fingerprint") or ""),
+            "read_only": bool(shared.get("read_only")),
+            "stale": bool(shared.get("stale")),
+            "error": universe_error,
+            "unresolved": list(shared.get("unresolved") or []),
+        },
+        "shared_universe": shared,
         "metadata": strat_def.metadata_dict if strat_def else {},
         "details": strat_def.metadata_dict if strat_def else {},
         "results": None,
@@ -2049,18 +2186,27 @@ def _lab_snapshot(
     workspace opens populated from the same canonical market-data service
     the Chart uses. Nothing has been run, so results stay None.
 
-    The selected strategy's saved NSE stock universe is attached as
-    ``saved_universe`` (per strategy, read from the universe store). Strategy
-    code is never written to that store, so this block is the stock authority.
+    The shared research Universe is attached as ``universe`` (available +
+    selection + revision) and its selection is mirrored under the compatibility
+    key ``saved_universe``. Both are the same object for every strategy; no
+    per-strategy list is read. Strategy code is never written to that store.
     """
     try:
         rows = _lab_library_rows(strategy_dir)
     except Exception as exc:  # noqa: BLE001
         return {"strategies": [], "error": str(exc)}
-    snapshot = _lab_workspace(strategy_dir, command or {}, rows, repository)
+    snapshot = _lab_workspace(strategy_dir, command or {}, rows, repository, data_dir=data_dir)
     snapshot["strategies"] = rows
-    selected = str(snapshot.get("selected_name") or "")
-    snapshot["saved_universe"] = _lab_saved_universe(data_dir, selected)
+    shared = snapshot.get("shared_universe") or {}
+    # Compatibility name for the Rust projection. It carries the same shared
+    # object for every strategy, never a strategy-local copy.
+    snapshot["saved_universe"] = {
+        "state": shared.get("state", "missing"),
+        "symbols": list(shared.get("selected") or []),
+        "error": shared.get("error", ""),
+        "revision": int(shared.get("revision") or 0),
+        "read_only": bool(shared.get("read_only")),
+    }
     return snapshot
 
 
@@ -2084,7 +2230,7 @@ def _lab_run(
         rows = _lab_library_rows(strategy_dir)
     except Exception as exc:  # noqa: BLE001
         return {"strategies": [], "error": str(exc)}
-    workspace = _lab_workspace(strategy_dir, command, rows, repository)
+    workspace = _lab_workspace(strategy_dir, command, rows, repository, data_dir=data_dir)
     workspace["strategies"] = rows
     strategy_name = str(command.get("strategy") or workspace.get("selected_name") or "").strip()
     if not strategy_name:
@@ -2107,15 +2253,6 @@ def _lab_run(
         workspace["run"] = "failed"
         workspace["cfg_edit"]["config_error"] = "No universe: select at least one symbol"
         return workspace
-    timeframe = str(command.get("timeframe") or "").strip() or None
-    if timeframe is None:
-        timeframe = workspace.get("cfg_edit", {}).get("timeframe") or None
-    start = str(command.get("start") or "").strip() or None
-    end = str(command.get("end") or "").strip() or None
-    if start is None:
-        start = workspace.get("cfg_edit", {}).get("dates_start") or None
-    if end is None:
-        end = workspace.get("cfg_edit", {}).get("dates_end") or None
     capital_raw = command.get("capital", _LAB_DEFAULT_CAPITAL)
     try:
         capital = float(capital_raw)
@@ -2129,6 +2266,33 @@ def _lab_run(
             f"Invalid capital {capital_raw!r}: must be a positive number"
         )
         return workspace
+    shared = workspace.get("shared_universe") or {}
+    if shared.get("state") != "ok" or shared.get("read_only"):
+        workspace["run"] = "failed"
+        workspace["cfg_edit"]["config_error"] = str(
+            shared.get("error") or "Shared Universe is not available for research runs."
+        )
+        return workspace
+
+    def _bare_symbols(values: list[str]) -> list[str]:
+        return [str(value).strip().upper().split(":")[-1] for value in values]
+
+    if _bare_symbols(symbols) != _bare_symbols(list(shared.get("selected") or [])):
+        workspace["run"] = "failed"
+        workspace["cfg_edit"]["config_error"] = (
+            "Run selection is stale or differs from the applied shared selection. "
+            "Reopen the selector and Apply the intended selection."
+        )
+        return workspace
+    timeframe = str(command.get("timeframe") or "").strip() or None
+    if timeframe is None:
+        timeframe = workspace.get("cfg_edit", {}).get("timeframe") or None
+    start = str(command.get("start") or "").strip() or None
+    end = str(command.get("end") or "").strip() or None
+    if start is None:
+        start = workspace.get("cfg_edit", {}).get("dates_start") or None
+    if end is None:
+        end = workspace.get("cfg_edit", {}).get("dates_end") or None
     mode = str(command.get("mode") or workspace.get("mode") or "buy").strip().lower()
     try:
         from app.progress import RunProgress
@@ -2137,6 +2301,29 @@ def _lab_run(
         workspace["run"] = "failed"
         workspace["cfg_edit"]["config_error"] = f"lab backend unavailable: {exc}"
         return workspace
+    try:
+        from app.services.lab_universe_service import LabUniverseService
+
+        raw_parameters = command.get("parameters")
+        parameters: dict[str, Any] = {}
+        if isinstance(raw_parameters, dict):
+            parameters = {str(key): value for key, value in raw_parameters.items()}
+        parameters["capital"] = capital
+        manifest = LabUniverseService(data_dir).create_run_manifest(
+            symbols=symbols,
+            strategy=strategy_name,
+            parameters=parameters,
+            start=str(start or ""),
+            end=str(end or ""),
+            timeframe=str(timeframe or ""),
+            mode=mode,
+            data_dir=data_dir,
+        )
+    except Exception as exc:  # noqa: BLE001
+        workspace["run"] = "failed"
+        workspace["cfg_edit"]["config_error"] = f"Run manifest unavailable: {exc}"
+        return workspace
+    workspace["run_manifest"] = manifest
     # The command loop hands us a bare emit callable; the engine needs the
     # real RunProgress object (counts/cancel). Wrap once per run — never pass
     # a raw function into run_backtest.
@@ -2355,21 +2542,32 @@ def _lab_universe_result(cmd_type: str, command: dict, data_dir: Path | str) -> 
         raw_symbols = command.get("symbols") or []
         if isinstance(raw_symbols, str):
             raw_symbols = [s.strip() for s in raw_symbols.split(",") if s.strip()]
+        shared = universe_service.shared_universe()
+        if "expected_revision" not in command:
+            # An editor that cannot state the revision it edited would overwrite
+            # a newer selection blindly. Refuse rather than guess.
+            return {
+                "type": "lab_universe",
+                "data": {
+                    "state": "refused",
+                    "error": "missing expected_revision: reopen the selector before saving",
+                    "revision": shared.revision,
+                },
+            }
+        expected_raw = command.get("expected_revision")
+        try:
+            expected_revision = int(str(expected_raw)) if expected_raw is not None else -1
+        except (TypeError, ValueError):
+            expected_revision = -1
         data = (
-            universe_service.save(strategy_name, list(raw_symbols))
+            universe_service.set_shared_selection(
+                list(raw_symbols), expected_revision=expected_revision
+            )
             if strategy_name
             else {"state": "refused", "error": "no strategy selected"}
         )
-        if data.get("state") == "saved":
-            from strategy.universe_store import universe_strategy_id
-
-            target_id = universe_strategy_id(strategy_name)
-            for svc in _TRADING_SERVICES.values():
-                if hasattr(svc, "_config") and hasattr(svc, "_universes"):
-                    current_id = universe_strategy_id(svc._config.strategy_name)
-                    if current_id == target_id:
-                        svc._config.symbols = svc._universes.symbols_for(svc._config.strategy_name)
-                        svc.invalidate_validation_cache()
+        # Strategy universe persistence is deliberately not propagated into
+        # LIVE services. This editor owns research selection only.
         return {"type": "lab_universe", "data": data}
     if cmd_type == "lab_universe_search":
         return {
@@ -2706,6 +2904,19 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                     )
                     _finalize_market_snapshot(snapshot)
                     result = {"type": "market_snapshot", "data": snapshot}
+                    if not _emit(result):
+                        break
+
+                elif cmd_type == "viewport_update":
+                    result = {
+                        "type": "viewport_update",
+                        "data": _viewport_update(
+                            repository,
+                            command,
+                            str(strategy_dir),
+                            strategy_service=market_strategy_service,
+                        ),
+                    }
                     if not _emit(result):
                         break
 

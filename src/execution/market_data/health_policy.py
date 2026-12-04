@@ -54,6 +54,56 @@ def _ist_clock(epoch: float) -> datetime:
     return datetime.fromtimestamp(epoch, IST)
 
 
+def venue_datetime(timestamp: object) -> datetime | None:
+    """Parse a candle timestamp into an exchange-aware datetime.
+
+    Timezone-aware ISO stamps (``Z`` / ``+00:00`` / ``+05:30``) are converted
+    to NSE IST; naive stamps are venue wall-clock IST (never host-local).
+    Unparseable values return ``None``.
+    """
+    raw = str(timestamp).strip()
+    if len(raw) < 16 or raw[13] != ":":
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        text = raw.replace("T", " ")
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=IST)
+    return parsed.astimezone(IST)
+
+
+def session_interval_index(
+    timestamp: object,
+    *,
+    session_start: str = DEFAULT_SESSION_START,
+    interval_seconds: float,
+) -> int | None:
+    """0-based exchange-session interval index for a start-stamped candle.
+
+    A 30m bar stamped ``10:15`` occupies slot ``2`` of a 09:15 session
+    (C1=0, 09:45=1, reference=2, C4=3). Indexing by the exchange clock keeps
+    C1/reference/C4 anchored when a restart or late start delivers candles
+    out of ordinal order; callers must never use a later slot as a substitute
+    for a missing earlier one. Returns ``None`` for pre-session or unreadable
+    timestamps.
+    """
+    if interval_seconds <= 0:
+        return None
+    parsed = venue_datetime(timestamp)
+    if parsed is None:
+        return None
+    seconds = parsed.hour * 3600 + parsed.minute * 60 + parsed.second
+    start_seconds = _clock_seconds(session_start, field_name="session_start")
+    if seconds < start_seconds:
+        return None
+    return int((seconds - start_seconds) // interval_seconds)
+
+
 def is_pre_session_candle(timestamp: object, session_start: str = DEFAULT_SESSION_START) -> bool:
     """True for a candle stamped before the venue's session start.
 
@@ -65,24 +115,10 @@ def is_pre_session_candle(timestamp: object, session_start: str = DEFAULT_SESSIO
     venue IST before comparing against ``session_start``; naive stamps are
     treated as venue wall-clock IST. Unparseable stamps return False.
     """
-    raw = str(timestamp).strip()
-    if len(raw) < 16 or raw[13] != ":":
+    parsed = venue_datetime(timestamp)
+    if parsed is None:
         return False
-    parsed: datetime | None = None
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
-        parsed = None
-    if parsed is not None:
-        if parsed.tzinfo is not None:
-            parsed = parsed.astimezone(IST)
-        clock = parsed.hour * 3600 + parsed.minute * 60 + parsed.second
-        return clock < _clock_seconds(session_start, field_name="session_start")
-    text = raw.replace("T", " ")
-    try:
-        clock = _clock_seconds(f"{text[11:13]}:{text[14:16]}", field_name="candle time")
-    except ValueError:
-        return False
+    clock = parsed.hour * 3600 + parsed.minute * 60 + parsed.second
     return clock < _clock_seconds(session_start, field_name="session_start")
 
 

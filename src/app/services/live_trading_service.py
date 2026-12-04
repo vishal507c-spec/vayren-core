@@ -33,7 +33,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 
@@ -102,6 +102,48 @@ _RECOVERY_AUTH_PHASES = frozenset(
 _RECOVERY_CODE_RESTART = "GATEWAY_RESTART_WHILE_RUNNING"
 _RECOVERY_CODE_BLOCKED = "RESUME_BLOCKED"
 _RECOVERY_CODE_TICK_FAILED = "WORKER_TICK_FAILED"
+
+#: Strategy-owned checkpoint fields. An execution-only inspection session
+#: (idle/broker reconciliation) may update orders/fills/positions, but it must
+#: never replace candle windows, replay progress, or strategy attribution.
+_STRATEGY_CHECKPOINT_KEYS = (
+    "windows",
+    "session_date",
+    "seen_candle_stamps",
+    "seen_candle_keys",
+    "strategy_positions",
+    "pending_strategy_attributions",
+    "checkpoint_authoritative",
+    "recovery",
+)
+
+
+def _visible_reference_levels(engine: Any, today: date) -> tuple[Any | None, Any | None]:
+    """Return today's captured REF high/low, or ``(None, None)`` when not valid.
+
+    The engine captures the reference ON the reference candle's close
+    (``candleCount == refIndex - 1``); requiring a later bar delayed a valid
+    REF by one candle. Yesterday's retained levels are hidden on the first two
+    bars of the new day. Availability is not entry readiness.
+    """
+    ref_index = getattr(getattr(engine, "cfg", None), "refIndex", 3)
+    try:
+        ref_index = int(ref_index)
+        candle_count = int(getattr(engine, "candleCount", 0) or 0)
+    except (TypeError, ValueError):
+        return None, None
+    if getattr(engine, "prev_date_key", None) != today:
+        return None, None
+    if not getattr(engine, "refSet", False):
+        return None, None
+    if candle_count < ref_index - 1:
+        return None, None
+    high = getattr(engine, "refHigh", None)
+    low = getattr(engine, "refLow", None)
+    if high is None or low is None:
+        return None, None
+    return high, low
+
 
 #: LIVE event categories — the fixed filter vocabulary the native UI renders.
 #: Every activity entry carries exactly one; unknown journal kinds land in
@@ -2578,12 +2620,62 @@ class LiveTradingService:
             pass
         return facts
 
-    def _save_symbol_checkpoint(self, symbol: str, checkpoint: dict[str, Any]) -> None:
+    def _merge_checkpoint_payload(
+        self,
+        existing: Any,
+        incoming: dict[str, Any],
+        *,
+        authoritative: bool,
+    ) -> dict[str, Any] | None:
+        """Merge one checkpoint write under revision + ownership rules.
+
+        The live strategy session owns candle windows/progress; an inspection
+        session owns only execution state. A stale inspection snapshot older
+        than the stored revision is discarded rather than merged over newer
+        data.
+        """
+        if not isinstance(existing, dict):
+            return incoming
+
+        def _seq(payload: dict[str, Any]) -> int:
+            try:
+                return int(payload.get("checkpoint_seq", 0) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        # Revision guard applies to every writer: a stale snapshot must never
+        # replace a newer one, even when it comes from the strategy owner.
+        if _seq(incoming) < _seq(existing):
+            return None
+        if authoritative:
+            return incoming
+        merged = dict(incoming)
+        for key in _STRATEGY_CHECKPOINT_KEYS:
+            if key in existing:
+                merged[key] = existing[key]
+        # Execution-only writers never own the revision counter. Letting each
+        # idle reconciliation advance it would eventually make the strategy's
+        # next authoritative write look stale and silence checkpointing.
+        merged["checkpoint_seq"] = _seq(existing)
+        return merged
+
+    def _save_symbol_checkpoint(
+        self,
+        symbol: str,
+        checkpoint: dict[str, Any],
+        *,
+        authoritative: bool = True,
+    ) -> None:
         """Atomically persist a single symbol checkpoint (fills/P&L/fill-ids together)."""
         with self._cp_persist_lock, contextlib.suppress(Exception):
             data = self._store.load()
             checkpoints = dict(data.get("checkpoints") or {})
-            checkpoints[symbol] = checkpoint
+            merged = self._merge_checkpoint_payload(
+                checkpoints.get(symbol), checkpoint, authoritative=authoritative
+            )
+            if merged is None:
+                return
+            checkpoints[symbol] = merged
             data["checkpoints"] = checkpoints
             self._store.save(data)
 
@@ -2596,7 +2688,14 @@ class LiveTradingService:
             checkpoints = dict(data.get("checkpoints") or {})
             for sym, session in sessions_map.items():
                 with contextlib.suppress(Exception):
-                    checkpoints[sym] = session.checkpoint()
+                    incoming = session.checkpoint()
+                    merged = self._merge_checkpoint_payload(
+                        checkpoints.get(sym),
+                        incoming,
+                        authoritative=bool(getattr(session, "_checkpoint_authoritative", True)),
+                    )
+                    if merged is not None:
+                        checkpoints[sym] = merged
             data["checkpoints"] = checkpoints
             self._store.save(data)
 
@@ -2748,6 +2847,10 @@ class LiveTradingService:
             )
             inspect_sess._mode = ExecutionMode.LIVE
             inspect_sess._subscribed_symbols = (sym,)
+            # Broker/idle inspection is an execution-only view. It may report
+            # orders/fills but must never persist candle windows or strategy
+            # replay progress over the strategy-owning session.
+            inspect_sess._checkpoint_authoritative = False
             if isinstance(cp, dict) and cp:
                 with contextlib.suppress(Exception):
                     inspect_sess.recover(cp)
@@ -2818,10 +2921,14 @@ class LiveTradingService:
         self._last_reconciliation = dict(recon)
         self._last_reconciled_positions = list(pos_list)
         self._last_reconciled_orders = list(ord_list)
-        if ro_adapter is not None:
+        # An active strategy worker is the authoritative writer. Never let an
+        # overlapping idle snapshot persist over its candle/strategy state.
+        with self._state_lock:
+            has_active_workers = bool(self._sessions)
+        if ro_adapter is not None and not has_active_workers:
             for sym, sess_obj in idle_sessions.items():
                 if isinstance(checkpoints.get(sym), dict):
-                    self._save_symbol_checkpoint(sym, sess_obj.checkpoint())
+                    self._save_symbol_checkpoint(sym, sess_obj.checkpoint(), authoritative=False)
         self.invalidate_validation_cache()
         return recon, pos_list, ord_list
 
@@ -2989,6 +3096,18 @@ class LiveTradingService:
                     for imsg in inc_map.values():
                         if isinstance(imsg, str) and imsg and imsg not in recon_mismatches:
                             recon_mismatches.append(imsg)
+            with contextlib.suppress(Exception):
+                # Strategy recovery is a readiness gate, not a broker
+                # mismatch: surface its exact reason instead of hiding an
+                # entry block behind a SYNCED reconciliation footer.
+                block_reason = str(getattr(session, "_entry_block_reason", "") or "")
+                if block_reason:
+                    recon_blocks = True
+                    if recon_status in ("NOT CONFIGURED", "SYNCED"):
+                        recon_status = "BLOCKED"
+                    line = f"{symbol}: {block_reason}"
+                    if line not in recon_mismatches:
+                        recon_mismatches.append(line)
             with contextlib.suppress(Exception):
                 prior_map = getattr(session, "_unresolved_prior_day", None)
                 if isinstance(prior_map, dict) and prior_map:
@@ -4175,7 +4294,17 @@ class LiveTradingService:
                     if b.timestamp not in today_stamps
                     and not str(b.timestamp).startswith(today_date_str)
                 )
-                warmup = () if recovering else tuple(warmup_history[-_WARMUP_BARS:])
+                restored_window = any(
+                    bool(getattr(ctx, "bars", ())) for ctx in session._contexts.values()
+                )
+                # A recovered window is re-warmed from the checkpoint. When
+                # recovery rejected it (inconsistent/empty), prior-day warmup
+                # is still required so the rebuilt engine keeps its day state.
+                warmup = (
+                    tuple(warmup_history[-_WARMUP_BARS:])
+                    if (not recovering or not restored_window)
+                    else ()
+                )
                 report = session.start((symbol,), self._config.timeframe, {record.id: warmup})
                 if not report.ready:
                     raise LiveConfigError("; ".join(report.reasons))
@@ -4924,15 +5053,8 @@ class LiveTradingService:
                         # as "not a new day", skipped C1 capture, and forced
                         # `metaLabelPass=False` for the whole session. Day
                         # rollover belongs exclusively to `process_bar`.
-                        ref_idx = getattr(getattr(eng, "cfg", None), "refIndex", 3)
-                        c_count = getattr(eng, "candleCount", 0)
-                        is_today_active = getattr(eng, "prev_date_key", None) == today_ist
-                        c3_complete = is_today_active and (c_count >= ref_idx)
-
-                        if c3_complete:
-                            if getattr(eng, "refSet", False):
-                                ref_high = getattr(eng, "refHigh", None)
-                                ref_low = getattr(eng, "refLow", None)
+                        ref_high, ref_low = _visible_reference_levels(eng, today_ist)
+                        if ref_high is not None and ref_low is not None:
                             if getattr(eng, "ccSellSet", False):
                                 break_low = getattr(eng, "ccSellLow", None)
                             if getattr(eng, "entryPrice", None):

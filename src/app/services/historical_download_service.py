@@ -2644,6 +2644,18 @@ class HistoricalDownloadService:
                     return
                 if self._selected[0] != probe_symbol:
                     return
+                # A terminal outcome (notably a failed start because no broker
+                # is connected) is authoritative. A late capability answer may
+                # not repaint it as a coverage panel — that broke the
+                # "failed" contract only when the probe landed after start().
+                if self._broker_block or self._run_state in {
+                    "FAILED",
+                    "CANCELLED",
+                    "COMPLETED",
+                    "COMPLETED_WITH_ERRORS",
+                    "PARTIAL",
+                }:
+                    return
                 self._project_coverage_locked(cap, probe=False, reset_verification=False)
         except Exception as exc:  # broker probe must never crash the service
             with self._lock:
