@@ -850,59 +850,6 @@ fn market_reply_context_matches(
     true
 }
 
-/// Identity of one market fetch. The reply carries the same identity so a
-/// late answer can be checked against the CURRENT chart selection/viewport
-/// instead of blindly overwriting newer local state.
-#[derive(Debug, Clone)]
-struct MarketFetchMeta {
-    id: u64,
-    generation: u64,
-    symbol: Option<String>,
-    timeframe: Option<String>,
-}
-
-/// Reject a reply that belongs to a different symbol/timeframe than the one
-/// the user is looking at now. `expected` comes from the request; `current`
-/// is the optimistic local selection. A full snapshot reports
-/// `selected_symbol`; a viewport reply reports `symbol`.
-fn market_reply_context_matches(
-    data: &Option<serde_json::Value>,
-    meta: &MarketFetchMeta,
-    current_symbol: &str,
-    current_timeframe: &str,
-) -> bool {
-    let Some(data) = data else { return true };
-    let response_symbol = data
-        .get("symbol")
-        .and_then(|v| v.as_str())
-        .or_else(|| data.get("selected_symbol").and_then(|v| v.as_str()))
-        .unwrap_or("");
-    let response_timeframe = data.get("timeframe").and_then(|v| v.as_str()).unwrap_or("");
-    if let Some(expected) = meta.symbol.as_deref() {
-        if !response_symbol.is_empty() && response_symbol != expected {
-            return false;
-        }
-    }
-    if let Some(expected) = meta.timeframe.as_deref() {
-        if !response_timeframe.is_empty() && response_timeframe != expected {
-            return false;
-        }
-    }
-    if !current_symbol.is_empty()
-        && !response_symbol.is_empty()
-        && response_symbol != current_symbol
-    {
-        return false;
-    }
-    if !current_timeframe.is_empty()
-        && !response_timeframe.is_empty()
-        && response_timeframe != current_timeframe
-    {
-        return false;
-    }
-    true
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Explicit flags win; otherwise env vars; otherwise per-user defaults
     // (same precedence family as the Python CLI).
