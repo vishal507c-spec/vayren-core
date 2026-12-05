@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from data.candle_policy import is_excluded
 from data.native_download import candle_time_for, filename_token
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,8 @@ class WriteReport:
     rejected: int
     first: str
     last: str
+    #: Rows skipped by the shared session-exclusion policy (never stored).
+    excluded: int = 0
 
 
 def store_path(data_dir: str | Path, symbol: str) -> Path:
@@ -133,6 +136,7 @@ def write_candles(
     by_key: dict[str, tuple[float, float, float, float, int]] = {}
     duplicates = 0
     rejected = 0
+    excluded = 0
     for row in rows:
         if not isinstance(row, (list, tuple)) or len(row) < 6:
             rejected += 1
@@ -152,6 +156,11 @@ def write_candles(
         if volume < 0:
             volume = 0
         key = candle_time_for(datetime.fromtimestamp(epoch, VENUE_TZ).replace(tzinfo=None))
+        if is_excluded(key):
+            # Shared exclusion policy: an excluded session is never stored,
+            # whatever the venue answers.
+            excluded += 1
+            continue
         if key in by_key:
             duplicates += 1
         by_key[key] = (o, h, low, c, volume)
@@ -181,6 +190,7 @@ def write_candles(
         rejected=rejected,
         first=ordered[0][0] if ordered else "",
         last=ordered[-1][0] if ordered else "",
+        excluded=excluded,
     )
 
 

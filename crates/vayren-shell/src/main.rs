@@ -2891,20 +2891,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     last_download = id;
                     if let Some(data) = data {
                         let mut st = market_state.borrow_mut();
-                        let was_complete = st.download.status.run_state == "COMPLETED";
+                        let terminal = |s: &str| {
+                            matches!(
+                                s,
+                                "COMPLETED"
+                                    | "PARTIAL"
+                                    | "FAILED"
+                                    | "CANCELLED"
+                                    | "COMPLETED_WITH_ERRORS"
+                            )
+                        };
+                        let was_terminal = terminal(st.download.status.run_state.as_str());
                         market_download::apply_download_snapshot(&mut st.download, &data);
                         st.sync_download_from_market(false);
-                        // A verified completion (never a progress bar) is the
-                        // only trigger for a chart reload. The panel's
-                        // run_state is COMPLETED only after the service read
-                        // the exact range back from SQLite.
-                        let completed_now = !was_complete
-                            && st.download.status.run_state == "COMPLETED";
+                        // Any terminal outcome may have committed candles
+                        // (partial, cancelled, completed-with-errors): refresh
+                        // the chart so saved data appears without a restart.
+                        // Repeated terminal snapshots never reload twice.
+                        let terminal_now = terminal(st.download.status.run_state.as_str());
+                        let should_reload = !was_terminal && terminal_now;
                         let symbol = st.selected_symbol.clone();
                         let timeframe = st.timeframe.clone();
                         drop(st);
                         shell::apply_market(&ui, &market_state.borrow());
-                        if completed_now {
+                        if should_reload {
                             reload_market(
                                 (!symbol.is_empty()).then_some(symbol),
                                 (!timeframe.is_empty()).then_some(timeframe),

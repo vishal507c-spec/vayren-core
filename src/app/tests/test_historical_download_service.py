@@ -105,7 +105,7 @@ def test_selection_and_interval_wires_update_the_snapshot(
     assert service.snapshot()["selected"] == []
 
 
-def test_quick_range_updates_authoritative_dates_and_requires_coverage(
+def test_quick_range_updates_authoritative_dates_and_refreshes_coverage(
     service: HistoricalDownloadService,
 ) -> None:
     from datetime import date, timedelta
@@ -119,11 +119,103 @@ def test_quick_range_updates_authoritative_dates_and_requires_coverage(
     assert snap["to_display"] == today.strftime("%d %b %Y")
     assert snap["plan"]["range"] == f"{snap['from_display']} → {snap['to_display']}"
     assert snap["plan"]["range"] != before["plan"]["range"]
-    assert snap["plan"]["error"] == "Date range changed — click Check Coverage before downloading."
-    assert service.start() == {
-        "ok": False,
-        "reason": "Date range changed — click Check Coverage before downloading.",
-    }
+    # A date change no longer blocks Download behind a manual coverage check:
+    # the stale-coverage marker is internal and start() refreshes it itself.
+    assert snap["plan"]["error"] == ""
+    assert snap["status"]["progress_note"] == (
+        "Date range changed. Coverage refreshes automatically on Download."
+    )
+
+
+def test_download_after_date_change_runs_without_manual_coverage(
+    monkeypatch: pytest.MonkeyPatch, service: HistoricalDownloadService
+) -> None:
+    """One clear action: Download refreshes coverage for its own request."""
+    service.handle_wire("dl:select:KAYNES")
+    service.handle_wire("dl:quick:1M")
+    assert service.snapshot()["plan"]["error"] == ""
+
+    ran: list[str] = []
+
+    class _StubEngine:
+        def configure_range(self, **_kwargs: Any) -> None:
+            return None
+
+        def set_event_callback(self, _cb: Any) -> None:
+            return None
+
+        def run(self) -> None:
+            ran.append("ran")
+
+    monkeypatch.setattr(engine_module, "HistoricalDownloadEngine", _StubEngine)
+    outcome = service.start()
+    assert outcome["ok"] is True
+    thread = service._thread
+    assert thread is not None
+    thread.join(timeout=10)
+    assert ran == ["ran"]
+
+
+def test_double_start_never_runs_two_jobs(
+    monkeypatch: pytest.MonkeyPatch, service: HistoricalDownloadService
+) -> None:
+    """Repeated Download clicks must never start duplicate jobs."""
+    service.handle_wire("dl:select:KAYNES")
+    started: list[str] = []
+    release = threading.Event()
+
+    class _BlockingEngine:
+        def configure_range(self, **_kwargs: Any) -> None:
+            return None
+
+        def set_event_callback(self, _cb: Any) -> None:
+            return None
+
+        def run(self) -> None:
+            started.append("run")
+            release.wait(5)
+
+    monkeypatch.setattr(engine_module, "HistoricalDownloadEngine", _BlockingEngine)
+    assert service.start()["ok"] is True
+    second = service.start()
+    assert second["ok"] is False
+    assert "already running" in second["reason"]
+    release.set()
+    thread = service._thread
+    assert thread is not None
+    thread.join(timeout=10)
+    assert started == ["run"]
+
+
+def test_stale_coverage_probe_generation_is_discarded(
+    monkeypatch: pytest.MonkeyPatch, service: HistoricalDownloadService
+) -> None:
+    """A late broker answer from an older request must never repaint the panel."""
+    from datetime import datetime
+
+    from broker.interfaces.historical import HistoryRangeCapability
+
+    service.handle_wire("dl:select:KAYNES")
+    cap = HistoryRangeCapability(
+        broker_id="fyers",
+        interval="15m",
+        proven=True,
+        supported_from=datetime(2015, 1, 1),
+        supported_to=datetime(2030, 1, 1),
+        source="test",
+    )
+    monkeypatch.setattr(service, "_resolve_capability", lambda **_kwargs: cap)
+    with service._lock:
+        stale_generation = service._selection_generation
+        service._selection_generation += 1  # a newer request superseded the probe
+        service._status["next_action"] = "before"
+    service._probe_coverage_capability("KAYNES", stale_generation)
+    assert service._status["next_action"] == "before"
+
+    with service._lock:
+        current_generation = service._selection_generation
+    service._probe_coverage_capability("KAYNES", current_generation)
+    assert service._status["next_action"] != "before"
 
 
 def test_no_connected_broker_does_not_start_the_engine(
@@ -180,6 +272,21 @@ def test_start_runs_preserved_engine_with_ui_selection(
     service.set_progress_emitter(progress.append)
     service.handle_wire("dl:select:KEC")
     service.handle_wire("dl:interval:1")
+
+    # Seed the exact requested window so the post-run verification is honest
+    # proof (the engine's "complete" message alone is not).
+    req_from, req_to = service._requested_bounds()
+    db = Path(service._verified_db_path("KEC"))
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ohlcv (candle_time TEXT PRIMARY KEY, open REAL NOT NULL, "
+            "high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume INTEGER NOT NULL)"
+        )
+        for ts in (req_from, req_to):
+            conn.execute(
+                "INSERT OR REPLACE INTO ohlcv VALUES (?, 1, 1, 1, 1, 1)",
+                (ts.strftime("%Y-%m-%d %H:%M:%S"),),
+            )
 
     original = (engine_module.DATA_FOLDER, engine_module.LOCK_FILE, engine_module.SYMBOLS_CSV)
     built: list[str] = []
@@ -584,7 +691,7 @@ def test_selected_2016_range_stays_authoritative_and_pre_2017_rows_survive(
     assert "03 Jul 2017" not in snap["plan"]["range"]
     assert "01 Jun 2015" in snap["local_coverage"]
     assert "30 Dec 2016" in snap["local_coverage"]
-    assert snap["plan"]["error"] == "Date range changed — click Check Coverage before downloading."
+    assert snap["plan"]["error"] == ""
 
     with sqlite3.connect(db_file) as conn:
         assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
@@ -620,13 +727,13 @@ def test_quick_ranges_update_dates_and_clear_stale_plan(
     assert snap["to_display"] == expected_to
     assert snap["requested_range"] == f"{expected_from} → {expected_to}"
     assert snap["plan"]["range"] == snap["requested_range"]
-    assert snap["plan"]["error"] == "Date range changed — click Check Coverage before downloading."
+    assert snap["plan"]["error"] == ""
     assert snap["run_state"] == "IDLE"
     assert snap["remaining_symbols"] == []
     assert snap["downloadable_from_broker"] == "Broker availability unknown"
     assert snap["unavailable_from_broker"] == "Broker availability unknown"
     assert snap["status"]["progress_note"] == (
-        "Date range changed — click Check Coverage before downloading."
+        "Date range changed. Coverage refreshes automatically on Download."
     )
     assert snap["status"]["last_error"] == "None"
 
@@ -1493,6 +1600,13 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=40)
     existing_last = today - timedelta(days=10)
+    # The tail bar must land on a real, non-excluded trading day: an excluded
+    # session is never committed, so it could never advance the DB.
+    from data.candle_policy import is_excluded
+
+    tail_day = today
+    while is_excluded(tail_day) or tail_day.weekday() >= 5:
+        tail_day -= timedelta(days=1)
 
     db_file = tmp_path / "PARTSYM.db"
     with sqlite3.connect(db_file) as conn:
@@ -1539,7 +1653,7 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
                     "volume": 50,
                 },
                 {
-                    "date": today + timedelta(hours=15, minutes=15),
+                    "date": tail_day + timedelta(hours=15, minutes=15),
                     "open": 105.0,
                     "high": 106.0,
                     "low": 104.0,
@@ -2186,3 +2300,247 @@ def test_late_broker_probe_does_not_erase_completed_run_verification(
     snap = service.snapshot()
     assert snap["status"]["coverage_verified"] is False
     assert snap["status"]["verification_note"] == ""
+
+
+def _seed_session_db(path: Path, session_day: str, interval: str = "15m") -> None:
+    """Write one plausible cash session (enough bars to count as saved-through)."""
+    from app.services.historical_download_service import _SESSION_BARS
+
+    bars = _SESSION_BARS[interval]
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ohlcv (candle_time TEXT PRIMARY KEY, open REAL NOT NULL, "
+            "high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume INTEGER NOT NULL)"
+        )
+        for index in range(bars):
+            minutes = 9 * 60 + 15 + index * 15
+            stamp = f"{session_day} {minutes // 60:02d}:{minutes % 60:02d}:00"
+            conn.execute(
+                "INSERT OR REPLACE INTO ohlcv VALUES (?, 100, 101, 99, 100, 1000)", (stamp,)
+            )
+
+
+def test_missing_segments_reports_a_real_tail_even_within_five_calendar_days() -> None:
+    from datetime import datetime
+
+    from app.services.historical_download_service import _missing_segments
+
+    segments = _missing_segments(
+        datetime(2026, 11, 5),
+        datetime(2026, 12, 5, 23, 59),
+        datetime(2016, 6, 10),
+        datetime(2026, 12, 2, 15, 15),
+        False,
+    )
+    assert segments, "Thu 3 and Fri 4 Dec are real missing sessions"
+    assert segments[-1][1] == datetime(2026, 12, 5, 23, 59)
+
+
+def test_stale_capability_upper_bound_is_discarded(service: HistoricalDownloadService) -> None:
+    from datetime import datetime
+
+    from broker.interfaces.historical import HistoryRangeCapability
+
+    stale = HistoryRangeCapability(
+        broker_id="fyers",
+        interval="15m",
+        proven=True,
+        supported_from=datetime(2015, 1, 1),
+        supported_to=datetime(2020, 1, 1),
+        source="test",
+    )
+    service._capability_cache[("fyers", "15m")] = stale
+    resolved = service._resolve_capability(allow_network_probe=False)
+    assert resolved is not stale, "an old supported_to must never clip a newer request"
+    assert ("fyers", "15m") not in service._capability_cache
+
+
+def test_snapshot_exposes_calendar_bounds_for_the_date_fields(
+    service: HistoricalDownloadService,
+) -> None:
+    snap = service.snapshot()
+    assert snap["calendar"]["from"] == {
+        "year": service._from_date.year,
+        "month": service._from_date.month,
+        "day": service._from_date.day,
+    }
+    assert snap["calendar"]["to"]["day"] == service._to_date.day
+
+
+def test_selection_change_does_not_block_on_a_coverage_scan(
+    service: HistoricalDownloadService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scans: list[int] = []
+    original = service._collect_selection_coverage
+
+    def _counted(*args: Any, **kwargs: Any) -> Any:
+        scans.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_collect_selection_coverage", _counted)
+    monkeypatch.setattr(service, "_schedule_coverage", lambda *_args, **_kwargs: None)
+    service.handle_wire("dl:select:KAYNES")
+    assert scans == [], "the command loop must not synchronously scan DBs"
+    # The debounced worker owns the refresh; the poll reuses one projection.
+    service.snapshot()
+    service.snapshot()
+    assert len(scans) == 1
+
+
+def test_continuity_gap_requires_explicit_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime
+
+    _seed_session_db(tmp_path / "GAPCO.db", "2025-01-01")
+    service = HistoricalDownloadService(str(tmp_path), _Manager())
+    service.refresh_universe(["GAPCO"])
+    monkeypatch.setattr(service, "_schedule_coverage", lambda *_args, **_kwargs: None)
+    service.handle_wire("dl:select:GAPCO")
+    service.handle_wire("dl:day:from:2025:6:1")
+    service.handle_wire("dl:day:to:2025:12:1")
+
+    captured: list[dict[str, Any]] = []
+
+    class _CaptureEngine:
+        def __init__(self) -> None:
+            self._abort = False
+
+        def configure_range(self, **kwargs: Any) -> None:
+            captured.append(kwargs)
+
+        def set_event_callback(self, _cb: Any) -> None:
+            return None
+
+        def run(self) -> None:
+            return None
+
+    monkeypatch.setattr(engine_module, "HistoricalDownloadEngine", _CaptureEngine)
+
+    outcome = service.start()
+    assert outcome["ok"] is False
+    assert outcome["awaiting_approval"] is True
+    assert "Saved through 01 Jan 2025" in outcome["reason"]
+    assert "Missing 02 Jan 2025" in outcome["reason"]
+    assert service.snapshot()["run_state"] == "AWAITING_APPROVAL"
+    assert captured == [], "no download may start before approval"
+
+    # Editing the dates discards the proposal: approval cannot leak across it.
+    service.handle_wire("dl:day:from:2025:5:1")
+    stale = service.include_missing()
+    assert stale["ok"] is False
+    assert "stale" in stale["reason"]
+
+    # Re-propose, then approve: the run starts from the saved-through boundary.
+    service.handle_wire("dl:day:from:2025:6:1")
+    assert service.start()["awaiting_approval"] is True
+    assert service.include_missing()["ok"] is True
+    assert captured and captured[0]["start_dt"] == datetime(2025, 1, 2)
+    thread = service._thread
+    assert thread is not None
+    thread.join(timeout=10)
+
+
+def test_continuity_proposal_can_be_discarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_session_db(tmp_path / "GAPCO.db", "2025-01-01")
+    service = HistoricalDownloadService(str(tmp_path), _Manager())
+    service.refresh_universe(["GAPCO"])
+    monkeypatch.setattr(service, "_schedule_coverage", lambda *_args, **_kwargs: None)
+    service.handle_wire("dl:select:GAPCO")
+    service.handle_wire("dl:day:from:2025:6:1")
+    service.handle_wire("dl:day:to:2025:12:1")
+    assert service.start()["awaiting_approval"] is True
+
+    assert service.discard_continuity()["ok"] is True
+    assert service.snapshot()["run_state"] == "IDLE"
+    assert service._continuity is None
+
+
+def test_engine_complete_with_tail_gap_is_partial_not_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exact AVANTIFEED shape: data ends 02 Dec, request runs to 05 Dec."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    db = tmp_path / "TAILCO.db"
+    _seed_session_db(db, "2026-12-02")
+
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT OR REPLACE INTO ohlcv VALUES ('2026-11-05 09:15:00', 1, 1, 1, 1, 1)")
+
+    class _CompleteEngine:
+        def __init__(self) -> None:
+            self._abort = False
+            self._callback: Any = None
+
+        def configure_range(self, **_kwargs: Any) -> None:
+            return None
+
+        def set_event_callback(self, callback: Any) -> None:
+            self._callback = callback
+
+        def run(self) -> None:
+            if self._callback is not None:
+                self._callback({"type": "complete"})
+
+    monkeypatch.setattr(engine_module, "HistoricalDownloadEngine", _CompleteEngine)
+    service = HistoricalDownloadService(str(tmp_path), _Manager())
+    service.refresh_universe(["TAILCO"])
+    monkeypatch.setattr(service, "_schedule_coverage", lambda *_args, **_kwargs: None)
+    service.handle_wire("dl:select:TAILCO")
+    service.handle_wire("dl:day:from:2026:11:5")
+    service.handle_wire("dl:day:to:2026:12:5")
+    progress: list[dict[str, Any]] = []
+    service.set_progress_emitter(progress.append)
+
+    assert service.start()["ok"] is True
+    done = _wait_done(progress)
+    assert done["run_state"] == "PARTIAL"
+    snap = service.snapshot()
+    assert snap["run_state"] == "PARTIAL"
+    assert snap["status"]["coverage_verified"] is False
+    assert "still missing" in snap["status"]["progress_note"]
+    assert snap["status"]["progress_pct"] < 100.0
+    assert snap["plan"]["error"] == ""
+
+
+def test_only_excluded_session_makes_no_broker_request(
+    service: HistoricalDownloadService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """05 Dec 2026 alone: no broker-history request, no engine, clear message."""
+    service.handle_wire("dl:select:KAYNES")
+    service.handle_wire("dl:day:from:2026:12:5")
+    service.handle_wire("dl:day:to:2026:12:5")
+
+    constructed: list[str] = []
+    monkeypatch.setattr(
+        engine_module, "HistoricalDownloadEngine", lambda: constructed.append("engine")
+    )
+
+    outcome = service.start()
+    assert outcome["ok"] is False
+    assert "05 Dec 2026" in outcome["reason"]
+    assert "No data downloaded" in outcome["reason"]
+    assert constructed == []
+    snap = service.snapshot()
+    assert snap["broker_requests"] == 0
+    assert snap["status"]["exclusion_notice"] == "Excluded session: 05 Dec 2026."
+
+    # Retry/resume must not fetch the excluded day either.
+    service.retry_remaining()
+    assert constructed == []
+
+
+def test_mixed_range_keeps_eligible_days_and_shows_notice_once(
+    service: HistoricalDownloadService,
+) -> None:
+    service.handle_wire("dl:select:KAYNES")
+    service.handle_wire("dl:day:from:2026:12:4")
+    service.handle_wire("dl:day:to:2026:12:6")
+    snap = service.snapshot()
+    assert snap["plan"]["error"] == ""
+    assert snap["status"]["exclusion_notice"] == "Excluded session: 05 Dec 2026."
+    # The excluded Saturday is neither a missing nor a saved session.
+    assert "04 Dec 2026" in snap["requested_range"]
+    assert "06 Dec 2026" in snap["requested_range"]
