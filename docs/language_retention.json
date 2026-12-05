@@ -80,6 +80,18 @@
       "migration_target": "crates/vayren-core/src/data/",
       "migration_condition": "When the DATA_PROCESSING slice containing this file is touched by feature work, migrate per AI_ENTRY.md Â§1 (smallest useful slice)."
     },
+    "src/data/candle_maintenance.py": {
+      "state": "TEMPORARILY_RETAINED",
+      "reason": "Operational maintenance over the existing per-symbol SQLite candle stores: WAL-safe consistent backup via the SQLite backup API, one transactional purge of user-excluded session rows and repair of metadata that references them. Not a runtime rule, not a new store or schema; it reuses the candle DBs the Rust-owned download kernel already writes. File role: storage maintenance (no rule of its own).",
+      "migration_target": "crates/vayren-core/src/download.rs",
+      "migration_condition": "When the DATA_PROCESSING storage/maintenance slice migrates to Rust; until then this script is the audited maintenance path for the same on-disk candle contract."
+    },
+    "src/data/candle_policy.py": {
+      "state": "TEMPORARILY_RETAINED",
+      "reason": "Shared exact-date session-exclusion policy (2026-12-05, user-excluded): declarative date data plus pure range-splitting/filter helpers consumed at runtime by the preserved Python download engine (commit filter + queue range split), the app download service (request guard and coverage) and the candle_store/session_recovery write paths. Exact dates only, never a weekday rule; holds no numeric kernel and no download rule of its own. File role: policy data + pure helpers.",
+      "migration_target": "crates/vayren-core/src/download.rs",
+      "migration_condition": "When the DATA_PROCESSING download/commit slice migrates to Rust and the exclusion rule is enforced inside the kernel; the Python engine keeps consuming it until that migration."
+    },
     "src/data/candle_store.py": {
       "state": "TEMPORARILY_RETAINED",
       "reason": "SQLite write half of the download kernel (2026-10-13): persists venue candles into the per-symbol <SYMBOL>.db files that app.services.market_data_service.MarketDataService already discovers and reads. Holds no rule of its own - the stored candle_time key is produced by the Rust kernel through data.native_download.candle_time_for, so the on-disk key shape is the kernel's; this file only performs the file write, and it rejects invalid bars, resolves repeated bars to the venue's latest statement and counts both rather than repairing or hiding them. Tracked as the storage-IO layer of the Rust-owned DATA domain (same pattern as src/data/settings.py), not a new authority. File role: storage IO (no migrated authority)",

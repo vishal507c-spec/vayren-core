@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from app.services.download_universe_service import DownloadUniverseService
+from data import candle_policy
 from data import download_broker_adapter as broker_adapter
 from data import download_schema_compat as schema_compat
 from data import historical_download_engine as engine_module
@@ -48,6 +49,10 @@ _BARS_PER_DAY = {"1m": 375, "5m": 75, "15m": 25, "30m": 13, "1h": 7, "1d": 1}
 # inspect every selected symbol accurately. The engine always inspects full DBs.
 _COVERAGE_SAMPLE_LIMIT = 8
 _EXACT_SCAN_THRESHOLD = 50
+# Cash-session bar counts (09:15–15:30) used to decide whether the last stored
+# session is complete enough to call "saved through". A single stray candle is
+# not continuity evidence.
+_SESSION_BARS = {"1m": 375, "5m": 75, "15m": 25, "30m": 13, "1h": 7}
 
 
 def _fmt_date(d: date) -> str:
@@ -117,10 +122,10 @@ def _missing_segments(
             segments.append((start, min(end, earliest - timedelta(minutes=1))))
     if latest < end:
         tail_start = max(start, latest + timedelta(minutes=1))
-        if tail_start <= end:
-            tail_days = _trading_days_inclusive(latest, end)
-            if tail_days > engine_module.TAIL_LAG_TOLERANCE_DAYS:
-                segments.append((tail_start, end))
+        # Trading-day truth: weekends/holidays cost nothing, but a real
+        # missing session is never hidden by a calendar-day tolerance.
+        if tail_start <= end and engine_module.missing_tail_trading_days(latest, end) > 0:
+            segments.append((tail_start, end))
     return [(a, b) for a, b in segments if a <= b]
 
 
@@ -152,6 +157,10 @@ def _trading_days_inclusive(start: datetime, end: datetime) -> int:
         except ValueError:
             continue
         if first <= holiday <= last and holiday.weekday() < 5:
+            count -= 1
+    # Excluded sessions are neither missing nor saved: never count them.
+    for excluded_day in candle_policy.EXCLUDED_SESSIONS:
+        if first <= excluded_day <= last and excluded_day.weekday() < 5:
             count -= 1
     return max(0, count)
 
@@ -356,6 +365,20 @@ class HistoricalDownloadService:
         # selection and date range" — that mismatch is what showed unrelated
         # database-wide rows as if they belonged to the chosen range.
         self._range_cache: dict[tuple[str, int, int, str], tuple[int, str, str] | None] = {}
+        # (monotonic timestamp, symbols with a candle DB) for the data folder.
+        self._candle_symbols_cache: tuple[float, set[str]] | None = None
+        # Coverage is expensive (one SQLite read per selected symbol). The
+        # snapshot poll reuses the last projection until its inputs change,
+        # and selection/date edits schedule one debounced background refresh
+        # instead of blocking the backend command loop.
+        self._coverage_key: tuple[Any, ...] | None = None
+        self._coverage_seq = 0
+        self._coverage_timer: threading.Timer | None = None
+        # Continuity protection: an intervening gap between verified saved data
+        # and the requested start must be approved explicitly before download.
+        self._continuity: dict[str, Any] | None = None
+        self._continuity_approved_for = -1
+        self._run_from_date: date | None = None
         self._last_coverage: dict[str, Any] | None = None
         self._coverage_verified = False
         self._verification_note = ""
@@ -371,6 +394,10 @@ class HistoricalDownloadService:
         self._to_display = _fmt_date(self._to_date)
         self._date_error = ""
         self._coverage_required = False
+        # Monotonic request generation: bumped on every date/interval/selection
+        # change so a late asynchronous coverage/broker answer can be discarded
+        # instead of replacing the current selection's state.
+        self._selection_generation = 0
         self._capability_cache: dict[tuple[str, str], broker_adapter.BrokerHistoryCapability] = {}
         self._last_capability: tuple[str, str, broker_adapter.BrokerHistoryCapability] | None = None
         self._partial_broker_limit = False
@@ -541,7 +568,7 @@ class HistoricalDownloadService:
         self._current_chunk_num = 0
         self._current_chunk_total = 0
         self._current_date_range = ""
-        self._speed_text = "—"
+        self._speed_text = "â€”"
         self._coverage_verified = False
         self._verification_note = ""
         self._verified_present = set()
@@ -551,9 +578,8 @@ class HistoricalDownloadService:
         self._sync_idle_symbol_states_locked()
 
     def _requested_bounds(self) -> tuple[datetime, datetime]:
-        start_dt = datetime(
-            self._from_date.year, self._from_date.month, self._from_date.day, 0, 0, 0
-        )
+        start_date = self._run_from_date or self._from_date
+        start_dt = datetime(start_date.year, start_date.month, start_date.day, 0, 0, 0)
         end_dt = datetime(self._to_date.year, self._to_date.month, self._to_date.day, 23, 59, 59)
         return start_dt, end_dt
 
@@ -567,22 +593,26 @@ class HistoricalDownloadService:
         self._capability_cache.clear()
         self._last_capability = None
         self._last_coverage = None
+        self._coverage_key = None
         self._range_cache.clear()
         self._unavailable_symbols.clear()
         self._unavailable_ranges_run = []
         self._remaining_symbols = []
         self._coverage_required = True
+        self._selection_generation += 1
+        self._continuity_approved_for = -1
+        self._run_from_date = None
         self._reset_idle_run_state_locked()
         if new_from > new_to:
             self._date_error = "From date must be on or before To date."
         else:
             self._date_error = ""
         self._status["progress_note"] = (
-            self._date_error or "Date range changed — click Check Coverage before downloading."
+            self._date_error or "Date range changed. Coverage refreshes automatically on Download."
         )
         self._note(
             f"Requested period updated to {self._from_display} → {self._to_display}. "
-            "Check Coverage required."
+            "Coverage will refresh automatically on Download."
         )
 
     def _sync_idle_symbol_states_locked(self) -> None:
@@ -603,6 +633,33 @@ class HistoricalDownloadService:
         self._last_activity_mono = time.monotonic()
         self._last_activity_at = datetime.now().strftime("%H:%M:%S IST")
 
+    def _schedule_coverage(self, delay: float = 0.12) -> None:
+        """Debounce a background coverage refresh (never blocks the command loop)."""
+        with self._lock:
+            self._coverage_seq += 1
+            seq = self._coverage_seq
+            if self._coverage_timer is not None:
+                self._coverage_timer.cancel()
+            timer = threading.Timer(delay, self._run_scheduled_coverage, args=(seq,))
+            timer.daemon = True
+            self._coverage_timer = timer
+            timer.start()
+
+    def _run_scheduled_coverage(self, seq: int) -> None:
+        with self._lock:
+            if seq != self._coverage_seq or self._busy:
+                return
+            # A late refresh must never repaint a terminal run (failed,
+            # partial, completed, cancelled) or a pending continuity proposal.
+            if self._run_state != "IDLE":
+                return
+            if not self._selected:
+                return
+            try:
+                self._populate_coverage_status()
+            except Exception as exc:  # coverage must never kill the worker
+                self._note(f"Coverage refresh failed: {exc}")
+
     def refresh_universe(self, symbols: list[str]) -> list[str]:
         """Adopt an explicit universe list, pruning only stale choices."""
         universe = sorted({str(item).strip().upper() for item in symbols if str(item).strip()})
@@ -610,6 +667,7 @@ class HistoricalDownloadService:
             if universe != self._universe:
                 allowed = set(universe)
                 self._universe = universe
+                self._candle_symbols_cache = None
                 self._selected = [symbol for symbol in self._selected if symbol in allowed]
                 self._remaining_symbols = [
                     symbol for symbol in self._remaining_symbols if symbol in allowed
@@ -638,7 +696,14 @@ class HistoricalDownloadService:
 
         Legacy EC2 DBs exist as both ``SYM.db`` and ``NSESYM.db``; both map to
         the same authoritative symbol so duplicates can never inflate counts.
+        The directory listing is cached briefly: the 400 ms snapshot poll must
+        not re-glob a multi-thousand-file data folder on every tick, and the
+        cache is dropped whenever coverage is invalidated (download finished).
         """
+        now = time.monotonic()
+        cached = self._candle_symbols_cache
+        if cached is not None and now - cached[0] < 2.0:
+            return set(cached[1])
         allowed = set(self._universe)
         found: set[str] = set()
         try:
@@ -658,6 +723,7 @@ class HistoricalDownloadService:
                 if candidate in allowed:
                     found.add(candidate)
                     break
+        self._candle_symbols_cache = (now, found)
         return found
 
     def _connected_broker(self) -> str:
@@ -889,11 +955,129 @@ class HistoricalDownloadService:
                 else 0
             )
             missing_head = head_gap > engine_module.HEAD_TOLERANCE_TRADING_DAYS and not stats[3]
-            days_tail = max(0, (today_end.date() - latest_dt.date()).days)
-            missing_tail = days_tail > engine_module.TAIL_LAG_TOLERANCE_DAYS
+            missing_tail = engine_module.missing_tail_trading_days(latest_dt, today_end) > 0
             if missing_head or missing_tail:
                 incomplete.append(sym)
         return incomplete
+
+    def _verified_saved_through(self, path: str, latest: datetime) -> datetime | None:
+        """Latest candle that belongs to a plausibly complete session.
+
+        MIN/MAX alone is not continuity evidence: a single stray candle would
+        claim a whole session is saved. The last stored session must contain a
+        reasonable share of the interval's expected bars.
+        """
+        session = latest.date().isoformat()
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            raw = conn.execute(
+                "SELECT COUNT(*) FROM ohlcv WHERE candle_time >= ? AND candle_time <= ?",
+                (f"{session} 00:00:00", f"{session} 23:59:59"),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+        count = int((raw or (0,))[0] or 0)
+        if count <= 0:
+            return None
+        expected = _SESSION_BARS.get(self._interval)
+        if expected is not None and count < max(2, expected // 2):
+            return None
+        return latest
+
+    def _continuity_proposal(self, symbols: Sequence[str]) -> dict[str, Any] | None:
+        """Pause when requested dates start after a verified saved-through point.
+
+        The intervening eligible period is missing: downloading the later
+        period would leave a silent hole. Only an explicit approval expands the
+        request; otherwise the user edits the dates or cancels.
+        """
+        requested_from, requested_to = self._requested_bounds()
+        rows: list[str] = []
+        proposed_starts: list[datetime] = []
+        saved_values: list[datetime] = []
+        blocked: list[str] = []
+        for sym in symbols:
+            path = self._verified_db_path(sym)
+            if not path or not os.path.isfile(path):
+                continue
+            stats = self._coverage_of(sym, path)
+            if stats is None or stats[0] <= 0:
+                continue
+            latest = engine_module.parse_dt(stats[2])
+            if latest is None:
+                continue
+            saved = self._verified_saved_through(path, latest)
+            if saved is None:
+                blocked.append(sym)
+                rows.append(f"{sym}: last stored session is incomplete — continuity unverified")
+                continue
+            if saved.date() >= self._from_date:
+                continue
+            gap_start = datetime.combine(saved.date() + timedelta(days=1), datetime.min.time())
+            gap_trading_days = _trading_days_inclusive(gap_start, requested_from)
+            if gap_trading_days <= 0:
+                continue
+            proposed_starts.append(gap_start)
+            saved_values.append(saved)
+            rows.append(
+                f"{sym}: saved through {saved:%d %b %Y %H:%M} · missing "
+                f"{_fmt_date(gap_start.date())} → "
+                f"{_fmt_date((requested_from - timedelta(minutes=1)).date())}"
+            )
+        if not proposed_starts:
+            return None
+        proposed_from = min(proposed_starts)
+        saved_through = min(saved_values)
+        gap_to = requested_from - timedelta(minutes=1)
+        summary = (
+            f"Requested {_fmt_range(requested_from, requested_to)}. "
+            f"Saved through {_fmt_date(saved_through.date())}. "
+            f"Missing {_fmt_date(proposed_from.date())} → {_fmt_date(gap_to.date())}. "
+            f"Proposed download {_fmt_range(proposed_from, requested_to)}."
+        )
+        if blocked:
+            summary += f" {len(blocked)} stock(s) blocked: continuity unverified."
+        return {
+            "generation": self._selection_generation,
+            "requested_from": requested_from.date().isoformat(),
+            "requested_to": requested_to.date().isoformat(),
+            "saved_through": saved_through.isoformat(),
+            "proposed_from": proposed_from.date().isoformat(),
+            "blocked": blocked,
+            "summary": summary,
+            "details": rows,
+        }
+
+    def include_missing(self) -> dict[str, Any]:
+        """Explicitly authorize the expanded continuity period, then start."""
+        with self._lock:
+            proposal = self._continuity
+            if proposal is None or proposal.get("generation") != self._selection_generation:
+                return {
+                    "ok": False,
+                    "reason": "The continuity proposal is stale. Click Download again.",
+                }
+            if self._busy:
+                return {"ok": False, "reason": "A download is already running."}
+            self._continuity_approved_for = self._selection_generation
+            self._run_from_date = date.fromisoformat(str(proposal["proposed_from"]))
+        return self.start()
+
+    def discard_continuity(self) -> dict[str, Any]:
+        """Drop the proposal and return to the idle requested-period state."""
+        with self._lock:
+            had = self._continuity is not None
+            self._continuity = None
+            self._continuity_approved_for = -1
+            self._run_from_date = None
+            self._reset_idle_run_state_locked()
+            if had:
+                self._note("Continuity proposal discarded. Adjust the dates or download again.")
+        return {"ok": True}
 
     def _resolve_capability(
         self,
@@ -918,11 +1102,24 @@ class HistoricalDownloadService:
         cached = self._capability_cache.get(key)
         req_from, req_to = self._requested_bounds()
         if cached is not None and cached.proven and not allow_network_probe:
-            return cached
+            # supported_to is "at least this date exists", measured at probe
+            # time. A cached upper bound from an older day must never clip a
+            # newer request (that silently turned a real tail gap into "no
+            # downloadable range" / zero broker requests).
+            today = engine_module.ist_now().date()
+            if cached.supported_to is None or cached.supported_to.date() >= today:
+                return cached
+            self._capability_cache.pop(key, None)
+            if self._last_capability and self._last_capability[:2] == key:
+                self._last_capability = None
 
         if not allow_network_probe:
             if self._last_capability and self._last_capability[:2] == key:
-                return self._last_capability[2]
+                last = self._last_capability[2]
+                today = engine_module.ist_now().date()
+                if last.supported_to is None or last.supported_to.date() >= today:
+                    return last
+                self._last_capability = None
             cap = broker_adapter.resolve_broker_history_capability(
                 None,
                 bid,
@@ -963,14 +1160,58 @@ class HistoricalDownloadService:
                 return {"ok": False, "reason": "A download is already running."}
             if self._date_error:
                 return {"ok": False, "reason": self._date_error}
-            if self._coverage_required:
-                return {
-                    "ok": False,
-                    "reason": "Date range changed — click Check Coverage before downloading.",
-                }
             run_symbols = list(symbols_override if symbols_override is not None else self._selected)
             if not run_symbols:
                 return {"ok": False, "reason": "Select at least one stock first."}
+            guard_from, guard_to = self._requested_bounds()
+            if not candle_policy.has_eligible_day(guard_from, guard_to):
+                # The ONLY selected period is an excluded session: no broker
+                # request, no engine, no "saved" claim.
+                self._last_broker_requests = 0
+                msg = f"{candle_policy.exclusion_notice()} No data downloaded."
+                self._status["progress_note"] = "No data downloaded."
+                self._status["next_action"] = "Choose a range that includes a trading day."
+                self._note(msg)
+                return {"ok": False, "reason": msg}
+            approved = (
+                self._continuity is not None
+                and self._continuity.get("generation") == self._selection_generation
+                and self._continuity_approved_for == self._selection_generation
+            )
+            if approved and self._continuity is not None:
+                self._run_from_date = date.fromisoformat(str(self._continuity["proposed_from"]))
+                blocked = set(self._continuity.get("blocked") or ())
+                if blocked:
+                    run_symbols = [s for s in run_symbols if s not in blocked]
+                    self._note("Blocked (continuity unverified): " + ", ".join(sorted(blocked)))
+                    if not run_symbols:
+                        return {
+                            "ok": False,
+                            "reason": "All selected stocks have unverified continuity.",
+                        }
+            else:
+                self._run_from_date = None
+                proposal = self._continuity_proposal(run_symbols)
+                if proposal is not None:
+                    self._continuity = proposal
+                    self._run_state = "AWAITING_APPROVAL"
+                    self._phase_label = "AWAITING APPROVAL"
+                    self._status = self._empty_status()
+                    self._status["mode"] = "awaiting"
+                    self._status["run_state"] = "AWAITING_APPROVAL"
+                    self._status["phase_label"] = "AWAITING APPROVAL"
+                    self._status["progress_note"] = str(proposal["summary"])
+                    self._status["next_action"] = (
+                        "Include the missing period and download, or change the dates."
+                    )
+                    self._note(str(proposal["summary"]))
+                    for line in proposal.get("details") or ():
+                        self._note(str(line))
+                    return {
+                        "ok": False,
+                        "awaiting_approval": True,
+                        "reason": str(proposal["summary"]),
+                    }
             try:
                 broker_id = self._connected_broker()
             except Exception as exc:
@@ -994,7 +1235,11 @@ class HistoricalDownloadService:
             # response). If it is still unknown, the engine resolves it on its
             # own worker thread — never block this command loop with a probe.
             cap = self._resolve_capability(allow_network_probe=False, probe_symbol=probe_sym)
+            # One clear action: Download refreshes coverage for the captured
+            # request itself. No mandatory manual Check Coverage step.
             pre_cov = self._collect_selection_coverage(run_symbols, cap=cap)
+            self._last_coverage = pre_cov
+            self._coverage_required = False
             if cap is not None and cap.proven and pre_cov["no_downloadable_range"]:
                 msg = (
                     f"No downloadable range available from {broker_id.upper()}. "
@@ -1225,10 +1470,27 @@ class HistoricalDownloadService:
                     elif self._all_complete:
                         self._remaining_symbols = []
                         self._populate_complete_stats()
-                        if self._last_broker_requests == 0 and self._committed_rows == 0:
+                        if not self._coverage_verified:
+                            # "All symbols attempted" is not "range complete".
+                            # The verification read the exact requested window
+                            # back from SQLite; when it is missing, the run is
+                            # Partial even though the engine said complete.
+                            missing_sorted = sorted(self._verified_missing)
+                            preview = ", ".join(missing_sorted[:4])
+                            more = (
+                                ""
+                                if len(missing_sorted) <= 4
+                                else f" +{len(missing_sorted) - 4} more"
+                            )
+                            note = (
+                                f"Partial: {preview}{more} still missing. {self._verification_note}"
+                            ).strip()
+                            self._finish("PARTIAL", note)
+                        elif self._last_broker_requests == 0 and self._committed_rows == 0:
                             self._finish(
                                 "COMPLETED",
-                                "Download complete (local DB up to date — 0 broker requests)",
+                                "Already up to date: the requested period is verified "
+                                "locally (0 broker requests).",
                             )
                         else:
                             self._finish("COMPLETED", "Download complete")
@@ -1905,6 +2167,8 @@ class HistoricalDownloadService:
         with self._lock:
             for sym in self._selected:
                 self._coverage_cache.pop(sym, None)
+            self._candle_symbols_cache = None
+            self._coverage_key = None
 
     def _finish(self, mode: str, note: str) -> None:
         raw_upper = str(mode or "").strip().upper()
@@ -2028,6 +2292,10 @@ class HistoricalDownloadService:
             self._status["run_state"] = run_state
             self._status["phase_label"] = self._phase_label
             self._status["next_action"] = ""
+            if run_state != "COMPLETED":
+                # A partial/failed run is never 100%: the bar must not claim
+                # the range was finished when verification says otherwise.
+                self._overall_pct = min(self._overall_pct, 99.0)
             self._status["progress_pct"] = 100.0 if run_state == "COMPLETED" else self._overall_pct
             self._status["progress_note"] = note
             self._status["run_status"] = self._phase_label
@@ -2116,6 +2384,10 @@ class HistoricalDownloadService:
             return self.retry_remaining()
         if wire == "dl:cancel":
             return self.cancel()
+        if wire == "dl:include-missing":
+            return self.include_missing()
+        if wire == "dl:discard-continuity":
+            return self.discard_continuity()
         if wire.startswith("dl:sync-watchlists:"):
             raw = wire.split(":", 2)[-1]
             try:
@@ -2126,24 +2398,12 @@ class HistoricalDownloadService:
             active = payload.get("active_watchlist") if isinstance(payload, dict) else None
             if isinstance(entries, list):
                 self.sync_watchlists(active, entries, preserve_custom=False)
-                with self._lock:
-                    if (
-                        not self._busy
-                        and self._status.get("mode") in ("idle", "coverage")
-                        and self._selected
-                    ):
-                        self._populate_coverage_status()
+                self._schedule_coverage()
             return {"ok": True}
         if wire == "dl:refresh":
             self.refresh_universe_from_catalog()
             self.refresh_broker_state()
-            with self._lock:
-                if (
-                    not self._busy
-                    and self._status.get("mode") in ("idle", "coverage")
-                    and self._selected
-                ):
-                    self._populate_coverage_status()
+            self._schedule_coverage()
             return {"ok": True}
         if wire == "dl:log-clear":
             with self._lock:
@@ -2160,10 +2420,10 @@ class HistoricalDownloadService:
                 name = wire.split(":", 2)[-1].strip()
                 if name in self._watchlists:
                     self._apply_active_watchlist_locked(name, keep_selection=False)
-                    if self._status.get("mode") == "coverage":
-                        self._populate_coverage_status()
+                    self._schedule_coverage()
             elif wire.startswith("dl:select:"):
                 symbol = wire.split(":", 2)[-1].strip().upper()
+                self._selection_generation += 1
                 if symbol in self._selected:
                     self._selected.remove(symbol)
                 elif symbol in self._universe or (
@@ -2175,28 +2435,27 @@ class HistoricalDownloadService:
                 self._selected.sort()
                 self._remaining_symbols = []
                 self._reset_idle_run_state_locked()
-                if self._status.get("mode") in ("idle", "coverage"):
-                    self._populate_coverage_status()
+                self._schedule_coverage()
             elif wire == "dl:select-all":
+                self._selection_generation += 1
                 self._selected = list(self._universe)
                 self._remaining_symbols = []
                 self._reset_idle_run_state_locked()
-                if self._status.get("mode") in ("idle", "coverage"):
-                    self._populate_coverage_status()
+                self._schedule_coverage()
             elif wire == "dl:clear-all":
+                self._selection_generation += 1
                 self._selected = []
                 self._remaining_symbols = []
                 self._reset_idle_run_state_locked()
-                if self._status.get("mode") in ("idle", "coverage"):
-                    self._populate_coverage_status()
+                self._schedule_coverage()
             elif wire.startswith("dl:interval:"):
                 try:
                     index = int(wire.rsplit(":", 1)[-1])
+                    self._selection_generation += 1
                     self._interval = self._interval_items[index]
                     self._remaining_symbols = []
                     self._reset_idle_run_state_locked()
-                    if self._status.get("mode") in ("idle", "coverage") and self._selected:
-                        self._populate_coverage_status()
+                    self._schedule_coverage()
                 except (ValueError, IndexError):
                     pass
             elif wire.startswith("dl:quick:"):
@@ -2208,6 +2467,7 @@ class HistoricalDownloadService:
                         today - timedelta(days=days),
                         today,
                     )
+                    self._schedule_coverage()
                 else:
                     self._note(f"Unknown quick range {caption!r}; dates unchanged.")
             elif wire.startswith("dl:day:"):
@@ -2223,6 +2483,7 @@ class HistoricalDownloadService:
                             self._apply_date_change_locked(picked, self._to_date)
                         else:
                             self._apply_date_change_locked(self._from_date, picked)
+                        self._schedule_coverage()
                     else:
                         self._note("Ignored invalid calendar date.")
             elif wire in ("dl:coverage", "dl:view-coverage"):
@@ -2569,7 +2830,7 @@ class HistoricalDownloadService:
             self._broker_probe_pending = True
             thread = threading.Thread(
                 target=self._probe_coverage_capability,
-                args=(probe_symbol,),
+                args=(probe_symbol, self._selection_generation),
                 name="historical-download-coverage-probe",
                 daemon=True,
             )
@@ -2581,9 +2842,18 @@ class HistoricalDownloadService:
         *,
         probe: bool,
         reset_verification: bool = True,
+        cov: dict[str, Any] | None = None,
     ) -> None:
-        cov = self._collect_selection_coverage(cap=cap)
+        if cov is None:
+            cov = self._collect_selection_coverage(cap=cap)
         self._last_coverage = cov
+        self._coverage_key = (
+            tuple(self._selected),
+            self._interval,
+            self._from_date,
+            self._to_date,
+            self._selection_generation,
+        )
         # An explicit Check Coverage describes the CURRENT selection/range and
         # retires any previous run's verification. A late async broker answer
         # must not erase the verification of a run that finished meanwhile.
@@ -2601,7 +2871,11 @@ class HistoricalDownloadService:
             rows_label += f" (first {cov['sample_count']} of {cov['total_dbs']} DBs)"
         cov_text = f"Saved locally: {cov['local_label']} | Remaining: {cov['remaining_rows_label']}"
         next_action = ""
-        if cov["broker_action"]:
+        if candle_policy.exclusion_notice() and not candle_policy.has_eligible_day(
+            *self._requested_bounds()
+        ):
+            next_action = "No data downloaded for the excluded session."
+        elif cov["broker_action"]:
             next_action = cov["broker_action"]
         elif cov["has_missing"]:
             next_action = "Next: click Download Data to fetch the remaining range."
@@ -2630,7 +2904,7 @@ class HistoricalDownloadService:
             f"unavailable {cov['unavailable_label']} | {rows_label}"
         )
 
-    def _probe_coverage_capability(self, probe_symbol: str) -> None:
+    def _probe_coverage_capability(self, probe_symbol: str, generation: int = -1) -> None:
         """Resolve broker history capability off the command thread."""
         try:
             cap = self._resolve_capability(
@@ -2640,6 +2914,8 @@ class HistoricalDownloadService:
             with self._lock:
                 # A date change, a new selection, or a running job supersedes
                 # this probe; never overwrite newer state with an older answer.
+                if generation >= 0 and generation != self._selection_generation:
+                    return
                 if self._busy or not self._selected or self._coverage_required:
                     return
                 if self._selected[0] != probe_symbol:
@@ -2741,6 +3017,7 @@ class HistoricalDownloadService:
             "verification_note": "",
             "range_rows": "",
             "db_total_rows": "",
+            "exclusion_notice": "",
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -2757,12 +3034,40 @@ class HistoricalDownloadService:
                 # While a job runs, the 400 ms snapshot poll must never re-scan
                 # the candle DBs: the worker owns those files and the live
                 # counters already arrive as structured events. Reuse the last
-                # authoritative projection instead.
-                if active_job and self._last_coverage is not None:
+                # authoritative projection instead. Idle polls reuse it too
+                # until its inputs (selection/interval/dates/generation) change.
+                cov_key = (
+                    tuple(selected),
+                    self._interval,
+                    self._from_date,
+                    self._to_date,
+                    self._selection_generation,
+                )
+                if self._last_coverage is not None and (
+                    active_job or self._coverage_key == cov_key
+                ):
                     cov = self._last_coverage
                 else:
                     cov = self._collect_selection_coverage()
-                    self._last_coverage = cov
+                    # First view after a change: paint the local coverage
+                    # immediately so the panel never shows an empty card while
+                    # the debounced refresh is pending. The broker probe stays
+                    # off-thread; this only reuses the scan just performed.
+                    if (
+                        not active_job
+                        and self._run_state == "IDLE"
+                        and self._status.get("mode") in ("idle", "coverage")
+                    ):
+                        self._project_coverage_locked(
+                            None, probe=False, reset_verification=False, cov=cov
+                        )
+                        cov = self._last_coverage or cov
+                        # The projection wrote into the authoritative status
+                        # dict; refresh the local copy returned by this call.
+                        status = dict(self._status)
+                    else:
+                        self._last_coverage = cov
+                        self._coverage_key = cov_key
             else:
                 cov = None
 
@@ -2780,17 +3085,16 @@ class HistoricalDownloadService:
                 )
             elif active_job:
                 error = self._date_error or self._broker_block or ""
+            elif self._run_state == "AWAITING_APPROVAL":
+                # The proposal itself explains the state; the primary action
+                # (include missing period) must stay enabled.
+                error = ""
             else:
                 error = (
                     self._date_error
                     or self._broker_block
                     or ("" if selected else "Select at least one stock.")
                     or no_downloadable_msg
-                    or (
-                        "Date range changed — click Check Coverage before downloading."
-                        if self._coverage_required
-                        else ""
-                    )
                 )
             universe_text = (
                 f"{len(universe)} in watchlist · {len(with_candles)} with local DB · "
@@ -2883,6 +3187,7 @@ class HistoricalDownloadService:
 
             status["run_state"] = self._run_state
             status["phase_label"] = display_phase
+            status["exclusion_notice"] = candle_policy.exclusion_notice()
             status["cancel_acknowledged"] = self._cancel_acknowledged
             status["overall_pct"] = self._overall_pct
             status["chunk_pct"] = self._chunk_pct
@@ -2977,6 +3282,18 @@ class HistoricalDownloadService:
                 "universe_error": catalog_error,
                 "from_display": self._from_display,
                 "to_display": self._to_display,
+                "calendar": {
+                    "from": {
+                        "year": self._from_date.year,
+                        "month": self._from_date.month,
+                        "day": self._from_date.day,
+                    },
+                    "to": {
+                        "year": self._to_date.year,
+                        "month": self._to_date.month,
+                        "day": self._to_date.day,
+                    },
+                },
                 "plan": plan,
                 "status": status,
                 "log": list(self._log),

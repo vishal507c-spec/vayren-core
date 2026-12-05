@@ -320,7 +320,10 @@ def test_graph_has_no_canonical_prose() -> None:
     # shared Lab research Universe store/service plus the MARKET wheel-anchor
     # geometry plumbing and their regression suites (~630 B/entity, budget
     # < 700 B, so the cap moves instead of the per-entity guard).
-    assert size < 4_800_000, f"graph artifact grew past the cap: {size} B"
+    # 2026-12-05 (later): +~16 KB across 7,631 entities / 19,221 relationships for
+    # the shared candle-session exclusion policy, its maintenance path, and the
+    # download continuity/verification suites (~631 B/entity, still < 700).
+    assert size < 4_900_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0

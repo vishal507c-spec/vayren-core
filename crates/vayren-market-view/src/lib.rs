@@ -443,6 +443,7 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
         verification_note: s.verification_note.clone().into(),
         range_rows: s.range_rows.clone().into(),
         db_total_rows: s.db_total_rows.clone().into(),
+        exclusion_notice: s.exclusion_notice.clone().into(),
     });
     ui.set_dl_log(model(
         d.log

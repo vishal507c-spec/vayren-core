@@ -837,6 +837,7 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
         verification_note: dl_status.verification_note.clone().into(),
         range_rows: dl_status.range_rows.clone().into(),
         db_total_rows: dl_status.db_total_rows.clone().into(),
+        exclusion_notice: dl_status.exclusion_notice.clone().into(),
     });
     ui.set_market_dl_log(market_model(
         dl.log

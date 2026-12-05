@@ -118,6 +118,8 @@ pub struct StatusViewFacts {
     pub range_rows: String,
     /// Whole-DB row total, kept separate so the two facts never mix.
     pub db_total_rows: String,
+    /// One-line notice for user-excluded sessions (shown once).
+    pub exclusion_notice: String,
 }
 
 /// Full download-console state. `pending` wires are drained by the legacy host to
@@ -279,6 +281,11 @@ impl DownloadState {
     /// True while a download run is actively executing or cancelling.
     pub fn is_active(&self) -> bool {
         self.busy || matches!(self.status.run_state.as_str(), "RUNNING" | "CANCELLING")
+    }
+
+    /// True while a continuity proposal waits for explicit approval.
+    pub fn is_awaiting_approval(&self) -> bool {
+        self.status.run_state == "AWAITING_APPROVAL"
     }
 
     /// Tick bounded cancellation acknowledgement timeout (10s).
@@ -488,6 +495,14 @@ impl DownloadState {
                 Some(format!("dl:quick:{caption}"))
             }
             DownloadAction::Download => {
+                // A pending continuity proposal: Download means "include the
+                // missing period", never a silent expanded request.
+                if self.is_awaiting_approval() {
+                    self.status.mode = "pending".to_string();
+                    self.status.progress_note =
+                        "Including the missing period and starting Download...".to_string();
+                    return Some("dl:include-missing".to_string());
+                }
                 // Single active run guard + honest pending state until the
                 // authoritative backend snapshot replaces it.
                 self.status.mode = "pending".to_string();
@@ -515,7 +530,13 @@ impl DownloadState {
                 self.status.progress_note = "Checking coverage...".to_string();
                 Some("dl:coverage".to_string())
             }
-            DownloadAction::Cancel => None,
+            DownloadAction::Cancel => {
+                if self.is_awaiting_approval() {
+                    self.status.progress_note = "Discarding the continuity proposal…".to_string();
+                    return Some("dl:discard-continuity".to_string());
+                }
+                None
+            }
             DownloadAction::Retry => {
                 if self.status.failed_count <= 0 {
                     return None;
@@ -825,16 +846,18 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
         raw_overall.clamp(0.0, 100.0)
     };
     let chunk_pct = state.status.chunk_pct.clamp(0.0, 100.0);
+    let awaiting = state.is_awaiting_approval();
     let cancelling_now = state.cancel_pending || run_state == "CANCELLING";
     let cancel_button_text = if cancelling_now {
         "Cancelling…".to_string()
     } else {
         "Cancel".to_string()
     };
-    let cancel_button_enabled = is_active && !state.cancel_pending && run_state != "CANCELLING";
+    let cancel_button_enabled =
+        (is_active || awaiting) && !state.cancel_pending && run_state != "CANCELLING";
     let can_download = !is_active;
-    let can_cancel = is_active;
-    let can_retry_failed = !is_active && state.status.failed_count > 0;
+    let can_cancel = is_active || awaiting;
+    let can_retry_failed = !is_active && !awaiting && state.status.failed_count > 0;
     let retry_button_text = if state.status.failed_count > 0 {
         format!("Retry Failed ({})", state.status.failed_count)
     } else {
@@ -1189,6 +1212,7 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
         s.verification_note = dl_str(st, "verification_note");
         s.range_rows = dl_str(st, "range_rows");
         s.db_total_rows = dl_str(st, "db_total_rows");
+        s.exclusion_notice = dl_str(st, "exclusion_notice");
     } else {
         state.status.run_state =
             normalize_run_state(state.busy, &state.status.mode, &top_run_state);
@@ -1499,6 +1523,44 @@ mod tests {
         // Second click must NOT launch a parallel download.
         assert_eq!(st.apply(DownloadAction::Download), None);
         assert_eq!(st.apply(DownloadAction::Retry), None);
+    }
+
+    #[test]
+    fn awaiting_approval_download_includes_missing_and_cancel_discards() {
+        let mut st = DownloadState {
+            symbols: vec!["INFY".into()],
+            selected: vec!["INFY".into()],
+            ..Default::default()
+        };
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "busy": false,
+                "run_state": "AWAITING_APPROVAL",
+                "phase_label": "AWAITING APPROVAL",
+                "status": {
+                    "mode": "awaiting",
+                    "run_state": "AWAITING_APPROVAL",
+                    "phase_label": "AWAITING APPROVAL",
+                    "progress_note": "Saved through 01 Jan 2025. Missing 02 Jan 2025 → 31 May 2025."
+                }
+            }),
+        );
+        let waiting = project_download(&st);
+        assert!(waiting.can_download, "the primary action stays available");
+        assert!(waiting.can_cancel, "Cancel is the 'edit dates' escape");
+        assert!(!waiting.can_retry_failed);
+
+        // Download means "include the missing period", never a silent expand.
+        assert_eq!(
+            st.apply(DownloadAction::Download).as_deref(),
+            Some("dl:include-missing")
+        );
+        // Cancel discards the proposal instead of pretending a run exists.
+        assert_eq!(
+            st.apply(DownloadAction::Cancel).as_deref(),
+            Some("dl:discard-continuity")
+        );
     }
 
     #[test]

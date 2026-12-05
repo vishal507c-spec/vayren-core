@@ -60,6 +60,8 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, cast
 
+from data.candle_policy import clip_excluded, filter_excluded_candles, is_excluded
+
 
 # ── Broker boundary (the ONLY changed area of this file) ───────────────────
 # The original file performed its own Zerodha Selenium auto-login here. That
@@ -116,7 +118,6 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 MIN_INTER_CALL_SECONDS = 0.5
 
-TAIL_LAG_TOLERANCE_DAYS = 5
 HEAD_TOLERANCE_TRADING_DAYS = 5
 
 LOCK_STALE_SECONDS = 120
@@ -287,6 +288,10 @@ def is_market_open() -> bool:
 
 
 def is_trading_day(d: datetime) -> bool:
+    # An excluded session is neither missing nor saved: it is neutral for
+    # coverage, planning and retry counts (exact date, never a weekday).
+    if is_excluded(d):
+        return False
     return d.weekday() < 5 and d.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
 
 
@@ -310,6 +315,33 @@ def count_trading_days(d1: datetime, d2: datetime) -> int:
             count += 1
         cur += timedelta(days=1)
     return count
+
+
+def missing_tail_trading_days(
+    latest: datetime, end_dt: datetime, now: Optional[datetime] = None
+) -> int:
+    """Eligible trading days after the last stored candle.
+
+    The old tail rule tolerated 5 calendar days of lag, which silently
+    swallowed real missing sessions (a Wednesday candle with a Saturday
+    request end looked "complete"). Counting trading days keeps weekends and
+    NSE holidays free of charge while never hiding a genuine missing session.
+    Today only counts once the cash session has closed.
+    """
+    current = now or ist_now()
+    start = latest.date() + timedelta(days=1)
+    end_date = end_dt.date()
+    if end_date >= current.date() and (current.hour, current.minute) < (
+        MARKET_CLOSE_H,
+        MARKET_CLOSE_M,
+    ):
+        end_date = current.date() - timedelta(days=1)
+    if start > end_date:
+        return 0
+    return count_trading_days(
+        datetime.combine(start, datetime.min.time()),
+        datetime.combine(end_date + timedelta(days=1), datetime.min.time()),
+    )
 
 
 def dt_str(dt: datetime) -> str:
@@ -656,6 +688,11 @@ class CandleDB:
             return 0
 
     def _build_ohlcv_rows(self, candles: list) -> list[tuple[str, float, float, float, float, int]]:
+        # Shared exclusion policy: a broker may still answer for an excluded
+        # session; those rows are dropped BEFORE the SQLite commit.
+        candles, excluded_count = filter_excluded_candles(candles)
+        if excluded_count:
+            log.info(f"[Policy] Skipped {excluded_count} candle(s) from excluded session(s).")
         rows: list[tuple[str, float, float, float, float, int]] = []
         _SQLITE_INT_MAX = (1 << 63) - 1
         for c in candles:
@@ -920,8 +957,7 @@ class DatabaseScanner:
                     )
         # ─────────────────────────────────────────────────────────────────────
 
-        days_tail = (today_end.date() - latest.date()).days
-        missing_tail = days_tail > TAIL_LAG_TOLERANCE_DAYS
+        missing_tail = missing_tail_trading_days(latest, today_end) > 0
 
         if missing_head or missing_tail or corrupt > 0:
             state = DLState.PARTIAL_DOWNLOAD
@@ -1066,8 +1102,14 @@ class DownloadQueue:
                         )
                     )
 
+            def _enqueue_range(gap_from: datetime, gap_to: datetime, reason: str) -> None:
+                # Shared exclusion policy: never request an excluded session,
+                # even when it sits in the middle of the requested range.
+                for seg_from, seg_to in clip_excluded(gap_from, gap_to):
+                    _enqueue_clipped(seg_from, seg_to, reason)
+
             if si.state == DLState.NOT_STARTED:
-                _enqueue_clipped(target, default_end, "NOT_STARTED: full history")
+                _enqueue_range(target, default_end, "NOT_STARTED: full history")
 
             elif si.state == DLState.PARTIAL_DOWNLOAD:
                 # Head gap: target_start → earliest DB candle
@@ -1075,17 +1117,17 @@ class DownloadQueue:
                 if si.missing_head and not si.listing_start_verified:
                     if si.earliest:
                         head_to = min(default_end, si.earliest - timedelta(minutes=1))
-                        _enqueue_clipped(target, head_to, "PARTIAL: missing head coverage")
+                        _enqueue_range(target, head_to, "PARTIAL: missing head coverage")
                     else:
-                        _enqueue_clipped(target, default_end, "PARTIAL: missing head (no earliest)")
+                        _enqueue_range(target, default_end, "PARTIAL: missing head (no earliest)")
 
                 # Tail gap: max(target, latest DB candle) → target_end
                 if si.missing_tail:
                     if si.latest:
                         tail_from = max(target, si.latest + timedelta(minutes=1))
-                        _enqueue_clipped(tail_from, default_end, "PARTIAL: missing tail coverage")
+                        _enqueue_range(tail_from, default_end, "PARTIAL: missing tail coverage")
                     else:
-                        _enqueue_clipped(target, default_end, "PARTIAL: missing tail (no latest)")
+                        _enqueue_range(target, default_end, "PARTIAL: missing tail (no latest)")
 
         log.info(
             f"[DownloadQueue] Built {len(self._jobs)} job(s) from scan "
