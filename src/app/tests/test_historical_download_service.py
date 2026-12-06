@@ -1219,6 +1219,11 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
 
     from app import headless
 
+    # Exact job/row counts are the subject here, not the session-exclusion
+    # policy: an excluded day splits the tail into an extra job, which makes
+    # the counts depend on the wall-clock date. The exclusion has its own
+    # dedicated tests; keep this flow deterministic.
+    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
     monkeypatch.setattr(engine_module, "DATA_FOLDER", str(tmp_path))
     monkeypatch.setattr(engine_module, "CHUNK_DELAY_MIN", 0.0)
     monkeypatch.setattr(engine_module, "CHUNK_DELAY_MAX", 0.0)
@@ -1597,6 +1602,11 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
     from datetime import datetime, timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
+    # Exact job/row counts are the subject here, not the session-exclusion
+    # policy: an excluded day splits the tail into an extra job, which makes
+    # the counts depend on the wall-clock date. The exclusion has its own
+    # dedicated tests; keep this flow deterministic.
+    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=40)
     existing_last = today - timedelta(days=10)
@@ -1782,6 +1792,11 @@ def test_rate_limit_retry_works_safely_and_updates_status(
     from datetime import datetime, timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
+    # Exact job/row counts are the subject here, not the session-exclusion
+    # policy: an excluded day splits the tail into an extra job, which makes
+    # the counts depend on the wall-clock date. The exclusion has its own
+    # dedicated tests; keep this flow deterministic.
+    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=30)
 
@@ -1909,6 +1924,11 @@ def test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts
     from datetime import datetime, timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
+    # Exact job/row counts are the subject here, not the session-exclusion
+    # policy: an excluded day splits the tail into an extra job, which makes
+    # the counts depend on the wall-clock date. The exclusion has its own
+    # dedicated tests; keep this flow deterministic.
+    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=30)
 
@@ -2006,6 +2026,11 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
     from datetime import datetime, timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
+    # Exact job/row counts are the subject here, not the session-exclusion
+    # policy: an excluded day splits the tail into an extra job, which makes
+    # the counts depend on the wall-clock date. The exclusion has its own
+    # dedicated tests; keep this flow deterministic.
+    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     target_min = today - timedelta(days=30)
     monkeypatch.setattr(engine_module.FetchEngine, "ABORT_INFLIGHT_TIMEOUT_S", 0.25)

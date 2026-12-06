@@ -426,6 +426,10 @@ def test_cancel_and_restart_resumes_from_committed_db_candles(
     monkeypatch.setattr(historical_download_engine, "CHUNK_DELAY_MIN", 0.0)
     monkeypatch.setattr(historical_download_engine, "CHUNK_DELAY_MAX", 0.0)
     monkeypatch.setattr(historical_download_engine._throttle, "wait", lambda *_a, **_kw: True)
+    # Exact job counts are the subject here, not the session-exclusion policy:
+    # an excluded day splits the tail into an extra job, which makes the
+    # counts depend on the wall-clock date. The exclusion has its own tests.
+    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
 
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     start_dt = today - timedelta(days=365)
