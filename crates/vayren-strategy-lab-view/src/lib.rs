@@ -105,6 +105,7 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         mode: view.mode,
         outdated: view.outdated,
         run_enabled: view.run_enabled,
+        run_hint: view.run_hint.into(),
         universe: view.universe.into(),
         timeframe: view.timeframe.into(),
         dates: view.dates.into(),

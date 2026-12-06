@@ -332,7 +332,7 @@ component WatchTextField inherits Rectangle {
 }
 
 component RailButton inherits Rectangle {
-    in property <string> code;
+    in property <image> icon;
     in property <bool> active: false;
     callback picked();
 
@@ -344,13 +344,13 @@ component RailButton inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
-    Text {
-        text: root.code;
-        color: root.active ? VayrenPalette.accent : VayrenPalette.muted;
-        font-size: VayrenDesign.fs-label;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    Image {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        image-fit: contain;
     }
     // Active-state vertical accent line removed by request.
 }
@@ -2832,12 +2832,12 @@ export component MarketScreen inherits Rectangle {
                     padding: 5px;
                     spacing: 2px;
                     RailButton {
-                        code: "WL";
+                        icon: @image-url("icons/watchlist.png");
                         active: root.panel-visible;
                         picked => { root.panel-toggle(); }
                     }
                     RailButton {
-                        code: "DL";
+                        icon: @image-url("icons/download.png");
                         active: root.dl-open;
                         picked => { root.dl-toggle(); }
                     }
@@ -3996,7 +3996,7 @@ export component MarketScreen inherits Rectangle {
                 }
             }
 
-            // â”€â”€ Historical-Download console (right dock; rail "DL" toggles) â”€â”€
+            // â”€â”€ Historical-Download console (right dock; rail download icon toggles) â”€â”€
             if root.dl-open: Rectangle {
                 width: 1px;
                 background: VayrenPalette.hairline;

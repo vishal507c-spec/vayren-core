@@ -18,7 +18,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -190,14 +190,21 @@ def test_market_data_gate_live_mode_rejects_store_quotes_without_live_ticks(
     """A live socket plus stored candles is still NOT live tick delivery."""
     view = {"checks": {"market_data": "READY"}}
     snap_extra = {"market_data": {"delivery": [{"transport": {"healthy": True, "reason": "ok"}}]}}
-    gate = _market_data_gate(
-        tmp_path,
-        [{"status": "AVAILABLE", "price_source": "candle_store"}],
-        "live",
-        mode="LIVE",
-        view=view,
-        snap_extra=snap_extra,
-    )
+    # Pin an OPEN market: this case is about stored candles masquerading as
+    # live delivery while trading is possible. On a closed market the same
+    # facts are the expected WAITING_FOR_MARKET pipeline state instead.
+    with patch(
+        "broker.providers.fyers.live_market_data.is_nse_market_open",
+        return_value=True,
+    ):
+        gate = _market_data_gate(
+            tmp_path,
+            [{"status": "AVAILABLE", "price_source": "candle_store"}],
+            "live",
+            mode="LIVE",
+            view=view,
+            snap_extra=snap_extra,
+        )
     assert gate["status"] == "NOT READY"
     assert "venue feed connected" in gate["reason"]
     assert "no tick stamp observed" in gate["reason"]

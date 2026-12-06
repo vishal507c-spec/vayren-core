@@ -56,6 +56,68 @@ def test_1_market_closed_blocks_start_with_exact_reason(tmp_path: Path) -> None:
         assert "market closed, awaiting 09:15 IST open" in md_gate["reason"]
 
 
+def test_1b_market_closed_live_socket_no_ticks_is_pipeline_ready(tmp_path: Path) -> None:
+    """Closed market + connected live socket + no tick stamps: pipeline READY.
+
+    Regression (05 Dec 2026 screenshot): the live-feed NOT READY branch used
+    to outrank the closed-market branch, so an engine that must be startable
+    into WAITING_FOR_MARKET was blocked by 'no tick stamp observed' although
+    no tick can exist outside a session.
+    """
+    svc = _create_service(tmp_path)
+    with patch(
+        "broker.providers.fyers.live_market_data.is_nse_market_open",
+        return_value=False,
+    ):
+        gates = svc._readiness_gates(
+            {"session_status": "RUNNING", "feed": "live"},
+            {"connected": True},
+            [{"status": "AVAILABLE", "price_source": "candle_store"}],
+        )
+    md_gate = next(g for g in gates if g["name"] == "Market Data Streaming")
+    assert md_gate["status"] == "READY"
+    assert "market closed, awaiting 09:15 IST open" in md_gate["reason"]
+    # The tick honesty stays visible in the reason even though the gate passes.
+    assert "venue feed connected (no tick stamp observed)" in md_gate["reason"]
+
+
+def test_1c_market_closed_live_socket_missing_store_still_not_ready(tmp_path: Path) -> None:
+    """Closed market does not excuse missing historical store coverage."""
+    svc = _create_service(tmp_path)
+    with patch(
+        "broker.providers.fyers.live_market_data.is_nse_market_open",
+        return_value=False,
+    ):
+        gates = svc._readiness_gates(
+            {"session_status": "RUNNING", "feed": "live"},
+            {"connected": True},
+            [
+                {"status": "AVAILABLE", "price_source": "candle_store"},
+                {"status": "NOT FOUND", "price_source": "candle_store"},
+            ],
+        )
+    md_gate = next(g for g in gates if g["name"] == "Market Data Streaming")
+    assert md_gate["status"] == "NOT READY"
+    assert "missing historical store data" in md_gate["reason"]
+
+
+def test_1d_market_open_live_socket_no_ticks_still_not_ready(tmp_path: Path) -> None:
+    """Open market + live socket + no fresh ticks stays NOT READY (fail-closed)."""
+    svc = _create_service(tmp_path)
+    with patch(
+        "broker.providers.fyers.live_market_data.is_nse_market_open",
+        return_value=True,
+    ):
+        gates = svc._readiness_gates(
+            {"session_status": "RUNNING", "feed": "live"},
+            {"connected": True},
+            [{"status": "AVAILABLE", "price_source": "candle_store"}],
+        )
+    md_gate = next(g for g in gates if g["name"] == "Market Data Streaming")
+    assert md_gate["status"] == "NOT READY"
+    assert "no tick stamp observed" in md_gate["reason"]
+
+
 def test_2_market_open_and_valid_market_feed_ready(tmp_path: Path) -> None:
     """Requirement 2: When market is open and feed is active, market gate is READY."""
     svc = _create_service(tmp_path)

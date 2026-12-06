@@ -1892,6 +1892,60 @@ def _requeue_deferred() -> None:
 # Rust kernel (``lab_coverage``) — this side only counts real rows.
 _LAB_COVERAGE_SAMPLE = 24
 
+# The canonical instrument registry is the ONLY authority that turns a
+# broker/display identity into the bare ticker the local candle store uses.
+# It is populated once per data dir from the verified catalog; never by
+# stripping a prefix, because exchanges/segments can collide and unknown
+# identities must stay unknown (not silently become a different store file).
+_LAB_REGISTRY_DIRS: set[str] = set()
+
+
+def _ensure_lab_registry(data_dir: str | Path) -> None:
+    key = str(data_dir)
+    if key in _LAB_REGISTRY_DIRS:
+        return
+    from app.services.lab_universe_service import LabUniverseService
+
+    LabUniverseService(key).catalog()  # loads verified symbols into the registry
+    _LAB_REGISTRY_DIRS.add(key)
+
+
+def _lab_store_symbol(raw: object, data_dir: str | Path) -> tuple[str, str]:
+    """Resolve one Lab symbol to ``(bare_store_ticker, error)``.
+
+    Both ``NSE:AARTIIND`` (canonical display) and ``AARTIIND`` (already bare)
+    resolve to the same ``AARTIIND`` store ticker. A foreign exchange/segment
+    or an unknown instrument returns an ERROR, never a guessed file name —
+    that error is reported as a resolution failure, never as "0 bars".
+    """
+    from strategy.instrument_registry import get_instrument_registry
+    from strategy.models.instrument import RESOLVED
+
+    text = str(raw or "").strip().upper()
+    if not text:
+        return "", "Empty symbol"
+    _ensure_lab_registry(data_dir)
+    registry = get_instrument_registry()
+    verdict = registry.resolve(text)
+    if verdict.status == RESOLVED and verdict.instrument is not None:
+        return verdict.instrument.symbol, ""
+    if ":" not in text:
+        # Bare names are invalid display references by design; retry as the
+        # canonical NSE Equity reference instead of stripping arbitrary prefixes.
+        verdict = registry.resolve(f"NSE:{text}")
+        if verdict.status == RESOLVED and verdict.instrument is not None:
+            return verdict.instrument.symbol, ""
+        # A bare ticker can also be a local store identity known only to the
+        # candle store (test fixtures, data-backed inventories). Use the
+        # store's own path authority and require the file to EXIST — never
+        # invent a store name from an unresolved foreign identity.
+        from data.candle_store import store_path
+
+        path = store_path(str(data_dir), text)
+        if path.is_file():
+            return path.stem, ""
+    return "", f"{text}: {verdict.reason or verdict.status}"
+
 
 def _lab_coverage(
     repository: Any,
@@ -1900,26 +1954,57 @@ def _lab_coverage(
     end: str,
     timeframe: str,
     full: bool = False,
+    data_dir: str | Path | None = None,
 ) -> dict | None:
     """Measured data-completeness counts for the Lab config strip.
 
     Returns only counts this process actually read from the store: how many
     selected symbols reach back to ``start`` and how many bars the anchor
-    symbol holds inside the window. No percentage, no expectation — the Rust
-    kernel owns that math, and an unmeasurable probe reports
-    ``bars_expected = 0`` so the UI hides the strip instead of painting a 0%.
+    symbol holds inside the window. Resolution failures and read errors are
+    reported SEPARATELY from a genuine zero-bar result. The Rust kernel owns
+    the percentage maths.
     """
     if repository is None or not start or not end:
         return None
     selected = [s for s in symbols if s]
     if not selected:
         return None
-    probed = selected if full else selected[:_LAB_COVERAGE_SAMPLE]
+    store_dir = (
+        data_dir or getattr(repository, "data_dir", None) or getattr(repository, "directory", None)
+    )
+    if store_dir is None:
+        return None
+    resolution_errors: list[str] = []
+    mapped: list[str] = []
+    for symbol in selected:
+        bare, error = _lab_store_symbol(symbol, store_dir)
+        if error:
+            resolution_errors.append(error)
+        else:
+            mapped.append(bare)
+    if not mapped:
+        # No symbol could be resolved — this is NOT a zero-bar measurement.
+        return {
+            "symbols_total": len(selected),
+            "symbols_covering": 0,
+            "symbols_probed": 0,
+            "anchor": "",
+            "bars_present": 0,
+            "start": start,
+            "end": end,
+            "timeframe": timeframe,
+            "sampled": False,
+            "resolution_errors": resolution_errors,
+            "read_errors": [],
+        }
+    probed = mapped if full else mapped[:_LAB_COVERAGE_SAMPLE]
     covering = 0
+    read_errors: list[str] = []
     for symbol in probed:
         try:
             first, _last = repository.date_range(symbol)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            read_errors.append(f"{symbol}: {exc}")
             continue
         # "Covers the window" means it has AT LEAST ONE bar inside it. A stock
         # listed in 2021 is not a defect when the window starts in 2019, so
@@ -1928,7 +2013,8 @@ def _lab_coverage(
             covering += 1
     try:
         present = len(repository.get_bars(probed[0], timeframe, start=start, end=end))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        read_errors.append(f"{probed[0]}: {exc}")
         present = 0
     # The window, the timeframe and the ANCHOR travel with the counts: the Rust
     # kernel derives the expected bar count from the window, and the screen can
@@ -1942,7 +2028,9 @@ def _lab_coverage(
         "start": start,
         "end": end,
         "timeframe": timeframe,
-        "sampled": len(probed) < len(selected),
+        "sampled": len(probed) < len(mapped),
+        "resolution_errors": resolution_errors,
+        "read_errors": read_errors,
     }
 
 
@@ -1995,21 +2083,30 @@ def _lab_workspace(
     if isinstance(requested_symbols, str):
         requested_symbols = [s.strip() for s in requested_symbols.split(",") if s.strip()]
     normalized = [str(s).strip().upper() for s in requested_symbols if str(s).strip()]
+    # The acknowledged shared selection is the ONLY authority for what the UI
+    # may display as applied. A command may carry the editor's pending draft;
+    # echoing it back would make an unacknowledged selection look applied and
+    # would let a stale run request bypass the server-side identity check.
+    applied = [str(s).strip().upper() for s in (shared.get("selected") or []) if str(s).strip()]
 
     def _in_universe(sym: str) -> bool:
         return sym in universe_upper or sym.split(":")[-1] in universe_clean
 
     dropped = sorted({s for s in normalized if not _in_universe(s)})
-    selected_symbols = [s for s in normalized if _in_universe(s)]
-    # No silent fallback to the full universe: an explicitly empty (or
-    # fully stale) selection fails actionably downstream ("No universe")
-    # instead of running hundreds of unasked symbols. Pinned by
-    # test_lab_run_applies_full_command_config.
+    selected_symbols = [s for s in applied if _in_universe(s)]
+    selection_notice = ""
+    if normalized and normalized != applied:
+        selection_notice = "Selection changed. Review and apply it again."
 
-    if universe_symbols and repository is not None:
+    store_dir = (
+        data_dir or getattr(repository, "data_dir", None) or getattr(repository, "directory", None)
+    )
+    if universe_symbols and repository is not None and store_dir is not None:
         try:
             anchor_raw = selected_symbols[0] if selected_symbols else universe_symbols[0]
-            anchor = anchor_raw.split(":")[-1]
+            anchor, anchor_error = _lab_store_symbol(anchor_raw, store_dir)
+            if anchor_error:
+                raise ValueError(anchor_error)
             timeframes = list(repository.available_timeframes(anchor))
             first_date, last_date = repository.date_range(anchor)
         except Exception:  # noqa: BLE001
@@ -2055,6 +2152,8 @@ def _lab_workspace(
     # current selection (which would collapse MAX onto whatever was picked).
     data_bounds: dict = {"first": first_date, "last": last_date} if first_date and last_date else {}
     notes = [universe_error] if universe_error else []
+    if selection_notice:
+        notes.append(selection_notice)
     if capital_error:
         notes.append(capital_error)
     if dropped:
@@ -2274,16 +2373,41 @@ def _lab_run(
         )
         return workspace
 
-    def _bare_symbols(values: list[str]) -> list[str]:
-        return [str(value).strip().upper().split(":")[-1] for value in values]
+    # Identity check uses the SAME canonical resolver as the data path: a
+    # display identity and its bare store ticker must map to the same target,
+    # while a foreign/unknown identity is an explicit error, never a guess.
+    def _mapped(values: list[str]) -> tuple[list[str], list[str]]:
+        mapped: list[str] = []
+        errors: list[str] = []
+        for value in values:
+            bare, error = _lab_store_symbol(value, data_dir)
+            if error:
+                errors.append(error)
+            else:
+                mapped.append(bare)
+        return mapped, errors
 
-    if _bare_symbols(symbols) != _bare_symbols(list(shared.get("selected") or [])):
+    requested_symbols, resolution_errors = _mapped(symbols)
+    applied_symbols, applied_errors = _mapped(list(shared.get("selected") or []))
+    if resolution_errors or applied_errors:
+        workspace["run"] = "failed"
+        workspace["cfg_edit"]["config_error"] = "Cannot resolve symbols for this run: " + "; ".join(
+            dict.fromkeys(resolution_errors + applied_errors)
+        )
+        return workspace
+    if set(requested_symbols) != set(applied_symbols) or len(requested_symbols) != len(
+        applied_symbols
+    ):
         workspace["run"] = "failed"
         workspace["cfg_edit"]["config_error"] = (
             "Run selection is stale or differs from the applied shared selection. "
             "Reopen the selector and Apply the intended selection."
         )
         return workspace
+    # Immutable accepted snapshot: every engine call below uses these resolved
+    # store tickers, so a display prefix can never reach the SQLite reader.
+    symbols = requested_symbols
+    workspace["run_symbols"] = list(symbols)
     timeframe = str(command.get("timeframe") or "").strip() or None
     if timeframe is None:
         timeframe = workspace.get("cfg_edit", {}).get("timeframe") or None
@@ -3054,6 +3178,7 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                         str(command.get("end") or "").strip(),
                         str(command.get("timeframe") or "").strip(),
                         bool(command.get("full")),
+                        data_dir=str(data_dir),
                     )
                     result = {
                         "type": "lab_coverage",

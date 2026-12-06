@@ -744,12 +744,26 @@ pub fn apply_remote_sections(state: &mut LiveState, sections: &serde_json::Value
                 w.get("alive").and_then(|v| v.as_bool()) == Some(false)
                     || w.get("running").and_then(|v| v.as_bool()) == Some(false)
             });
+        // BLOCKED is ambiguous at the gateway: a RUNNING backend whose
+        // reconciliation blocks live and a STOPPED backend carrying
+        // blockers both arrive as BLOCKED. worker.status carries the
+        // RAW backend session_status and worker.alive confirms the
+        // timer, so a still-running engine stays RUNNING here (its
+        // blockers still gate execution) instead of being repainted
+        // STOPPED. RUNNING also requires worker confirmation.
+        let worker_backend_running = text_at(sections, "worker", "status")
+            .eq_ignore_ascii_case("RUNNING")
+            && sections
+                .get("worker")
+                .and_then(|w| w.get("alive"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
         // Gateway vocabulary (RUNNING/STOPPED/BLOCKED/ERROR) → session
-        // lifecycle. BLOCKED is a stopped session with a reason, never a
-        // hidden running state; RUNNING also requires worker confirmation.
+        // lifecycle.
         let session = match strategy_status.as_str() {
             "RUNNING" if !worker_dead => "RUNNING",
             "RUNNING" => "STOPPED",
+            "BLOCKED" if worker_backend_running => "RUNNING",
             "STARTING" => "STARTING",
             "STOPPING" => "STOPPING",
             "ERROR" => "ERROR",
@@ -2483,6 +2497,52 @@ mod tests {
             vec!["live confirmation required (explicit operator consent)".to_string()]
         );
         assert!(stopped_view.setup.needs_live_confirm);
+    }
+
+    #[test]
+    fn remote_blocked_backend_running_stays_running_not_stopped() {
+        // Gateway BLOCKED is ambiguous: a RUNNING backend whose
+        // reconciliation blocks live and a STOPPED backend carrying
+        // blockers both arrive as BLOCKED. worker.status carries the raw
+        // backend session_status, so a live engine must keep painting
+        // RUNNING (its blockers still gate execution) — never STOPPED.
+        let mut state = init_remote_state();
+        let sections = json!({
+            "strategy": {"status": "BLOCKED", "mode": "LIVE", "id": "OBR C1C4", "reason": "reconciliation blocks live"},
+            "worker": {"status": "RUNNING", "running": false, "alive": true},
+            "broker_session": {"live_armed": true},
+            "reconciliation": {"status": "REQUIRED", "blocks_live": true, "detail": "NSE:SCI: candle interval alignment failed"},
+            "blockers": []
+        });
+        apply_remote_sections(&mut state, &sections, false);
+        assert_eq!(state.session, vayren_domain::live::SessionStatus::Running);
+        assert!(
+            state
+                .start_blockers()
+                .iter()
+                .any(|b| b.contains("reconciliation blocks live")),
+            "the recon blocker must stay visible: {:?}",
+            state.start_blockers()
+        );
+        let view = vayren_domain::live::project(&state);
+        assert_eq!(view.setup.session_label, "● RUNNING");
+        assert!(
+            view.setup
+                .blockers_line
+                .contains("reconciliation blocks live"),
+            "banner line must carry the blocker: {:?}",
+            view.setup.blockers_line
+        );
+
+        // The same BLOCKED verdict with a stopped backend stays STOPPED.
+        let stopped = json!({
+            "strategy": {"status": "BLOCKED", "mode": "LIVE", "id": "OBR C1C4", "reason": "live confirmation required (explicit operator consent)"},
+            "worker": {"status": "STOPPED", "running": false, "alive": false},
+            "broker_session": {"live_armed": false},
+            "blockers": ["live confirmation required (explicit operator consent)"]
+        });
+        apply_remote_sections(&mut state, &stopped, false);
+        assert_eq!(state.session, vayren_domain::live::SessionStatus::Stopped);
     }
 
     #[test]

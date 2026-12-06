@@ -3276,6 +3276,10 @@ pub struct SetupView {
     pub confirmed_live: bool,
     pub confirm_dialog_open: bool,
     pub blockers: Vec<String>,
+    /// Every active blocker as one banner-ready line (`a • b • c`).
+    /// The banner may print only a single message, so it must never
+    /// silently drop blockers behind the first one.
+    pub blockers_line: String,
     pub venue_blockers: Vec<String>,
     pub symbol_total: String,
     pub strategy_names: Vec<String>,
@@ -4920,6 +4924,20 @@ pub fn project(state: &LiveState) -> LiveView {
     } else {
         (state.session.label(), state.session.badge())
     };
+    let merged_blockers = {
+        let mut merged = LiveState::deduplicate_blockers(&blockers, &state.status_reason);
+        // In ERROR the service's own failure reason is the primary truth,
+        // even when a venue blocker (e.g. broker auth) was listed first -
+        // otherwise a missing-history recovery failure is hidden behind it.
+        let reason = state.status_reason.trim();
+        if state.session == SessionStatus::Error && !reason.is_empty() {
+            if let Some(pos) = merged.iter().position(|b| b.trim() == reason) {
+                let line = merged.remove(pos);
+                merged.insert(0, line);
+            }
+        }
+        merged
+    };
     let setup = SetupView {
         quantity: grouped(state.quantity),
         session_label: session_label.into(),
@@ -4932,21 +4950,8 @@ pub fn project(state: &LiveState) -> LiveView {
             && state.venue_gates_ready(),
         confirmed_live: state.live_confirmed && !stale_or_unverified,
         confirm_dialog_open: state.confirm_dialog_open,
-        blockers: {
-            let mut merged = LiveState::deduplicate_blockers(&blockers, &state.status_reason);
-            // The banner prints only the first line. In ERROR the service's
-            // own failure reason is the primary truth, even when a venue
-            // blocker (e.g. broker auth) was listed first - otherwise a
-            // missing-history recovery failure is hidden behind it.
-            let reason = state.status_reason.trim();
-            if state.session == SessionStatus::Error && !reason.is_empty() {
-                if let Some(pos) = merged.iter().position(|b| b.trim() == reason) {
-                    let line = merged.remove(pos);
-                    merged.insert(0, line);
-                }
-            }
-            merged
-        },
+        blockers: merged_blockers.clone(),
+        blockers_line: merged_blockers.join(" • "),
         venue_blockers: blockers
             .iter()
             .filter(|b| !LiveState::is_confirmation_blocker(b))
@@ -7288,6 +7293,17 @@ mod tests {
             st.start_clickable(),
             "a blocked-but-askable START is the whole point: no silent dead button"
         );
+    }
+
+    #[test]
+    fn blockers_line_joins_every_active_blocker() {
+        let mut st = start_ready_state();
+        st.apply_snapshot(&serde_json::json!({
+            "session_status": "STOPPED",
+            "start_blockers": ["first blocker", "second blocker"],
+        }));
+        let view = project(&st);
+        assert_eq!(view.setup.blockers_line, "first blocker • second blocker");
     }
 
     #[test]

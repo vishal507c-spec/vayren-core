@@ -674,6 +674,7 @@ export component AppWindow inherits Window {
     in-out property <int> live-timeframe-selected: -1;
     in-out property <[LiveGate]> live-gates;
     in-out property <[string]> live-blockers;
+    in-out property <string> live-blockers-line;
     in-out property <[string]> live-venue-blockers;
     in-out property <[LiveKv]> live-strategy-rows;
     in-out property <[LiveKv]> live-position-rows;
@@ -1161,6 +1162,7 @@ export component AppWindow inherits Window {
                     timeframe-selected: root.live-timeframe-selected;
                     gates: root.live-gates;
                     blockers: root.live-blockers;
+                    blockers-line: root.live-blockers-line;
                     venue-blockers: root.live-venue-blockers;
                     strategy-rows: root.live-strategy-rows;
                     position-rows: root.live-position-rows;
