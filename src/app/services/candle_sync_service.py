@@ -20,7 +20,16 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
-from data.candle_store import write_candles
+from data.candle_store import (
+    BASE_STORE_INTERVAL,
+    detect_symbol_ambiguity,
+    inspect_store_interval,
+    normalize_store_symbol,
+    store_path,
+    validate_base_write_interval,
+    write_candles,
+)
+from market import timeframe_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +49,12 @@ RESOLUTION_BY_TIMEFRAME = {
 
 
 def _bare(symbol: str) -> str:
-    """``NSE:KAYNES`` -> ``KAYNES`` — the store's per-file key.
+    """``NSE:KAYNES`` -> ``KAYNES`` — the canonical NSE Equity store file key.
 
-    Must stay identical to the reader's rule
-    (``live_trading_service._clean_symbol``): strip the venue prefix, trim,
-    upper-case. If the two ever drift, bars are written to a filename the
-    reader never discovers.
+    Must reject non-NSE exchanges or non-equity segments so foreign symbols
+    can never overwrite NSE ``.db`` stores.
     """
-    return str(symbol or "").split(":")[-1].strip().upper()
+    return normalize_store_symbol(symbol)
 
 
 def sync_candles(
@@ -55,7 +62,7 @@ def sync_candles(
     symbols: Sequence[str],
     broker_manager: Any,
     *,
-    timeframe: str = "30m",
+    timeframe: str = "15m",
     days: int = 60,
     now_epoch: float | None = None,
     pacing_s: float = 0.35,
@@ -69,7 +76,14 @@ def sync_candles(
     the first/last stored stamp. A symbol that could not be fetched carries
     its own reason — the run never reports success for work it did not do.
     """
-    wanted = [_bare(s) for s in symbols if _bare(s)]
+    raw_items = [str(s).strip() for s in symbols if str(s or "").strip()]
+    wanted: list[str] = []
+    invalid_symbols: list[tuple[str, str]] = []
+    for raw in raw_items:
+        try:
+            wanted.append(_bare(raw))
+        except ValueError as exc:
+            invalid_symbols.append((raw, str(exc)))
     report: dict[str, Any] = {
         "requested": list(wanted),
         "timeframe": timeframe,
@@ -78,8 +92,21 @@ def sync_candles(
         "results": [],
         "detail": "",
     }
-    if not wanted:
+    if not raw_items:
         report["detail"] = "no instruments configured"
+        return report
+    if not wanted:
+        report["results"] = [
+            {"symbol": raw, "status": "FAILED", "detail": err} for raw, err in invalid_symbols
+        ]
+        report["detail"] = f"invalid or unsupported symbols: {invalid_symbols[0][1]}"
+        return report
+    try:
+        validate_base_write_interval(timeframe)
+    except ValueError as exc:
+        msg = str(exc)
+        report["results"] = [{"symbol": s, "status": "FAILED", "detail": msg} for s in wanted]
+        report["detail"] = msg
         return report
     if not report["resolution"]:
         report["detail"] = f"unsupported timeframe {timeframe!r}"
@@ -97,9 +124,25 @@ def sync_candles(
         report["detail"] = f"no authenticated session for {broker_id}"
         return report
 
+    for raw, err in invalid_symbols:
+        report["results"].append({"symbol": raw, "status": "FAILED", "detail": err})
+
     now = float(now_epoch if now_epoch is not None else time.time())
     start = now - float(days) * 86400.0
+    tf_sec = int(timeframe_seconds(timeframe) or 0)
     for idx, symbol in enumerate(wanted):
+        ambig = detect_symbol_ambiguity(data_dir, symbol)
+        if ambig is not None:
+            report["results"].append({"symbol": symbol, "status": "FAILED", "detail": ambig.reason})
+            continue
+        existing_db = store_path(data_dir, symbol)
+        if existing_db.is_file():
+            existing_rep = inspect_store_interval(existing_db)
+            if not existing_rep.writable:
+                report["results"].append(
+                    {"symbol": symbol, "status": "FAILED", "detail": existing_rep.reason}
+                )
+                continue
         if idx > 0 and pacing_s > 0:
             time.sleep(pacing_s)
 
@@ -140,7 +183,37 @@ def sync_candles(
                 }
             )
             continue
-        written = write_candles(data_dir, symbol, list(rows))
+        candidate_rows = list(rows)
+        if tf_sec > 0:
+            filtered_rows: list[Any] = []
+            for row in candidate_rows:
+                if (
+                    isinstance(row, (list, tuple))
+                    and len(row) >= 1
+                    and not isinstance(row[0], bool)
+                ):
+                    try:
+                        epoch_val = int(float(row[0]))
+                    except (TypeError, ValueError):
+                        filtered_rows.append(row)
+                        continue
+                    # Never store an in-progress open candle into closed history:
+                    # exclude any bar whose window has not closed by `now` when
+                    # `now_epoch` is explicit, or any current-window live bar in [now-tf, now].
+                    is_open_bar = (
+                        (epoch_val + tf_sec) > now
+                        if now_epoch is not None
+                        else (now - tf_sec < epoch_val <= now)
+                    )
+                    if is_open_bar:
+                        continue
+                filtered_rows.append(row)
+            candidate_rows = filtered_rows
+        try:
+            written = write_candles(data_dir, symbol, candidate_rows, interval=BASE_STORE_INTERVAL)
+        except ValueError as exc:
+            report["results"].append({"symbol": symbol, "status": "FAILED", "detail": str(exc)})
+            continue
         report["written_total"] += written.written
         report["results"].append(
             {

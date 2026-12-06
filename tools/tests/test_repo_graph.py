@@ -323,7 +323,12 @@ def test_graph_has_no_canonical_prose() -> None:
     # 2026-12-05 (later): +~16 KB across 7,631 entities / 19,221 relationships for
     # the shared candle-session exclusion policy, its maintenance path, and the
     # download continuity/verification suites (~631 B/entity, still < 700).
-    assert size < 4_900_000, f"graph artifact grew past the cap: {size} B"
+    # 2026-12-06: Phase 1 candle contract + requested-range closed-slot download
+    # completeness & regression suites across 7,740 entities (~636 B/entity, < 700).
+    # 2026-12-06 (Phase 3): +~35 KB across 7,814 entities / 20,282 relationships for
+    # EC2 bounded 15m candle buffer, local collector sync, Windows Task Scheduler
+    # runner, cross-process OS writer lock, gateway RPC & suites (~638 B/entity < 700).
+    assert size < 5_100_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0

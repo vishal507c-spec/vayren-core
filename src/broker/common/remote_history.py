@@ -16,6 +16,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import threading
 import time
 import urllib.parse
 import uuid
@@ -308,12 +309,48 @@ def _ssh_broker_history(op: str, **params: Any) -> dict[str, Any]:
     return dict(json.loads(lines[-1]))
 
 
-def _remote_rpc(op: str, **params: Any) -> dict[str, Any]:
+_DEFAULT_REMOTE_GATEWAY_URL = "wss://ip-172-31-12-198.taila678c5.ts.net/vayren/v1"
+
+
+def configure_remote_env_from_keyring(*, url: str | None = None) -> bool:
+    """Opt-in loader for standalone background workers on Windows.
+
+    Reads the desktop gateway bearer token from VAYREN's registered Windows
+    Credential Manager slot (``remote-token.vayren-remote``) into process env
+    without logging or persisting the token. Returns False if unavailable.
+    """
+    existing_tok = os.environ.get("VAYREN_REMOTE_TOKEN", "").strip()
+    if existing_tok:
+        if not os.environ.get("VAYREN_REMOTE_URL", "").strip():
+            os.environ["VAYREN_REMOTE_URL"] = str(url or _DEFAULT_REMOTE_GATEWAY_URL).strip()
+        return True
+    try:
+        from broker.common.credentials_store import _win_cred_read
+
+        raw = _win_cred_read("remote-token.vayren-remote")
+    except OSError:
+        return False
+    if not raw:
+        return False
+    try:
+        token = raw.decode("utf-16-le")
+    except UnicodeDecodeError:
+        token = raw.decode("utf-8", errors="ignore")
+    token = token.rstrip("\x00").strip()
+    if len(token) < 16:
+        return False
+    os.environ["VAYREN_REMOTE_TOKEN"] = token
+    if not os.environ.get("VAYREN_REMOTE_URL", "").strip():
+        os.environ["VAYREN_REMOTE_URL"] = str(url or _DEFAULT_REMOTE_GATEWAY_URL).strip()
+    return True
+
+
+def _remote_action_rpc(action: str, **params: Any) -> dict[str, Any]:
     creds = _remote_credentials()
     if creds is None:
         raise RuntimeError("Remote broker URL/token not configured")
     url, token = creds
-    req_id = f"bh-{uuid.uuid4().hex[:12]}"
+    req_id = f"rc-{uuid.uuid4().hex[:12]}"
     ts = datetime.now(UTC).isoformat()
     with _WsConn(url, open_timeout=10) as ws:
         ws.send(
@@ -322,7 +359,7 @@ def _remote_rpc(op: str, **params: Any) -> dict[str, Any]:
                     "type": "hello",
                     "v": 1,
                     "ts": ts,
-                    "payload": {"token": token, "client": "vayren-local-download"},
+                    "payload": {"token": token, "client": "vayren-local-sync"},
                 }
             )
         )
@@ -337,8 +374,8 @@ def _remote_rpc(op: str, **params: Any) -> dict[str, Any]:
                     "ts": datetime.now(UTC).isoformat(),
                     "request_id": req_id,
                     "payload": {
-                        "action": "broker_history",
-                        "params": {"op": op, **params},
+                        "action": action,
+                        "params": dict(params),
                     },
                 }
             )
@@ -351,17 +388,23 @@ def _remote_rpc(op: str, **params: Any) -> dict[str, Any]:
             payload = msg.get("payload") or {}
             msg_req_id = msg.get("request_id") or payload.get("request_id")
             if mtype == "command_result" and msg_req_id == req_id:
-                bh = payload.get("broker_history")
-                if isinstance(bh, dict):
-                    return bh
-                return {"ok": bool(payload.get("ok", False)), "error": payload.get("detail", "")}
+                nested = payload.get(action)
+                if isinstance(nested, dict):
+                    return nested
+                return dict(payload) if isinstance(payload, dict) else {"ok": False}
             if mtype == "error" and msg_req_id in (req_id, None):
                 code = str(payload.get("code") or "")
                 message = _error_text(payload, "remote command error")
-                if code == "UNKNOWN_COMMAND" and op != "status":
-                    return _ssh_broker_history(op, **params)
-                raise RuntimeError(message)
-    raise TimeoutError(f"Timed out waiting for remote broker_history ({op})")
+                if action == "broker_history" and code == "UNKNOWN_COMMAND":
+                    op_name = str(params.get("op") or "")
+                    if op_name != "status":
+                        return _ssh_broker_history(**params)
+                raise RemoteBrokerError(message, http_status=payload.get("http_status"))
+    raise TimeoutError(f"Timed out waiting for remote {action} ({params.get('op', '')})")
+
+
+def _remote_rpc(op: str, **params: Any) -> dict[str, Any]:
+    return _remote_action_rpc("broker_history", op=op, **params)
 
 
 _REMOTE_STATUS_CACHE: tuple[float, str, str] | None = None
@@ -547,8 +590,175 @@ class RemoteBrokerHistoryAdapter:
         )
 
 
+class RemoteCandleBufferClient:
+    """WSS client for EC2's temporary closed-15m candle buffer."""
+
+    def status(self) -> dict[str, Any]:
+        return _remote_action_rpc("candle_buffer", op="status")
+
+    def set_subscription(
+        self,
+        symbols: list[str],
+        *,
+        expected_version: int | None = None,
+        source: str = "local-pc",
+    ) -> dict[str, Any]:
+        return _remote_action_rpc(
+            "candle_buffer",
+            op="set_subscription",
+            symbols=list(symbols),
+            expected_version=expected_version,
+            source=source,
+        )
+
+    def pull_candles(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        since_by_symbol: dict[str, str] | None = None,
+        limit: int = 1500,
+    ) -> dict[str, Any]:
+        return _remote_action_rpc(
+            "candle_buffer",
+            op="pull_candles",
+            symbols=list(symbols) if symbols is not None else None,
+            since_by_symbol=dict(since_by_symbol) if since_by_symbol else {},
+            limit=int(limit),
+        )
+
+    def ack_candles(
+        self,
+        items: list[tuple[str, str]],
+        *,
+        ack_token: str = "",
+    ) -> dict[str, Any]:
+        return _remote_action_rpc(
+            "candle_buffer",
+            op="ack_candles",
+            items=[[sym, ts] for sym, ts in items],
+            ack_token=ack_token,
+        )
+
+
+class RemoteMarketStreamClient:
+    """Persistent-WSS non-stealing quote/tick poller for the desktop MARKET chart."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._ws: _WsConn | None = None
+        self._ws_url: str = ""
+
+    def close(self) -> None:
+        with self._lock:
+            if self._ws is not None:
+                self._ws.__exit__(None, None, None)
+                self._ws = None
+            self._ws_url = ""
+
+    def _ensure_conn_locked(self) -> _WsConn:
+        creds = _remote_credentials()
+        if creds is None:
+            raise RuntimeError("Remote broker URL/token not configured")
+        url, token = creds
+        if self._ws is not None and self._ws_url == url:
+            return self._ws
+        if self._ws is not None:
+            self._ws.__exit__(None, None, None)
+            self._ws = None
+        ws = _WsConn(url, open_timeout=10.0)
+        try:
+            ws.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "v": 1,
+                        "ts": datetime.now(UTC).isoformat(),
+                        "payload": {"token": token, "client": "vayren-market-stream"},
+                    }
+                )
+            )
+            welcome = json.loads(ws.recv(timeout=10.0))
+            if welcome.get("type") == "error":
+                raise RuntimeError(_error_text(welcome.get("payload") or {}, "auth failed"))
+        except Exception:
+            ws.__exit__(None, None, None)
+            raise
+        self._ws = ws
+        self._ws_url = url
+        return ws
+
+    def _rpc(self, op: str, **params: Any) -> dict[str, Any]:
+        with self._lock:
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    ws = self._ensure_conn_locked()
+                    req_id = f"ms-{uuid.uuid4().hex[:10]}"
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "command",
+                                "v": 1,
+                                "ts": datetime.now(UTC).isoformat(),
+                                "request_id": req_id,
+                                "payload": {
+                                    "action": "market_stream",
+                                    "params": {"op": op, **params},
+                                },
+                            }
+                        )
+                    )
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        raw = ws.recv(timeout=max(0.5, deadline - time.monotonic()))
+                        msg = json.loads(raw)
+                        mtype = msg.get("type")
+                        payload = msg.get("payload") or {}
+                        msg_req_id = msg.get("request_id") or payload.get("request_id")
+                        if mtype == "command_result" and msg_req_id == req_id:
+                            nested = payload.get("market_stream")
+                            if isinstance(nested, dict):
+                                return nested
+                            return dict(payload) if isinstance(payload, dict) else {"ok": False}
+                        if mtype == "error" and msg_req_id in (req_id, None):
+                            raise RemoteBrokerError(
+                                _error_text(payload, "remote market_stream error"),
+                                http_status=payload.get("http_status"),
+                            )
+                    raise TimeoutError("Timed out waiting for remote market_stream")
+                except RemoteBrokerError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if self._ws is not None:
+                        self._ws.__exit__(None, None, None)
+                        self._ws = None
+                    if attempt == 0:
+                        continue
+            assert last_exc is not None
+            raise last_exc
+
+    def status(self) -> dict[str, Any]:
+        return self._rpc("status")
+
+    def subscribe(self, symbol: str) -> dict[str, Any]:
+        return self._rpc("subscribe", symbol=str(symbol).strip().upper())
+
+    def poll_ticks(self, symbol: str) -> dict[str, Any]:
+        return self._rpc("poll_ticks", symbol=str(symbol).strip().upper())
+
+    def unsubscribe(self) -> dict[str, Any]:
+        try:
+            return self._rpc("unsubscribe")
+        finally:
+            self.close()
+
+
 __all__ = [
     "RemoteBrokerError",
     "RemoteBrokerHistoryAdapter",
+    "RemoteCandleBufferClient",
+    "RemoteMarketStreamClient",
+    "configure_remote_env_from_keyring",
     "remote_broker_status",
 ]

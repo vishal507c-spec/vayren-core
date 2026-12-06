@@ -1156,6 +1156,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[derive(Debug)]
     enum FetchResult {
         Market(MarketFetchMeta, Option<serde_json::Value>),
+        MarketDelta(u64, Option<serde_json::Value>),
+        RecoveryHealth(u64, bool, Option<serde_json::Value>),
+        CandleDataHealth(u64, bool, Option<serde_json::Value>),
         /// Viewport-only overlay answer. Coalesced by the viewport gate so at
         /// most one request is in flight and the latest generation wins.
         MarketViewport(MarketFetchMeta, Option<serde_json::Value>),
@@ -1189,6 +1192,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (fetch_tx, fetch_rx) = mpsc::channel::<FetchResult>();
     let market_seq = Arc::new(AtomicU64::new(0));
+    let market_delta_seq = Arc::new(AtomicU64::new(0));
+    let recovery_health_seq = Arc::new(AtomicU64::new(0));
+    let candle_health_seq = Arc::new(AtomicU64::new(0));
     let download_seq = Arc::new(AtomicU64::new(0));
     let live_seq = Arc::new(AtomicU64::new(0));
     let lab_coverage_seq = Arc::new(AtomicU64::new(0));
@@ -1206,10 +1212,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let data = match PythonBackend::lock_send(&backend, command) {
                 Ok(response) => match response {
                     BackendResponse::MarketSnapshot { data }
+                    | BackendResponse::MarketDelta { data }
+                    | BackendResponse::RecoveryHealth { data }
                     | BackendResponse::ViewportUpdate { data }
                     | BackendResponse::DownloadSnapshot { data }
                     | BackendResponse::LabSnapshot { data }
                     | BackendResponse::LabCoverage { data }
+                    | BackendResponse::CandleDataHealth { data }
                     | BackendResponse::SystemSnapshot { data } => Some(data),
                     BackendResponse::Error { data } => {
                         eprintln!("Fetch backend error: {}", data.message);
@@ -1550,6 +1559,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             BrokerWorkspace::empty()
         }
     };
+    let candle_health_state = Rc::new(RefCell::new(
+        vayren_shell::broker_connection::CandleDataHealthState::default(),
+    ));
+    shell::apply_candle_data_health(&ui, &candle_health_state.borrow());
+    {
+        let id = candle_health_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        spawn_fetch(
+            &backend,
+            &fetch_tx,
+            BackendCommand::GetCandleDataHealth { fast: true },
+            move |data| FetchResult::CandleDataHealth(id, false, data),
+        );
+    }
     // Symbol/timeframe refetch for the chart interactions (same snapshot
     // shape the startup path loads; the startup limit is preserved). The
     // old bars stay visible until the worker's snapshot swaps in atomically.
@@ -1794,6 +1816,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     };
+    let dispatch_viewport_timer = dispatch_viewport.clone();
     shell::apply_market(&ui, &market_state.borrow());
     shell::wire_market_with_settings(
         &ui,
@@ -1803,6 +1826,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch_indicator,
         dispatch_viewport,
         settings_writer.clone(),
+    );
+    let fetch_recovery_health: Rc<dyn Fn(String)> = Rc::new({
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&recovery_health_seq);
+        move |sym: String| {
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let symbol = (!sym.trim().is_empty()).then(|| sym.trim().to_string());
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::GetRecoveryHealth { symbol },
+                move |data| FetchResult::RecoveryHealth(id, false, data),
+            );
+        }
+    });
+    let run_recovery_health: Rc<dyn Fn(String)> = Rc::new({
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&recovery_health_seq);
+        move |sym: String| {
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let symbol = (!sym.trim().is_empty()).then(|| sym.trim().to_string());
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::RunRecovery { symbol },
+                move |data| FetchResult::RecoveryHealth(id, true, data),
+            );
+        }
+    });
+    shell::wire_market_recovery(
+        &ui,
+        market_state.clone(),
+        fetch_recovery_health,
+        run_recovery_health,
     );
     // Fetch-result pump: drains worker snapshots on the UI thread (50ms —
     // far below a frame budget, far above fetch latency). Latest-wins per
@@ -1814,6 +1873,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let lab_state = lab_state.clone();
         let live_state = live_state.clone();
         let current_workspace = current_workspace.clone();
+        let candle_health_state = candle_health_state.clone();
         let backend = backend.clone();
         let tx = fetch_tx.clone();
         let live_seq = Arc::clone(&live_seq);
@@ -1823,6 +1883,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // candles that were just committed are the ones on screen.
         let reload_market = fetch_market.clone();
         let mut last_market: u64 = 0;
+        let mut last_market_delta: u64 = 0;
+        let mut last_recovery_health: u64 = 0;
+        let mut last_candle_health: u64 = 0;
+        let mut market_delta_busy: u32 = 0;
+        let mut next_market_delta_poll =
+            std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let pending_live_delta: std::cell::RefCell<Option<serde_json::Value>> =
+            std::cell::RefCell::new(None);
+        let delta_seq = Arc::clone(&market_delta_seq);
         let mut last_download: u64 = 0;
         let mut last_live: u64 = 0;
         // In-flight live answers (poll + actions) bound the backend load:
@@ -2536,7 +2605,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     next_live_poll = std::time::Instant::now() + std::time::Duration::from_secs(1);
                 }
+                if ui.get_active_screen() == ShellScreen::Chart
+                    && market_delta_busy == 0
+                    && std::time::Instant::now() >= next_market_delta_poll
+                {
+                    let (sym, tf, live_active, dragging) = {
+                        let st = market_state.borrow();
+                        (
+                            st.selected_symbol.clone(),
+                            st.timeframe.clone(),
+                            st.live_is_active,
+                            st.drag_origin.is_some() || st.price_drag_active,
+                        )
+                    };
+                    if !sym.is_empty() && !dragging {
+                        let id = delta_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        market_delta_busy += 1;
+                        let target_tf = if tf.is_empty() {
+                            "15m".to_string()
+                        } else {
+                            tf
+                        };
+                        spawn_fetch(
+                            &backend,
+                            &tx,
+                            BackendCommand::GetMarketDelta {
+                                symbol: sym,
+                                timeframe: target_tf,
+                            },
+                            move |data| FetchResult::MarketDelta(id, data),
+                        );
+                    }
+                    let cadence_ms = if live_active { 250 } else { 1000 };
+                    next_market_delta_poll =
+                        std::time::Instant::now() + std::time::Duration::from_millis(cadence_ms);
+                }
                 let mut latest_market: Option<(MarketFetchMeta, Option<serde_json::Value>)> = None;
+                let mut latest_market_delta: Option<(u64, Option<serde_json::Value>)> = None;
+                let mut latest_recovery_health: Option<(u64, bool, Option<serde_json::Value>)> = None;
+                let mut latest_candle_health: Option<(u64, bool, Option<serde_json::Value>)> = None;
                 let mut latest_download: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_market_viewport: Option<(MarketFetchMeta, Option<serde_json::Value>)> =
                     None;
@@ -2592,6 +2699,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .map_or(true, |(prev, _)| meta.id > prev.id)
                             {
                                 latest_market = Some((meta, data));
+                            }
+                        }
+                        FetchResult::MarketDelta(id, data) => {
+                            market_delta_busy = market_delta_busy.saturating_sub(1);
+                            if id > last_market_delta
+                                && latest_market_delta
+                                    .as_ref()
+                                    .map_or(true, |(prev_id, _)| id > *prev_id)
+                            {
+                                latest_market_delta = Some((id, data));
+                            }
+                        }
+                        FetchResult::RecoveryHealth(id, is_run, data) => {
+                            if id > last_recovery_health
+                                && latest_recovery_health
+                                    .as_ref()
+                                    .map_or(true, |(prev_id, _, _)| id > *prev_id)
+                            {
+                                latest_recovery_health = Some((id, is_run, data));
+                            }
+                        }
+                        FetchResult::CandleDataHealth(id, is_restore_exec, data) => {
+                            if id > last_candle_health
+                                && latest_candle_health
+                                    .as_ref()
+                                    .map_or(true, |(prev_id, _, _)| id > *prev_id)
+                            {
+                                latest_candle_health = Some((id, is_restore_exec, data));
                             }
                         }
                         FetchResult::MarketViewport(meta, data) => {
@@ -2815,6 +2950,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             current_bars_revision = rev.to_string();
                         }
                         let t0 = std::time::Instant::now();
+                        *pending_live_delta.borrow_mut() = None;
                         market::apply_snapshot_json(&mut market_state.borrow_mut(), &data);
                         let t1 = std::time::Instant::now();
                         shell::apply_market(&ui, &market_state.borrow());
@@ -2909,6 +3045,91 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // handled (applied or deliberately rejected); a pending
                     // window then starts immediately.
                     viewport_done();
+                }
+                if let Some((id, data)) = latest_market_delta {
+                    last_market_delta = id;
+                    if let Some(data) = data {
+                        *pending_live_delta.borrow_mut() = Some(data);
+                    }
+                }
+                let dragging_now = {
+                    let st = market_state.borrow();
+                    st.drag_origin.is_some() || st.price_drag_active
+                };
+                if !dragging_now {
+                    if let Some(delta) = pending_live_delta.borrow_mut().take() {
+                        let outcome = market_state.borrow_mut().apply_live_delta(&delta);
+                        if outcome.any_changed {
+                            shell::apply_market_live_delta(
+                                &ui,
+                                &market_state.borrow(),
+                                outcome.bars_changed,
+                            );
+                        }
+                        if outcome.closed_arrived {
+                            let st = market_state.borrow();
+                            if !st.indicators.is_empty() {
+                                let first = st.first_floor();
+                                let count = st.window_size().max(1);
+                                drop(st);
+                                dispatch_viewport_timer(first, count);
+                            }
+                        }
+                    }
+                }
+                if let Some((id, is_run, data)) = latest_recovery_health {
+                    last_recovery_health = id;
+                    let mut should_reload_bars = false;
+                    let mut sym = String::new();
+                    let mut tf = String::new();
+                    {
+                        let mut st = market_state.borrow_mut();
+                        st.recovery_health.loading = false;
+                        if let Some(ref payload) = data {
+                            st.apply_recovery_health_json(payload);
+                            if is_run
+                                && payload
+                                    .get("action_note")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|note| !note.contains(": +0 written,"))
+                            {
+                                should_reload_bars = true;
+                                sym = st.selected_symbol.clone();
+                                tf = st.timeframe.clone();
+                            }
+                        }
+                    }
+                    shell::apply_market_recovery_health(&ui, &market_state.borrow());
+                    if should_reload_bars {
+                        reload_market(
+                            (!sym.is_empty()).then_some(sym),
+                            (!tf.is_empty()).then_some(tf),
+                        );
+                    }
+                }
+                if let Some((id, is_restore_exec, data)) = latest_candle_health {
+                    last_candle_health = id;
+                    let mut restored_ok = false;
+                    {
+                        let mut st = candle_health_state.borrow_mut();
+                        if let Some(ref payload) = data {
+                            let parsed =
+                                vayren_shell::broker_connection::CandleDataHealthState::from_json(
+                                    payload,
+                                );
+                            restored_ok = is_restore_exec && parsed.action_ok;
+                            *st = parsed;
+                        } else {
+                            st.loading = false;
+                            st.action_ok = false;
+                            st.action_feedback =
+                                "Failed to fetch candle data health from local backend".into();
+                        }
+                    }
+                    shell::apply_candle_data_health(&ui, &candle_health_state.borrow());
+                    if restored_ok {
+                        reload_market(None, None);
+                    }
                 }
                 if let Some((id, data)) = latest_download {
                     last_download = id;
@@ -3160,6 +3381,105 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         restart_sm.clone(),
         silent_health_inflight.clone(),
     );
+    {
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&candle_health_seq);
+        let state = candle_health_state.clone();
+        let handle = ui.as_weak();
+        ui.on_candle_health_refresh(move |fast: bool| {
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            {
+                let mut st = state.borrow_mut();
+                st.loading = true;
+                if let Some(ui) = handle.upgrade() {
+                    shell::apply_candle_data_health(&ui, &st);
+                }
+            }
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::GetCandleDataHealth { fast },
+                move |data| FetchResult::CandleDataHealth(id, false, data),
+            );
+        });
+    }
+    {
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&candle_health_seq);
+        let state = candle_health_state.clone();
+        let handle = ui.as_weak();
+        ui.on_candle_backup_run(move |scope: slint::SharedString| {
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            {
+                let mut st = state.borrow_mut();
+                st.loading = true;
+                if let Some(ui) = handle.upgrade() {
+                    shell::apply_candle_data_health(&ui, &st);
+                }
+            }
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::RunCandleBackup {
+                    scope: scope.to_string(),
+                },
+                move |data| FetchResult::CandleDataHealth(id, false, data),
+            );
+        });
+    }
+    {
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&candle_health_seq);
+        let state = candle_health_state.clone();
+        let handle = ui.as_weak();
+        ui.on_candle_restore_preview(move |backup_id: slint::SharedString| {
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            {
+                let mut st = state.borrow_mut();
+                st.loading = true;
+                if let Some(ui) = handle.upgrade() {
+                    shell::apply_candle_data_health(&ui, &st);
+                }
+            }
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::PreviewCandleRestore {
+                    backup_id: backup_id.to_string(),
+                },
+                move |data| FetchResult::CandleDataHealth(id, false, data),
+            );
+        });
+    }
+    {
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&candle_health_seq);
+        let state = candle_health_state.clone();
+        let handle = ui.as_weak();
+        ui.on_candle_restore_execute(move |backup_id: slint::SharedString, confirm: bool| {
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            {
+                let mut st = state.borrow_mut();
+                st.loading = true;
+                if let Some(ui) = handle.upgrade() {
+                    shell::apply_candle_data_health(&ui, &st);
+                }
+            }
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::ExecuteCandleRestore {
+                    backup_id: backup_id.to_string(),
+                    confirm,
+                },
+                move |data| FetchResult::CandleDataHealth(id, true, data),
+            );
+        });
+    }
     {
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();

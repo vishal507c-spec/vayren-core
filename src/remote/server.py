@@ -97,6 +97,10 @@ MUTATING_ACTIONS = (
     # resolve NSE symbols & fetch candles via EC2's connected broker without
     # reading or writing any EC2 candle DB.
     "broker_history",
+    # Bounded EC2 temporary closed-15m candle buffer (selected symbols only).
+    "candle_buffer",
+    # Non-stealing read-only live quote/tick stream for desktop MARKET chart.
+    "market_stream",
 )
 
 #: Commands whose backend work is network-bound (broker auth, REST,
@@ -117,6 +121,8 @@ _DEFERRED_ACTIONS = frozenset(
         "safe_disconnect",
         "download_action",
         "broker_history",
+        "candle_buffer",
+        "market_stream",
     }
 )
 
@@ -1054,7 +1060,7 @@ class RemoteServer:
                 started,
                 lambda: self._gateway.apply_command(headless_action),
                 progress=action in _PROGRESS_ACTIONS,
-                needs_resync=action != "broker_status",
+                needs_resync=action not in ("broker_status", "candle_buffer", "market_stream"),
             )
             return
         try:
@@ -1494,6 +1500,82 @@ class RemoteServer:
                     if isinstance(val, str):
                         out_args[key] = val.strip()[:64]
             return out_args
+        if action == "candle_buffer":
+            op = str(args.get("op") or "").strip()
+            if op not in (
+                "status",
+                "set_subscription",
+                "pull_candles",
+                "ack_candles",
+                "collect_once",
+            ):
+                return None
+            out_buf: dict[str, Any] = {
+                "action": "candle_buffer",
+                "op": op,
+                "request_id": request_id,
+            }
+            try:
+                if op == "set_subscription":
+                    raw_syms = args.get("symbols") or []
+                    if isinstance(raw_syms, list):
+                        out_buf["symbols"] = [
+                            str(s).strip().upper() for s in raw_syms[:2000] if str(s).strip()
+                        ]
+                    if args.get("expected_version") is not None:
+                        out_buf["expected_version"] = int(args["expected_version"])
+                    if isinstance(args.get("source"), str):
+                        out_buf["source"] = args["source"].strip()[:64]
+                elif op == "pull_candles":
+                    raw_syms = args.get("symbols")
+                    if isinstance(raw_syms, list):
+                        out_buf["symbols"] = [
+                            str(s).strip().upper() for s in raw_syms[:2000] if str(s).strip()
+                        ]
+                    since_raw = args.get("since_by_symbol")
+                    if isinstance(since_raw, dict):
+                        out_buf["since_by_symbol"] = {
+                            str(k).strip().upper(): str(v).strip()[:32]
+                            for k, v in list(since_raw.items())[:2000]
+                            if str(k).strip()
+                        }
+                    if args.get("limit") is not None:
+                        out_buf["limit"] = max(1, min(10_000, int(args["limit"])))
+                elif op == "ack_candles":
+                    raw_items = args.get("items") or []
+                    if isinstance(raw_items, list):
+                        clean_items: list[list[str]] = []
+                        for entry in raw_items[:5000]:
+                            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                                clean_items.append(
+                                    [
+                                        str(entry[0]).strip().upper()[:40],
+                                        str(entry[1]).strip()[:32],
+                                    ]
+                                )
+                        out_buf["items"] = clean_items
+                    if isinstance(args.get("ack_token"), str):
+                        out_buf["ack_token"] = args["ack_token"].strip()[:128]
+                elif op == "collect_once":
+                    if isinstance(args.get("now_iso"), str) and args["now_iso"].strip():
+                        out_buf["now_iso"] = args["now_iso"].strip()[:64]
+                    if args.get("lookback_days") is not None:
+                        out_buf["lookback_days"] = max(1, min(30, int(args["lookback_days"])))
+            except (TypeError, ValueError):
+                return None
+            return out_buf
+        if action == "market_stream":
+            op = str(args.get("op") or "").strip()
+            if op not in ("status", "subscribe", "poll_ticks", "unsubscribe"):
+                return None
+            out_ms: dict[str, Any] = {
+                "action": "market_stream",
+                "op": op,
+                "request_id": request_id,
+            }
+            if isinstance(args.get("symbol"), str) and args["symbol"].strip():
+                out_ms["symbol"] = args["symbol"].strip().upper()[:40]
+            return out_ms
         return None
 
     def _command_result(
@@ -1568,6 +1650,12 @@ class RemoteServer:
                 "retry_at",
             )
             out["broker_history"] = {k: v for k, v in fresh.items() if k in keep}
+            out["ok"] = bool(fresh.get("ok", False))
+        if action == "candle_buffer":
+            out["candle_buffer"] = dict(fresh)
+            out["ok"] = bool(fresh.get("ok", False))
+        if action == "market_stream":
+            out["market_stream"] = dict(fresh)
             out["ok"] = bool(fresh.get("ok", False))
         if isinstance(fresh.get("action_note"), str):
             out["detail"] = fresh["action_note"]

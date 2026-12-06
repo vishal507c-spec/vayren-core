@@ -24,20 +24,21 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from app.services.candle_sync_client_service import (
+    load_collector_selection,
+    save_collector_selection,
+)
 from app.services.download_universe_service import DownloadUniverseService
-from data import candle_policy
+from data import candle_policy, candle_store
 from data import download_broker_adapter as broker_adapter
 from data import download_schema_compat as schema_compat
 from data import historical_download_engine as engine_module
 
 # Display interval -> the Kite interval id the preserved engine expects in
-# symbols.csv (INTERVAL_LABEL in the original file).
+# symbols.csv (INTERVAL_LABEL in the original file). Phase 1 restricts
+# base persistent storage strictly to 15m (`15minute`).
 _DISPLAY_TO_KITE = {
-    "1m": "minute",
-    "5m": "5minute",
     "15m": "15minute",
-    "30m": "30minute",
-    "1h": "60minute",
 }
 
 _QUICK_DAYS = {"1M": 30, "3M": 90, "6M": 180, "1Y": 365, "MAX": 3650}
@@ -351,7 +352,9 @@ class HistoricalDownloadService:
         # Candle DBs are a separate coverage fact, never the download universe.
         self._universe_service = universe_service or DownloadUniverseService(data_dir)
         self._universe: list[str] = []
-        self._selected: list[str] = []
+        saved_sel = load_collector_selection(data_dir)
+        self._selected: list[str] = list(saved_sel.symbols) if saved_sel is not None else []
+        self._has_persisted_selection = saved_sel is not None
         self._watchlists: dict[str, list[str]] = {}
         self._watchlist_order: list[str] = ["All Symbols"]
         self._watchlist_kinds: dict[str, str] = {}
@@ -365,6 +368,9 @@ class HistoricalDownloadService:
         # selection and date range" — that mismatch is what showed unrelated
         # database-wide rows as if they belonged to the chosen range.
         self._range_cache: dict[tuple[str, int, int, str], tuple[int, str, str] | None] = {}
+        self._range_cov_cache: dict[
+            tuple[str, int, int, str], candle_store.RangeCoverage | None
+        ] = {}
         # (monotonic timestamp, symbols with a candle DB) for the data folder.
         self._candle_symbols_cache: tuple[float, set[str]] | None = None
         # Coverage is expensive (one SQLite read per selected symbol). The
@@ -385,8 +391,8 @@ class HistoricalDownloadService:
         self._verified_present: set[str] = set()
         self._verified_missing: set[str] = set()
         self._broker_probe_pending = False
-        self._interval_items: list[str] = list(_DISPLAY_TO_KITE)
-        self._interval = "15m"
+        self._interval_items: list[str] = [candle_store.BASE_STORE_INTERVAL]
+        self._interval = candle_store.BASE_STORE_INTERVAL
         today_d = datetime.now().date()
         self._from_date: date = today_d - timedelta(days=_QUICK_DAYS["MAX"])
         self._to_date: date = today_d
@@ -403,6 +409,7 @@ class HistoricalDownloadService:
         self._partial_broker_limit = False
         self._unavailable_ranges_run: list[dict[str, Any]] = []
         self._unavailable_symbols: set[str] = set()
+        self._incomplete_symbols: dict[str, dict[str, Any]] = {}
         self._busy = False
         self._chunks = 0
         self._log: deque[str] = deque(maxlen=200)
@@ -509,6 +516,7 @@ class HistoricalDownloadService:
             self._watchlists = new_map
             self._watchlist_order = new_order
             self._watchlist_kinds = new_kinds
+            was_synced = self._watchlist_synced
             self._watchlist_synced = True
             self._universe_source = "market-watchlist"
             self._universe_error = ""
@@ -522,8 +530,22 @@ class HistoricalDownloadService:
                 target_name = "All Symbols"
             else:
                 target_name = new_order[0]
-            self._apply_active_watchlist_locked(target_name, keep_selection=self._busy)
+            self._apply_active_watchlist_locked(
+                target_name,
+                keep_selection=self._busy or (not was_synced and self._has_persisted_selection),
+            )
             return list(self._universe)
+
+    def _persist_collector_selection_locked(self) -> None:
+        self._has_persisted_selection = True
+        try:
+            save_collector_selection(
+                self._data_dir,
+                self._selected,
+                source=f"download-ui:{self._watchlist_name}",
+            )
+        except OSError as exc:
+            self._note(f"Collector selection save skipped: {exc}")
 
     def _apply_active_watchlist_locked(self, name: str, *, keep_selection: bool = False) -> None:
         switched = name != self._watchlist_name
@@ -861,6 +883,7 @@ class HistoricalDownloadService:
     # ── engine driver ────────────────────────────────────────────────────────
 
     def _write_symbols_csv(self, symbols: Sequence[str] | None = None) -> None:
+        candle_store.validate_base_write_interval(self._interval)
         path = engine_module.SYMBOLS_CSV
         target_symbols = list(symbols if symbols is not None else self._selected)
         with open(path, "w", newline="", encoding="utf-8") as handle:
@@ -870,7 +893,7 @@ class HistoricalDownloadService:
                 writer.writerow(
                     {
                         "trading_symbol": symbol,
-                        "interval": _DISPLAY_TO_KITE.get(self._interval, "15minute"),
+                        "interval": _DISPLAY_TO_KITE[candle_store.BASE_STORE_INTERVAL],
                     }
                 )
 
@@ -932,31 +955,24 @@ class HistoricalDownloadService:
         )
 
     def _incomplete_symbols_for(self, symbols: Sequence[str]) -> list[str]:
-        """Filter symbols down to those not yet COMPLETE in local candle DBs."""
+        """Filter symbols down to those with missing closed 15m slots in requested range."""
         target_dt, today_end = self._requested_bounds()
+        now_ist = engine_module.ist_now().replace(tzinfo=None)
         incomplete: list[str] = []
         for sym in symbols:
             path = self._verified_db_path(sym)
             if not path or not os.path.isfile(path):
-                incomplete.append(sym)
+                cov = candle_store.inspect_range_coverage(
+                    Path(self._data_dir) / f"{sym}.db",
+                    target_dt,
+                    today_end,
+                    now_ist=now_ist,
+                )
+                if cov.missing_ranges:
+                    incomplete.append(sym)
                 continue
-            stats = self._coverage_of(sym, path)
-            if stats is None or stats[0] <= 0:
-                incomplete.append(sym)
-                continue
-            earliest_dt = engine_module.parse_dt(stats[1])
-            latest_dt = engine_module.parse_dt(stats[2])
-            if earliest_dt is None or latest_dt is None:
-                incomplete.append(sym)
-                continue
-            head_gap = (
-                engine_module.count_trading_days(target_dt, earliest_dt)
-                if earliest_dt > target_dt
-                else 0
-            )
-            missing_head = head_gap > engine_module.HEAD_TOLERANCE_TRADING_DAYS and not stats[3]
-            missing_tail = engine_module.missing_tail_trading_days(latest_dt, today_end) > 0
-            if missing_head or missing_tail:
+            cov = self._range_coverage(sym, path, target_dt, today_end)
+            if cov is None or cov.missing_ranges:
                 incomplete.append(sym)
         return incomplete
 
@@ -1163,6 +1179,45 @@ class HistoricalDownloadService:
             run_symbols = list(symbols_override if symbols_override is not None else self._selected)
             if not run_symbols:
                 return {"ok": False, "reason": "Select at least one stock first."}
+            try:
+                candle_store.validate_base_write_interval(self._interval)
+            except ValueError as exc:
+                msg = str(exc)
+                self._note(msg)
+                return {"ok": False, "reason": msg}
+            blocked_guards: dict[str, str] = {}
+            safe_run_symbols: list[str] = []
+            for sym in run_symbols:
+                guard_msg = ""
+                try:
+                    ambig = candle_store.detect_symbol_ambiguity(self._data_dir, sym)
+                    if ambig is not None:
+                        guard_msg = ambig.reason
+                    else:
+                        sym_path = candle_store.store_path(self._data_dir, sym)
+                        if sym_path.is_file():
+                            rep = candle_store.inspect_store_interval(sym_path)
+                            if not rep.writable:
+                                guard_msg = rep.reason
+                except ValueError as exc:
+                    guard_msg = str(exc)
+                if guard_msg:
+                    blocked_guards[sym] = guard_msg
+                    self._note(f"Blocked {sym}: {guard_msg}")
+                else:
+                    safe_run_symbols.append(sym)
+            if blocked_guards and not safe_run_symbols:
+                first_reason = next(iter(blocked_guards.values()))
+                self._last_error = first_reason
+                self._simple_error = first_reason
+                self._status = self._empty_status()
+                self._status["mode"] = "failed"
+                self._status["run_state"] = "FAILED"
+                self._status["phase_label"] = "FAILED"
+                self._status["error_line"] = first_reason
+                self._status["last_error"] = first_reason
+                return {"ok": False, "reason": first_reason}
+            run_symbols = safe_run_symbols
             guard_from, guard_to = self._requested_bounds()
             if not candle_policy.has_eligible_day(guard_from, guard_to):
                 # The ONLY selected period is an excluded session: no broker
@@ -1278,6 +1333,7 @@ class HistoricalDownloadService:
             self._partial_broker_limit = False
             self._unavailable_ranges_run = []
             self._unavailable_symbols = set()
+            self._incomplete_symbols = {}
             self._committed_rows = 0
             self._last_broker_requests = 0
             kept_completed = set(preserve_completed or ()) - set(run_symbols)
@@ -1508,6 +1564,18 @@ class HistoricalDownloadService:
                                 "Local data is unchanged."
                             )
                         self._finish("PARTIAL", msg)
+                    elif self._incomplete_symbols:
+                        missing_sorted = sorted(
+                            self._verified_missing or set(self._incomplete_symbols)
+                        )
+                        preview = ", ".join(missing_sorted[:4])
+                        more = (
+                            "" if len(missing_sorted) <= 4 else f" +{len(missing_sorted) - 4} more"
+                        )
+                        note = (
+                            f"Partial: {preview}{more} still missing. {self._verification_note}"
+                        ).strip()
+                        self._finish("PARTIAL", note)
                     else:
                         reason = self._last_error or "Engine finished without completion proof"
                         self._finish("FAILED", _stopped_msg(reason))
@@ -1547,14 +1615,11 @@ class HistoricalDownloadService:
             return {"ok": True, "broker": broker_id}
 
     def _verified_db_path(self, symbol: str) -> str:
-        """Exact candle DB path used by the engine inside ``self._data_dir``."""
-        sym = str(symbol or "").strip().upper()
-        if not sym:
+        """Exact candle DB path shared with ``data.candle_store`` inside ``self._data_dir``."""
+        try:
+            return os.path.abspath(str(candle_store.store_path(self._data_dir, symbol)))
+        except ValueError:
             return ""
-        safe = re.sub(r"[^A-Za-z0-9_]", "", sym)
-        if not safe:
-            return ""
-        return os.path.abspath(os.path.join(self._data_dir, f"{safe}.db"))
 
     def _db_source_label(self, path: str) -> str:
         host = socket.gethostname() or "localhost"
@@ -1593,29 +1658,34 @@ class HistoricalDownloadService:
         target_from, target_to = overlap if overlap is not None else (req_from, req_to)
         target_label = _fmt_range(target_from, target_to)
         self._range_cache.clear()
+        self._range_cov_cache.clear()
         present: list[str] = []
         missing: list[str] = []
         rows_in_range = 0
+        invalid_in_range = 0
+        now_ist = engine_module.ist_now().replace(tzinfo=None)
         for sym in run_symbols:
             path = self._verified_db_path(sym)
-            stats = (
-                self._range_stats(sym, path, target_from, target_to)
-                if path and os.path.isfile(path)
-                else None
+            has_file = bool(path and os.path.isfile(path))
+            stats = self._range_stats(sym, path, target_from, target_to) if has_file else None
+            cov = (
+                self._range_coverage(sym, path, target_from, target_to)
+                if has_file
+                else candle_store.inspect_range_coverage(
+                    Path(self._data_dir) / f"{sym}.db",
+                    target_from,
+                    target_to,
+                    now_ist=now_ist,
+                )
             )
-            if stats is None or stats[0] <= 0:
+            if stats is not None and stats[0] > 0:
+                present.append(sym)
+                rows_in_range += stats[0]
+            if cov is not None:
+                invalid_in_range += cov.invalid_rows
+            if cov is None or cov.missing_ranges:
                 missing.append(sym)
-                continue
-            present.append(sym)
-            rows_in_range += stats[0]
-            earliest = engine_module.parse_dt(stats[1])
-            latest = engine_module.parse_dt(stats[2])
-            whole = self._coverage_of(sym, path)
-            listing_verified = bool(whole[3]) if whole is not None else False
-            gaps = _missing_segments(target_from, target_to, earliest, latest, listing_verified)
-            if gaps:
-                missing.append(sym)
-        verified = bool(present) and not missing
+        verified = bool(present) and not missing and invalid_in_range == 0
         if not present:
             note = (
                 f"No candles were saved for {', '.join(run_symbols[:4])} "
@@ -1984,6 +2054,30 @@ class HistoricalDownloadService:
                     self._status["run_coverage"] = cov_str
                     self._status["local_coverage"] = cov_str
                 self._recompute_active_progress_locked()
+            elif kind == "symbol_incomplete":
+                sym = str(event.get("symbol") or "").strip().upper()
+                raw_msg = str(event.get("message") or "Incomplete closed slots remaining")
+                missing_cnt = int(event.get("missing_slots") or 0)
+                if sym:
+                    self._incomplete_symbols[sym] = dict(event)
+                    self._completed_symbols.discard(sym)
+                    rows_cnt = self._symbol_new_rows.get(sym, int(event.get("new_rows") or 0))
+                    self._update_symbol_row_locked(
+                        sym,
+                        status="Partial",
+                        rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
+                        progress=self._symbol_states.get(sym, {}).get("progress", "99%"),
+                        last_message=(
+                            raw_msg if raw_msg else f"Partial ({missing_cnt} slot(s) missing)"
+                        ),
+                    )
+                earliest = str(event.get("earliest") or "")
+                latest = str(event.get("latest") or "")
+                if earliest and latest:
+                    cov_str = f"{earliest} → {latest}"
+                    self._status["run_coverage"] = cov_str
+                    self._status["local_coverage"] = cov_str
+                self._recompute_active_progress_locked()
             elif kind == "symbol_failed":
                 sym = str(event.get("symbol") or "").strip().upper()
                 reason_f = str(event.get("reason") or "fetch_failed")
@@ -2052,6 +2146,25 @@ class HistoricalDownloadService:
                                 self._last_error = fmt
                             if not self._simple_error:
                                 self._simple_error = simp
+                for inc_item in event.get("incomplete") or ():
+                    if not isinstance(inc_item, dict):
+                        continue
+                    inc_sym = str(inc_item.get("symbol") or "").strip().upper()
+                    if inc_sym:
+                        self._incomplete_symbols[inc_sym] = dict(inc_item)
+                        self._completed_symbols.discard(inc_sym)
+                        self._update_symbol_row_locked(
+                            inc_sym,
+                            status="Partial",
+                            last_message=str(
+                                inc_item.get("message") or "Incomplete closed slots remaining"
+                            ),
+                        )
+                if self._incomplete_symbols and not self._partial_broker_limit:
+                    first_inc = next(iter(self._incomplete_symbols.values()))
+                    self._status["progress_note"] = str(
+                        first_inc.get("message") or "Partial coverage: missing closed slots remain."
+                    )
                 if self._last_error:
                     self._status["last_error"] = self._last_error
             elif kind == "error":
@@ -2062,7 +2175,11 @@ class HistoricalDownloadService:
                 self._status["last_error"] = formatted
                 self._status["progress_note"] = formatted
             elif kind == "complete":
-                if not self._failed_symbol_errors and not self._failed_symbols:
+                if (
+                    not self._failed_symbol_errors
+                    and not self._failed_symbols
+                    and not self._incomplete_symbols
+                ):
                     self._all_complete = True
                     for sym in self._run_symbols:
                         if sym not in self._completed_symbols:
@@ -2167,6 +2284,7 @@ class HistoricalDownloadService:
         with self._lock:
             for sym in self._selected:
                 self._coverage_cache.pop(sym, None)
+            self._range_cov_cache.clear()
             self._candle_symbols_cache = None
             self._coverage_key = None
 
@@ -2180,7 +2298,13 @@ class HistoricalDownloadService:
             run_state = "COMPLETED_WITH_ERRORS"
         elif raw_upper == "PARTIAL":
             run_state = (
-                "PARTIAL" if (self._completed_symbols or self._committed_rows > 0) else "FAILED"
+                "PARTIAL"
+                if (
+                    self._completed_symbols
+                    or self._committed_rows > 0
+                    or bool(self._verified_present)
+                )
+                else "FAILED"
             )
         elif raw_upper == "FAILED":
             run_state = (
@@ -2420,6 +2544,7 @@ class HistoricalDownloadService:
                 name = wire.split(":", 2)[-1].strip()
                 if name in self._watchlists:
                     self._apply_active_watchlist_locked(name, keep_selection=False)
+                    self._persist_collector_selection_locked()
                     self._schedule_coverage()
             elif wire.startswith("dl:select:"):
                 symbol = wire.split(":", 2)[-1].strip().upper()
@@ -2433,31 +2558,45 @@ class HistoricalDownloadService:
                 ):
                     self._selected.append(symbol)
                 self._selected.sort()
+                self._persist_collector_selection_locked()
                 self._remaining_symbols = []
                 self._reset_idle_run_state_locked()
                 self._schedule_coverage()
             elif wire == "dl:select-all":
                 self._selection_generation += 1
                 self._selected = list(self._universe)
+                self._persist_collector_selection_locked()
                 self._remaining_symbols = []
                 self._reset_idle_run_state_locked()
                 self._schedule_coverage()
             elif wire == "dl:clear-all":
                 self._selection_generation += 1
                 self._selected = []
+                self._persist_collector_selection_locked()
                 self._remaining_symbols = []
                 self._reset_idle_run_state_locked()
                 self._schedule_coverage()
             elif wire.startswith("dl:interval:"):
                 try:
                     index = int(wire.rsplit(":", 1)[-1])
+                    picked = self._interval_items[index]
+                    candle_store.validate_base_write_interval(picked)
                     self._selection_generation += 1
-                    self._interval = self._interval_items[index]
+                    self._interval = picked
                     self._remaining_symbols = []
                     self._reset_idle_run_state_locked()
                     self._schedule_coverage()
-                except (ValueError, IndexError):
-                    pass
+                except ValueError as exc:
+                    msg = str(exc)
+                    self._note(msg)
+                    return {"ok": False, "reason": msg}
+                except IndexError:
+                    msg = (
+                        f"Only {candle_store.BASE_STORE_INTERVAL} base interval is "
+                        "supported in Phase 1 (higher timeframes derive from 15m)."
+                    )
+                    self._note(msg)
+                    return {"ok": False, "reason": msg}
             elif wire.startswith("dl:quick:"):
                 caption = wire.rsplit(":", 1)[-1].strip().upper()
                 days = _QUICK_DAYS.get(caption)
@@ -2572,6 +2711,26 @@ class HistoricalDownloadService:
         self._range_cache[key] = row
         return row
 
+    def _range_coverage(
+        self, symbol: str, path: str, start: datetime, end: datetime
+    ) -> candle_store.RangeCoverage | None:
+        """Cached exact closed-15m-slot coverage for ``symbol`` across ``start..end``."""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        lo = start.strftime("%Y-%m-%d %H:%M:%S")
+        hi = end.strftime("%Y-%m-%d %H:%M:%S")
+        key = (symbol, stat.st_mtime_ns, stat.st_size, f"{lo}|{hi}")
+        if key in self._range_cov_cache:
+            return self._range_cov_cache[key]
+        now_ist = engine_module.ist_now().replace(tzinfo=None)
+        cov = candle_store.inspect_range_coverage(path, start, end, now_ist=now_ist)
+        if len(self._range_cov_cache) > 512:
+            self._range_cov_cache.clear()
+        self._range_cov_cache[key] = cov
+        return cov
+
     def _collect_selection_coverage(
         self,
         symbols_override: Sequence[str] | None = None,
@@ -2647,20 +2806,30 @@ class HistoricalDownloadService:
             overlap if (cap_proven and overlap is not None) else (requested_from, requested_to)
         )
         range_by_symbol: dict[str, tuple[int, str, str]] = {}
+        range_cov_by_symbol: dict[str, candle_store.RangeCoverage] = {}
         if sample_paths:
             with ThreadPoolExecutor(max_workers=min(8, len(sample_paths))) as pool:
-                for sym_item, item in zip(
+
+                def _scan_pair(
+                    pair: tuple[str, str],
+                ) -> tuple[tuple[int, str, str] | None, candle_store.RangeCoverage | None]:
+                    rs = self._range_stats(pair[0], pair[1], effective_from, effective_to)
+                    rc = (
+                        None
+                        if sampled
+                        else self._range_coverage(pair[0], pair[1], requested_from, requested_to)
+                    )
+                    return rs, rc
+
+                for sym_item, (rs_item, rc_item) in zip(
                     (p[0] for p in sample_paths),
-                    pool.map(
-                        lambda pair: self._range_stats(
-                            pair[0], pair[1], effective_from, effective_to
-                        ),
-                        sample_paths,
-                    ),
+                    pool.map(_scan_pair, sample_paths),
                     strict=True,
                 ):
-                    if item is not None:
-                        range_by_symbol[sym_item] = item
+                    if rs_item is not None:
+                        range_by_symbol[sym_item] = rs_item
+                    if rc_item is not None:
+                        range_cov_by_symbol[sym_item] = rc_item
         stats_list = list(by_symbol.values())
         range_stats_list = [s for s in range_by_symbol.values() if s[0] > 0]
         total_rows = sum(s[0] for s in range_stats_list)
@@ -2675,25 +2844,29 @@ class HistoricalDownloadService:
         remaining_symbols: list[str] = []
         missing_symbols: list[str] = []
         remaining_td_total = 0
+        remaining_slots_total = 0
         unavailable_missing = False
         if not sampled:
+            now_ist = engine_module.ist_now().replace(tzinfo=None)
+            absent_cov: candle_store.RangeCoverage | None = None
             for sym in selection:
-                st = by_symbol.get(sym)
-                rs = range_by_symbol.get(sym)
-                earliest = latest = None
-                listing_verified = False
-                if st is not None and st[0] > 0:
-                    listing_verified = bool(st[3])
-                if rs is not None and rs[0] > 0:
-                    earliest = engine_module.parse_dt(rs[1])
-                    latest = engine_module.parse_dt(rs[2])
-                missing = _missing_segments(
-                    requested_from,
-                    requested_to,
-                    earliest,
-                    latest,
-                    listing_verified,
-                )
+                cov_item = range_cov_by_symbol.get(sym)
+                if cov_item is None:
+                    path_item = self._verified_db_path(sym)
+                    if path_item and os.path.isfile(path_item):
+                        cov_item = self._range_coverage(
+                            sym, path_item, requested_from, requested_to
+                        )
+                if cov_item is None:
+                    if absent_cov is None:
+                        absent_cov = candle_store.inspect_range_coverage(
+                            Path(self._data_dir) / "__absent__.db",
+                            requested_from,
+                            requested_to,
+                            now_ist=now_ist,
+                        )
+                    cov_item = absent_cov
+                missing = list(cov_item.missing_ranges)
                 if missing:
                     missing_symbols.append(sym)
                 if cap_proven:
@@ -2708,19 +2881,26 @@ class HistoricalDownloadService:
                     unavailable_missing_parts = []
                 if downloadable_missing:
                     remaining_symbols.append(sym)
-                    for seg_start, seg_end in downloadable_missing:
-                        remaining_td_total += _trading_days_inclusive(seg_start, seg_end)
+                    if not cap_proven or (
+                        overlap is not None and overlap == (requested_from, requested_to)
+                    ):
+                        dl_slots = cov_item.missing_slots
+                    elif overlap is not None:
+                        lo_s = overlap[0].strftime("%Y-%m-%d %H:%M:%S")
+                        hi_s = overlap[1].strftime("%Y-%m-%d %H:%M:%S")
+                        dl_slots = tuple(s for s in cov_item.missing_slots if lo_s <= s <= hi_s)
+                    else:
+                        dl_slots = ()
+                    remaining_slots_total += len(dl_slots)
+                    remaining_td_total += len({s[:10] for s in dl_slots})
                 if unavailable_missing_parts:
                     unavailable_missing = True
 
-        bars_per_day = _BARS_PER_DAY.get(self._interval, 25)
-        remaining_rows = int(round(remaining_td_total * bars_per_day))
+        remaining_rows = int(remaining_slots_total)
         if sampled:
             remaining_label = "Derived per symbol on start"
-        elif remaining_td_total > 0:
-            remaining_label = (
-                f"~{remaining_rows:,} est. ({int(remaining_td_total):,} trading day(s))"
-            )
+        elif remaining_rows > 0:
+            remaining_label = f"{remaining_rows:,} ({int(remaining_td_total):,} trading day(s))"
         else:
             remaining_label = "0"
 

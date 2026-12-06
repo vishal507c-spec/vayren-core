@@ -146,6 +146,38 @@ pub enum BackendCommand {
         visible_end: i64,
         generation: u64,
     },
+    /// Incremental live 15m candle delta for the active MARKET symbol/timeframe.
+    GetMarketDelta {
+        symbol: String,
+        timeframe: String,
+    },
+    /// Read-only recovery, capacity, and gap health status for the active MARKET symbol.
+    GetRecoveryHealth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<String>,
+    },
+    /// Explicitly run bounded gap recovery for one symbol (never activates collector).
+    RunRecovery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbol: Option<String>,
+    },
+    /// Fetch Phase 6 SYSTEM Candle Data Health & alerts report (fast bounded scan).
+    GetCandleDataHealth {
+        fast: bool,
+    },
+    /// Create and verify a consistent SQLite backup for selected or all 15m DBs.
+    RunCandleBackup {
+        scope: String,
+    },
+    /// Run controlled dry-run preview before restoring any backup.
+    PreviewCandleRestore {
+        backup_id: String,
+    },
+    /// Execute confirmed rollback-protected SQLite restore from verified backup.
+    ExecuteCandleRestore {
+        backup_id: String,
+        confirm: bool,
+    },
     /// Route a central `indicator:*` chart action through MarketStrategyService
     /// and return an updated read-only Market snapshot.
     MarketAction {
@@ -280,6 +312,9 @@ pub enum BackendResponse {
     Ready { data: ReadyData },
     SymbolsListed { data: SymbolsData },
     MarketSnapshot { data: serde_json::Value },
+    MarketDelta { data: serde_json::Value },
+    RecoveryHealth { data: serde_json::Value },
+    CandleDataHealth { data: serde_json::Value },
     ViewportUpdate { data: serde_json::Value },
     DownloadSnapshot { data: serde_json::Value },
     SystemSnapshot { data: serde_json::Value },

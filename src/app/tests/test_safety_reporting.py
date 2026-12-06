@@ -354,9 +354,18 @@ def test_runtime_state_swallows_provider_failures() -> None:
 
 def test_stale_candle_age_is_reported_not_hidden(tmp_path: Path) -> None:
     """A day-old close must surface its own stamp, not a fresh-looking row."""
-    now = datetime.now()
-    old = (now - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-    older = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+    from data.candle_policy import is_excluded
+
+    cursor = datetime.now() - timedelta(days=1)
+    while is_excluded(cursor):
+        cursor -= timedelta(days=1)
+    old_dt = cursor
+    cursor = old_dt - timedelta(days=1)
+    while is_excluded(cursor):
+        cursor -= timedelta(days=1)
+    older_dt = cursor
+    old = old_dt.strftime("%Y-%m-%d %H:%M:%S")
+    older = older_dt.strftime("%Y-%m-%d %H:%M:%S")
     _write_store(tmp_path, "OLD", [older, old], [100.0, 101.0])
 
     quote = MarketDataService(tmp_path).get_quotes(["OLD"])[0]

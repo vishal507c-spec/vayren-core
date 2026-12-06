@@ -4114,11 +4114,16 @@ class LiveTradingService:
                         )
         base_dir = self._data_dir / "live" / "sessions"
         try:
-            from data.settings import NSE_HOLIDAYS
+            from data.candle_policy import EXCLUDED_SESSIONS
+            from data.settings import NSE_HOLIDAYS, NSE_SPECIAL_SESSIONS
 
             market_holidays = tuple(sorted(NSE_HOLIDAYS))
+            market_special_sessions = dict(NSE_SPECIAL_SESSIONS)
+            market_excluded_dates = tuple(sorted(EXCLUDED_SESSIONS.keys()))
         except Exception:
             market_holidays = ()
+            market_special_sessions = {}
+            market_excluded_dates = ()
         sessions: dict[str, LiveSession] = {}
         attempted_sessions: dict[str, LiveSession] = {}
         attempted_lock = threading.Lock()
@@ -4215,6 +4220,9 @@ class LiveTradingService:
                         self._config.timeframe,
                         session_start="09:15",
                         history_face=trading_face,
+                        holidays=market_holidays,
+                        special_sessions=market_special_sessions,
+                        excluded_dates=market_excluded_dates,
                     )
                 else:
                     provider = SqliteTailProvider(self._data_dir, self._config.timeframe)

@@ -12,12 +12,13 @@ this adapter (single flight, bounded backoff), never by the vendor socket.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 
 from broker.capabilities import CapabilitySet, Caps, Domain, capability_set
 from broker.providers.fyers.socket_close import bounded_close_sdk_socket
@@ -36,12 +37,16 @@ _SESSION_START_MINUTE = 9 * 60 + 15  # 09:15 IST
 _SESSION_END_MINUTE = 15 * 60 + 30  # 15:30 IST
 
 
-def get_nse_market_session(epoch: float | None = None) -> dict[str, Any]:
+def get_nse_market_session(
+    epoch: float | None = None,
+    *,
+    security_category: str | None = None,
+) -> dict[str, Any]:
     """Authoritative market session state and schedule for NSE Cash.
 
     Returns a dict with:
       - session: 'OPEN' | 'CLOSED' | 'PRE_OPEN' | 'PRE_MARKET' | 'HOLIDAY' | 'UNKNOWN'
-      - is_open: bool (True only during regular or special trading sessions)
+      - is_open: bool (True only during regular or verified special continuous trading hours)
       - description: human-readable status
       - current_time_ist: 'HH:MM:SS'
       - next_session: description of next session transition
@@ -88,43 +93,108 @@ def get_nse_market_session(epoch: float | None = None) -> dict[str, Any]:
     # Load holidays and special sessions from configuration
     _holidays: frozenset[str] = frozenset()
     _special_sessions: dict[str, Any] = {}
+    _resolve_special_fn: Any = None
     try:
         import importlib
 
         _settings = importlib.import_module("data.settings")
         _holidays = getattr(_settings, "NSE_HOLIDAYS", frozenset())
         _special_sessions = getattr(_settings, "NSE_SPECIAL_SESSIONS", {})
+        _resolve_special_fn = getattr(_settings, "resolve_special_session_windows", None)
     except Exception:
         pass
 
     # 1. Special trading sessions (e.g. Muhurat trading on Diwali)
     if date_str in _special_sessions:
-        sessions = _special_sessions[date_str]
-        for spec in sessions:
-            try:
-                s_h, s_m = map(int, spec["start"].split(":"))
-                e_h, e_m = map(int, spec["end"].split(":"))
+        resolved: tuple[Any, ...] = (
+            cast(
+                "tuple[Any, ...]",
+                _resolve_special_fn(
+                    dt.date(),
+                    security_category=security_category,
+                    sessions=_special_sessions,
+                )
+                or (),
+            )
+            if callable(_resolve_special_fn)
+            else ()
+        )
+        if resolved:
+            any_unverified = any(not w.verified for w in resolved)
+            if any_unverified:
+                reasons = "; ".join(w.verification_reason for w in resolved if not w.verified)
+                return {
+                    "session": "UNKNOWN",
+                    "is_open": False,
+                    "description": (
+                        f"Market Status Uncertain (Unverified special session {date_str}: "
+                        f"{reasons})"
+                    ),
+                    "current_time_ist": time_str,
+                    "next_session": "Verify official NSE circular timing",
+                    "verified": False,
+                    "uncertain": True,
+                }
+            for win in resolved:
+                try:
+                    s_h, s_m = map(int, win.start.split(":"))
+                    e_h, e_m = map(int, win.end.split(":"))
+                    nc_h, nc_m = map(int, win.non_cas_end.split(":"))
+                except Exception:
+                    continue
                 s_min = s_h * 60 + s_m
                 e_min = e_h * 60 + e_m
-                name = spec.get("name", "Special Session")
+                non_cas_min = nc_h * 60 + nc_m
+                pre_min = max(0, s_min - 15)
+                if win.pre_open_start:
+                    try:
+                        ps_h, ps_m = map(int, win.pre_open_start.split(":"))
+                        pre_min = ps_h * 60 + ps_m
+                    except Exception:
+                        pass
 
                 if s_min <= minute_of_day < e_min:
                     return {
                         "session": "OPEN",
                         "is_open": True,
-                        "description": f"Market Open ({name}: {spec['start']}–{spec['end']} IST)",
+                        "description": f"Market Open ({win.name}: {win.start}–{win.end} IST)",
                         "current_time_ist": time_str,
-                        "next_session": f"{spec['end']} IST (Special Session Close)",
+                        "next_session": f"{win.end} IST (Special Session Close)",
+                        "verified": True,
+                        "category_status": win.category_status,
                     }
-                if max(0, s_min - 15) <= minute_of_day < s_min:
+                if (
+                    e_min <= minute_of_day < non_cas_min
+                    and win.cas_end
+                    and win.category_status == "UNKNOWN_CATEGORY"
+                ):
+                    return {
+                        "session": "UNKNOWN",
+                        "is_open": False,
+                        "description": (
+                            f"Market Status Uncertain ({win.name}: CAS closed at "
+                            f"{win.cas_end} IST; Non-CAS until {win.non_cas_end} IST; "
+                            "instrument classification unknown)"
+                        ),
+                        "current_time_ist": time_str,
+                        "next_session": f"{win.non_cas_end} IST (Non-CAS Close)",
+                        "verified": True,
+                        "uncertain": True,
+                        "category_status": win.category_status,
+                    }
+                if pre_min <= minute_of_day < s_min:
                     return {
                         "session": "PRE_OPEN",
                         "is_open": False,
-                        "description": f"Pre-Open Session ({name}: opens {spec['start']} IST)",
+                        "description": (
+                            f"Pre-Open Session ({win.name}: normal trading opens {win.start} IST)"
+                        ),
                         "current_time_ist": time_str,
-                        "next_session": f"{spec['start']} IST (Market Open)",
+                        "next_session": f"{win.start} IST (Market Open)",
+                        "verified": True,
+                        "category_status": win.category_status,
                     }
-                if minute_of_day < s_min:
+                if minute_of_day < pre_min:
                     is_weekend = dt.weekday() >= 5
                     is_hol = date_str in _holidays
                     ctx = "Weekend" if is_weekend else ("Holiday" if is_hol else "Pre-market")
@@ -132,19 +202,32 @@ def get_nse_market_session(epoch: float | None = None) -> dict[str, Any]:
                     return {
                         "session": sess_type,
                         "is_open": False,
-                        "description": f"Market Closed ({ctx}; {name} opens {spec['start']} IST)",
+                        "description": f"Market Closed ({ctx}; {win.name} opens {win.start} IST)",
                         "current_time_ist": time_str,
-                        "next_session": f"{spec['start']} IST ({name})",
+                        "next_session": f"{win.start} IST ({win.name})",
+                        "verified": True,
+                        "category_status": win.category_status,
                     }
-            except Exception:
-                continue
-
+            return {
+                "session": "CLOSED",
+                "is_open": False,
+                "description": "Market Closed (Special session ended)",
+                "current_time_ist": time_str,
+                "next_session": "Next Trading Day 09:15 IST",
+                "verified": True,
+            }
+        sessions = _special_sessions[date_str]
         return {
-            "session": "CLOSED",
+            "session": "UNKNOWN",
             "is_open": False,
-            "description": "Market Closed (Special session ended)",
+            "description": (
+                f"Market Status Uncertain (Unverified special session config for {date_str}: "
+                f"{len(sessions)} entry)"
+            ),
             "current_time_ist": time_str,
-            "next_session": "Next Trading Day 09:15 IST",
+            "next_session": "Verify official NSE circular timing",
+            "verified": False,
+            "uncertain": True,
         }
 
     # 2. Weekends
@@ -202,10 +285,14 @@ def get_nse_market_session(epoch: float | None = None) -> dict[str, Any]:
     }
 
 
-def is_nse_market_open(epoch: float | None = None) -> bool:
-    """True if epoch (default now) is within regular or special NSE trading hours."""
+def is_nse_market_open(
+    epoch: float | None = None,
+    *,
+    security_category: str | None = None,
+) -> bool:
+    """True if epoch (default now) is within regular or verified special NSE trading hours."""
     try:
-        session = get_nse_market_session(epoch)
+        session = get_nse_market_session(epoch, security_category=security_category)
         return bool(session.get("is_open", False))
     except Exception:
         return False
@@ -986,7 +1073,8 @@ class FyersLiveMarketData:
             return ()
         symbol = self._venue_to_requested.get(raw_sym, raw_sym)
         ts_str = self._extract_timestamp(msg)
-        price = self._safe_float(msg.get("ltp"))
+        raw_ltp = self._safe_float(msg.get("ltp"))
+        price = raw_ltp
         bid = self._safe_float(msg.get("bid_price") or msg.get("bidPrice1"))
         ask = self._safe_float(msg.get("ask_price") or msg.get("askPrice1"))
         if price <= 0:
@@ -998,10 +1086,25 @@ class FyersLiveMarketData:
                 price = ask
         if price <= 0:
             return ()
-        try:
-            volume = float(msg.get("vol_traded_today") or msg.get("last_traded_qty") or 0.0)
-        except (TypeError, ValueError):
-            volume = 0.0
+
+        volume = 0.0
+        volume_kind = "unverified"
+        raw_day_vol = msg.get("vol_traded_today")
+        raw_trade_qty = msg.get("last_traded_qty")
+        if raw_day_vol is not None and not isinstance(raw_day_vol, bool):
+            parsed_dv = self._safe_float(raw_day_vol)
+            if math.isfinite(parsed_dv) and parsed_dv >= 0.0:
+                volume = parsed_dv
+                volume_kind = "cumulative_day"
+        if (
+            volume_kind == "unverified"
+            and raw_trade_qty is not None
+            and not isinstance(raw_trade_qty, bool)
+        ):
+            parsed_tq = self._safe_float(raw_trade_qty)
+            if math.isfinite(parsed_tq) and parsed_tq >= 0.0:
+                volume = parsed_tq
+                volume_kind = "trade_delta"
         raw_exch = (
             msg.get("exch_feed_time")
             or msg.get("last_traded_time")
@@ -1025,6 +1128,8 @@ class FyersLiveMarketData:
             "price": price,
             "timestamp": ts_str,
             "volume": volume,
+            "volume_kind": volume_kind,
+            "raw_ltp_present": bool(math.isfinite(raw_ltp) and raw_ltp > 0.0),
         }
         if exch_epoch is not None:
             quote["exchange_timestamp"] = exch_epoch

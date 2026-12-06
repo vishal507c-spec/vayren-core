@@ -11,10 +11,14 @@ mode, capital/risk validation, broker health, or reconciliation.
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, cast
+
+logger = logging.getLogger(__name__)
 
 
 class BackendGateway:
@@ -96,6 +100,14 @@ class HeadlessGateway(BackendGateway):
         self._snapshot_cached_at: float = 0.0
         self._snapshot_lock = threading.Lock()
         self._snapshot_inflight: threading.Event | None = None
+        self._candle_buffer_lock = threading.Lock()
+        self._candle_buffer_service: Any | None = None
+        self._buffer_stop = threading.Event()
+        self._buffer_thread: threading.Thread | None = None
+        self._market_stream_lock = threading.Lock()
+        self._market_stream_symbol: str = ""
+        self._market_stream_last_poll: float = 0.0
+        self._market_stream_consumer: str = "market_chart"
 
     def _ensure_manager(self) -> Any | None:
         """The SYSTEM broker manager — shared singleton, not a second instance.
@@ -197,7 +209,8 @@ class HeadlessGateway(BackendGateway):
 
         act = dict(action)
         name = str(act.get("action", "") or "").strip().lower()
-        self._invalidate_snapshot_cache()
+        if name != "market_stream":
+            self._invalidate_snapshot_cache()
         # Broker session commands go straight to the authoritative manager
         # (same path the local SYSTEM screen uses) — never a parallel flow.
         if name in (
@@ -211,9 +224,13 @@ class HeadlessGateway(BackendGateway):
             return self._apply_broker_command(act)
         if name == "broker_history":
             return self._apply_broker_history(act)
+        if name == "candle_buffer":
+            return self._apply_candle_buffer(act)
+        if name == "market_stream":
+            return self._apply_market_stream(act)
         if name == "download_action":
             wire = str(act.get("wire", "") or "").strip()
-            if wire in ("dl:download", "dl:retry", "dl:retry-failed"):
+            if wire in ("dl:download", "dl:retry", "dl:retry-failed", "dl:include-missing"):
                 return {
                     "ok": False,
                     "reason": (
@@ -319,6 +336,312 @@ class HeadlessGateway(BackendGateway):
                 "retry_at": getattr(exc, "retry_at", None),
             }
         return {"ok": False, "error": f"unknown broker_history op: {op!r}"}
+
+    def _buffer_broker_status(self) -> tuple[bool, str]:
+        from data.download_broker_adapter import _selected_broker
+
+        manager = self._ensure_manager()
+        if manager is None:
+            return False, "broker backend unavailable"
+        try:
+            broker_id = _selected_broker(manager)
+            if not broker_id:
+                return False, "no broker selected"
+            snap = manager.get_session_snapshot(broker_id)
+            state = str((snap or {}).get("state") or (snap or {}).get("status") or "").strip()
+            if state.upper() != "CONNECTED" or not bool((snap or {}).get("auth_valid", True)):
+                return False, f"broker {broker_id} not connected"
+            if manager.read_only_adapter(broker_id) is None:
+                return False, f"no authenticated session for {broker_id}"
+            return True, broker_id
+        except Exception as exc:
+            return False, str(exc)
+
+    def _buffer_history_fetch(
+        self, symbol: str, interval: str, start_dt: Any, end_dt: Any
+    ) -> list[Any]:
+        from data.download_broker_adapter import _selected_broker
+
+        manager = self._ensure_manager()
+        if manager is None:
+            raise RuntimeError("broker backend unavailable")
+        broker_id = _selected_broker(manager)
+        adapter = manager.read_only_adapter(broker_id)
+        if adapter is None:
+            raise RuntimeError(f"No authenticated session for {broker_id!r}")
+        if hasattr(adapter, "fetch_candles"):
+            return list(adapter.fetch_candles(symbol, interval, start_dt, end_dt))
+        return list(adapter.historical_data(0, start_dt, end_dt, interval))
+
+    def _get_candle_buffer_service(self) -> Any:
+        with self._candle_buffer_lock:
+            if self._candle_buffer_service is None:
+                from app.services.ec2_candle_buffer_service import EC2CandleBufferService
+
+                self._candle_buffer_service = EC2CandleBufferService(
+                    Path(self._data_dir) / "candle_buffer",
+                    history_fn=self._buffer_history_fetch,
+                    broker_status_fn=self._buffer_broker_status,
+                )
+            return self._candle_buffer_service
+
+    def start_candle_buffer_loop(self, *, interval_s: float = 60.0) -> None:
+        """Start the bounded background 15m candle buffer collector loop on EC2."""
+        with self._candle_buffer_lock:
+            if self._buffer_thread is not None and self._buffer_thread.is_alive():
+                return
+            self._buffer_stop.clear()
+            poll_s = max(5.0, float(interval_s))
+
+            def _loop() -> None:
+                # Short delay lets the gateway broker manager finish warming up.
+                if self._buffer_stop.wait(timeout=2.0):
+                    return
+                while not self._buffer_stop.is_set():
+                    try:
+                        svc = self._get_candle_buffer_service()
+                        svc.collect_once()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("ec2 candle buffer cycle failed: %s", exc)
+                    if self._buffer_stop.wait(timeout=poll_s):
+                        break
+
+            thread = threading.Thread(
+                target=_loop,
+                name="ec2-candle-buffer",
+                daemon=True,
+            )
+            self._buffer_thread = thread
+            thread.start()
+
+    def stop_candle_buffer_loop(self) -> None:
+        """Stop the background 15m candle buffer collector loop cleanly."""
+        self._buffer_stop.set()
+        thread = self._buffer_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        self._buffer_thread = None
+
+    def _apply_candle_buffer(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Execute one bounded EC2 closed-15m candle buffer RPC operation."""
+        from datetime import datetime
+
+        svc = self._get_candle_buffer_service()
+        op = str(action.get("op") or "").strip()
+        try:
+            if op == "status":
+                return {"ok": True, "status": svc.status()}
+            if op == "set_subscription":
+                raw_syms = action.get("symbols") or []
+                symbols = [str(s).strip().upper() for s in raw_syms if str(s).strip()]
+                exp_ver = action.get("expected_version")
+                src = str(action.get("source") or "local-pc").strip() or "local-pc"
+                return svc.set_subscription(
+                    symbols,
+                    expected_version=int(exp_ver) if exp_ver is not None else None,
+                    source=src,
+                )
+            if op == "pull_candles":
+                raw_syms = action.get("symbols")
+                symbols = (
+                    [str(s).strip().upper() for s in raw_syms if str(s).strip()]
+                    if isinstance(raw_syms, list)
+                    else None
+                )
+                since = action.get("since_by_symbol")
+                limit = int(action.get("limit") or 1500)
+                return svc.pull_candles(
+                    symbols=symbols,
+                    since_by_symbol=dict(since) if isinstance(since, dict) else None,
+                    limit=limit,
+                )
+            if op == "ack_candles":
+                raw_items = action.get("items") or []
+                items: list[tuple[str, str]] = [
+                    (str(e[0]), str(e[1]))
+                    for e in raw_items
+                    if isinstance(e, (list, tuple)) and len(e) >= 2
+                ]
+                return svc.ack_candles(
+                    items,
+                    ack_token=str(action.get("ack_token") or ""),
+                )
+            if op == "collect_once":
+                now_raw = str(action.get("now_iso") or "").strip()
+                now_dt = datetime.fromisoformat(now_raw) if now_raw else None
+                lookback = int(action.get("lookback_days") or 7)
+                return svc.collect_once(now_ist=now_dt, lookback_days=lookback)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": f"unknown candle_buffer op: {op!r}"}
+
+    @staticmethod
+    def _normalize_bare_symbol(raw: str) -> str:
+        s = str(raw or "").strip().upper()
+        if ":" in s:
+            s = s.split(":")[-1].strip()
+        if s.endswith("-EQ"):
+            s = s[:-3]
+        return s
+
+    @staticmethod
+    def _venue_symbol_for_nse(raw: str) -> str:
+        s = str(raw or "").strip().upper()
+        if not s:
+            return ""
+        if ":" in s:
+            exch, _, rest = s.partition(":")
+            if not rest.endswith("-EQ") and "-" not in rest:
+                return f"{exch}:{rest}-EQ"
+            return s
+        return f"NSE:{s}-EQ"
+
+    def _active_market_data_face(self) -> tuple[Any | None, str, bool]:
+        from data.download_broker_adapter import _selected_broker
+
+        manager = self._ensure_manager()
+        if manager is None:
+            return None, "broker backend unavailable", False
+        try:
+            broker_id = _selected_broker(manager)
+            if not broker_id:
+                return None, "no broker selected", False
+            snap = manager.get_session_snapshot(broker_id)
+            state = str((snap or {}).get("state") or (snap or {}).get("status") or "").strip()
+            if state.upper() != "CONNECTED" or not bool((snap or {}).get("auth_valid", True)):
+                return None, f"broker {broker_id} not connected", False
+            getter = getattr(manager, "market_data_face", None)
+            md = getter(broker_id) if callable(getter) else None
+            if md is None:
+                return None, f"market data socket unavailable for {broker_id}", False
+            return md, broker_id, True
+        except Exception as exc:  # noqa: BLE001
+            return None, str(exc), False
+
+    def _release_market_stream_consumer(self) -> None:
+        with self._market_stream_lock:
+            self._market_stream_symbol = ""
+            self._market_stream_last_poll = 0.0
+            cid = self._market_stream_consumer
+        md, _bid, _ok = self._active_market_data_face()
+        if md is not None and hasattr(md, "unregister_consumer"):
+            with contextlib.suppress(Exception):
+                md.unregister_consumer(cid)
+
+    def _apply_market_stream(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Non-stealing read-only live tick poll for desktop MARKET chart."""
+        from datetime import datetime
+
+        from data.candle_policy import VENUE_TZ
+        from data.candle_store import session_windows_for_day
+        from data.settings import special_session_status
+
+        op = str(action.get("op") or "").strip()
+        if op == "unsubscribe":
+            self._release_market_stream_consumer()
+            return {"ok": True, "subscribed_symbol": ""}
+
+        md, detail, connected = self._active_market_data_face()
+        now_naive = datetime.now(VENUE_TZ).replace(tzinfo=None)
+        sp_state, _ = special_session_status(now_naive.date())
+        if sp_state == "UNVERIFIED":
+            market_open = False
+            sess_label = "UNKNOWN"
+        else:
+            windows = session_windows_for_day(now_naive.date())
+            market_open = any(s <= now_naive < e for s, e in windows)
+            sess_label = "OPEN" if market_open else "CLOSED"
+        session_info = {"is_open": market_open, "session": sess_label}
+        if md is None or not connected:
+            return {
+                "ok": False,
+                "connected": False,
+                "reason": detail,
+                "market_open": bool(session_info.get("is_open", False)),
+                "session": str(session_info.get("session") or ""),
+                "ticks": [],
+                "data_age_s": None,
+            }
+
+        raw_sym = str(action.get("symbol") or "").strip().upper()
+        bare_sym = self._normalize_bare_symbol(raw_sym)
+        if op == "status":
+            healthy, reason = md.health() if hasattr(md, "health") else (True, "connected")
+            return {
+                "ok": True,
+                "connected": bool(healthy),
+                "reason": str(reason or ""),
+                "market_open": bool(session_info.get("is_open", False)),
+                "session": str(session_info.get("session") or ""),
+                "subscribed_symbol": self._market_stream_symbol,
+                "data_age_s": getattr(md, "data_age_s", None),
+                "ticks": [],
+            }
+
+        if op not in ("subscribe", "poll_ticks") or not bare_sym:
+            return {"ok": False, "error": f"invalid market_stream op/symbol: {op!r}"}
+
+        venue_sym = self._venue_symbol_for_nse(raw_sym)
+        with self._market_stream_lock:
+            cid = self._market_stream_consumer
+            need_sub = bare_sym != self._market_stream_symbol
+            self._market_stream_symbol = bare_sym
+            self._market_stream_last_poll = time.monotonic()
+
+        if hasattr(md, "register_consumer"):
+            with contextlib.suppress(Exception):
+                md.register_consumer(cid)
+        if need_sub and venue_sym and hasattr(md, "subscribe"):
+            with contextlib.suppress(Exception):
+                md.subscribe((venue_sym,))
+
+        if op == "subscribe":
+            healthy, reason = md.health() if hasattr(md, "health") else (True, "connected")
+            return {
+                "ok": True,
+                "connected": bool(healthy),
+                "reason": str(reason or ""),
+                "market_open": bool(session_info.get("is_open", False)),
+                "session": str(session_info.get("session") or ""),
+                "subscribed_symbol": bare_sym,
+                "data_age_s": getattr(md, "data_age_s", None),
+                "ticks": [],
+            }
+
+        try:
+            raw_quotes = md.poll(consumer_id=cid) if hasattr(md, "poll") else ()
+        except TypeError:
+            raw_quotes = ()
+
+        ticks: list[dict[str, Any]] = []
+        for q in raw_quotes or ():
+            if not isinstance(q, dict):
+                continue
+            q_sym = self._normalize_bare_symbol(str(q.get("symbol") or ""))
+            if q_sym != bare_sym:
+                continue
+            ticks.append(
+                {
+                    "symbol": bare_sym,
+                    "price": q.get("price"),
+                    "timestamp": q.get("timestamp"),
+                    "exchange_timestamp": q.get("exchange_timestamp"),
+                    "volume": q.get("volume", 0.0),
+                    "volume_kind": str(q.get("volume_kind") or "unverified"),
+                    "raw_ltp_present": bool(q.get("raw_ltp_present", True)),
+                }
+            )
+        healthy, reason = md.health() if hasattr(md, "health") else (True, "connected")
+        return {
+            "ok": True,
+            "connected": bool(healthy),
+            "reason": str(reason or ""),
+            "market_open": bool(session_info.get("is_open", False)),
+            "session": str(session_info.get("session") or ""),
+            "subscribed_symbol": bare_sym,
+            "data_age_s": getattr(md, "data_age_s", None),
+            "ticks": ticks[-200:],
+        }
 
     def _apply_broker_command(self, action: dict[str, Any]) -> dict[str, Any]:
         """Broker connect/disconnect/status via the shared manager."""
@@ -438,4 +761,6 @@ class HeadlessGateway(BackendGateway):
         would kill the desktop session's broker checks. Ownership stays with
         the process, so close only drops our reference.
         """
+        self.stop_candle_buffer_loop()
+        self._release_market_stream_consumer()
         self._broker_manager = None

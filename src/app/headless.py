@@ -982,12 +982,13 @@ def _live_action(
                     if missing:
                         from app.services.candle_sync_service import sync_candles
                         from app.services.market_data_service import MarketDataService
+                        from data.candle_store import BASE_STORE_INTERVAL
 
                         report = sync_candles(
                             data_dir,
                             missing,
                             broker_manager,
-                            timeframe=timeframe,
+                            timeframe=BASE_STORE_INTERVAL,
                         )
                         if int(report.get("written_total") or 0) > 0:
                             service._quotes_reader = MarketDataService(data_dir)
@@ -1204,6 +1205,7 @@ def _live_action(
             # a session is live: rewriting the bars under a running strategy
             # would move the ground an in-flight decision stands on.
             from app.services.candle_sync_service import sync_candles
+            from data.candle_store import BASE_STORE_INTERVAL
 
             live_view = service.snapshot()
             if str(live_view.get("session_status") or "") == "RUNNING":
@@ -1215,11 +1217,12 @@ def _live_action(
             universe = [
                 str(s) for s in (service.config.symbols or live_view.get("selected_symbols") or [])
             ]
+            req_tf = str(action.get("timeframe") or "").strip() or BASE_STORE_INTERVAL
             report = sync_candles(
                 data_dir,
                 universe,
                 broker_manager,
-                timeframe=str(action.get("timeframe") or service.config.timeframe or "30m"),
+                timeframe=req_tf,
                 days=int(action.get("days") or 60),
             )
             # The store changed on disk, so the quote cache must be re-read or
@@ -1918,12 +1921,19 @@ def _lab_store_symbol(raw: object, data_dir: str | Path) -> tuple[str, str]:
     or an unknown instrument returns an ERROR, never a guessed file name —
     that error is reported as a resolution failure, never as "0 bars".
     """
+    from data.candle_store import detect_symbol_ambiguity
     from strategy.instrument_registry import get_instrument_registry
     from strategy.models.instrument import RESOLVED
 
     text = str(raw or "").strip().upper()
     if not text:
         return "", "Empty symbol"
+    try:
+        ambig = detect_symbol_ambiguity(str(data_dir), text)
+    except ValueError:
+        ambig = None
+    if ambig is not None:
+        return "", ambig.reason
     _ensure_lab_registry(data_dir)
     registry = get_instrument_registry()
     verdict = registry.resolve(text)
@@ -1935,15 +1945,17 @@ def _lab_store_symbol(raw: object, data_dir: str | Path) -> tuple[str, str]:
         verdict = registry.resolve(f"NSE:{text}")
         if verdict.status == RESOLVED and verdict.instrument is not None:
             return verdict.instrument.symbol, ""
-        # A bare ticker can also be a local store identity known only to the
-        # candle store (test fixtures, data-backed inventories). Use the
-        # store's own path authority and require the file to EXIST — never
-        # invent a store name from an unresolved foreign identity.
-        from data.candle_store import store_path
+    # Valid NSE Equity identities may also exist in the local candle store
+    # (test fixtures / data-backed inventories) without a downloaded master file;
+    # foreign exchanges/segments still fail closed inside resolve_store_read_path.
+    from data.candle_store import resolve_store_read_path
 
-        path = store_path(str(data_dir), text)
-        if path.is_file():
-            return path.stem, ""
+    try:
+        path = resolve_store_read_path(str(data_dir), text)
+    except ValueError as exc:
+        return "", f"{text}: {exc}"
+    if path.is_file():
+        return path.stem, ""
     return "", f"{text}: {verdict.reason or verdict.status}"
 
 
@@ -2888,6 +2900,137 @@ def _handle_disconnect_broker(
     return _with_session_state(snapshot, broker_id, broker_manager)
 
 
+def _dispatch_live_candle_command(
+    cmd_type: object, command: dict[str, Any], market_live: Any
+) -> dict[str, Any] | None:
+    """Dispatch Phase 4/5 live-candle & recovery commands outside run_headless_backend."""
+    sym = str(command.get("symbol") or "").strip().upper()
+    if cmd_type == "get_market_delta":
+        tf = str(command.get("timeframe") or "").strip() or "15m"
+        return {"type": "market_delta", "data": market_live.get_delta(sym, tf)}
+    if cmd_type == "get_recovery_health":
+        return {"type": "recovery_health", "data": market_live.recovery_health(sym)}
+    if cmd_type == "run_recovery":
+        return {"type": "recovery_health", "data": market_live.recover_symbol(sym)}
+    return None
+
+
+def _dispatch_candle_health_command(
+    cmd_type: object,
+    command: dict[str, Any],
+    *,
+    broker_manager: Any,
+    market_live: Any,
+    health_svc: Any,
+    backup_svc: Any,
+) -> dict[str, Any] | None:
+    """Dispatch Phase 6 SYSTEM Candle Data Health, Backup, Dry-Run & Restore commands."""
+
+    def _local_broker() -> tuple[bool, str]:
+        if broker_manager is None:
+            return False, "No broker backend attached"
+        try:
+            snap = broker_manager.snapshot() if hasattr(broker_manager, "snapshot") else {}
+            active = str((snap or {}).get("active_broker") or "").strip().lower()
+            if not active and hasattr(broker_manager, "broker_ids"):
+                for cand in broker_manager.broker_ids():
+                    if broker_manager.is_connected(cand):
+                        active = str(cand).strip().lower()
+                        break
+            if active and broker_manager.is_connected(active):
+                return True, f"{active.upper()} connected"
+            return False, f"{active.upper() if active else 'FYERS'} disconnected"
+        except Exception as exc:  # noqa: BLE001
+            return False, str(exc)
+
+    def _cached_or_optional_ec2(*, allow_remote: bool) -> dict[str, Any] | None:
+        if allow_remote:
+            return market_live._optional_remote_buffer_status()  # noqa: SLF001
+        cached = getattr(market_live, "_ec2_status_cache", None)
+        return dict(cached) if isinstance(cached, dict) else None
+
+    if cmd_type == "get_candle_data_health":
+        fast = bool(command.get("fast", True))
+        b_ok, b_msg = _local_broker()
+        ec2_st = _cached_or_optional_ec2(allow_remote=not fast)
+        snap = health_svc.build_health_snapshot(
+            ec2_status=ec2_st,
+            broker_connected=b_ok,
+            broker_status_label=b_msg,
+            backup_service=backup_svc,
+        )
+        return {"type": "candle_data_health", "data": snap}
+
+    if cmd_type == "run_candle_backup":
+        scope = str(command.get("scope") or "selected").strip().lower() or "selected"
+        res = backup_svc.create_backup(scope=scope)
+        b_ok, b_msg = _local_broker()
+        snap = health_svc.build_health_snapshot(
+            ec2_status=_cached_or_optional_ec2(allow_remote=False),
+            broker_connected=b_ok,
+            broker_status_label=b_msg,
+            backup_service=backup_svc,
+        )
+        snap["last_backup_result"] = res
+        snap["action_ok"] = bool(res.get("ok"))
+        if res.get("ok"):
+            snap["action_feedback"] = (
+                f"Verified backup {res['backup_id']} ({res.get('db_count', 0)} DBs)"
+            )
+        else:
+            snap["action_feedback"] = f"Backup failed: {res.get('error', 'unknown error')}"
+        return {"type": "candle_data_health", "data": snap}
+
+    if cmd_type == "preview_candle_restore":
+        bid = str(command.get("backup_id") or "").strip()
+        if not bid:
+            latest = backup_svc.latest_backup_summary()
+            bid = str(latest.get("latest_backup_id") or "")
+        prev = backup_svc.preview_restore(bid)
+        b_ok, b_msg = _local_broker()
+        snap = health_svc.build_health_snapshot(
+            ec2_status=_cached_or_optional_ec2(allow_remote=False),
+            broker_connected=b_ok,
+            broker_status_label=b_msg,
+            backup_service=backup_svc,
+        )
+        snap["restore_preview"] = prev
+        snap["action_ok"] = bool(prev.get("ok"))
+        if prev.get("ok"):
+            snap["action_feedback"] = (
+                f"Dry-run ready for {bid}: {prev.get('affected_count', 0)} DBs, "
+                f"{prev.get('Corrupt', prev.get('corrupt_live_count', 0))} corrupt, "
+                f"{prev.get('post_restore_recent_14d_gaps', 0)} 14d gaps after"
+            )
+        else:
+            snap["action_feedback"] = f"Preview blocked: {prev.get('error', 'unknown error')}"
+        return {"type": "candle_data_health", "data": snap}
+
+    if cmd_type == "execute_candle_restore":
+        bid = str(command.get("backup_id") or "").strip()
+        confirm = bool(command.get("confirm", False))
+        res = backup_svc.execute_restore(bid, confirm=confirm)
+        b_ok, b_msg = _local_broker()
+        snap = health_svc.build_health_snapshot(
+            ec2_status=_cached_or_optional_ec2(allow_remote=False),
+            broker_connected=b_ok,
+            broker_status_label=b_msg,
+            backup_service=backup_svc,
+        )
+        snap["restore_result"] = res
+        snap["action_ok"] = bool(res.get("ok"))
+        if res.get("ok"):
+            snap["action_feedback"] = (
+                f"Restored {res.get('restored_count', 0)} DB(s) from {bid} "
+                f"(rollback: {res.get('rollback_id', '')})"
+            )
+        else:
+            snap["action_feedback"] = str(res.get("error") or "Restore failed")
+        return {"type": "candle_data_health", "data": snap}
+
+    return None
+
+
 def run_headless_backend(args: argparse.Namespace) -> int:
     """Run the headless backend service.
 
@@ -2949,9 +3092,15 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Historical download service startup failed: %s", exc)
 
+    from app.services.candle_backup_service import CandleBackupService
+    from app.services.candle_data_health_service import CandleDataHealthService
+    from app.services.live_market_candle_service import MarketLiveCoordinator
     from app.services.market_strategy_service import MarketStrategyService
 
     market_strategy_service = MarketStrategyService(strategy_dir=str(strategy_dir))
+    market_live = MarketLiveCoordinator(data_dir, broker_manager)
+    candle_health_service = CandleDataHealthService(data_dir)
+    candle_backup_service = CandleBackupService(data_dir)
 
     def _finalize_market_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
         svc = _ensure_download_service(data_dir, broker_manager)
@@ -2976,6 +3125,14 @@ def run_headless_backend(args: argparse.Namespace) -> int:
         if hasattr(svc, "sync_watchlists"):
             svc.sync_watchlists(None, entries, preserve_custom=True)
         snap["download"] = _download_snapshot()
+        selected_sym = str(snap.get("selected_symbol") or "").strip().upper()
+        if selected_sym:
+            snap["live_candle"] = market_live.select_series(
+                selected_sym, str(snap.get("timeframe") or "15m")
+            )
+            snap["recovery_health"] = market_live.recovery_health(selected_sym)
+        else:
+            snap["recovery_health"] = market_live.recovery_health("")
         return snap
 
     # Ready signal
@@ -3029,6 +3186,28 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                     _finalize_market_snapshot(snapshot)
                     result = {"type": "market_snapshot", "data": snapshot}
                     if not _emit(result):
+                        break
+
+                elif cmd_type in ("get_market_delta", "get_recovery_health", "run_recovery"):
+                    result = _dispatch_live_candle_command(cmd_type, command, market_live)
+                    if result is not None and not _emit(result):
+                        break
+
+                elif cmd_type in (
+                    "get_candle_data_health",
+                    "run_candle_backup",
+                    "preview_candle_restore",
+                    "execute_candle_restore",
+                ):
+                    result = _dispatch_candle_health_command(
+                        cmd_type,
+                        command,
+                        broker_manager=broker_manager,
+                        market_live=market_live,
+                        health_svc=candle_health_service,
+                        backup_svc=candle_backup_service,
+                    )
+                    if result is not None and not _emit(result):
                         break
 
                 elif cmd_type == "viewport_update":
@@ -3416,6 +3595,7 @@ def run_headless_backend(args: argparse.Namespace) -> int:
         logger.info("Interrupted")
         return 130
     finally:
+        market_live.close()
         if broker_manager is not None:
             broker_manager.stop_worker()
 

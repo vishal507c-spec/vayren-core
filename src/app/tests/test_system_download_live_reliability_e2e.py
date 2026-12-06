@@ -43,7 +43,7 @@ def _write_local_ohlcv(db_file: Path, rows: list[tuple[str, float]]) -> None:
 def test_local_db_first_coverage_offline_and_zero_duplicate_resume(tmp_path: Path) -> None:
     base_ts = datetime(2026, 11, 20, 9, 15, tzinfo=IST)
     sample_rows = [
-        ((base_ts + timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S"), 100.0 + i)
+        ((base_ts + timedelta(minutes=15 * i)).strftime("%Y-%m-%d %H:%M:%S"), 100.0 + i)
         for i in range(40)
     ]
     _write_local_ohlcv(tmp_path / "ADANIENT.db", sample_rows)
@@ -87,7 +87,7 @@ def test_local_db_first_coverage_offline_and_zero_duplicate_resume(tmp_path: Pat
     try:
         extra_batch = [
             {
-                "date": "2026-11-20 09:55:00",
+                "date": "2026-11-21 09:15:00",
                 "open": 150.0,
                 "high": 151.0,
                 "low": 149.0,
@@ -95,7 +95,7 @@ def test_local_db_first_coverage_offline_and_zero_duplicate_resume(tmp_path: Pat
                 "volume": 100,
             },
             {
-                "date": "2026-11-20 09:56:00",
+                "date": "2026-11-21 09:30:00",
                 "open": 151.0,
                 "high": 152.0,
                 "low": 150.0,
@@ -103,7 +103,7 @@ def test_local_db_first_coverage_offline_and_zero_duplicate_resume(tmp_path: Pat
                 "volume": 100,
             },
             {
-                "date": "2026-11-20 09:57:00",
+                "date": "2026-11-21 09:45:00",
                 "open": 152.0,
                 "high": 153.0,
                 "low": 151.0,

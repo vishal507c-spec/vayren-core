@@ -16,6 +16,7 @@ VAYREN Phase 2 — Self-Managing EC2 Execution Engine:
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections import deque
 from collections.abc import Collection, Sequence
@@ -761,13 +762,30 @@ def _format_stamp(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def is_trading_day(dt: date | datetime, holidays: Collection[str] = ()) -> bool:
-    """Check if the given date is an active trading day (Mon-Fri, non-holiday)."""
+def is_trading_day(
+    dt: date | datetime,
+    holidays: Collection[str] = (),
+    *,
+    special_sessions: dict[str, Any] | None = None,
+    excluded_dates: Collection[date | str] = (date(2026, 12, 5),),
+) -> bool:
+    """Check if the given date is an active trading day.
+
+    Respects exact-date exclusions (such as ``2026-12-05``, never every
+    Saturday or every Dec 5), special exchange sessions (e.g. Muhurat
+    Trading), and official weekday holidays.
+    """
     d = dt.date() if isinstance(dt, datetime) else dt
+    iso = d.isoformat()
+    for item in excluded_dates:
+        ex_iso = item.isoformat() if isinstance(item, date) else str(item)[:10]
+        if iso == ex_iso:
+            return False
+    if special_sessions and iso in special_sessions:
+        return True
     if d.weekday() >= 5:  # Saturday or Sunday
         return False
     if holidays:
-        iso = d.isoformat()
         return iso not in holidays
     return True
 
@@ -892,6 +910,10 @@ def backfill_candle_gap(
     timeframe: str,
     last_seen_stamp: str,
     now_dt: datetime | None = None,
+    *,
+    holidays: Collection[str] = (),
+    special_sessions: dict[str, Any] | None = None,
+    excluded_dates: Collection[date | str] = (date(2026, 12, 5),),
 ) -> tuple[CandleEvent, ...]:
     """Backfill missing completed candles between last_seen_stamp and current time.
 
@@ -902,8 +924,17 @@ def backfill_candle_gap(
         raw_now.replace(tzinfo=VENUE_TZ) if raw_now.tzinfo is None else raw_now.astimezone(VENUE_TZ)
     )
 
-    if not is_trading_day(now):
+    if not is_trading_day(
+        now,
+        holidays=holidays,
+        special_sessions=special_sessions,
+        excluded_dates=excluded_dates,
+    ):
         return ()
+
+    excluded_iso = frozenset(
+        item.isoformat() if isinstance(item, date) else str(item)[:10] for item in excluded_dates
+    )
 
     try:
         last_dt = datetime.strptime(last_seen_stamp[:19], "%Y-%m-%d %H:%M:%S").replace(
@@ -939,38 +970,57 @@ def backfill_candle_gap(
         logger.warning("Failed to fetch backfill candles for %s: %s", symbol, exc)
         return ()
 
-    events: list[CandleEvent] = []
+    by_stamp: dict[str, CandleEvent] = {}
     for row in raw_rows if isinstance(raw_rows, (list, tuple)) else []:
         if not isinstance(row, (list, tuple)) or len(row) < 6:
             continue
+        if any(isinstance(col, bool) for col in row[:6]):
+            continue
         try:
-            epoch = int(row[0])
+            epoch_num = float(row[0])
             o, h, low, c = float(row[1]), float(row[2]), float(row[3]), float(row[4])
-            v = int(float(row[5]))
+            v_num = float(row[5])
         except (TypeError, ValueError):
             continue
 
+        if not (
+            math.isfinite(epoch_num)
+            and math.isfinite(o)
+            and math.isfinite(h)
+            and math.isfinite(low)
+            and math.isfinite(c)
+            and math.isfinite(v_num)
+        ):
+            continue
+        if epoch_num <= 0 or epoch_num != int(epoch_num) or v_num < 0 or v_num != int(v_num):
+            continue
+        if o <= 0 or h <= 0 or low <= 0 or c <= 0 or h < max(o, c, low) or low > min(o, c, h):
+            continue
+        epoch = int(epoch_num)
+        v = int(v_num)
+
         candle_dt = datetime.fromtimestamp(epoch, VENUE_TZ)
+        if candle_dt.date().isoformat() in excluded_iso:
+            continue
         if candle_dt <= last_dt or (epoch + tf_sec) > to_epoch:
             continue
 
-        events.append(
-            CandleEvent(
-                symbol=symbol,
-                timestamp=_format_stamp(candle_dt),
-                seq=0,
-                source="backfill_history",
-                open=o,
-                high=h,
-                low=low,
-                close=c,
-                volume=v,
-                timeframe=timeframe,
-                is_closed=True,
-            )
+        stamp = _format_stamp(candle_dt)
+        by_stamp[stamp] = CandleEvent(
+            symbol=symbol,
+            timestamp=stamp,
+            seq=0,
+            source="backfill_history",
+            open=o,
+            high=h,
+            low=low,
+            close=c,
+            volume=v,
+            timeframe=timeframe,
+            is_closed=True,
         )
 
-    events.sort(key=lambda e: (e.timestamp, e.symbol))
+    events = sorted(by_stamp.values(), key=lambda e: (e.timestamp, e.symbol))
     return tuple(events)
 
 

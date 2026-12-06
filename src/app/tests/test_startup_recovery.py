@@ -193,12 +193,15 @@ def test_2_starts_at_0949_ist_with_0915_opening_candle() -> None:
     assert intervals[0][1].strftime("%H:%M") == "09:45"
 
     ep_0915 = _make_epoch("2026-10-28 09:15:00")
-    c1 = (ep_0915, 100.0, 105.0, 99.0, 102.0, 50000)
-    adapter = MockFyersHistoryAdapter({"KAYNES": [c1]})
+    ep_0930 = _make_epoch("2026-10-28 09:30:00")
+    c1_a = (ep_0915, 100.0, 105.0, 99.0, 101.0, 20000)
+    c1_b = (ep_0930, 101.0, 104.0, 99.5, 102.0, 30000)
+    adapter = MockFyersHistoryAdapter({"KAYNES": [c1_a, c1_b]})
 
     bars, report = fetch_and_validate_session_candles(
         adapter, "KAYNES", "30m", now_dt=now_dt, fail_fast=True
     )
+    assert adapter.calls[0][1] == "15"
     assert len(bars) == 1
     assert report.status == "SUCCESS"
     assert bars[0].timestamp == "2026-10-28 09:15:00"
@@ -232,12 +235,27 @@ def test_3_starts_halfway_through_session() -> None:
         "2026-10-28 11:15:00",
         "2026-10-28 11:45:00",
     ]
-    rows = [(_make_epoch(s), 100.0, 105.0, 95.0, 102.0, 1000) for s in stamps]
+    base_stamps = [
+        "2026-10-28 09:15:00",
+        "2026-10-28 09:30:00",
+        "2026-10-28 09:45:00",
+        "2026-10-28 10:00:00",
+        "2026-10-28 10:15:00",
+        "2026-10-28 10:30:00",
+        "2026-10-28 10:45:00",
+        "2026-10-28 11:00:00",
+        "2026-10-28 11:15:00",
+        "2026-10-28 11:30:00",
+        "2026-10-28 11:45:00",
+        "2026-10-28 12:00:00",
+    ]
+    rows = [(_make_epoch(s), 100.0, 105.0, 95.0, 102.0, 1000) for s in base_stamps]
     adapter = MockFyersHistoryAdapter({"KAYNES": rows})
 
     bars, report = fetch_and_validate_session_candles(
         adapter, "KAYNES", "30m", now_dt=now_dt, fail_fast=True
     )
+    assert adapter.calls[0][1] == "15"
     assert len(bars) == 6
     assert report.status == "SUCCESS"
     assert [b.timestamp for b in bars] == stamps
@@ -329,20 +347,25 @@ def test_5_historical_api_missing_or_corrupt_fails_safely() -> None:
     with pytest.raises(HistoricalRecoveryError):
         fetch_and_validate_session_candles(adapter_fail, "KAYNES", "30m", now_dt=now_dt)
 
-    # C) Duplicates & incomplete forming candle handled properly
+    # C) Duplicates & incomplete forming candle handled properly (15m base -> 30m derived)
+    ep_0930 = _make_epoch("2026-10-28 09:30:00")
+    ep_1000 = _make_epoch("2026-10-28 10:00:00")
     ep_1015 = _make_epoch("2026-10-28 10:15:00")  # forming at 10:20
     adapter_dups = MockFyersHistoryAdapter(
         {
             "KAYNES": [
                 (ep_0915, 100.0, 102.0, 99.0, 101.0, 1000),
                 (ep_0915, 100.0, 102.5, 99.0, 101.5, 1200),  # duplicate, latest wins
+                (ep_0930, 101.5, 102.0, 100.5, 101.8, 800),
                 (ep_0945, 101.5, 103.0, 101.0, 102.5, 1500),
+                (ep_1000, 102.5, 102.8, 101.2, 102.0, 900),
                 (ep_1015, 102.5, 104.0, 102.0, 103.0, 500),  # incomplete, must be excluded
             ]
         }
     )
     bars, report = fetch_and_validate_session_candles(adapter_dups, "KAYNES", "30m", now_dt=now_dt)
     assert report.status == "SUCCESS"
+    assert adapter_dups.calls[0][1] == "15"
     assert len(bars) == 2
     assert bars[0].timestamp == "2026-10-28 09:15:00"
     assert bars[0].high == 102.5  # latest duplicate won

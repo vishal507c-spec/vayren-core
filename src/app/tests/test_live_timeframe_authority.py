@@ -62,10 +62,20 @@ class FakeManager:
         return self.adapter
 
 
-def _rows(close: float = 100.0, count: int = 3) -> list[tuple]:
-    base = 1_790_000_000
+def _rows(close: float = 100.0, count: int = 4) -> list[tuple]:
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    base_dt = datetime(2026, 9, 22, 9, 15, tzinfo=ist)
     return [
-        (base + 1800 * i, close - 1.0, close + 2.0, close - 2.0, close + i, 10 * (i + 1))
+        (
+            int((base_dt + timedelta(minutes=15 * i)).timestamp()),
+            close - 1.0,
+            close + 2.0,
+            close - 2.0,
+            close + i,
+            10 * (i + 1),
+        )
         for i in range(count)
     ]
 
@@ -85,9 +95,9 @@ def _service(dirs: tuple[str, str], manager: Any = None) -> LiveTradingService:
 
 
 def _prime_store(dirs: tuple[str, str]) -> None:
-    """A real 30m store for SYMBOL, so its ladder is genuinely detectable."""
+    """A real 15m base store for SYMBOL, so higher timeframes derive safely."""
     report = sync_candles(
-        dirs[0], [SYMBOL], FakeManager(FakeAdapter({"KAYNES": _rows()})), timeframe="30m", days=30
+        dirs[0], [SYMBOL], FakeManager(FakeAdapter({"KAYNES": _rows()})), timeframe="15m", days=30
     )
     assert report["written_total"] > 0
     assert "KAYNES" in _service(dirs)._repository.list_symbols()

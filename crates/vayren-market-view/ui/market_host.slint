@@ -20,6 +20,8 @@ import {
     MarketMarker,
     MarketStrategyStatus,
     MarketTradeContext,
+    MarketRecoveryStage,
+    MarketRecoveryHealth,
     DlPlan,
     DlStatus,
     DlCalDay,
@@ -39,6 +41,10 @@ export component MarketHostWindow inherits Window {
     in-out property <string> status-message;
     in-out property <bool> has-data: false;
     in-out property <string> header-ohlc;
+    in-out property <string> live-badge-label: "";
+    in-out property <int> live-badge-tone: 0;
+    in-out property <string> live-detail-message: "";
+    in-out property <MarketRecoveryHealth> recovery-health;
     in-out property <[MarketWatchRow]> watch-rows;
     in-out property <[string]> watchlists;
     in-out property <[string]> custom-watchlists;
@@ -227,6 +233,9 @@ export component MarketHostWindow inherits Window {
     callback trade-prev();
     callback trade-next();
     callback trade-open();
+    callback recovery-toggle(bool);
+    callback recovery-refresh();
+    callback recovery-run();
 
     MarketScreen {
         width: 100%;
@@ -238,6 +247,9 @@ export component MarketHostWindow inherits Window {
         status-message: root.status-message;
         has-data: root.has-data;
         header-ohlc: root.header-ohlc;
+        live-badge-label: root.live-badge-label;
+        live-badge-tone: root.live-badge-tone;
+        live-detail-message: root.live-detail-message;
         watch-rows: root.watch-rows;
         watchlists: root.watchlists;
         custom-watchlists: root.custom-watchlists;
@@ -423,5 +435,9 @@ export component MarketHostWindow inherits Window {
         dl-confirm-clear-log() => { root.dl-confirm-clear-log(); }
         dl-cancel-clear-log() => { root.dl-cancel-clear-log(); }
         dl-log-clear() => { root.dl-log-clear(); }
+        recovery-health: root.recovery-health;
+        recovery-toggle(open) => { root.recovery-toggle(open); }
+        recovery-refresh() => { root.recovery-refresh(); }
+        recovery-run() => { root.recovery-run(); }
     }
 }

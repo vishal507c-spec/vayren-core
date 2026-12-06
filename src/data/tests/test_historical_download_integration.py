@@ -474,7 +474,7 @@ def test_cancel_and_restart_resumes_from_committed_db_candles(
                 return []
             return [
                 {
-                    "date": from_date,
+                    "date": from_date.replace(hour=9, minute=15, second=0, microsecond=0),
                     "open": 10.0,
                     "high": 11.0,
                     "low": 9.0,

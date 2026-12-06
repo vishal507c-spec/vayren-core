@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from data.candle_store import latest_candle, store_path, write_candles
+from data.candle_store import (
+    allowed_closed_15m_slots_for_day,
+    expected_closed_15m_slots_for_day,
+    inspect_range_coverage,
+    latest_candle,
+    session_windows_for_day,
+    store_path,
+    write_candles,
+)
 from data.native_download import candle_time_for
 
 
@@ -34,7 +42,7 @@ def _bar(day: str, hour: int, minute: int, close: float, o: float | None = None)
 
 
 def test_writes_a_readable_candle_file(tmp_path: Path) -> None:
-    rows = [_bar("2026-10-13", 9, 15, 100.0), _bar("2026-10-13", 9, 45, 101.0)]
+    rows = [_bar("2026-10-13", 9, 15, 100.0), _bar("2026-10-13", 9, 30, 101.0)]
     report = write_candles(tmp_path, "KAYNES", rows)
 
     assert report.written == 2
@@ -45,7 +53,7 @@ def test_writes_a_readable_candle_file(tmp_path: Path) -> None:
     latest = latest_candle(tmp_path, "KAYNES")
     assert latest is not None
     assert latest["close"] == 101.0
-    assert latest["candle_time"] == "2026-10-13 09:45:00"
+    assert latest["candle_time"] == "2026-10-13 09:30:00"
 
 
 def test_symbol_file_matches_the_reader_naming_rule(tmp_path: Path) -> None:
@@ -90,7 +98,7 @@ def test_repeated_bar_keeps_the_latest_venue_statement_and_counts_it(tmp_path: P
 
 
 def test_rewriting_is_idempotent(tmp_path: Path) -> None:
-    rows = [_bar("2026-10-13", 9, 15, 100.0), _bar("2026-10-13", 9, 45, 101.0)]
+    rows = [_bar("2026-10-13", 9, 15, 100.0), _bar("2026-10-13", 9, 30, 101.0)]
     write_candles(tmp_path, "KAYNES", rows)
     write_candles(tmp_path, "KAYNES", rows)
 
@@ -142,6 +150,169 @@ def test_session_bounds_survive_the_round_trip(tmp_path: Path) -> None:
     report = write_candles(tmp_path, "KAYNES", rows)
     assert report.first == "2026-10-13 09:15:00"
     assert report.last == "2026-10-13 15:15:00"
+
+
+def test_nov08_special_session_slots_cas_non_cas_unknown_and_open_cutoff(tmp_path: Path) -> None:
+    day = date(2026, 11, 8)
+    # Actual session bounds never shift earlier to 14:15 despite 14:15 candle label.
+    assert session_windows_for_day(day, security_category="NON_CAS") == (
+        (datetime(2026, 11, 8, 14, 20), datetime(2026, 11, 8, 15, 30)),
+    )
+    assert session_windows_for_day(day, security_category="CAS") == (
+        (datetime(2026, 11, 8, 14, 20), datetime(2026, 11, 8, 15, 15)),
+    )
+
+    after_close = datetime(2026, 11, 8, 15, 35)
+    non_cas_slots, is_spec = expected_closed_15m_slots_for_day(
+        day, now_ist=after_close, security_category="NON_CAS"
+    )
+    assert is_spec is True
+    assert non_cas_slots == (
+        "2026-11-08 14:15:00",
+        "2026-11-08 14:30:00",
+        "2026-11-08 14:45:00",
+        "2026-11-08 15:00:00",
+        "2026-11-08 15:15:00",
+    )
+
+    cas_slots, _ = expected_closed_15m_slots_for_day(
+        day, now_ist=after_close, security_category="CAS"
+    )
+    assert cas_slots == (
+        "2026-11-08 14:15:00",
+        "2026-11-08 14:30:00",
+        "2026-11-08 14:45:00",
+        "2026-11-08 15:00:00",
+    )
+
+    # Unknown category never pretends all stocks are Non-CAS in expected slots,
+    # while ingestion filter allows valid closed Non-CAS 15:15 bars and skips unverified providers.
+    unknown_slots, _ = expected_closed_15m_slots_for_day(day, now_ist=after_close)
+    assert unknown_slots == cas_slots
+    assert allowed_closed_15m_slots_for_day(day, now_ist=after_close) == non_cas_slots
+    assert expected_closed_15m_slots_for_day(day, now_ist=after_close, provider="OTHER")[0] == ()
+
+    # Open/incomplete candles are never returned before their 15m close boundary.
+    assert (
+        expected_closed_15m_slots_for_day(
+            day, now_ist=datetime(2026, 11, 8, 14, 25), security_category="NON_CAS"
+        )[0]
+        == ()
+    )
+    assert expected_closed_15m_slots_for_day(
+        day, now_ist=datetime(2026, 11, 8, 14, 30), security_category="NON_CAS"
+    )[0] == ("2026-11-08 14:15:00",)
+    assert (
+        expected_closed_15m_slots_for_day(
+            day, now_ist=datetime(2026, 11, 8, 15, 20), security_category="NON_CAS"
+        )[0]
+        == cas_slots
+    )
+
+    # DB with valid 5 Non-CAS slots -> 0 missing, 0 uncertain; 4-slot DB -> uncertain 15:15 flag.
+    write_candles(
+        tmp_path,
+        "NONCAS",
+        [_bar("2026-11-08", 14 + (15 + 15 * i) // 60, (15 + 15 * i) % 60, 100.0) for i in range(5)],
+    )
+    cov5 = inspect_range_coverage(
+        store_path(tmp_path, "NONCAS"),
+        datetime(2026, 11, 8, 0, 0),
+        datetime(2026, 11, 8, 23, 59, 59),
+        now_ist=after_close,
+    )
+    assert cov5.expected_slots == 5
+    assert cov5.present_valid_slots == 5
+    assert cov5.missing_slots == ()
+    assert cov5.special_session_uncertain == ()
+
+    write_candles(
+        tmp_path,
+        "CASONLY",
+        [_bar("2026-11-08", 14 + (15 + 15 * i) // 60, (15 + 15 * i) % 60, 100.0) for i in range(4)],
+    )
+    cov4 = inspect_range_coverage(
+        store_path(tmp_path, "CASONLY"),
+        datetime(2026, 11, 8, 0, 0),
+        datetime(2026, 11, 8, 23, 59, 59),
+        now_ist=after_close,
+    )
+    assert cov4.missing_slots == ()
+    assert cov4.special_session_uncertain == ("2026-11-08:category_unknown_1515",)
+
+
+def test_filter_closed_eligible_candles_keeps_nov08_and_drops_out_of_session() -> None:
+    from data.historical_download_engine import _filter_closed_eligible_candles
+
+    bars = [
+        {
+            "date": datetime(2026, 11, 8, 14, 0),
+            "open": 1,
+            "high": 2,
+            "low": 1,
+            "close": 1,
+            "volume": 1,
+        },
+        {
+            "date": datetime(2026, 11, 8, 14, 15),
+            "open": 1,
+            "high": 2,
+            "low": 1,
+            "close": 1,
+            "volume": 1,
+        },
+        {
+            "date": datetime(2026, 11, 8, 15, 15),
+            "open": 1,
+            "high": 2,
+            "low": 1,
+            "close": 1,
+            "volume": 1,
+        },
+        {
+            "date": datetime(2026, 11, 8, 15, 30),
+            "open": 1,
+            "high": 2,
+            "low": 1,
+            "close": 1,
+            "volume": 1,
+        },
+        {
+            "date": datetime(2026, 11, 8, 18, 0),
+            "open": 1,
+            "high": 2,
+            "low": 1,
+            "close": 1,
+            "volume": 1,
+        },
+        {
+            "date": datetime(2026, 12, 5, 9, 15),
+            "open": 1,
+            "high": 2,
+            "low": 1,
+            "close": 1,
+            "volume": 1,
+        },
+        {
+            "date": datetime(2026, 11, 9, 9, 15),
+            "open": 1,
+            "high": 2,
+            "low": 1,
+            "close": 1,
+            "volume": 1,
+        },
+    ]
+    kept = _filter_closed_eligible_candles(
+        bars,
+        allowed_start=datetime(2026, 11, 8, 0, 0),
+        allowed_end=datetime(2026, 12, 6, 23, 59),
+        now_ist=datetime(2026, 12, 6, 16, 0),
+    )
+    assert [c["date"] for c in kept] == [
+        datetime(2026, 11, 8, 14, 15),
+        datetime(2026, 11, 8, 15, 15),
+        datetime(2026, 11, 9, 9, 15),
+    ]
 
 
 def test_keys_come_from_the_rust_kernel_not_python(tmp_path: Path) -> None:

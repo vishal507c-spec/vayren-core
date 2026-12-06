@@ -727,6 +727,609 @@ impl BrokerWorkspace {
     }
 }
 
+/// Canonical per-symbol health row in the SYSTEM Candle Data Health panel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CandleHealthSymbolRow {
+    pub symbol: String,
+    pub db_path: String,
+    pub exists: bool,
+    pub integrity_ok: bool,
+    pub interval_status: String,
+    pub last_verified_candle: String,
+    pub missing_slots_count: i32,
+    pub oldest_gap: String,
+    pub mismatch_count: i32,
+    pub status: String,
+    pub tone: i32,
+}
+
+/// Deduplicated actionable alert item in the SYSTEM Candle Data Health panel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CandleHealthAlertRow {
+    pub key: String,
+    pub source: String,
+    pub code: String,
+    pub severity: String,
+    pub symbol: String,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+    pub occurrences: i32,
+    pub evidence: String,
+    pub next_action: String,
+}
+
+/// Verified or recorded local SQLite backup entry shown in SYSTEM health.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CandleHealthBackupRow {
+    pub backup_id: String,
+    pub scope: String,
+    pub created_at: String,
+    pub db_count: i32,
+    pub size_label: String,
+    pub verified: bool,
+}
+
+/// Stage ownership row for `Tick/history -> EC2 -> Local sync -> DB -> Chart`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CandleHealthStageRow {
+    pub name: String,
+    pub owner: String,
+    pub last_event_time: String,
+    pub last_verified_candle: String,
+    pub pending_gaps: i32,
+    pub status: String,
+    pub tone: i32,
+    pub error_source: String,
+}
+
+/// Dry-run preview state before a user explicitly confirms local DB restore.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CandleRestorePreviewState {
+    pub ready: bool,
+    pub ok: bool,
+    pub backup_id: String,
+    pub can_restore: bool,
+    pub active_blocker: String,
+    pub affected_count: i32,
+    pub corrupt_live_count: i32,
+    pub total_backup_rows: i32,
+    pub post_restore_recent_14d_gaps: i32,
+    pub summary_line: String,
+    pub error: String,
+}
+
+/// Pure view-model for SYSTEM -> Candle Data Health (selected stocks, EC2 buffer,
+/// deduplicated alerts, verified local SQLite backups, controlled restore).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandleDataHealthState {
+    pub loading: bool,
+    pub overall_state: String,
+    pub overall_tone: i32,
+    pub zero_gaps_verified: bool,
+    pub collector_selection_active: bool,
+    pub live_trading_isolated: bool,
+    pub live_isolation_note: String,
+    pub selection_source: String,
+    pub data_dir: String,
+    pub scanned_db_count: i32,
+    pub selected_count: i32,
+    pub selected_summary: String,
+    pub checked_range_label: String,
+    pub fyers_floor: String,
+    pub total_missing_slots: i32,
+    pub oldest_gap: String,
+    pub last_verified_candle: String,
+    pub ec2_buffer_summary: String,
+    pub ec2_unacked_rows: i32,
+    pub oldest_unacked: String,
+    pub sync_lag_label: String,
+    pub broker_available: bool,
+    pub broker_feed_label: String,
+    pub last_successful_sync_at: String,
+    pub last_error: String,
+    pub scan_duration_label: String,
+    pub latest_backup_id: String,
+    pub has_verified_backup: bool,
+    pub backup_summary: String,
+    pub action_feedback: String,
+    pub action_ok: bool,
+    pub restore_preview: CandleRestorePreviewState,
+    pub symbols: Vec<CandleHealthSymbolRow>,
+    pub alerts: Vec<CandleHealthAlertRow>,
+    pub backups: Vec<CandleHealthBackupRow>,
+    pub stages: Vec<CandleHealthStageRow>,
+}
+
+fn format_bytes_label(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "0 B".into();
+    }
+    let kib = 1024.0_f64;
+    let mib = kib * 1024.0;
+    let gib = mib * 1024.0;
+    let b = bytes as f64;
+    if b >= gib {
+        format!("{:.2} GiB", b / gib)
+    } else if b >= mib {
+        format!("{:.2} MiB", b / mib)
+    } else if b >= kib {
+        format!("{:.1} KiB", b / kib)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn canonical_health_tone(state: &str, raw_tone: Option<i64>) -> i32 {
+    match state.trim().to_ascii_uppercase().as_str() {
+        "HEALTHY" => 1,
+        "CATCHING_UP" | "PARTIAL" | "OFFLINE" | "CALENDAR_UNCERTAIN" => 2,
+        "STORAGE_BLOCKED" | "ERROR" => 3,
+        _ => raw_tone.map(|t| t.clamp(0, 3) as i32).unwrap_or(0),
+    }
+}
+
+impl Default for CandleDataHealthState {
+    fn default() -> Self {
+        Self {
+            loading: false,
+            overall_state: "NOT_LOADED".into(),
+            overall_tone: 0,
+            zero_gaps_verified: false,
+            collector_selection_active: false,
+            live_trading_isolated: true,
+            live_isolation_note: "Isolated from LIVE trading & order placement".into(),
+            selection_source: String::new(),
+            data_dir: String::new(),
+            scanned_db_count: 0,
+            selected_count: 0,
+            selected_summary: "Click Refresh to inspect selected stocks".into(),
+            checked_range_label: String::new(),
+            fyers_floor: String::new(),
+            total_missing_slots: 0,
+            oldest_gap: String::new(),
+            last_verified_candle: String::new(),
+            ec2_buffer_summary: "—".into(),
+            ec2_unacked_rows: 0,
+            oldest_unacked: String::new(),
+            sync_lag_label: "—".into(),
+            broker_available: false,
+            broker_feed_label: "Unknown".into(),
+            last_successful_sync_at: String::new(),
+            last_error: String::new(),
+            scan_duration_label: String::new(),
+            latest_backup_id: String::new(),
+            has_verified_backup: false,
+            backup_summary: "No verified backup inspected yet".into(),
+            action_feedback: String::new(),
+            action_ok: true,
+            restore_preview: CandleRestorePreviewState::default(),
+            symbols: Vec::new(),
+            alerts: Vec::new(),
+            backups: Vec::new(),
+            stages: Vec::new(),
+        }
+    }
+}
+
+impl CandleDataHealthState {
+    pub fn from_json(value: &serde_json::Value) -> Self {
+        let s = |key: &str| -> String {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let b = |key: &str, default: bool| -> bool {
+            value.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+        };
+        let i = |key: &str| -> i32 {
+            value
+                .get(key)
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+        };
+
+        let raw_state = s("overall_state");
+        let overall_state = if raw_state.is_empty() {
+            "NOT_LOADED".to_string()
+        } else {
+            raw_state
+        };
+        let overall_tone = canonical_health_tone(
+            &overall_state,
+            value.get("overall_tone").and_then(|v| v.as_i64()),
+        );
+
+        let scan_ms = value
+            .get("scan_duration_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let scan_duration_label = if scan_ms > 0.0 {
+            format!("{scan_ms:.1} ms")
+        } else {
+            String::new()
+        };
+
+        let latest_obj = value.get("latest_backup_summary");
+        let latest_backup_id = latest_obj
+            .and_then(|o| o.get("latest_backup_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let has_verified_backup = latest_obj
+            .and_then(|o| o.get("has_verified_backup"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let verified_count = latest_obj
+            .and_then(|o| o.get("verified_count"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let latest_at = latest_obj
+            .and_then(|o| o.get("latest_backup_at"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let backup_plan = value.get("backup_plan");
+        let sched_h = backup_plan
+            .and_then(|p| p.get("schedule_hours"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(24);
+        let rec_ret = backup_plan
+            .and_then(|p| p.get("recommended_retention"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(7);
+        let can_backup = backup_plan
+            .and_then(|p| p.get("can_backup"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let backup_summary = if has_verified_backup {
+            format!(
+                "{verified_count} verified · latest {latest_backup_id} ({latest_at}) · keep {rec_ret} / {sched_h}h"
+            )
+        } else if !can_backup {
+            "Backup paused: reserve disk threshold".into()
+        } else {
+            format!("0 verified backups · plan: keep {rec_ret} / {sched_h}h")
+        };
+
+        let preview_obj = value.get("restore_preview");
+        let restore_preview = if let Some(pv) = preview_obj.filter(|v| v.is_object()) {
+            let p_id = pv
+                .get("backup_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let p_ok = pv.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let p_can = pv
+                .get("can_restore")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let p_blocker = pv
+                .get("active_blocker")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let p_affected = pv
+                .get("affected_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let p_corrupt = pv
+                .get("corrupt_live_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let p_rows = pv
+                .get("total_backup_rows")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let p_gaps = pv
+                .get("post_restore_recent_14d_gaps")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+            let p_err = pv
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let summary_line = if !p_blocker.is_empty() {
+                format!("Restore BLOCKED by active writer: {p_blocker}")
+            } else if !p_err.is_empty() {
+                format!("Dry-run failed: {p_err}")
+            } else {
+                format!(
+                    "Dry-run {p_id}: {p_affected} DB(s), {p_corrupt} corrupt live, {p_rows} backup rows, {p_gaps} 14d gaps after restore"
+                )
+            };
+            CandleRestorePreviewState {
+                ready: true,
+                ok: p_ok,
+                backup_id: p_id,
+                can_restore: p_can,
+                active_blocker: p_blocker,
+                affected_count: p_affected,
+                corrupt_live_count: p_corrupt,
+                total_backup_rows: p_rows,
+                post_restore_recent_14d_gaps: p_gaps,
+                summary_line,
+                error: p_err,
+            }
+        } else {
+            CandleRestorePreviewState::default()
+        };
+
+        let symbols = value
+            .get("symbols")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|row| CandleHealthSymbolRow {
+                        symbol: row
+                            .get("symbol")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        db_path: row
+                            .get("db_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        exists: row.get("exists").and_then(|v| v.as_bool()).unwrap_or(false),
+                        integrity_ok: row
+                            .get("integrity_ok")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        interval_status: row
+                            .get("interval_status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        last_verified_candle: row
+                            .get("last_verified_candle")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("—")
+                            .to_string(),
+                        missing_slots_count: row
+                            .get("missing_slots_count")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0) as i32,
+                        oldest_gap: row
+                            .get("oldest_gap")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        mismatch_count: row
+                            .get("mismatch_count")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0) as i32,
+                        status: row
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        tone: row
+                            .get("tone")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0)
+                            .clamp(0, 3) as i32,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let alerts = value
+            .get("alerts")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|row| CandleHealthAlertRow {
+                        key: row
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        source: row
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        code: row
+                            .get("code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        severity: row
+                            .get("severity")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        symbol: row
+                            .get("symbol")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        first_seen_at: row
+                            .get("first_seen_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        last_seen_at: row
+                            .get("last_seen_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        occurrences: row.get("occurrences").and_then(|v| v.as_i64()).unwrap_or(1)
+                            as i32,
+                        evidence: row
+                            .get("evidence")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        next_action: row
+                            .get("next_action")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let backups = value
+            .get("backups")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|row| CandleHealthBackupRow {
+                        backup_id: row
+                            .get("backup_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        scope: row
+                            .get("scope")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        created_at: row
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        db_count: row.get("db_count").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        size_label: format_bytes_label(
+                            row.get("total_bytes").and_then(|v| v.as_i64()).unwrap_or(0),
+                        ),
+                        verified: row
+                            .get("verified")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let stages = value
+            .get("stages")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|row| CandleHealthStageRow {
+                        name: row
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        owner: row
+                            .get("owner")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        last_event_time: row
+                            .get("last_event_time")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("—")
+                            .to_string(),
+                        last_verified_candle: row
+                            .get("last_verified_candle")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("—")
+                            .to_string(),
+                        pending_gaps: row
+                            .get("pending_gaps")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0) as i32,
+                        status: row
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        tone: row
+                            .get("tone")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0)
+                            .clamp(0, 3) as i32,
+                        error_source: row
+                            .get("error_source")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Enforce strict zero_gaps_verified truth rule: never allow true when
+        // slots are missing, unacked rows exist, or state is non-HEALTHY.
+        let total_missing_slots = i("total_missing_slots");
+        let ec2_unacked_rows = i("ec2_unacked_rows");
+        let zero_gaps_verified = b("zero_gaps_verified", false)
+            && overall_state == "HEALTHY"
+            && total_missing_slots == 0
+            && ec2_unacked_rows == 0;
+
+        Self {
+            loading: false,
+            overall_state,
+            overall_tone,
+            zero_gaps_verified,
+            collector_selection_active: b("collector_selection_active", false),
+            live_trading_isolated: b("live_trading_isolated", true),
+            live_isolation_note: {
+                let n = s("live_isolation_note");
+                if n.is_empty() {
+                    "Isolated from LIVE trading & order placement".into()
+                } else {
+                    n
+                }
+            },
+            selection_source: s("selection_source"),
+            data_dir: s("data_dir"),
+            scanned_db_count: i("scanned_db_count"),
+            selected_count: i("selected_count"),
+            selected_summary: s("selected_summary"),
+            checked_range_label: s("checked_range_label"),
+            fyers_floor: s("fyers_floor"),
+            total_missing_slots,
+            oldest_gap: s("oldest_gap"),
+            last_verified_candle: s("last_verified_candle"),
+            ec2_buffer_summary: {
+                let v = s("ec2_buffer_summary");
+                if v.is_empty() {
+                    "—".into()
+                } else {
+                    v
+                }
+            },
+            ec2_unacked_rows,
+            oldest_unacked: s("oldest_unacked"),
+            sync_lag_label: {
+                let v = s("sync_lag_label");
+                if v.is_empty() {
+                    "—".into()
+                } else {
+                    v
+                }
+            },
+            broker_available: b("broker_available", false),
+            broker_feed_label: s("broker_feed_label"),
+            last_successful_sync_at: s("last_successful_sync_at"),
+            last_error: s("last_error"),
+            scan_duration_label,
+            latest_backup_id,
+            has_verified_backup,
+            backup_summary,
+            action_feedback: s("action_feedback"),
+            action_ok: b("action_ok", true),
+            restore_preview,
+            symbols,
+            alerts,
+            backups,
+            stages,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,5 +1645,104 @@ mod tests {
             .status_message()
             .contains("Check your credentials"));
         assert!(!workspace.status_message().contains("SECRET"));
+    }
+
+    #[test]
+    fn candle_health_parses_all_canonical_states_and_never_fakes_zero_gaps() {
+        for (state, expected_tone) in [
+            ("HEALTHY", 1),
+            ("CATCHING_UP", 2),
+            ("PARTIAL", 2),
+            ("OFFLINE", 2),
+            ("CALENDAR_UNCERTAIN", 2),
+            ("STORAGE_BLOCKED", 3),
+            ("ERROR", 3),
+        ] {
+            let parsed = CandleDataHealthState::from_json(&json!({
+                "overall_state": state,
+                "overall_tone": 0,
+                "zero_gaps_verified": true,
+                "total_missing_slots": 0,
+                "ec2_unacked_rows": 0,
+                "live_trading_isolated": true,
+            }));
+            assert_eq!(parsed.overall_state, state);
+            assert_eq!(parsed.overall_tone, expected_tone);
+            assert!(parsed.live_trading_isolated);
+            // Strict zero_gaps_verified: only true when HEALTHY and 0 gaps.
+            assert_eq!(parsed.zero_gaps_verified, state == "HEALTHY");
+        }
+
+        // Unacked EC2 rows or missing slots must veto zero_gaps_verified even if raw json lied.
+        let vetoed = CandleDataHealthState::from_json(&json!({
+            "overall_state": "HEALTHY",
+            "zero_gaps_verified": true,
+            "total_missing_slots": 2,
+            "ec2_unacked_rows": 0,
+        }));
+        assert!(!vetoed.zero_gaps_verified);
+    }
+
+    #[test]
+    fn candle_health_parses_alerts_backups_and_restore_preview() {
+        let state = CandleDataHealthState::from_json(&json!({
+            "overall_state": "ERROR",
+            "overall_tone": 3,
+            "scanned_db_count": 22,
+            "selected_count": 22,
+            "scan_duration_ms": 48.25,
+            "latest_backup_summary": {
+                "has_verified_backup": true,
+                "latest_backup_id": "bk_20261206_1900",
+                "latest_backup_at": "2026-12-06T19:00:00+05:30",
+                "verified_count": 2
+            },
+            "backup_plan": {
+                "recommended_retention": 7,
+                "schedule_hours": 24,
+                "can_backup": true
+            },
+            "restore_preview": {
+                "ok": true,
+                "backup_id": "bk_20261206_1900",
+                "can_restore": false,
+                "active_blocker": "pid=1234",
+                "affected_count": 1,
+                "corrupt_live_count": 1,
+                "total_backup_rows": 5500,
+                "post_restore_recent_14d_gaps": 0
+            },
+            "alerts": [{
+                "key": "CORRUPT_LOCAL_DB:SBIN",
+                "source": "local",
+                "code": "CORRUPT_LOCAL_DB",
+                "severity": "CRITICAL",
+                "symbol": "SBIN",
+                "first_seen_at": "2026-12-06T18:55:00+05:30",
+                "last_seen_at": "2026-12-06T19:01:00+05:30",
+                "occurrences": 3,
+                "evidence": "malformed",
+                "next_action": "Dry-run restore"
+            }],
+            "backups": [{
+                "backup_id": "bk_20261206_1900",
+                "scope": "selected",
+                "created_at": "2026-12-06T19:00:00+05:30",
+                "db_count": 22,
+                "total_bytes": 102195200,
+                "verified": true
+            }]
+        }));
+        assert_eq!(state.scanned_db_count, 22);
+        assert_eq!(state.scan_duration_label, "48.2 ms");
+        assert!(state.has_verified_backup);
+        assert_eq!(state.latest_backup_id, "bk_20261206_1900");
+        assert!(state.restore_preview.ready);
+        assert!(!state.restore_preview.can_restore);
+        assert!(state.restore_preview.summary_line.contains("pid=1234"));
+        assert_eq!(state.alerts.len(), 1);
+        assert_eq!(state.alerts[0].occurrences, 3);
+        assert_eq!(state.backups.len(), 1);
+        assert_eq!(state.backups[0].size_label, "97.46 MiB");
     }
 }

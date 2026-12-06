@@ -46,6 +46,7 @@
 
 import csv as _csv
 import logging
+import math
 import os
 import platform
 import random
@@ -61,6 +62,8 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, cast
 
 from data.candle_policy import clip_excluded, filter_excluded_candles, is_excluded
+from data.settings import NSE_HOLIDAYS as _SETTINGS_NSE_HOLIDAYS
+from data.settings import NSE_SPECIAL_SESSIONS
 
 
 # ── Broker boundary (the ONLY changed area of this file) ───────────────────
@@ -138,65 +141,8 @@ INTERVAL_MINUTES: Dict[str, int] = {
     "60minute": 60,
 }
 
-NSE_HOLIDAYS: Set[str] = {
-    # 2024
-    "2024-01-22",
-    "2024-01-26",
-    "2024-03-08",
-    "2024-03-25",
-    "2024-03-29",
-    "2024-04-11",
-    "2024-04-14",
-    "2024-04-17",
-    "2024-04-21",
-    "2024-05-01",
-    "2024-05-23",
-    "2024-06-17",
-    "2024-07-17",
-    "2024-08-15",
-    "2024-10-02",
-    "2024-10-12",
-    "2024-10-14",
-    "2024-11-01",
-    "2024-11-15",
-    "2024-11-20",
-    "2024-12-25",
-    # 2025
-    "2025-01-26",
-    "2025-02-26",
-    "2025-03-14",
-    "2025-03-31",
-    "2025-04-10",
-    "2025-04-14",
-    "2025-04-18",
-    "2025-04-21",
-    "2025-05-01",
-    "2025-06-07",
-    "2025-07-06",
-    "2025-08-15",
-    "2025-08-27",
-    "2025-10-02",
-    "2025-10-20",
-    "2025-10-23",
-    "2025-11-05",
-    "2025-12-25",
-    # 2026
-    "2026-01-26",
-    "2026-03-03",
-    "2026-03-20",
-    "2026-04-02",
-    "2026-04-03",
-    "2026-04-14",
-    "2026-05-01",
-    "2026-06-26",
-    "2026-07-25",
-    "2026-08-15",
-    "2026-09-16",
-    "2026-10-02",
-    "2026-11-09",
-    "2026-11-14",
-    "2026-12-25",
-}
+# Single source of truth for exchange holidays lives in data.settings.
+NSE_HOLIDAYS: Set[str] = set(_SETTINGS_NSE_HOLIDAYS)
 
 _TOKEN_EXPIRED = object()
 _RATE_LIMITED = object()
@@ -279,8 +225,28 @@ def ist_now() -> datetime:
 
 
 def is_market_open() -> bool:
+    from data.settings import resolve_special_session_windows
+
     n = ist_now()
-    if n.weekday() >= 5:
+    if is_excluded(n):
+        return False
+    iso = n.strftime("%Y-%m-%d")
+    if iso in NSE_SPECIAL_SESSIONS:
+        windows = resolve_special_session_windows(n.date(), security_category="NON_CAS")
+        for win in windows:
+            if not win.verified:
+                continue
+            try:
+                sh, sm = map(int, win.start.split(":"))
+                eh, em = map(int, win.non_cas_end.split(":"))
+            except Exception:
+                continue
+            mo = n.replace(hour=sh, minute=sm, second=0, microsecond=0)
+            mc = n.replace(hour=eh, minute=em, second=0, microsecond=0)
+            if mo <= n <= mc:
+                return True
+        return False
+    if n.weekday() >= 5 or iso in NSE_HOLIDAYS:
         return False
     mo = n.replace(hour=MARKET_OPEN_H, minute=MARKET_OPEN_M, second=0, microsecond=0)
     mc = n.replace(hour=MARKET_CLOSE_H, minute=MARKET_CLOSE_M, second=0, microsecond=0)
@@ -292,7 +258,10 @@ def is_trading_day(d: datetime) -> bool:
     # coverage, planning and retry counts (exact date, never a weekday).
     if is_excluded(d):
         return False
-    return d.weekday() < 5 and d.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
+    iso = d.strftime("%Y-%m-%d")
+    if iso in NSE_SPECIAL_SESSIONS:
+        return True
+    return d.weekday() < 5 and iso not in NSE_HOLIDAYS
 
 
 def target_start_dt(min_history_dt: Optional[datetime] = None) -> datetime:
@@ -331,11 +300,19 @@ def missing_tail_trading_days(
     current = now or ist_now()
     start = latest.date() + timedelta(days=1)
     end_date = end_dt.date()
-    if end_date >= current.date() and (current.hour, current.minute) < (
-        MARKET_CLOSE_H,
-        MARKET_CLOSE_M,
-    ):
-        end_date = current.date() - timedelta(days=1)
+    if end_date >= current.date():
+        close_hm = (MARKET_CLOSE_H, MARKET_CLOSE_M)
+        specs = NSE_SPECIAL_SESSIONS.get(current.date().isoformat())
+        if specs:
+            try:
+                close_hm = max(
+                    (int(spec["end"].split(":")[0]), int(spec["end"].split(":")[1]))
+                    for spec in specs
+                )
+            except Exception:
+                close_hm = (MARKET_CLOSE_H, MARKET_CLOSE_M)
+        if (current.hour, current.minute) < close_hm:
+            end_date = current.date() - timedelta(days=1)
     if start > end_date:
         return 0
     return count_trading_days(
@@ -376,8 +353,10 @@ def parse_dt(s: Optional[str]) -> Optional[datetime]:
 
 
 def db_path(symbol: str, interval: str) -> str:
-    label = INTERVAL_LABEL.get(interval, interval)
-    safe = re.sub(r"[^A-Za-z0-9_]", "", symbol)
+    from data.candle_store import normalize_store_symbol, validate_base_write_interval
+
+    validate_base_write_interval(interval)
+    safe = normalize_store_symbol(symbol)
     return os.path.join(DATA_FOLDER, f"{safe}.db")
 
 
@@ -389,11 +368,11 @@ def db_path(symbol: str, interval: str) -> str:
 class DLState(Enum):
     """
     Download-only states. Derived from candle DB scan every run.
-    No audit / repair / verification states here — those belong to gap_repair_engine.
+    Reflects exact closed-slot coverage for the requested historical range.
     """
 
     NOT_STARTED = 1  # No .db file or file is empty
-    PARTIAL_DOWNLOAD = 2  # Head or tail coverage missing
+    PARTIAL_DOWNLOAD = 2  # Requested range or head/tail coverage missing
     DOWNLOAD_COMPLETE = 3  # Full historical range present
 
 
@@ -410,6 +389,11 @@ class SymbolInfo:
     missing_tail: bool = False
     coverage_pct: float = 0.0
     listing_start_verified: bool = False  # True when LISTING_START boundary confirmed
+    missing_ranges: Tuple[Tuple[datetime, datetime], ...] = ()
+    expected_slots: int = 0
+    present_valid_slots: int = 0
+    invalid_rows: int = 0
+    special_session_uncertain: Tuple[str, ...] = ()
 
 
 # =============================================================================
@@ -418,8 +402,8 @@ class SymbolInfo:
 
 
 class EngineLock:
-    def __init__(self, path: str = LOCK_FILE):
-        self._path = path
+    def __init__(self, path: Optional[str] = None):
+        self._path = path if path is not None else LOCK_FILE
         self._pid = os.getpid()
 
     def try_acquire(self) -> bool:
@@ -701,22 +685,43 @@ class CandleDB:
                     ts = normalise_ts_dt(c["date"])
                 else:
                     ts = normalise_ts_str(str(c["date"]))
-                vol = int(c["volume"])
-                # SQLite INTEGER is signed 64-bit; clamp oversized values
+                if parse_dt(ts) is None:
+                    raise ValueError(f"invalid timestamp: {c['date']!r}")
+                raw_o, raw_h, raw_l, raw_c, raw_v = (
+                    c["open"],
+                    c["high"],
+                    c["low"],
+                    c["close"],
+                    c["volume"],
+                )
+                if (
+                    isinstance(raw_o, bool)
+                    or isinstance(raw_h, bool)
+                    or isinstance(raw_l, bool)
+                    or isinstance(raw_c, bool)
+                    or isinstance(raw_v, bool)
+                ):
+                    raise ValueError("boolean values are not valid OHLCV")
+                o, h, lo, cl = float(raw_o), float(raw_h), float(raw_l), float(raw_c)
+                if not (
+                    math.isfinite(o)
+                    and math.isfinite(h)
+                    and math.isfinite(lo)
+                    and math.isfinite(cl)
+                ):
+                    raise ValueError("non-finite OHLC")
+                if o <= 0 or h <= 0 or lo <= 0 or cl <= 0:
+                    raise ValueError("non-positive OHLC")
+                if h < lo or h < o or h < cl or lo > o or lo > cl:
+                    raise ValueError(f"inconsistent OHLC envelope: o={o} h={h} l={lo} c={cl}")
+                vol_num = float(raw_v)
+                if not math.isfinite(vol_num) or vol_num < 0 or vol_num != int(vol_num):
+                    raise ValueError(f"invalid volume: {raw_v!r}")
+                vol = int(vol_num)
+                # SQLite INTEGER is signed 64-bit; cap overflow above max signed int.
                 if vol > _SQLITE_INT_MAX:
                     vol = _SQLITE_INT_MAX
-                elif vol < 0:
-                    vol = 0
-                rows.append(
-                    (
-                        ts,
-                        float(c["open"]),
-                        float(c["high"]),
-                        float(c["low"]),
-                        float(c["close"]),
-                        vol,
-                    )
-                )
+                rows.append((ts, o, h, lo, cl, vol))
             except Exception as e:
                 log.warning(f"Bad candle skipped: {e}")
         return rows
@@ -731,31 +736,62 @@ class CandleDB:
         checkpoint_type: str = "",
         checkpoint_value: str = "",
     ) -> int:
-        """Atomically insert deduplicated candles and optional chunk checkpoint."""
+        """Atomically insert deduplicated 15m candles and optional chunk checkpoint."""
+        from data.candle_store import (
+            inspect_store_interval,
+            store_write_lock,
+            validate_15m_timestamps,
+            validate_base_write_interval,
+        )
+
+        if checkpoint_type and checkpoint_type.startswith("CHECKPOINT_"):
+            validate_base_write_interval(checkpoint_type[len("CHECKPOINT_") :])
         rows = self._build_ohlcv_rows(candles) if candles else []
         if not rows and not checkpoint_type:
             return 0
+        if rows:
+            dts = [dt for r in rows if (dt := parse_dt(r[0])) is not None]
+            if len(dts) != len(rows):
+                raise ValueError("Unparseable timestamp in candle batch")
+            ts_err = validate_15m_timestamps(dts)
+            if ts_err is not None:
+                raise ValueError(f"Write blocked: {ts_err}")
         conn = self._conn
         assert conn is not None
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with conn:
-            inserted = 0
-            if rows:
-                before = conn.total_changes
-                conn.executemany(
-                    "INSERT OR IGNORE INTO ohlcv "
-                    "(candle_time,open,high,low,close,volume) VALUES (?,?,?,?,?,?)",
-                    rows,
-                )
-                inserted = conn.total_changes - before
-            if checkpoint_type:
-                # verified=0 distinguishes a chunk checkpoint from LISTING_START (verified=1).
-                conn.execute(
-                    "INSERT OR REPLACE INTO history_boundaries "
-                    "(boundary_type, boundary_date, verified, verified_at) "
-                    "VALUES (?, ?, 0, ?)",
-                    (checkpoint_type, checkpoint_value, now_str),
-                )
+        lock_dir = os.path.dirname(os.path.abspath(self._path)) or DATA_FOLDER
+        with store_write_lock(lock_dir, owner="candle_db.commit_chunk", timeout_s=10.0):
+            if os.path.isfile(self._path):
+                report = inspect_store_interval(self._path)
+                if not report.writable:
+                    raise ValueError(
+                        f"Write blocked for {os.path.basename(self._path)}: {report.reason}"
+                    )
+            with conn:
+                inserted = 0
+                if rows:
+                    before = conn.total_changes
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO ohlcv "
+                        "(candle_time,open,high,low,close,volume) VALUES (?,?,?,?,?,?)",
+                        rows,
+                    )
+                    inserted = conn.total_changes - before
+                if checkpoint_type:
+                    # verified=0 distinguishes a chunk checkpoint from LISTING_START (verified=1).
+                    conn.execute(
+                        "INSERT OR REPLACE INTO history_boundaries "
+                        "(boundary_type, boundary_date, verified, verified_at) "
+                        "VALUES (?, ?, 0, ?)",
+                        (checkpoint_type, checkpoint_value, now_str),
+                    )
+                elif inserted > 0:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO history_boundaries "
+                        "(boundary_type, boundary_date, verified, verified_at) "
+                        "VALUES (?, ?, 0, ?)",
+                        ("CHECKPOINT_15m", "base_15m", now_str),
+                    )
         return inserted
 
     def remove_duplicates(self) -> int:
@@ -875,9 +911,42 @@ class DatabaseScanner:
         requested_start: Optional[datetime] = None,
         requested_end: Optional[datetime] = None,
     ) -> SymbolInfo:
+        from data.candle_store import inspect_range_coverage
+
         path = db_path(symbol, interval)
+        has_explicit_range = requested_start is not None or requested_end is not None
 
         if not os.path.isfile(path):
+            if has_explicit_range:
+                target = (
+                    requested_start
+                    if requested_start is not None
+                    else target_start_dt(min_history_dt)
+                )
+                today_end = requested_end if requested_end is not None else today_end_dt()
+                cov = inspect_range_coverage(
+                    path,
+                    target,
+                    today_end,
+                    now_ist=ist_now().replace(tzinfo=None),
+                )
+                is_complete = not cov.missing_ranges
+                return SymbolInfo(
+                    symbol=symbol,
+                    interval=interval,
+                    state=DLState.DOWNLOAD_COMPLETE if is_complete else DLState.NOT_STARTED,
+                    earliest=None,
+                    latest=None,
+                    row_count=0,
+                    trading_days=0,
+                    coverage_pct=100.0 if is_complete else 0.0,
+                    listing_start_verified=cov.listing_start_verified,
+                    missing_ranges=cov.missing_ranges,
+                    expected_slots=cov.expected_slots,
+                    present_valid_slots=cov.present_valid_slots,
+                    invalid_rows=cov.invalid_rows,
+                    special_session_uncertain=cov.special_session_uncertain,
+                )
             return SymbolInfo(
                 symbol=symbol,
                 interval=interval,
@@ -901,6 +970,52 @@ class DatabaseScanner:
 
         cdb.close()
 
+        target = requested_start if requested_start is not None else target_start_dt(min_history_dt)
+        today_end = requested_end if requested_end is not None else today_end_dt()
+
+        if has_explicit_range:
+            cov = inspect_range_coverage(
+                path,
+                target,
+                today_end,
+                now_ist=ist_now().replace(tzinfo=None),
+            )
+            cov_pct = (
+                min(100.0, round(cov.present_valid_slots / cov.expected_slots * 100.0, 2))
+                if cov.expected_slots > 0
+                else 100.0
+            )
+            has_gaps = bool(cov.missing_ranges)
+            if earliest is None or latest is None or row_count == 0:
+                state = DLState.DOWNLOAD_COMPLETE if not has_gaps else DLState.NOT_STARTED
+                missing_head = False
+                missing_tail = False
+            else:
+                state = DLState.PARTIAL_DOWNLOAD if has_gaps else DLState.DOWNLOAD_COMPLETE
+                missing_head = (
+                    any(r_to < earliest for _r_from, r_to in cov.missing_ranges)
+                    and not cov.listing_start_verified
+                )
+                missing_tail = any(r_from > latest for r_from, _r_to in cov.missing_ranges)
+            return SymbolInfo(
+                symbol=symbol,
+                interval=interval,
+                state=state,
+                earliest=earliest if row_count > 0 else None,
+                latest=latest if row_count > 0 else None,
+                row_count=row_count,
+                trading_days=trading_days if row_count > 0 else 0,
+                missing_head=missing_head,
+                missing_tail=missing_tail,
+                coverage_pct=cov_pct,
+                listing_start_verified=cov.listing_start_verified,
+                missing_ranges=cov.missing_ranges,
+                expected_slots=cov.expected_slots,
+                present_valid_slots=cov.present_valid_slots,
+                invalid_rows=cov.invalid_rows,
+                special_session_uncertain=cov.special_session_uncertain,
+            )
+
         if earliest is None or latest is None or row_count == 0:
             return SymbolInfo(
                 symbol=symbol,
@@ -912,13 +1027,7 @@ class DatabaseScanner:
                 trading_days=0,
             )
 
-        target = requested_start if requested_start is not None else target_start_dt(min_history_dt)
-        today_end = requested_end if requested_end is not None else today_end_dt()
-        target_td = (
-            max(1, count_trading_days(target, today_end))
-            if (requested_start is not None or requested_end is not None)
-            else MAX_HISTORY_YEARS * 252
-        )
+        target_td = MAX_HISTORY_YEARS * 252
         cov_pct = min(100.0, trading_days / target_td * 100) if target_td else 0.0
 
         head_td_gap = count_trading_days(target, earliest) if earliest > target else 0
@@ -1044,7 +1153,10 @@ class DownloadQueue:
         }
         sorted_infos = sorted(infos, key=lambda si: priority_map.get(si.state, 9))
 
+        from data.candle_store import validate_base_write_interval
+
         for si in sorted_infos:
+            validate_base_write_interval(si.interval)
             if si.state == DLState.DOWNLOAD_COMPLETE:
                 # Nothing to download — skip entirely
                 continue
@@ -1108,26 +1220,57 @@ class DownloadQueue:
                 for seg_from, seg_to in clip_excluded(gap_from, gap_to):
                     _enqueue_clipped(seg_from, seg_to, reason)
 
+            def _coalesced_missing() -> List[Tuple[datetime, datetime]]:
+                merged: List[Tuple[datetime, datetime]] = []
+                for r_from, r_to in si.missing_ranges:
+                    b_from = max(r_from, target)
+                    b_to = min(r_to, default_end)
+                    if b_from > b_to:
+                        continue
+                    if merged and b_from.date() <= merged[-1][1].date():
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], b_to))
+                    else:
+                        merged.append((b_from, b_to))
+                return merged
+
             if si.state == DLState.NOT_STARTED:
-                _enqueue_range(target, default_end, "NOT_STARTED: full history")
+                if si.missing_ranges:
+                    for b_from, b_to in _coalesced_missing():
+                        _enqueue_range(b_from, b_to, "NOT_STARTED: full history")
+                else:
+                    _enqueue_range(target, default_end, "NOT_STARTED: full history")
 
             elif si.state == DLState.PARTIAL_DOWNLOAD:
-                # Head gap: target_start → earliest DB candle
-                # Skip entirely when LISTING_START boundary already verified.
-                if si.missing_head and not si.listing_start_verified:
-                    if si.earliest:
-                        head_to = min(default_end, si.earliest - timedelta(minutes=1))
-                        _enqueue_range(target, head_to, "PARTIAL: missing head coverage")
-                    else:
-                        _enqueue_range(target, default_end, "PARTIAL: missing head (no earliest)")
+                if si.missing_ranges:
+                    for b_from, b_to in _coalesced_missing():
+                        if si.earliest is not None and b_to < si.earliest:
+                            if si.listing_start_verified:
+                                continue
+                            reason = "PARTIAL: missing head coverage"
+                        elif si.latest is not None and b_from > si.latest:
+                            reason = "PARTIAL: missing tail coverage"
+                        else:
+                            reason = "PARTIAL: missing range coverage"
+                        _enqueue_range(b_from, b_to, reason)
+                else:
+                    # Head gap: target_start → earliest DB candle
+                    # Skip entirely when LISTING_START boundary already verified.
+                    if si.missing_head and not si.listing_start_verified:
+                        if si.earliest:
+                            head_to = min(default_end, si.earliest - timedelta(minutes=1))
+                            _enqueue_range(target, head_to, "PARTIAL: missing head coverage")
+                        else:
+                            _enqueue_range(
+                                target, default_end, "PARTIAL: missing head (no earliest)"
+                            )
 
-                # Tail gap: max(target, latest DB candle) → target_end
-                if si.missing_tail:
-                    if si.latest:
-                        tail_from = max(target, si.latest + timedelta(minutes=1))
-                        _enqueue_range(tail_from, default_end, "PARTIAL: missing tail coverage")
-                    else:
-                        _enqueue_range(target, default_end, "PARTIAL: missing tail (no latest)")
+                    # Tail gap: max(target, latest DB candle) → target_end
+                    if si.missing_tail:
+                        if si.latest:
+                            tail_from = max(target, si.latest + timedelta(minutes=1))
+                            _enqueue_range(tail_from, default_end, "PARTIAL: missing tail coverage")
+                        else:
+                            _enqueue_range(target, default_end, "PARTIAL: missing tail (no latest)")
 
         log.info(
             f"[DownloadQueue] Built {len(self._jobs)} job(s) from scan "
@@ -1481,6 +1624,91 @@ class FetchEngine:
 # =============================================================================
 
 
+def _extract_naive_ist_dt(raw_date: Any) -> Optional[datetime]:
+    if isinstance(raw_date, datetime):
+        dt = (
+            raw_date.astimezone(IST).replace(tzinfo=None)
+            if raw_date.tzinfo is not None
+            else raw_date
+        )
+        return dt.replace(second=0, microsecond=0)
+    text = str(raw_date or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(IST).replace(tzinfo=None)
+        return parsed.replace(second=0, microsecond=0)
+    except ValueError:
+        return parse_dt(text)
+
+
+def _filter_closed_eligible_candles(
+    candles: list[Any],
+    *,
+    allowed_start: Optional[datetime] = None,
+    allowed_end: Optional[datetime] = None,
+    now_ist: Optional[datetime] = None,
+    security_category: Optional[str] = None,
+    provider: str = "FYERS",
+) -> list[Any]:
+    """Filter broker candles to closed, non-excluded, eligible 15m slots within bounds."""
+    from data.candle_store import allowed_closed_15m_slots_for_day
+
+    now_naive = (
+        now_ist.astimezone(IST).replace(tzinfo=None)
+        if now_ist is not None and now_ist.tzinfo is not None
+        else (now_ist if now_ist is not None else ist_now().replace(tzinfo=None))
+    )
+    a_start = (
+        allowed_start.astimezone(IST).replace(tzinfo=None)
+        if allowed_start is not None and allowed_start.tzinfo is not None
+        else allowed_start
+    )
+    a_end = (
+        allowed_end.astimezone(IST).replace(tzinfo=None)
+        if allowed_end is not None and allowed_end.tzinfo is not None
+        else allowed_end
+    )
+    day_slots_cache: Dict[Any, Set[str]] = {}
+    kept: list[Any] = []
+    for candle in candles:
+        if not isinstance(candle, dict):
+            continue
+        raw_d = candle.get("date")
+        dt = _extract_naive_ist_dt(raw_d)
+        if dt is None or is_excluded(dt):
+            continue
+        if a_start is not None and dt < a_start:
+            continue
+        if a_end is not None and dt > a_end:
+            continue
+        day = dt.date()
+        slots = day_slots_cache.get(day)
+        if slots is None:
+            raw_slots = allowed_closed_15m_slots_for_day(
+                day,
+                now_ist=now_naive,
+                security_category=security_category,
+                provider=provider,
+            )
+            slots = set(raw_slots)
+            day_slots_cache[day] = slots
+        if dt.strftime("%Y-%m-%d %H:%M:00") not in slots:
+            continue
+        needs_norm = (isinstance(raw_d, datetime) and raw_d.tzinfo is not None) or (
+            isinstance(raw_d, str) and ("+" in raw_d[10:] or raw_d.endswith("Z"))
+        )
+        if needs_norm:
+            fixed = dict(candle)
+            fixed["date"] = dt
+            kept.append(fixed)
+        else:
+            kept.append(candle)
+    return kept
+
+
 def forward_sweep(
     fetcher: FetchEngine,
     candle_db: CandleDB,
@@ -1494,6 +1722,9 @@ def forward_sweep(
     should_abort: Optional[Callable[[], bool]] = None,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     reverse_chunks: Optional[bool] = None,
+    allowed_start: Optional[datetime] = None,
+    allowed_end: Optional[datetime] = None,
+    filter_closed_eligible: bool = True,
 ) -> Tuple[bool, int, bool]:
     """
     Returns (ok, total_new_candles, all_chunks_zero).
@@ -1573,7 +1804,17 @@ def forward_sweep(
             )
             return False, total_new, False
 
-        candles = result or []
+        raw_candles = result or []
+        candles = (
+            _filter_closed_eligible_candles(
+                raw_candles,
+                allowed_start=allowed_start,
+                allowed_end=allowed_end,
+                now_ist=ist_now(),
+            )
+            if filter_closed_eligible and raw_candles
+            else raw_candles
+        )
         ckpt_value = f"{req_from}..{req_to}|rows={len(candles)}"
         _emit(
             {
@@ -1859,10 +2100,21 @@ def cleanup_candle_dbs(infos: List[SymbolInfo]):
       2. remove_duplicates()
       3. remove_corruption()
     """
+    from data.candle_store import detect_symbol_ambiguity, inspect_store_interval
+
     total_m = total_d = total_c = 0
     for si in infos:
-        path = db_path(si.symbol, si.interval)
+        if si.state == DLState.DOWNLOAD_COMPLETE:
+            continue
+        try:
+            if detect_symbol_ambiguity(DATA_FOLDER, si.symbol) is not None:
+                continue
+            path = db_path(si.symbol, si.interval)
+        except ValueError:
+            continue
         if not os.path.isfile(path):
+            continue
+        if not inspect_store_interval(path).writable:
             continue
         cdb = CandleDB(path)
         cdb.connect()
@@ -1926,6 +2178,8 @@ class HistoricalDownloadEngine:
         self._event_cb: Optional[Callable[[Dict[str, Any]], None]] = None
         self._failed_pairs: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._last_failed_range: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        self._incomplete_pairs: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._stalled_pairs: Set[Tuple[str, str]] = set()
         self._hb_stop: threading.Event = threading.Event()
         self._requested_start_dt: Optional[datetime] = None
         self._requested_end_dt: Optional[datetime] = None
@@ -1994,6 +2248,8 @@ class HistoricalDownloadEngine:
         return None
 
     def run(self):
+        from data.candle_store import StoreWriteLockBusyError, store_write_lock
+
         os.makedirs(DATA_FOLDER, exist_ok=True)
 
         if not self._lock.try_acquire():
@@ -2002,7 +2258,16 @@ class HistoricalDownloadEngine:
         self._hb_stop.clear()
         self._start_heartbeat()
         try:
-            self._run_inner()
+            with store_write_lock(
+                DATA_FOLDER,
+                owner="desktop-downloader",
+                timeout_s=10.0,
+                respect_engine_lock=False,
+            ):
+                self._run_inner()
+        except StoreWriteLockBusyError as exc:
+            log.error("[Lock] %s", exc)
+            self._emit_event({"type": "error", "message": str(exc)})
         finally:
             self._hb_stop.set()
             self._lock.release()
@@ -2038,7 +2303,7 @@ class HistoricalDownloadEngine:
             "Purpose  : Download historical OHLCV data only",
             "Recovery : State derived from candle DBs — no progress files",
             f"History  : {MAX_HISTORY_YEARS} years back from today",
-            "Note     : Run gap_repair_engine.py separately for gap repair",
+            "Policy   : Closed 15m slots within requested range",
         )
         symbols = load_symbols()
         self._symbols_ref = symbols
@@ -2119,7 +2384,6 @@ class HistoricalDownloadEngine:
         if not initial_remaining:
             print()
             print("  ✔  All symbols DOWNLOAD_COMPLETE (covered in local DB — 0 broker requests).")
-            print("     Run gap_repair_engine.py to audit and repair gaps.")
             print()
             log.info("[HistDL] All symbols DOWNLOAD_COMPLETE (local DB covered).")
             self._emit_event({"type": "complete", "message": "Download complete"})
@@ -2216,6 +2480,8 @@ class HistoricalDownloadEngine:
 
         self._failed_pairs.clear()
         self._last_failed_range.clear()
+        self._incomplete_pairs.clear()
+        self._stalled_pairs.clear()
         self._unavailable_pairs = []
 
         for pass_num in range(1, self.MAX_PASSES + 1):
@@ -2238,24 +2504,80 @@ class HistoricalDownloadEngine:
                 for si in infos
                 if si.state != DLState.DOWNLOAD_COMPLETE
                 and (si.symbol, si.interval) not in self._failed_pairs
+                and (si.symbol, si.interval) not in self._stalled_pairs
             ]
+            from data.candle_store import (
+                detect_symbol_ambiguity,
+                inspect_store_interval,
+                validate_base_write_interval,
+            )
+
+            guarded_remaining: List[SymbolInfo] = []
+            for si in remaining:
+                lbl = INTERVAL_LABEL.get(si.interval, si.interval)
+                block_reason = ""
+                block_code = ""
+                try:
+                    validate_base_write_interval(si.interval)
+                except ValueError as exc:
+                    block_reason = str(exc)
+                    block_code = "unsupported_interval"
+                if not block_reason:
+                    try:
+                        ambig = detect_symbol_ambiguity(DATA_FOLDER, si.symbol)
+                    except ValueError as exc:
+                        block_reason = str(exc)
+                        block_code = "invalid_symbol"
+                    else:
+                        if ambig is not None:
+                            block_reason = ambig.reason
+                            block_code = "ambiguous_db"
+                if not block_reason:
+                    try:
+                        target_db = db_path(si.symbol, si.interval)
+                        if os.path.isfile(target_db):
+                            rep = inspect_store_interval(target_db)
+                            if not rep.writable:
+                                block_reason = rep.reason
+                                block_code = f"unsafe_legacy_db_{rep.status.lower()}"
+                    except ValueError as exc:
+                        block_reason = str(exc)
+                        block_code = "invalid_store"
+                if block_reason:
+                    failure_entry = {
+                        "type": "symbol_failed",
+                        "symbol": si.symbol,
+                        "interval": lbl,
+                        "from_date": "",
+                        "to_date": "",
+                        "reason": block_code,
+                        "message": block_reason,
+                    }
+                    self._failed_pairs[(si.symbol, si.interval)] = failure_entry
+                    log.error(f"[HistDL] {si.symbol}: {block_reason}")
+                    self._emit_event(failure_entry)
+                else:
+                    guarded_remaining.append(si)
+            remaining = guarded_remaining
             if not remaining:
-                if self._failed_pairs or self._unavailable_pairs:
+                if self._failed_pairs or self._unavailable_pairs or self._incomplete_pairs:
                     self._emit_event(
                         {
                             "type": "run_incomplete",
                             "partial_broker_limit": bool(
-                                self._unavailable_pairs and not self._failed_pairs
+                                self._unavailable_pairs
+                                and not self._failed_pairs
+                                and not self._incomplete_pairs
                             ),
                             "failed": list(self._failed_pairs.values()),
                             "unavailable": list(self._unavailable_pairs),
+                            "incomplete": list(self._incomplete_pairs.values()),
                             "broker_requests": self._fetcher.request_count if self._fetcher else 0,
                         }
                     )
                     return
                 print()
                 print("  ✔  All symbols DOWNLOAD_COMPLETE.")
-                print("     Run gap_repair_engine.py to audit and repair gaps.")
                 print()
                 log.info("[HistDL] All symbols DOWNLOAD_COMPLETE.")
                 self._emit_event(
@@ -2299,7 +2621,7 @@ class HistoricalDownloadEngine:
                 infos,
                 token_map,
                 min_history_fn=self._min_history_for,
-                exclude_pairs=set(self._failed_pairs),
+                exclude_pairs=set(self._failed_pairs) | set(self._stalled_pairs),
                 start_dt=self._requested_start_dt,
                 end_dt=self._requested_end_dt,
                 broker_bounds_fn=self._broker_bounds_for,
@@ -2316,19 +2638,26 @@ class HistoricalDownloadEngine:
                     self._unavailable_pairs.append(entry)
 
             if queue.total() == 0:
-                if self._failed_pairs or self._unavailable_pairs:
+                if self._failed_pairs or self._unavailable_pairs or self._incomplete_pairs:
                     self._emit_event(
                         {
                             "type": "run_incomplete",
                             "partial_broker_limit": bool(
-                                self._unavailable_pairs and not self._failed_pairs
+                                self._unavailable_pairs
+                                and not self._failed_pairs
+                                and not self._incomplete_pairs
                             ),
                             "failed": list(self._failed_pairs.values()),
                             "unavailable": list(self._unavailable_pairs),
+                            "incomplete": list(self._incomplete_pairs.values()),
                             "message": (
                                 f"Partial coverage saved: requested history before broker limit "
                                 f"is unavailable from {broker_id or 'broker'}."
-                                if self._unavailable_pairs and not self._failed_pairs
+                                if (
+                                    self._unavailable_pairs
+                                    and not self._failed_pairs
+                                    and not self._incomplete_pairs
+                                )
                                 else ""
                             ),
                             "broker_requests": self._fetcher.request_count if self._fetcher else 0,
@@ -2363,15 +2692,20 @@ class HistoricalDownloadEngine:
             end_dt=self._requested_end_dt,
         )
         _print_download_status(final_infos)
-        if not self._abort and (self._failed_pairs or self._unavailable_pairs):
+        if not self._abort and (
+            self._failed_pairs or self._unavailable_pairs or self._incomplete_pairs
+        ):
             self._emit_event(
                 {
                     "type": "run_incomplete",
                     "partial_broker_limit": bool(
-                        self._unavailable_pairs and not self._failed_pairs
+                        self._unavailable_pairs
+                        and not self._failed_pairs
+                        and not self._incomplete_pairs
                     ),
                     "failed": list(self._failed_pairs.values()),
                     "unavailable": list(self._unavailable_pairs),
+                    "incomplete": list(self._incomplete_pairs.values()),
                     "broker_requests": self._fetcher.request_count if self._fetcher else 0,
                 }
             )
@@ -2458,7 +2792,22 @@ class HistoricalDownloadEngine:
         if not jobs:
             return True
 
-        cdb = CandleDB(db_path(symbol, interval))
+        from data.candle_store import (
+            detect_symbol_ambiguity,
+            inspect_store_interval,
+            validate_base_write_interval,
+        )
+
+        validate_base_write_interval(interval)
+        ambig = detect_symbol_ambiguity(DATA_FOLDER, symbol)
+        if ambig is not None:
+            raise ValueError(ambig.reason)
+        target_db = db_path(symbol, interval)
+        if os.path.isfile(target_db):
+            store_rep = inspect_store_interval(target_db)
+            if not store_rep.writable:
+                raise ValueError(store_rep.reason)
+        cdb = CandleDB(target_db)
         cdb.connect()
 
         total_new = 0
@@ -2513,6 +2862,9 @@ class HistoricalDownloadEngine:
                     should_abort=lambda: self._abort,
                     on_event=self._emit_event,
                     reverse_chunks=(is_head or is_full),
+                    allowed_start=self._requested_start_dt,
+                    allowed_end=self._requested_end_dt,
+                    filter_closed_eligible=True,
                 )
                 total_new += new_rows
                 self._lock.heartbeat()
@@ -2551,9 +2903,29 @@ class HistoricalDownloadEngine:
             target_td = MAX_HISTORY_YEARS * 252
             e_end = cdb.earliest()
             l_end = cdb.latest()
-            self._emit_event(
-                {
-                    "type": "symbol_done",
+            cdb.close()
+
+            has_explicit_range = (
+                self._requested_start_dt is not None or self._requested_end_dt is not None
+            )
+            post_info = self._scanner._scan_one(
+                symbol,
+                interval,
+                self._min_history_for(interval),
+                requested_start=self._requested_start_dt,
+                requested_end=self._requested_end_dt,
+            )
+            if post_info.state != DLState.DOWNLOAD_COMPLETE and (
+                has_explicit_range or total_new == 0
+            ):
+                self._stalled_pairs.add((symbol, interval))
+                missing_count = (
+                    max(0, post_info.expected_slots - post_info.present_valid_slots)
+                    if post_info.expected_slots > 0
+                    else len(post_info.missing_ranges)
+                )
+                incomplete_payload: Dict[str, Any] = {
+                    "type": "symbol_incomplete",
                     "broker": broker_id,
                     "symbol": symbol,
                     "interval": lbl,
@@ -2562,8 +2934,36 @@ class HistoricalDownloadEngine:
                     "trading_days": td,
                     "earliest": e_end.strftime("%Y-%m-%d %H:%M") if e_end else "",
                     "latest": l_end.strftime("%Y-%m-%d %H:%M") if l_end else "",
+                    "expected_slots": post_info.expected_slots,
+                    "present_valid_slots": post_info.present_valid_slots,
+                    "missing_slots": missing_count,
+                    "missing_ranges": [
+                        (f.strftime("%Y-%m-%d %H:%M"), t.strftime("%Y-%m-%d %H:%M"))
+                        for f, t in post_info.missing_ranges
+                    ],
+                    "reason": "incomplete_range" if total_new > 0 else "empty_broker_response",
+                    "message": (
+                        f"{symbol} incomplete: "
+                        f"{missing_count} expected closed slot(s) still missing."
+                    ),
                 }
-            )
+                self._incomplete_pairs[(symbol, interval)] = incomplete_payload
+                self._emit_event(incomplete_payload)
+            else:
+                self._incomplete_pairs.pop((symbol, interval), None)
+                self._emit_event(
+                    {
+                        "type": "symbol_done",
+                        "broker": broker_id,
+                        "symbol": symbol,
+                        "interval": lbl,
+                        "new_rows": total_new,
+                        "db_total": total_c,
+                        "trading_days": td,
+                        "earliest": e_end.strftime("%Y-%m-%d %H:%M") if e_end else "",
+                        "latest": l_end.strftime("%Y-%m-%d %H:%M") if l_end else "",
+                    }
+                )
             print()
             print(f"[{symbol}][{lbl}]")
             print()

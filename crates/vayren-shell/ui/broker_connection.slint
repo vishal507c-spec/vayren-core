@@ -42,6 +42,85 @@ export struct ProgressStepView {
     state: int, // 0 pending, 1 active, 2 done, 3 failed
 }
 
+export struct CandleHealthSymbolView {
+    symbol: string,
+    last_verified_candle: string,
+    missing_slots_count: int,
+    oldest_gap: string,
+    interval_status: string,
+    status: string,
+    tone: int,
+    integrity_ok: bool,
+}
+
+export struct CandleHealthAlertView {
+    code: string,
+    severity: string,
+    symbol: string,
+    first_seen_at: string,
+    occurrences: int,
+    evidence: string,
+    next_action: string,
+}
+
+export struct CandleHealthBackupView {
+    backup_id: string,
+    scope: string,
+    created_at: string,
+    db_count: int,
+    size_label: string,
+    verified: bool,
+}
+
+export struct CandleHealthStageView {
+    name: string,
+    owner: string,
+    last_event_time: string,
+    last_verified_candle: string,
+    pending_gaps: int,
+    status: string,
+    tone: int,
+    error_source: string,
+}
+
+export struct CandleDataHealthView {
+    loading: bool,
+    overall_state: string,
+    overall_tone: int,
+    zero_gaps_verified: bool,
+    collector_selection_active: bool,
+    live_trading_isolated: bool,
+    live_isolation_note: string,
+    selection_source: string,
+    data_dir: string,
+    scanned_db_count: int,
+    selected_count: int,
+    selected_summary: string,
+    checked_range_label: string,
+    fyers_floor: string,
+    total_missing_slots: int,
+    oldest_gap: string,
+    last_verified_candle: string,
+    ec2_buffer_summary: string,
+    ec2_unacked_rows: int,
+    oldest_unacked: string,
+    sync_lag_label: string,
+    broker_available: bool,
+    broker_feed_label: string,
+    last_successful_sync_at: string,
+    last_error: string,
+    scan_duration_label: string,
+    latest_backup_id: string,
+    has_verified_backup: bool,
+    backup_summary: string,
+    action_feedback: string,
+    action_ok: bool,
+    preview_ready: bool,
+    preview_can_restore: bool,
+    preview_backup_id: string,
+    preview_summary_line: string,
+}
+
 export component BrokerConnectionWorkspace inherits Rectangle {
     // ── facts in (Rust `BrokerWorkspace` projection) ──
     in property <[BrokerRowView]> brokers;
@@ -135,6 +214,55 @@ export component BrokerConnectionWorkspace inherits Rectangle {
     callback server-op-backup();
     callback server-op-logs();
     callback refresh-server-code();
+
+    // ── Candle Data Health, Backup & Restore (SYSTEM view) ──
+    in-out property <bool> candle-health-open: false;
+    in property <CandleDataHealthView> candle-health: {
+        loading: false,
+        overall_state: "NOT_LOADED",
+        overall_tone: 0,
+        zero_gaps_verified: false,
+        collector_selection_active: false,
+        live_trading_isolated: true,
+        live_isolation_note: "Isolated from LIVE trading & order placement",
+        selection_source: "",
+        data_dir: "",
+        scanned_db_count: 0,
+        selected_count: 0,
+        selected_summary: "Click Refresh to inspect selected stocks",
+        checked_range_label: "",
+        fyers_floor: "",
+        total_missing_slots: 0,
+        oldest_gap: "",
+        last_verified_candle: "",
+        ec2_buffer_summary: "—",
+        ec2_unacked_rows: 0,
+        oldest_unacked: "",
+        sync_lag_label: "—",
+        broker_available: false,
+        broker_feed_label: "Unknown",
+        last_successful_sync_at: "",
+        last_error: "",
+        scan_duration_label: "",
+        latest_backup_id: "",
+        has_verified_backup: false,
+        backup_summary: "No verified backup inspected yet",
+        action_feedback: "",
+        action_ok: true,
+        preview_ready: false,
+        preview_can_restore: false,
+        preview_backup_id: "",
+        preview_summary_line: "",
+    };
+    in property <[CandleHealthSymbolView]> candle-health-symbols: [];
+    in property <[CandleHealthAlertView]> candle-health-alerts: [];
+    in property <[CandleHealthBackupView]> candle-health-backups: [];
+    in property <[CandleHealthStageView]> candle-health-stages: [];
+
+    callback candle-health-refresh(bool);
+    callback candle-backup-run(string);
+    callback candle-restore-preview(string);
+    callback candle-restore-execute(string, bool);
 
     // Compact label for the header control, driven by confirmed persisted
     // state (never by an optimistic local guess).
@@ -237,18 +365,23 @@ export component BrokerConnectionWorkspace inherits Rectangle {
         padding: VayrenDesign.sp-xl;
 
         // ── LEFT: broker sidebar ──
-        VerticalLayout {
-            width: 208px;
-            spacing: VayrenDesign.sp-md;
-            alignment: start;
+        ScrollView {
+            width: 224px;
+            viewport-width: self.width - 12px;
+            horizontal-scrollbar-policy: always-off;
 
-            Text {
-                text: "BROKERS";
-                color: VayrenPalette.muted;
-                font-size: VayrenDesign.fs-label;
-                font-weight: 700;
-                letter-spacing: 0.6px;
-            }
+            VerticalLayout {
+                width: parent.viewport-width;
+                spacing: VayrenDesign.sp-md;
+                alignment: start;
+
+                Text {
+                    text: "BROKERS";
+                    color: VayrenPalette.muted;
+                    font-size: VayrenDesign.fs-label;
+                    font-weight: 700;
+                    letter-spacing: 0.6px;
+                }
             if root.brokers.length == 0: VEmptyState {
                 title: "No brokers registered";
                 detail: "The backend reported no broker venues.";
@@ -603,7 +736,99 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                 }
             }
 
+            Rectangle { height: VayrenDesign.sp-sm; background: transparent; }
+
+            // ── CANDLE DATA HEALTH (Compact System Card) ──
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "CANDLE DATA HEALTH";
+                    color: VayrenPalette.muted;
+                    font-size: VayrenDesign.fs-label;
+                    font-weight: 700;
+                    letter-spacing: 0.6px;
+                }
+                Text {
+                    text: root.candle-health.loading ? "SYNCING" : root.candle-health.overall-state;
+                    color: root.candle-health.overall-tone == 1 ? VayrenPalette.pos
+                        : root.candle-health.overall-tone == 2 ? VayrenPalette.amber
+                        : root.candle-health.overall-tone == 3 ? VayrenPalette.neg
+                        : VayrenPalette.muted;
+                    font-size: VayrenDesign.fs-label;
+                    font-weight: 700;
+                }
+            }
+
+            Rectangle {
+                border-radius: VayrenDesign.radius-lg;
+                background: VayrenPalette.bg2;
+                border-width: 1px;
+                border-color: root.candle-health.overall-tone == 3 ? VayrenPalette.neg
+                    : root.candle-health.overall-tone == 2 ? VayrenPalette.amber
+                    : root.candle-health.overall-tone == 1 ? VayrenPalette.pos
+                    : VayrenPalette.hairline;
+
+                VerticalLayout {
+                    padding: VayrenDesign.sp-md;
+                    spacing: VayrenDesign.sp-sm;
+
+                    HorizontalLayout {
+                        spacing: VayrenDesign.sp-sm;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            VStatusDot { tone: root.candle-health.overall-tone; }
+                        }
+                        Text {
+                            text: root.candle-health.selected-summary != ""
+                                ? root.candle-health.selected-summary
+                                : (root.candle-health.selected-count + " selected · " + root.candle-health.total-missing-slots + " gaps");
+                            color: VayrenPalette.text;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+
+                    Text {
+                        text: "Alerts: " + root.candle-health-alerts.length + " · Unacked: " + root.candle-health.ec2-unacked-rows + (root.candle-health.scan-duration-label != "" ? (" · " + root.candle-health.scan-duration-label) : "");
+                        color: root.candle-health-alerts.length > 0 ? VayrenPalette.amber : VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.candle-health.backup-summary;
+                        color: root.candle-health.has-verified-backup ? VayrenPalette.muted : VayrenPalette.amber;
+                        font-size: VayrenDesign.fs-label;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: VayrenDesign.sp-sm;
+                        VButton {
+                            label: "HEALTH & BACKUP";
+                            variant: 1;
+                            horizontal-stretch: 1;
+                            clicked => {
+                                root.candle-health-open = true;
+                                root.candle-health-refresh(false);
+                            }
+                        }
+                        VButton {
+                            label: root.candle-health.loading ? "..." : "↻";
+                            variant: 2;
+                            enabled: !root.candle-health.loading;
+                            clicked => { root.candle-health-refresh(false); }
+                        }
+                    }
+                }
+            }
+
             Rectangle { vertical-stretch: 1; background: transparent; }
+            }
         }
 
         // ── MAIN: connection workspace card ──
@@ -1308,6 +1533,384 @@ field-input := TextInput {
                             Rectangle { vertical-stretch: 1; background: transparent; }
 
                             // COPY DETAILS + REMOVE BROKER footer removed by request.
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── CANDLE DATA HEALTH, BACKUPS & CONTROLLED RESTORE DRAWER ──
+    if root.candle-health-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: VayrenPalette.bg;
+            opacity: 0.85;
+            TouchArea {
+                clicked => { root.candle-health-open = false; }
+            }
+        }
+
+        Rectangle {
+            width: Math.min(960px, parent.width - 48px);
+            height: Math.min(620px, parent.height - 40px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: VayrenDesign.radius-lg;
+            background: VayrenPalette.surface;
+            border-width: 1px;
+            border-color: VayrenPalette.hairline;
+
+            // Block background backdrop dismiss clicks inside the panel.
+            TouchArea {}
+
+            VerticalLayout {
+                padding: VayrenDesign.sp-lg;
+                spacing: VayrenDesign.sp-md;
+
+                // Modal header
+                HorizontalLayout {
+                    spacing: VayrenDesign.sp-md;
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: VayrenDesign.sp-sm;
+                        alignment: start;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            VStatusDot { tone: root.candle-health.overall-tone; }
+                        }
+                        Text {
+                            text: "CANDLE DATA HEALTH & BACKUPS";
+                            color: VayrenPalette.text-bright;
+                            font-size: VayrenDesign.fs-title;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            height: 24px;
+                            border-radius: 12px;
+                            background: root.candle-health.overall-tone == 1 ? VayrenPalette.pos-dim
+                                : root.candle-health.overall-tone == 2 ? VayrenPalette.warn-dim
+                                : root.candle-health.overall-tone == 3 ? VayrenPalette.neg-dim
+                                : VayrenPalette.bg2;
+                            border-width: 1px;
+                            border-color: root.candle-health.overall-tone == 1 ? VayrenPalette.pos
+                                : root.candle-health.overall-tone == 2 ? VayrenPalette.amber
+                                : root.candle-health.overall-tone == 3 ? VayrenPalette.neg
+                                : VayrenPalette.hairline;
+                            HorizontalLayout {
+                                padding-left: VayrenDesign.sp-md;
+                                padding-right: VayrenDesign.sp-md;
+                                Text {
+                                    text: root.candle-health.overall-state + (root.candle-health.zero-gaps-verified ? " · 0 GAPS VERIFIED" : "");
+                                    color: root.candle-health.overall-tone == 1 ? VayrenPalette.pos
+                                        : root.candle-health.overall-tone == 2 ? VayrenPalette.amber
+                                        : root.candle-health.overall-tone == 3 ? VayrenPalette.neg
+                                        : VayrenPalette.muted;
+                                    font-size: VayrenDesign.fs-label;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: VayrenDesign.sp-sm;
+                        VButton {
+                            label: root.candle-health.loading ? "REFRESHING…" : "REFRESH";
+                            variant: 1;
+                            enabled: !root.candle-health.loading;
+                            clicked => { root.candle-health-refresh(false); }
+                        }
+                        VButton {
+                            label: "CLOSE";
+                            variant: 2;
+                            clicked => { root.candle-health-open = false; }
+                        }
+                    }
+                }
+
+                // Live trading isolation banner + top summary metrics
+                Rectangle {
+                    border-radius: VayrenDesign.radius;
+                    background: VayrenPalette.bg1;
+                    border-width: 1px;
+                    border-color: VayrenPalette.hairline;
+                    VerticalLayout {
+                        padding: VayrenDesign.sp-md;
+                        spacing: VayrenDesign.sp-xs;
+                        Text {
+                            text: root.candle-health.live-isolation-note + "  |  Local Store: " + root.candle-health.data-dir + " (" + root.candle-health.scanned-db-count + " scanned)";
+                            color: VayrenPalette.accent;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Checked: " + root.candle-health.checked-range-label + " · FYERS floor: " + root.candle-health.fyers-floor + " · Last verified: " + root.candle-health.last-verified-candle + " · Missing slots: " + root.candle-health.total-missing-slots + (root.candle-health.oldest-gap != "" ? (" (oldest " + root.candle-health.oldest-gap + ")") : "");
+                            color: VayrenPalette.text;
+                            font-size: VayrenDesign.fs-label;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "EC2 Buffer: " + root.candle-health.ec2-buffer-summary + " · Unacked: " + root.candle-health.ec2-unacked-rows + (root.candle-health.oldest-unacked != "" ? (" (oldest " + root.candle-health.oldest-unacked + ")") : "") + " · Sync lag: " + root.candle-health.sync-lag-label + " · Feed: " + root.candle-health.broker-feed-label;
+                            color: VayrenPalette.muted;
+                            font-size: VayrenDesign.fs-label;
+                            wrap: word-wrap;
+                        }
+                        if root.candle-health.last-error != "": Text {
+                            text: "Last error: " + root.candle-health.last-error;
+                            color: VayrenPalette.neg;
+                            font-size: VayrenDesign.fs-label;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.candle-health.action-feedback != "": Rectangle {
+                    border-radius: VayrenDesign.radius;
+                    background: root.candle-health.action-ok ? VayrenPalette.pos-dim : VayrenPalette.neg-dim;
+                    border-width: 1px;
+                    border-color: root.candle-health.action-ok ? VayrenPalette.pos : VayrenPalette.neg;
+                    HorizontalLayout {
+                        padding: VayrenDesign.sp-md;
+                        Text {
+                            text: root.candle-health.action-feedback;
+                            color: VayrenPalette.text-bright;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Scrollable body
+                ScrollView {
+                    vertical-stretch: 1;
+                    viewport-width: self.width - 14px;
+                    horizontal-scrollbar-policy: always-off;
+
+                    VerticalLayout {
+                        width: parent.viewport-width;
+                        spacing: VayrenDesign.sp-lg;
+                        alignment: start;
+
+                        // 1. Pipeline Stage Ownership
+                        Text {
+                            text: "PIPELINE STAGES (OWNERSHIP & ERROR SOURCE)";
+                            color: VayrenPalette.muted;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 700;
+                        }
+                        VerticalLayout {
+                            spacing: VayrenDesign.sp-sm;
+                            for st in root.candle-health-stages: Rectangle {
+                                border-radius: VayrenDesign.radius;
+                                background: VayrenPalette.bg1;
+                                border-width: 1px;
+                                border-color: VayrenPalette.hairline;
+                                VerticalLayout {
+                                    padding: VayrenDesign.sp-sm;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: VayrenDesign.sp-md;
+                                        Text {
+                                            text: st.name + " (" + st.owner + ")";
+                                            color: VayrenPalette.text;
+                                            font-size: VayrenDesign.fs-label;
+                                            font-weight: 700;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Text {
+                                            text: st.status + " · pending=" + st.pending-gaps;
+                                            color: st.tone == 1 ? VayrenPalette.pos
+                                                : st.tone == 2 ? VayrenPalette.amber
+                                                : st.tone == 3 ? VayrenPalette.neg
+                                                : VayrenPalette.muted;
+                                            font-size: VayrenDesign.fs-label;
+                                            font-weight: 700;
+                                        }
+                                    }
+                                    Text {
+                                        text: "Event: " + st.last-event-time + " · Verified: " + st.last-verified-candle + (st.error_source != "" ? (" · Source: " + st.error_source) : "");
+                                        color: st.error_source != "" ? VayrenPalette.amber : VayrenPalette.muted;
+                                        font-size: VayrenDesign.fs-label;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Deduplicated Actionable Alerts
+                        Text {
+                            text: "ACTIVE ALERTS (" + root.candle-health-alerts.length + ")";
+                            color: VayrenPalette.muted;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 700;
+                        }
+                        if root.candle-health-alerts.length == 0: Text {
+                            text: "No active alerts.";
+                            color: VayrenPalette.pos;
+                            font-size: VayrenDesign.fs-label;
+                        }
+                        VerticalLayout {
+                            spacing: VayrenDesign.sp-sm;
+                            for al in root.candle-health-alerts: Rectangle {
+                                border-radius: VayrenDesign.radius;
+                                background: al.severity == "CRITICAL" ? VayrenPalette.neg-dim : VayrenPalette.warn-dim;
+                                border-width: 1px;
+                                border-color: al.severity == "CRITICAL" ? VayrenPalette.neg : VayrenPalette.amber;
+                                VerticalLayout {
+                                    padding: VayrenDesign.sp-md;
+                                    spacing: 2px;
+                                    Text {
+                                        text: "[" + al.severity + "] " + al.code + (al.symbol != "" ? (" · " + al.symbol) : "") + " (×" + al.occurrences + ", since " + al.first-seen-at + ")";
+                                        color: VayrenPalette.text-bright;
+                                        font-size: VayrenDesign.fs-label;
+                                        font-weight: 700;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: al.evidence + " → Next: " + al.next-action;
+                                        color: VayrenPalette.text;
+                                        font-size: VayrenDesign.fs-label;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Verified SQLite Backups & Controlled Restore
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "LOCAL SQLITE BACKUPS & CONTROLLED RESTORE (" + root.candle-health-backups.length + ")";
+                                color: VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            HorizontalLayout {
+                                spacing: VayrenDesign.sp-sm;
+                                VButton {
+                                    label: "BACKUP SELECTED";
+                                    variant: 0;
+                                    enabled: !root.candle-health.loading;
+                                    clicked => { root.candle-backup-run("selected"); }
+                                }
+                                VButton {
+                                    label: "BACKUP ALL";
+                                    variant: 2;
+                                    enabled: !root.candle-health.loading;
+                                    clicked => { root.candle-backup-run("all"); }
+                                }
+                            }
+                        }
+                        if root.candle-health.preview-ready: Rectangle {
+                            border-radius: VayrenDesign.radius;
+                            background: root.candle-health.preview-can-restore ? VayrenPalette.warn-dim : VayrenPalette.neg-dim;
+                            border-width: 1px;
+                            border-color: root.candle-health.preview-can-restore ? VayrenPalette.amber : VayrenPalette.neg;
+                            VerticalLayout {
+                                padding: VayrenDesign.sp-md;
+                                spacing: VayrenDesign.sp-sm;
+                                Text {
+                                    text: root.candle-health.preview-summary-line;
+                                    color: VayrenPalette.text-bright;
+                                    font-size: VayrenDesign.fs-label;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: VayrenDesign.sp-sm;
+                                    VButton {
+                                        label: "CONFIRM RESTORE (ATOMIC + ROLLBACK)";
+                                        variant: 3;
+                                        enabled: root.candle-health.preview-can-restore && !root.candle-health.loading;
+                                        clicked => { root.candle-restore-execute(root.candle-health.preview-backup-id, true); }
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: VayrenDesign.sp-sm;
+                            for bk in root.candle-health-backups: Rectangle {
+                                border-radius: VayrenDesign.radius;
+                                background: VayrenPalette.bg1;
+                                border-width: 1px;
+                                border-color: bk.verified ? VayrenPalette.hairline : VayrenPalette.neg;
+                                HorizontalLayout {
+                                    padding: VayrenDesign.sp-sm;
+                                    spacing: VayrenDesign.sp-md;
+                                    Text {
+                                        text: bk.backup-id + " · " + bk.scope + " · " + bk.db-count + " DBs (" + bk.size-label + ") · " + (bk.verified ? "VERIFIED" : "UNVERIFIED");
+                                        color: bk.verified ? VayrenPalette.text : VayrenPalette.neg;
+                                        font-size: VayrenDesign.fs-label;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                    VButton {
+                                        label: "DRY-RUN RESTORE";
+                                        variant: 2;
+                                        enabled: bk.verified && !root.candle-health.loading;
+                                        clicked => { root.candle-restore-preview(bk.backup-id); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Per-Symbol Status
+                        Text {
+                            text: "SELECTED STOCKS (" + root.candle-health-symbols.length + ")";
+                            color: VayrenPalette.muted;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 700;
+                        }
+                        VerticalLayout {
+                            spacing: VayrenDesign.sp-xs;
+                            for sym in root.candle-health-symbols: Rectangle {
+                                border-radius: VayrenDesign.radius;
+                                background: VayrenPalette.bg1;
+                                border-width: 1px;
+                                border-color: VayrenPalette.hairline-soft;
+                                HorizontalLayout {
+                                    padding: VayrenDesign.sp-sm;
+                                    spacing: VayrenDesign.sp-md;
+                                    Text {
+                                        text: sym.symbol;
+                                        width: 110px;
+                                        color: VayrenPalette.text-bright;
+                                        font-size: VayrenDesign.fs-label;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: sym.last-verified-candle + " · " + sym.interval-status + " · gaps=" + sym.missing-slots-count + (sym.oldest-gap != "" ? (" (" + sym.oldest-gap + ")") : "");
+                                        color: VayrenPalette.muted;
+                                        font-size: VayrenDesign.fs-label;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: sym.status;
+                                        color: sym.tone == 1 ? VayrenPalette.pos
+                                            : sym.tone == 2 ? VayrenPalette.amber
+                                            : sym.tone == 3 ? VayrenPalette.neg
+                                            : VayrenPalette.muted;
+                                        font-size: VayrenDesign.fs-label;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

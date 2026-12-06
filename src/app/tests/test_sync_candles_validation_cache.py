@@ -64,10 +64,20 @@ class FakeManager:
         return self.adapter
 
 
-def _rows(close: float = 100.0, count: int = 3) -> list[tuple]:
-    base = 1_790_000_000
+def _rows(close: float = 100.0, count: int = 4) -> list[tuple]:
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    base_dt = datetime(2026, 9, 22, 9, 15, tzinfo=ist)
     return [
-        (base + 1800 * i, close - 1.0, close + 2.0, close - 2.0, close + i, 10 * (i + 1))
+        (
+            int((base_dt + timedelta(minutes=15 * i)).timestamp()),
+            close - 1.0,
+            close + 2.0,
+            close - 2.0,
+            close + i,
+            10 * (i + 1),
+        )
         for i in range(count)
     ]
 
@@ -96,7 +106,7 @@ def _prime_store(dirs: tuple[str, str], adapter: FakeAdapter) -> None:
     rule is "this store exists but cannot serve this symbol", not "store is
     empty". KAYNES stands in for the already-synced neighbour.
     """
-    report = sync_candles(dirs[0], ["NSE:KAYNES"], FakeManager(adapter), timeframe="30m", days=30)
+    report = sync_candles(dirs[0], ["NSE:KAYNES"], FakeManager(adapter), timeframe="15m", days=30)
     assert report["written_total"] > 0
     assert "KAYNES" in _service(dirs)._repository.list_symbols()
 
@@ -127,7 +137,7 @@ def _configure_zeel(dirs: tuple[str, str]) -> Any:
 
 def _sync(dirs: tuple[str, str], manager: FakeManager) -> dict[str, Any]:
     snap = headless._live_action(
-        dirs[0], dirs[1], {"action": "sync_candles", "timeframe": "30m", "days": 30}, manager
+        dirs[0], dirs[1], {"action": "sync_candles", "timeframe": "15m", "days": 30}, manager
     )
     assert "candle_sync" in snap
     return dict(snap["candle_sync"])

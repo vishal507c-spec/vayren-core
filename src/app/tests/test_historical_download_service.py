@@ -58,6 +58,85 @@ def service(tmp_path: Path) -> HistoricalDownloadService:
     return created
 
 
+def _seed_complete_range_db(
+    path: Path,
+    start_d: date,
+    end_d: date,
+    *,
+    listing_start: date | None = None,
+    now_ist: datetime | None = None,
+    price: float = 100.0,
+) -> int:
+    """Seed every closed 15m session slot across ``start_d..end_d``."""
+    from datetime import timedelta
+
+    from data import candle_store
+
+    cutoff = now_ist or datetime(end_d.year, end_d.month, end_d.day, 23, 59, 0)
+    rows: list[tuple[str, float, float, float, float, int]] = []
+    cur = start_d
+    while cur <= end_d:
+        slots, _special = candle_store.expected_closed_15m_slots_for_day(cur, now_ist=cutoff)
+        for stamp in slots:
+            rows.append((stamp, price, price + 1.0, price - 1.0, price + 0.5, 50))
+        cur += timedelta(days=1)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ohlcv (candle_time TEXT PRIMARY KEY, open REAL, "
+            "high REAL, low REAL, close REAL, volume INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS history_boundaries (boundary_type TEXT PRIMARY KEY, "
+            "boundary_date TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 1, "
+            "verified_at TEXT NOT NULL)"
+        )
+        conn.executemany("INSERT OR IGNORE INTO ohlcv VALUES (?, ?, ?, ?, ?, ?)", rows)
+        if listing_start is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO history_boundaries VALUES ('LISTING_START', ?, 1, 'seed')",
+                (listing_start.isoformat(),),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO history_boundaries VALUES ('CHECKPOINT_15m', 'seed', 0, 'now')"
+        )
+        conn.commit()
+    return len(rows)
+
+
+def _build_complete_candles(
+    start: datetime,
+    end: datetime,
+    *,
+    base_price: float = 100.0,
+    now_ist: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Generate valid closed 15m broker candles across ``start..end``."""
+    from datetime import timedelta
+
+    from data import candle_store
+
+    cutoff = now_ist or datetime(end.year, end.month, end.day, 23, 59, 0)
+    out: list[dict[str, Any]] = []
+    cur = start.date()
+    while cur <= end.date():
+        slots, _special = candle_store.expected_closed_15m_slots_for_day(cur, now_ist=cutoff)
+        for stamp in slots:
+            dt = datetime.fromisoformat(stamp)
+            if start <= dt <= end:
+                out.append(
+                    {
+                        "date": dt,
+                        "open": base_price,
+                        "high": base_price + 1.5,
+                        "low": base_price - 1.0,
+                        "close": base_price + 0.5,
+                        "volume": 250,
+                    }
+                )
+        cur += timedelta(days=1)
+    return out
+
+
 def test_snapshot_matches_the_rust_download_contract(service: HistoricalDownloadService) -> None:
     snap = service.snapshot()
     for key in (
@@ -77,7 +156,7 @@ def test_snapshot_matches_the_rust_download_contract(service: HistoricalDownload
     assert "brokers" not in snap
     assert "broker_index" not in snap
     assert "credentials" not in snap
-    assert snap["interval_items"] == ["1m", "5m", "15m", "30m", "1h"]
+    assert snap["interval_items"] == ["15m"]
     assert snap["universe"] == ["KAYNES", "KEC", "ZEEL"]
     assert snap["selected"] == []
     assert set(snap["plan"]) == {
@@ -100,8 +179,10 @@ def test_selection_and_interval_wires_update_the_snapshot(
     assert service.snapshot()["selected"] == ["KAYNES", "KEC", "ZEEL"]
     service.handle_wire("dl:select:ZEEL")
     assert service.snapshot()["selected"] == ["KAYNES", "KEC"]
-    service.handle_wire("dl:interval:3")
-    assert service.snapshot()["interval_index"] == 3
+    assert service.handle_wire("dl:interval:0")["ok"] is True
+    assert service.snapshot()["interval_index"] == 0
+    assert service.handle_wire("dl:interval:3")["ok"] is False
+    assert service.snapshot()["interval_index"] == 0
     service.handle_wire("dl:clear-all")
     assert service.snapshot()["selected"] == []
 
@@ -272,7 +353,8 @@ def test_start_runs_preserved_engine_with_ui_selection(
     progress: list[dict] = []
     service.set_progress_emitter(progress.append)
     service.handle_wire("dl:select:KEC")
-    service.handle_wire("dl:interval:1")
+    assert service.handle_wire("dl:interval:1")["ok"] is False
+    assert service.handle_wire("dl:interval:0")["ok"] is True
 
     # Seed the exact requested window so the post-run verification is honest
     # proof (the engine's "complete" message alone is not).
@@ -283,11 +365,22 @@ def test_start_runs_preserved_engine_with_ui_selection(
             "CREATE TABLE IF NOT EXISTS ohlcv (candle_time TEXT PRIMARY KEY, open REAL NOT NULL, "
             "high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume INTEGER NOT NULL)"
         )
-        for ts in (req_from, req_to):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS history_boundaries (boundary_type TEXT PRIMARY KEY, "
+            "boundary_date TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 1, "
+            "verified_at TEXT NOT NULL)"
+        )
+        for ts in (
+            req_from.replace(hour=9, minute=15, second=0, microsecond=0),
+            req_to.replace(hour=15, minute=15, second=0, microsecond=0),
+        ):
             conn.execute(
                 "INSERT OR REPLACE INTO ohlcv VALUES (?, 1, 1, 1, 1, 1)",
                 (ts.strftime("%Y-%m-%d %H:%M:%S"),),
             )
+        conn.execute(
+            "INSERT OR REPLACE INTO history_boundaries VALUES ('CHECKPOINT_15m', 'seed', 0, 'now')"
+        )
 
     original = (engine_module.DATA_FOLDER, engine_module.LOCK_FILE, engine_module.SYMBOLS_CSV)
     built: list[str] = []
@@ -315,7 +408,7 @@ def test_start_runs_preserved_engine_with_ui_selection(
 
     with symbols_csv.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
-    assert rows == [{"trading_symbol": "KEC", "interval": "5minute"}]
+    assert rows == [{"trading_symbol": "KEC", "interval": "15minute"}]
 
     # The engine thread is a daemon; wait briefly for its no-op run to finish.
     import time
@@ -765,15 +858,12 @@ def test_local_first_only_supported_missing_range_requested(
 
     _patch_fast_engine(monkeypatch, tmp_path)
     symbol = "CAPSYM"
-    with sqlite3.connect(tmp_path / f"{symbol}.db") as conn:
-        conn.execute(
-            "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
-            "low REAL, close REAL, volume INTEGER)"
-        )
-        conn.executemany(
-            "INSERT INTO ohlcv VALUES (?, 100.0, 101.0, 99.0, 100.5, 50)",
-            [("2017-07-03 09:15:00",), ("2018-12-31 15:15:00",)],
-        )
+    _seed_complete_range_db(
+        tmp_path / f"{symbol}.db",
+        date(2017, 7, 3),
+        date(2018, 12, 31),
+        now_ist=datetime(2026, 12, 6, 16, 0),
+    )
 
     fetched: list[tuple[datetime, datetime]] = []
 
@@ -785,16 +875,9 @@ def test_local_first_only_supported_missing_range_requested(
             self, _sym: str, _iv: str, start: datetime, end: datetime
         ) -> list[dict[str, Any]]:
             fetched.append((start, end))
-            return [
-                {
-                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
-                    "open": 101.0,
-                    "high": 102.0,
-                    "low": 100.0,
-                    "close": 101.5,
-                    "volume": 60,
-                }
-            ]
+            return _build_complete_candles(
+                start, end, base_price=101.0, now_ist=datetime(2026, 12, 6, 16, 0)
+            )
 
     class _CapMgr(_Manager):
         def read_only_adapter(self, _broker_id: str) -> Any:
@@ -1109,8 +1192,6 @@ def test_active_broker_switch_even_when_old_connected_aborts_safely(tmp_path: Pa
 def test_cancel_and_restart_via_service_resumes_from_committed_candles(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import timedelta
-
     monkeypatch.setattr(engine_module, "DATA_FOLDER", str(tmp_path))
     monkeypatch.setattr(engine_module, "CHUNK_DELAY_MIN", 0.0)
     monkeypatch.setattr(engine_module, "CHUNK_DELAY_MAX", 0.0)
@@ -1140,7 +1221,7 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
                 first_chunk_committed.set()
                 return [
                     {
-                        "date": start + timedelta(hours=9, minutes=15),
+                        "date": start.replace(hour=9, minute=15, second=0, microsecond=0),
                         "open": 50.0,
                         "high": 52.0,
                         "low": 49.0,
@@ -1152,7 +1233,7 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
             bar_day = end.replace(hour=15, minute=15, second=0, microsecond=0)
             return [
                 {
-                    "date": start + timedelta(hours=9, minutes=15),
+                    "date": start.replace(hour=9, minute=15, second=0, microsecond=0),
                     "open": 51.0,
                     "high": 53.0,
                     "low": 50.0,
@@ -1233,27 +1314,23 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
     monkeypatch.setattr(engine_module, "_jitter_sleep", lambda *_a, **_kw: True)
 
     today = _freeze_clock(monkeypatch)
-    prior_day = today - timedelta(days=10)
-    head_day = today - timedelta(days=28)
+    head_day = today.date() - timedelta(days=30)
+    prev_day = today.date() - timedelta(days=1)
 
     db_file = tmp_path / "AAATECH.db"
-    with sqlite3.connect(db_file) as conn:
-        conn.execute(
-            "CREATE TABLE ohlcv ("
-            "candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
-            "low REAL, close REAL, volume INTEGER)"
-        )
-        conn.execute(
-            "INSERT INTO ohlcv VALUES (?, 90.0, 91.0, 89.0, 90.5, 100)",
-            ((prior_day + timedelta(hours=9, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
-        )
-        conn.execute(
-            "INSERT INTO ohlcv VALUES (?, 90.5, 92.0, 90.0, 91.5, 120)",
-            ((head_day + timedelta(hours=9, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
-        )
-        conn.commit()
-    with sqlite3.connect(db_file) as conn:
-        rows_before = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
+    rows_before = _seed_complete_range_db(
+        db_file,
+        head_day,
+        prev_day,
+        now_ist=today,
+        price=90.0,
+    )
+    tail_candles = _build_complete_candles(
+        today.replace(hour=0, minute=0, second=0, microsecond=0),
+        today.replace(hour=23, minute=59, second=59, microsecond=0),
+        base_price=94.0,
+        now_ist=today,
+    )
 
     class _HeadlessAdapter:
         def resolve_nse_symbols(self, symbols):
@@ -1269,26 +1346,15 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
             ]
 
         def fetch_candles(self, _symbol, _interval, start, end):
-            _ = start
-            # Include 1 duplicate already in DB + 1 new candle in missing tail.
-            return [
-                {
-                    "date": prior_day + timedelta(hours=9, minutes=15),
-                    "open": 90.0,
-                    "high": 91.0,
-                    "low": 89.0,
-                    "close": 90.5,
-                    "volume": 100,
-                },
-                {
-                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
-                    "open": 94.0,
-                    "high": 95.5,
-                    "low": 93.5,
-                    "close": 95.0,
-                    "volume": 250,
-                },
-            ]
+            _ = (start, end)
+            # Include overlapping existing bars from prev_day + new tail bars for today.
+            overlap_bars = _build_complete_candles(
+                datetime.combine(prev_day, datetime.min.time()),
+                datetime.combine(prev_day, datetime.max.time()),
+                base_price=90.0,
+                now_ist=today,
+            )
+            return overlap_bars + tail_candles
 
     class _HeadlessMgr(_Manager):
         def read_only_adapter(self, _broker_id: str) -> Any:
@@ -1303,7 +1369,7 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
         svc.set_progress_emitter(progress.append)
 
         assert headless._download_action({"action": "dl:select:AAATECH"})["outcome"]["ok"] is True
-        assert headless._download_action({"action": "dl:interval:2"})["outcome"]["ok"] is True
+        assert headless._download_action({"action": "dl:interval:0"})["outcome"]["ok"] is True
         assert headless._download_action({"action": "dl:quick:1M"})["outcome"]["ok"] is True
         assert headless._download_action({"action": "dl:coverage"})["outcome"]["ok"] is True
         dl_res = headless._download_action({"action": "dl:download"})
@@ -1314,13 +1380,13 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
         final_snap = svc.snapshot()
         with sqlite3.connect(db_file) as conn:
             rows_after = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
-        assert rows_before == 2
-        assert rows_after == 3
+        assert rows_before > 0
+        assert rows_after == rows_before + len(tail_candles)
         assert final_snap["status"]["mode"] == "complete"
         assert final_snap["status"]["run_broker"] == "FYERS"
         assert final_snap["status"]["run_symbol"] == "AAATECH"
         assert final_snap["status"]["run_interval"] == "15m"
-        assert final_snap["status"]["run_rows"] == "1"  # duplicate ignored!
+        assert final_snap["status"]["run_rows"] == str(len(tail_candles))  # duplicates ignored!
     finally:
         headless._DOWNLOAD_SERVICE = orig_service
 
@@ -1342,25 +1408,16 @@ def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_ra
     monkeypatch.setattr(engine, "SYMBOL_DELAY_MAX", 0.0)
     monkeypatch.setattr(engine, "MIN_INTER_CALL_SECONDS", 0.0)
 
+    _freeze_clock(monkeypatch)
     symbol = "ACUTAAS"
     db_file = tmp_path / f"{symbol}.db"
-    with sqlite3.connect(db_file) as conn:
-        conn.execute(
-            "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
-            "low REAL, close REAL, volume INTEGER)"
-        )
-        conn.execute(
-            "CREATE TABLE history_boundaries (boundary_type TEXT PRIMARY KEY, "
-            "boundary_date TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 1, "
-            "verified_at TEXT NOT NULL)"
-        )
-        conn.executemany(
-            "INSERT INTO ohlcv VALUES (?, 100.0, 102.0, 99.0, 101.0, 500)",
-            [("2021-09-14 09:15:00",), ("2026-06-08 15:15:00",)],
-        )
-        conn.execute(
-            "INSERT INTO history_boundaries VALUES ('LISTING_START', '2021-09-14', 1, '2026-06-08')"
-        )
+    rows_seeded = _seed_complete_range_db(
+        db_file,
+        date(2021, 9, 14),
+        date(2026, 6, 8),
+        listing_start=date(2021, 9, 14),
+        now_ist=_FIXED_NOW,
+    )
 
     fetched_windows: list[tuple[datetime, datetime]] = []
 
@@ -1372,16 +1429,7 @@ def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_ra
             self, _symbol: str, _interval: str, start: datetime, end: datetime
         ) -> list[dict[str, Any]]:
             fetched_windows.append((start, end))
-            return [
-                {
-                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
-                    "open": 105.0,
-                    "high": 106.0,
-                    "low": 104.0,
-                    "close": 105.5,
-                    "volume": 300,
-                }
-            ]
+            return _build_complete_candles(start, end, base_price=105.0, now_ist=_FIXED_NOW)
 
     class _Mgr(_Manager):
         def read_only_adapter(self, _broker_id: str) -> Any:
@@ -1390,12 +1438,12 @@ def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_ra
     svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc.refresh_universe([symbol])
     svc.handle_wire(f"dl:select:{symbol}")
-    svc.handle_wire("dl:interval:2")  # 15m
+    svc.handle_wire("dl:interval:0")  # 15m
 
     # 1) Plan keeps the user request; local DB facts stay in their own field.
     snap = svc.snapshot()
     plan = snap["plan"]
-    assert plan["rows"] == "2 saved"
+    assert plan["rows"] == f"{rows_seeded:,} saved"
     assert plan["range"] == snap["requested_range"]
     assert "14 Sep 2021" not in plan["range"]
     assert "14 Sep 2021" in snap["local_coverage"]
@@ -1409,7 +1457,7 @@ def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_ra
     assert cov_status["cov_interval"] == "15m"
     assert "Requested:" in cov_status["cov_range"]
     assert "14 Sep 2021" not in cov_status["cov_range"]
-    assert cov_status["cov_rows"] == "2 candles in selected range"
+    assert cov_status["cov_rows"] == f"{rows_seeded:,} candles in selected range"
     assert "14 Sep 2021" in cov_status["cov_coverage"]
     assert "08 Jun 2026" in cov_status["cov_coverage"]
 
@@ -1417,7 +1465,7 @@ def test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_ra
     progress: list[dict[str, Any]] = []
     svc.set_progress_emitter(progress.append)
     assert svc.start()["ok"] is True
-    for _ in range(100):
+    for _ in range(300):
         if progress and progress[-1].get("kind") == "done":
             break
         time.sleep(0.05)
@@ -1455,7 +1503,7 @@ def test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback(
     assert svc._broker_is_remote is True
 
 
-def _wait_done(progress: list[dict[str, Any]], timeout_s: float = 5.0) -> dict[str, Any]:
+def _wait_done(progress: list[dict[str, Any]], timeout_s: float = 15.0) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         for entry in reversed(progress):
@@ -1562,28 +1610,19 @@ def test_active_watchlist_scopes_22_symbols_never_loads_3154_and_keeps_all_symbo
 def test_complete_local_db_causes_zero_broker_requests(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = _freeze_clock(monkeypatch)
     target_min = today - timedelta(days=30)
 
     for sym in ("SYM1", "SYM2"):
-        db_file = tmp_path / f"{sym}.db"
-        with sqlite3.connect(db_file) as conn:
-            conn.execute(
-                "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, "
-                "high REAL, low REAL, close REAL, volume INTEGER)"
-            )
-            conn.execute(
-                "INSERT INTO ohlcv VALUES (?, 100.0, 101.0, 99.0, 100.5, 50)",
-                ((target_min + timedelta(hours=9, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
-            )
-            conn.execute(
-                "INSERT INTO ohlcv VALUES (?, 101.0, 102.0, 100.0, 101.5, 60)",
-                ((today + timedelta(hours=15, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
-            )
-            conn.commit()
+        _seed_complete_range_db(
+            tmp_path / f"{sym}.db",
+            target_min.date(),
+            today.date(),
+            now_ist=today,
+        )
 
     broker_calls: list[tuple[str, Any]] = []
 
@@ -1634,37 +1673,23 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
     today = _freeze_clock(monkeypatch)
     target_min = today - timedelta(days=40)
     existing_last = today - timedelta(days=10)
-    # The tail bar must land on a real, non-excluded trading day: an excluded
-    # session is never committed, so it could never advance the DB.
-    from data.candle_policy import is_excluded
-
-    tail_day = today
-    while is_excluded(tail_day) or tail_day.weekday() >= 5:
-        tail_day -= timedelta(days=1)
+    while existing_last.weekday() >= 5:
+        existing_last -= timedelta(days=1)
 
     db_file = tmp_path / "PARTSYM.db"
-    with sqlite3.connect(db_file) as conn:
-        conn.execute(
-            "CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY, open REAL, "
-            "high REAL, low REAL, close REAL, volume INTEGER)"
-        )
-        conn.execute(
-            "CREATE TABLE history_boundaries (boundary_type TEXT PRIMARY KEY, "
-            "boundary_date TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 1, "
-            "verified_at TEXT NOT NULL)"
-        )
-        conn.executemany(
-            "INSERT INTO ohlcv VALUES (?, 100.0, 101.0, 99.0, 100.5, 50)",
-            [
-                ((target_min + timedelta(hours=9, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
-                ((existing_last + timedelta(hours=15, minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),),
-            ],
-        )
-        conn.execute(
-            "INSERT INTO history_boundaries VALUES ('LISTING_START', ?, 1, '2026-01-01')",
-            (target_min.date().isoformat(),),
-        )
-        conn.commit()
+    rows_before = _seed_complete_range_db(
+        db_file,
+        target_min.date(),
+        existing_last.date(),
+        listing_start=target_min.date(),
+        now_ist=today,
+    )
+    tail_expected = _build_complete_candles(
+        datetime.combine(existing_last.date() + timedelta(days=1), datetime.min.time()),
+        today.replace(hour=23, minute=59, second=59),
+        base_price=105.0,
+        now_ist=today,
+    )
 
     fetched: list[tuple[datetime, datetime]] = []
 
@@ -1676,25 +1701,12 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
             self, _sym: str, _iv: str, start: datetime, end: datetime
         ) -> list[dict[str, Any]]:
             fetched.append((start, end))
-            return [
-                # Intentional overlap duplicate with existing_last + new tail bar on today.
-                {
-                    "date": existing_last + timedelta(hours=15, minutes=15),
-                    "open": 100.0,
-                    "high": 101.0,
-                    "low": 99.0,
-                    "close": 100.5,
-                    "volume": 50,
-                },
-                {
-                    "date": tail_day + timedelta(hours=15, minutes=15),
-                    "open": 105.0,
-                    "high": 106.0,
-                    "low": 104.0,
-                    "close": 105.5,
-                    "volume": 200,
-                },
-            ]
+            overlap = _build_complete_candles(
+                datetime.combine(existing_last.date(), datetime.min.time()),
+                datetime.combine(existing_last.date(), datetime.max.time()),
+                now_ist=today,
+            )
+            return overlap + _build_complete_candles(start, end, base_price=105.0, now_ist=today)
 
     class _Mgr(_Manager):
         def read_only_adapter(self, _broker_id: str) -> Any:
@@ -1713,7 +1725,7 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
 
     with sqlite3.connect(db_file) as conn:
         rows_after_first = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
-    assert rows_after_first == 3  # no duplicates inserted
+    assert rows_after_first == rows_before + len(tail_expected)  # no duplicates inserted
 
     # Idempotent re-run must make 0 broker requests and keep exact row count.
     fetched.clear()
@@ -1722,7 +1734,7 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
     assert _wait_done(progress)["mode"] == "complete"
     assert fetched == []
     with sqlite3.connect(db_file) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == rows_after_first
 
 
 def test_crash_restart_resumes_from_last_checkpoint(
@@ -1731,6 +1743,7 @@ def test_crash_restart_resumes_from_last_checkpoint(
     from datetime import timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
+    today = _freeze_clock(monkeypatch)
 
     mode = {"fail_second": True}
     calls: list[tuple[datetime, datetime]] = []
@@ -1745,25 +1758,7 @@ def test_crash_restart_resumes_from_last_checkpoint(
             calls.append((start, end))
             if mode["fail_second"] and len(calls) >= 2:
                 raise ConnectionError("simulated process crash / link drop")
-            # Commit boundary bars inside requested chunk so earliest moves backward.
-            return [
-                {
-                    "date": start + timedelta(hours=9, minutes=15),
-                    "open": 100.0,
-                    "high": 101.0,
-                    "low": 99.0,
-                    "close": 100.5,
-                    "volume": 10,
-                },
-                {
-                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
-                    "open": 101.0,
-                    "high": 102.0,
-                    "low": 100.0,
-                    "close": 101.5,
-                    "volume": 20,
-                },
-            ]
+            return _build_complete_candles(start, end, now_ist=today)
 
     class _Mgr(_Manager):
         def read_only_adapter(self, _broker_id: str) -> Any:
@@ -1772,16 +1767,17 @@ def test_crash_restart_resumes_from_last_checkpoint(
     svc1 = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc1.refresh_universe(["CRASHSYM"])
     svc1.handle_wire("dl:select:CRASHSYM")
-    _set_range_days(svc1, 200)
+    _set_range_days(svc1, 200, today.date())
     prog1: list[dict[str, Any]] = []
     svc1.set_progress_emitter(prog1.append)
     assert svc1.start()["ok"] is True
     assert _wait_done(prog1)["mode"] == "failed"
 
     first_chunk_start = calls[0][0]
+    expected_first = len(_build_complete_candles(calls[0][0], calls[0][1], now_ist=today))
     db_file = tmp_path / "CRASHSYM.db"
     with sqlite3.connect(db_file) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == expected_first
         ckpt = conn.execute(
             "SELECT boundary_date, verified FROM history_boundaries "
             "WHERE boundary_type='CHECKPOINT_15m'"
@@ -1794,13 +1790,13 @@ def test_crash_restart_resumes_from_last_checkpoint(
             == 0
         )
 
-    # Fresh service simulates app restart and resumes older missing range.
+    # Fresh service simulates app restart: persisted selection is restored automatically.
     mode["fail_second"] = False
     calls.clear()
     svc2 = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc2.refresh_universe(["CRASHSYM"])
-    svc2.handle_wire("dl:select:CRASHSYM")
-    _set_range_days(svc2, 200)
+    assert svc2.snapshot()["selected"] == ["CRASHSYM"]
+    _set_range_days(svc2, 200, today.date())
     prog2: list[dict[str, Any]] = []
     svc2.set_progress_emitter(prog2.append)
     assert svc2.start()["ok"] is True
@@ -1955,29 +1951,12 @@ def test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts
             ]
 
         def fetch_candles(
-            self, symbol: str, _iv: str, _start: datetime, end: datetime
+            self, symbol: str, _iv: str, start: datetime, end: datetime
         ) -> list[dict[str, Any]]:
             requested_symbols.append(symbol)
             if state["fail_sym"] and symbol == "FAILSYM":
                 raise TimeoutError("broker read timed out")
-            return [
-                {
-                    "date": target_min + timedelta(hours=9, minutes=15),
-                    "open": 50.0,
-                    "high": 51.0,
-                    "low": 49.0,
-                    "close": 50.5,
-                    "volume": 100,
-                },
-                {
-                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
-                    "open": 51.0,
-                    "high": 52.0,
-                    "low": 50.0,
-                    "close": 51.5,
-                    "volume": 150,
-                },
-            ]
+            return _build_complete_candles(start, end, base_price=50.0, now_ist=today)
 
     class _Mgr(_Manager):
         def read_only_adapter(self, _broker_id: str) -> Any:
@@ -2004,12 +1983,19 @@ def test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts
     assert svc.handle_wire("dl:download")["ok"] is True
     assert _wait_done(prog1)["mode"] == "failed"
 
+    expected_good_rows = len(
+        _build_complete_candles(
+            target_min.replace(hour=0, minute=0, second=0, microsecond=0),
+            today.replace(hour=23, minute=59),
+            now_ist=today,
+        )
+    )
     snap_after_fail = svc.snapshot()
     assert snap_after_fail["remaining_symbols"] == ["FAILSYM"]
     assert "Network timeout" in snap_after_fail["status"]["last_error"]
     assert "FAILSYM" in snap_after_fail["status"]["last_error"]
     with sqlite3.connect(tmp_path / "GOODSYM.db") as conn:
-        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == expected_good_rows
 
     # Retry Remaining runs ONLY FAILSYM; GOODSYM makes 0 broker requests.
     requested_symbols.clear()
@@ -2043,6 +2029,13 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
     target_min = today - timedelta(days=30)
     monkeypatch.setattr(engine_module.FetchEngine, "ABORT_INFLIGHT_TIMEOUT_S", 0.25)
 
+    expected_1m_rows = len(
+        _build_complete_candles(
+            target_min.replace(hour=0, minute=0, second=0, microsecond=0),
+            today.replace(hour=23, minute=59),
+            now_ist=today,
+        )
+    )
     calls: list[str] = []
     block_evt = threading.Event()
     second_call_started = threading.Event()
@@ -2058,53 +2051,19 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
             self,
             symbol: str,
             _iv: str,
-            _start: datetime,
+            start: datetime,
             end: datetime,
         ) -> list[dict[str, Any]]:
             calls.append(symbol)
             if symbol == "SYM1":
-                return [
-                    {
-                        "date": target_min + timedelta(hours=9, minutes=15),
-                        "open": 100.0,
-                        "high": 101.0,
-                        "low": 99.0,
-                        "close": 100.5,
-                        "volume": 500,
-                    },
-                    {
-                        "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
-                        "open": 100.5,
-                        "high": 102.0,
-                        "low": 100.0,
-                        "close": 101.5,
-                        "volume": 600,
-                    },
-                ]
+                return _build_complete_candles(start, end, base_price=100.0, now_ist=today)
             if state["slow_sym2"] and symbol == "SYM2":
                 second_call_started.set()
                 block_evt.wait(timeout=5.0)
                 raise TimeoutError("late abort")
             if state["fail_sym2"] and symbol == "SYM2":
                 raise RuntimeError("HTTP 422: Invalid input")
-            return [
-                {
-                    "date": target_min + timedelta(hours=9, minutes=15),
-                    "open": 200.0,
-                    "high": 201.0,
-                    "low": 199.0,
-                    "close": 200.5,
-                    "volume": 300,
-                },
-                {
-                    "date": end.replace(hour=15, minute=15, second=0, microsecond=0),
-                    "open": 200.5,
-                    "high": 202.0,
-                    "low": 200.0,
-                    "close": 201.5,
-                    "volume": 350,
-                },
-            ]
+            return _build_complete_candles(start, end, base_price=200.0, now_ist=today)
 
     class _Mgr(_Manager):
         def read_only_adapter(self, _broker_id: str) -> Any:
@@ -2150,7 +2109,7 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
     assert snap_cancelled["phase_label"] == "CANCELLED"
     assert "SYM3" not in calls, "post-cancel broker requests must stop immediately"
     with sqlite3.connect(tmp_path / "SYM1.db") as conn:
-        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == expected_1m_rows
 
     # 3) Stall detection math projects "No progress for X seconds" + WAITING FOR BROKER.
     with svc._lock:
@@ -2169,14 +2128,14 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
     # 4) Reopen / refresh is idempotent and keeps DB intact.
     assert svc.handle_wire("dl:refresh")["ok"] is True
     with sqlite3.connect(tmp_path / "SYM1.db") as conn:
-        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == expected_1m_rows
 
     # 5) Clear Log clears ONLY UI logs, leaving DB rows & history completely untouched.
     assert len(svc.snapshot()["log"]) > 0
     assert svc.handle_wire("dl:log-clear")["ok"] is True
     assert svc.snapshot()["log"] == []
     with sqlite3.connect(tmp_path / "SYM1.db") as conn:
-        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == expected_1m_rows
 
     # 6) Failure on SYM2 + COMPLETED_WITH_ERRORS -> Retry Failed retries ONLY SYM2.
     calls.clear()
@@ -2204,9 +2163,9 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
     assert final_snap["status"]["coverage_verified"] is True
     assert final_snap["status"]["progress_pct"] == 100.0
     with sqlite3.connect(tmp_path / "SYM1.db") as conn:
-        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == expected_1m_rows
     with sqlite3.connect(tmp_path / "SYM2.db") as conn:
-        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0] == expected_1m_rows
 
 
 def test_coverage_counts_only_rows_inside_the_selected_range(tmp_path: Path) -> None:
@@ -2577,3 +2536,390 @@ def test_mixed_range_keeps_eligible_days_and_shows_notice_once(
     # The excluded Saturday is neither a missing nor a saved session.
     assert "04 Dec 2026" in snap["requested_range"]
     assert "06 Dec 2026" in snap["requested_range"]
+
+
+def test_requested_range_middle_gap_both_ends_present_downloads_only_missing_range(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ZEEL pattern: head & tail present while requested middle range is missing."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    db_file = tmp_path / "ZEEL.db"
+    before_head = _seed_complete_range_db(
+        db_file, date(2026, 10, 29), date(2026, 10, 30), now_ist=today, price=111.0
+    )
+    before_tail = _seed_complete_range_db(
+        db_file, date(2026, 11, 5), date(2026, 11, 6), now_ist=today, price=222.0
+    )
+
+    fetched: list[tuple[datetime, datetime]] = []
+
+    class _ZeelAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 99} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            fetched.append((start, end))
+            return _build_complete_candles(start, end, base_price=150.0, now_ist=today)
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _ZeelAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["ZEEL"])
+    svc.handle_wire("dl:select:ZEEL")
+    svc.handle_wire("dl:day:from:2026:11:2")
+    svc.handle_wire("dl:day:to:2026:11:4")
+    svc.handle_wire("dl:coverage")
+
+    pre_snap = svc.snapshot()
+    assert pre_snap["remaining_rows"] == "75 (3 trading day(s))"
+    assert "ZEEL" in pre_snap["missing_symbols_text"]
+    assert pre_snap["remaining_symbols_text"] == "1 remaining"
+
+    prog: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog.append)
+    assert svc.start()["ok"] is True
+    done = _wait_done(prog)
+    assert done["run_state"] == "COMPLETED"
+    assert len(fetched) == 1
+    assert fetched[0][0] >= datetime(2026, 11, 2, 0, 0)
+    assert fetched[0][1] <= datetime(2026, 11, 4, 23, 59, 59)
+
+    with sqlite3.connect(db_file) as conn:
+        total_rows = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
+        gap_rows = conn.execute(
+            "SELECT COUNT(*) FROM ohlcv "
+            "WHERE candle_time >= '2026-11-02 00:00:00' AND candle_time <= '2026-11-04 23:59:59'"
+        ).fetchone()[0]
+        head_price = conn.execute(
+            "SELECT close FROM ohlcv WHERE candle_time = '2026-10-30 09:15:00'"
+        ).fetchone()[0]
+    assert gap_rows == 75
+    assert total_rows == before_head + before_tail + 75
+    assert head_price == pytest.approx(111.5)
+
+    # Repeat download: 0 requests and 0 overwrites.
+    fetched.clear()
+    prog.clear()
+    assert svc.start()["ok"] is True
+    done2 = _wait_done(prog)
+    assert done2["run_state"] == "COMPLETED"
+    assert fetched == []
+
+
+def test_partial_day_missing_slots_coalesced_and_existing_preserved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Missing intra-day slots are detected, coalesced, filled, and never overwrite."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    db_file = tmp_path / "SLOTCO.db"
+    _seed_complete_range_db(
+        db_file, date(2026, 11, 2), date(2026, 11, 2), now_ist=today, price=777.0
+    )
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "DELETE FROM ohlcv WHERE candle_time IN ('2026-11-02 10:15:00', '2026-11-02 14:00:00')"
+        )
+        conn.commit()
+
+    calls: list[tuple[datetime, datetime]] = []
+
+    class _FullDayAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 55} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            calls.append((start, end))
+            return _build_complete_candles(
+                datetime(2026, 11, 2, 0, 0),
+                datetime(2026, 11, 2, 23, 59, 59),
+                base_price=100.0,
+                now_ist=today,
+            )
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _FullDayAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["SLOTCO"])
+    svc.handle_wire("dl:select:SLOTCO")
+    svc.handle_wire("dl:day:from:2026:11:2")
+    svc.handle_wire("dl:day:to:2026:11:2")
+    svc.handle_wire("dl:coverage")
+    assert svc.snapshot()["remaining_rows"] == "2 (1 trading day(s))"
+
+    prog: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog.append)
+    assert svc.start()["ok"] is True
+    done = _wait_done(prog)
+    assert done["run_state"] == "COMPLETED"
+    assert len(calls) == 1
+
+    with sqlite3.connect(db_file) as conn:
+        cnt = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
+        preserved_close = conn.execute(
+            "SELECT close FROM ohlcv WHERE candle_time = '2026-11-02 09:15:00'"
+        ).fetchone()[0]
+        filled_close = conn.execute(
+            "SELECT close FROM ohlcv WHERE candle_time = '2026-11-02 10:15:00'"
+        ).fetchone()[0]
+    assert cnt == 25
+    assert preserved_close == pytest.approx(777.5)
+    assert filled_close == pytest.approx(100.5)
+
+
+def test_complete_requested_window_zero_requests_and_zero_overwrites(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When all closed slots in From..To already exist, zero requests or writes occur."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    db_file = tmp_path / "DONECO.db"
+    _seed_complete_range_db(
+        db_file, date(2026, 11, 2), date(2026, 11, 4), now_ist=today, price=321.0
+    )
+    with sqlite3.connect(db_file) as conn:
+        rows_before = conn.execute("SELECT * FROM ohlcv ORDER BY candle_time").fetchall()
+
+    broker_calls: list[Any] = []
+
+    class _NoCallAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            broker_calls.append(("resolve", symbols))
+            return []
+
+        def fetch_candles(self, *args: Any) -> list[dict[str, Any]]:
+            broker_calls.append(("fetch", args))
+            return []
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _NoCallAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["DONECO"])
+    svc.handle_wire("dl:select:DONECO")
+    svc.handle_wire("dl:day:from:2026:11:2")
+    svc.handle_wire("dl:day:to:2026:11:4")
+    prog: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog.append)
+    assert svc.start()["ok"] is True
+    done = _wait_done(prog)
+    assert done["run_state"] == "COMPLETED"
+    assert broker_calls == []
+    with sqlite3.connect(db_file) as conn:
+        rows_after = conn.execute("SELECT * FROM ohlcv ORDER BY candle_time").fetchall()
+    assert rows_after == rows_before
+
+
+def test_empty_and_partial_broker_response_never_false_completed_and_no_5x_stall(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Empty or partial broker responses stay PARTIAL without 5x re-fetch stalling."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    db_file = tmp_path / "PARTIALCO.db"
+    _seed_complete_range_db(
+        db_file, date(2026, 10, 30), date(2026, 10, 30), now_ist=today, price=100.0
+    )
+    _seed_complete_range_db(
+        db_file, date(2026, 11, 5), date(2026, 11, 5), now_ist=today, price=100.0
+    )
+
+    state = {"mode": "empty"}
+    fetch_calls: list[tuple[datetime, datetime]] = []
+
+    class _FlakyEmptyPartialAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 77} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            fetch_calls.append((start, end))
+            if state["mode"] == "empty":
+                return []
+            if state["mode"] == "partial":
+                return _build_complete_candles(start, end, now_ist=today)[:10]
+            return _build_complete_candles(start, end, now_ist=today)
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _FlakyEmptyPartialAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["PARTIALCO"])
+    svc.handle_wire("dl:select:PARTIALCO")
+    svc.handle_wire("dl:day:from:2026:11:2")
+    svc.handle_wire("dl:day:to:2026:11:4")
+
+    # 1) Empty HTTP 200 response -> 1 broker call (no 5x stall), never COMPLETED.
+    prog1: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog1.append)
+    assert svc.start()["ok"] is True
+    done1 = _wait_done(prog1)
+    assert len(fetch_calls) == 1
+    assert done1["run_state"] != "COMPLETED"
+    snap1 = svc.snapshot()
+    assert snap1["status"]["coverage_verified"] is False
+    assert snap1["remaining_rows"] == "75 (3 trading day(s))"
+
+    # 2) Partial 10/75 response -> 1 broker call, PARTIAL, 65 slots still remaining.
+    fetch_calls.clear()
+    prog2: list[dict[str, Any]] = []
+    state["mode"] = "partial"
+    svc.set_progress_emitter(prog2.append)
+    assert svc.start()["ok"] is True
+    done2 = _wait_done(prog2)
+    assert len(fetch_calls) == 1
+    assert done2["run_state"] == "PARTIAL"
+    assert svc.snapshot()["remaining_rows"] == "65 (3 trading day(s))"
+
+    # 3) Recovery -> fills remaining 65 slots cleanly to COMPLETED.
+    fetch_calls.clear()
+    prog3: list[dict[str, Any]] = []
+    state["mode"] = "full"
+    svc.set_progress_emitter(prog3.append)
+    assert svc.start()["ok"] is True
+    done3 = _wait_done(prog3)
+    assert len(fetch_calls) == 1
+    assert done3["run_state"] == "COMPLETED"
+    assert svc.snapshot()["remaining_rows"] == "0"
+
+
+def test_overlapping_granularity_preserves_existing_and_drops_out_of_range_dates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Coarse broker overlap must deduplicate existing rows and drop out-of-range bars."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    today = _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    db_file = tmp_path / "OVERCO.db"
+    _seed_complete_range_db(
+        db_file, date(2026, 10, 30), date(2026, 10, 30), now_ist=today, price=444.0
+    )
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "INSERT INTO ohlcv VALUES ('2026-11-02 09:15:00', 888.0, 889.0, 887.0, 888.5, 999)"
+        )
+        conn.commit()
+
+    class _CoarseAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 88} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, _start: datetime, _end: datetime
+        ) -> list[dict[str, Any]]:
+            # Broker ignores exact bounds and returns 2026-10-30 through 2026-11-06.
+            return _build_complete_candles(
+                datetime(2026, 10, 30, 0, 0),
+                datetime(2026, 11, 6, 23, 59, 59),
+                base_price=120.0,
+                now_ist=today,
+            )
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _CoarseAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["OVERCO"])
+    svc.handle_wire("dl:select:OVERCO")
+    svc.handle_wire("dl:day:from:2026:11:2")
+    svc.handle_wire("dl:day:to:2026:11:4")
+
+    prog: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog.append)
+    assert svc.start()["ok"] is True
+    done = _wait_done(prog)
+    assert done["run_state"] == "COMPLETED"
+
+    with sqlite3.connect(db_file) as conn:
+        out_of_range = conn.execute(
+            "SELECT COUNT(*) FROM ohlcv WHERE candle_time >= '2026-11-05 00:00:00'"
+        ).fetchone()[0]
+        in_range = conn.execute(
+            "SELECT COUNT(*) FROM ohlcv "
+            "WHERE candle_time >= '2026-11-02 00:00:00' AND candle_time <= '2026-11-04 23:59:59'"
+        ).fetchone()[0]
+        preserved_slot = conn.execute(
+            "SELECT close FROM ohlcv WHERE candle_time = '2026-11-02 09:15:00'"
+        ).fetchone()[0]
+    assert out_of_range == 0
+    assert in_range == 75
+    assert preserved_slot == pytest.approx(888.5)
+
+
+def test_excluded_holidays_weekends_and_open_candles_never_saved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """2026-12-05 excluded, holidays, weekends, and unclosed candles are filtered out."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    # 2026-12-04 11:20 IST -> closed slots are 09:15..11:00 (8 slots); 11:15 is still open.
+    midday = _freeze_clock(monkeypatch, datetime(2026, 12, 4, 11, 20))
+
+    class _LeakyBrokerAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": 66} for s in symbols]
+
+        def fetch_candles(
+            self, _sym: str, _iv: str, _start: datetime, _end: datetime
+        ) -> list[dict[str, Any]]:
+            end_day = datetime(2026, 12, 4, 16, 0)
+            bars = _build_complete_candles(
+                datetime(2026, 12, 4, 0, 0),
+                datetime(2026, 12, 4, 23, 59, 59),
+                now_ist=end_day,
+            )
+            # Inject forbidden dates: excluded 05 Dec, weekend 06 Dec, NSE holiday, future Dec 07.
+            for forbidden in (
+                datetime(2026, 12, 5, 9, 15),
+                datetime(2026, 12, 6, 9, 15),
+                datetime(2026, 6, 26, 9, 15),
+                datetime(2026, 12, 7, 9, 15),
+            ):
+                bars.append(
+                    {
+                        "date": forbidden,
+                        "open": 50.0,
+                        "high": 51.0,
+                        "low": 49.0,
+                        "close": 50.5,
+                        "volume": 100,
+                    }
+                )
+            return bars
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _LeakyBrokerAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["FILTERCO"])
+    svc.handle_wire("dl:select:FILTERCO")
+    svc.handle_wire("dl:day:from:2026:12:4")
+    svc.handle_wire("dl:day:to:2026:12:7")
+    assert svc.snapshot()["remaining_rows"] == "8 (1 trading day(s))"
+
+    prog: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog.append)
+    assert svc.start()["ok"] is True
+    done = _wait_done(prog)
+    assert done["run_state"] == "COMPLETED"
+    _ = midday
+    with sqlite3.connect(tmp_path / "FILTERCO.db") as conn:
+        stamps = [
+            r[0]
+            for r in conn.execute("SELECT candle_time FROM ohlcv ORDER BY candle_time").fetchall()
+        ]
+    assert len(stamps) == 8
+    assert stamps[0] == "2026-12-04 09:15:00"
+    assert stamps[-1] == "2026-12-04 11:00:00"

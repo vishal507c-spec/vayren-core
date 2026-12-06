@@ -2105,6 +2105,11 @@ class BrokerManager:
             uni["retry_until"] = 0.0
             uni["rate_limit_failures"] = 0
 
+    def market_data_face(self, broker_id: str) -> Any | None:
+        """Return the active venue market-data stream adapter for ``broker_id``, if any."""
+        with self._lock:
+            return self._states.get(broker_id, {}).get("market_data")
+
     def read_only_adapter(self, broker_id: str) -> Any | None:
         """A fresh adapter for READ-ONLY venue reads, or None if unavailable.
 

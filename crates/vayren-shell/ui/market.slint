@@ -63,6 +63,7 @@ export struct MarketCandle {
     top: float,
     body: float,
     tone: int,
+    provisional: bool,
 }
 
 export struct MarketTick {
@@ -174,6 +175,39 @@ export struct MarketStrategyStatus {
     last-restore-error: string,
     plot-revision: int,
     plots-unchanged: bool,
+}
+
+export struct MarketRecoveryStage {
+    name: string,
+    owner: string,
+    status: string,
+    tone: int,
+    detail: string,
+}
+
+export struct MarketRecoveryHealth {
+    panel-open: bool,
+    loading: bool,
+    overall-state: string,
+    overall-tone: int,
+    complete: bool,
+    storage-blocked: bool,
+    symbol: string,
+    last-received-tick: string,
+    last-buffered-candle: string,
+    last-locally-verified-candle: string,
+    last-successful-sync-at: string,
+    oldest-unacked-candle: string,
+    ec2-buffer-usage: string,
+    ec2-disk-reserve: string,
+    fyers-lookback-label: string,
+    pending-gaps-summary: string,
+    recoverable-period: string,
+    unrecoverable-period: string,
+    alert-message: string,
+    action-note: string,
+    collector-selection-active: bool,
+    stages: [MarketRecoveryStage],
 }
 
 // â”€â”€ Historical-Download console bindings (mirrors Rust DownloadView) â”€â”€
@@ -1294,13 +1328,19 @@ component CandleGlyph inherits Rectangle {
         height: Math.max(1px, (parent.c.l - parent.c.h) * parent.grid-h);
         background: MarketTone.brush(parent.c.tone);
     }
-    // body
+    // body (provisional bar uses outlined translucent fill to separate it from closed history)
     Rectangle {
         x: 0px;
         y: parent.c.top * parent.grid-h;
         width: parent.width;
         height: Math.max(1px, parent.c.body * parent.grid-h);
-        background: MarketTone.brush(parent.c.tone);
+        background: parent.c.provisional
+            ? (parent.c.tone == 1 ? VayrenPalette.flash-pos-bg
+                : parent.c.tone == 3 ? VayrenPalette.flash-neg-bg
+                : VayrenPalette.flash-info-bg)
+            : MarketTone.brush(parent.c.tone);
+        border-width: parent.c.provisional ? 1.5px : 0px;
+        border-color: parent.c.provisional ? MarketTone.brush(parent.c.tone) : transparent;
     }
     // volume pane removed: bars hidden, zone reclaimed by the price grid.
     Rectangle {
@@ -2570,6 +2610,9 @@ export component MarketScreen inherits Rectangle {
     in property <string> status-message;
     in property <bool> has-data: false;
     in property <string> header-ohlc;
+    in property <string> live-badge-label: "";
+    in property <int> live-badge-tone: 0;
+    in property <string> live-detail-message: "";
     in property <[MarketWatchRow]> watch-rows;
     in property <[string]> watchlists;
     in property <[string]> custom-watchlists;
@@ -2725,6 +2768,11 @@ export component MarketScreen inherits Rectangle {
     callback dl-confirm-clear-log();
     callback dl-cancel-clear-log();
     callback dl-log-clear();
+
+    in property <MarketRecoveryHealth> recovery-health;
+    callback recovery-toggle(bool);
+    callback recovery-refresh();
+    callback recovery-run();
 
     // â”€â”€ reported interactions (screen -> Rust) â”€â”€
     callback panel-toggle();
@@ -3139,6 +3187,52 @@ export component MarketScreen inherits Rectangle {
                             overflow: elide;
                         }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Rectangle {
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: VayrenDesign.radius-sm;
+                            border-width: 1px;
+                            border-color: root.recovery-health.storage-blocked || root.recovery-health.overall-tone == 3
+                                ? VayrenPalette.neg
+                                : root.recovery-health.overall-tone == 2 ? VayrenPalette.amber
+                                : root.recovery-health.overall-tone == 1 ? VayrenPalette.pos
+                                : VayrenPalette.hairline;
+                            background: root.recovery-health.storage-blocked || root.recovery-health.overall-tone == 3
+                                ? VayrenPalette.flash-neg-bg
+                                : root.recovery-health.overall-tone == 2 ? VayrenPalette.flash-warn-bg
+                                : root.recovery-health.overall-tone == 1 ? VayrenPalette.flash-pos-bg
+                                : health-ta.has-hover ? VayrenPalette.hover
+                                : VayrenPalette.bg2;
+                            health-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.recovery-toggle(!root.recovery-health.panel-open);
+                                    if !root.recovery-health.panel-open {
+                                        root.recovery-refresh();
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: VayrenDesign.sp-md;
+                                padding-right: VayrenDesign.sp-md;
+                                spacing: VayrenDesign.sp-sm;
+                                Text {
+                                    text: root.recovery-health.loading
+                                        ? "HEALTH · SYNCING"
+                                        : root.recovery-health.overall-state != ""
+                                            ? "HEALTH · " + root.recovery-health.overall-state
+                                            : "HEALTH";
+                                    color: root.recovery-health.storage-blocked || root.recovery-health.overall-tone == 3
+                                        ? VayrenPalette.neg
+                                        : root.recovery-health.overall-tone == 2 ? VayrenPalette.amber
+                                        : root.recovery-health.overall-tone == 1 ? VayrenPalette.pos
+                                        : VayrenPalette.muted;
+                                    font-size: VayrenDesign.fs-label;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
                     }
                     Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
@@ -3446,6 +3540,31 @@ export component MarketScreen inherits Rectangle {
                                         color: VayrenPalette.accent;
                                         font-size: VayrenDesign.fs-label;
                                         vertical-alignment: center;
+                                    }
+                                    if root.live-badge-label != "": Rectangle {
+                                        height: 18px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: VayrenDesign.radius-sm;
+                                        background: root.live-badge-tone == 1 ? VayrenPalette.flash-pos-bg
+                                            : root.live-badge-tone == 2 ? VayrenPalette.flash-warn-bg
+                                            : root.live-badge-tone == 3 ? VayrenPalette.flash-neg-bg
+                                            : VayrenPalette.bg2;
+                                        border-width: 1px;
+                                        border-color: MarketTone.brush(root.live-badge-tone);
+                                        Text {
+                                            text: "  " + root.live-badge-label + "  ";
+                                            color: MarketTone.brush(root.live-badge-tone);
+                                            font-size: VayrenDesign.fs-label;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    if root.live-detail-message != "": Text {
+                                        text: root.live-detail-message;
+                                        color: VayrenPalette.amber;
+                                        font-size: VayrenDesign.fs-label;
+                                        vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                     Text {
                                         text: root.header-ohlc;
@@ -4106,6 +4225,7 @@ export component MarketScreen inherits Rectangle {
                 if root.popup-open { root.indicator-popup(false); }
                 if root.settings-open { root.settings-popup(false, ""); }
                 if root.add-popup-open { root.close-add-stocks(); }
+                if root.recovery-health.panel-open { root.recovery-toggle(false); }
                 if root.new-list-open { root.cancel-new-watchlist(); }
                 return accept;
             }
@@ -4361,6 +4481,331 @@ export component MarketScreen inherits Rectangle {
                         primary: true;
                         enabled: root.add-popup-can-submit;
                         picked => { root.commit-add-stocks(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Live candle recovery & capacity health modal drawer ──
+    if root.recovery-health.panel-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: VayrenPalette.popup-shadow;
+        rh-scrim := TouchArea {
+            clicked => { root.recovery-toggle(false); }
+        }
+        Rectangle {
+            property <length> box-w: Math.min(720px, root.width - 36px);
+            property <length> box-h: Math.min(620px, root.height - 44px);
+            x: (parent.width - self.box-w) / 2;
+            y: (parent.height - self.box-h) / 2;
+            width: self.box-w;
+            height: self.box-h;
+            border-radius: VayrenDesign.radius-lg;
+            border-width: 1px;
+            border-color: root.recovery-health.storage-blocked ? VayrenPalette.neg : VayrenPalette.hairline;
+            background: VayrenPalette.surface;
+            TouchArea { }
+
+            VerticalLayout {
+                padding: VayrenDesign.sp-lg;
+                spacing: VayrenDesign.sp-md;
+
+                // Header bar
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: VayrenDesign.sp-md;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: "Live Candle Health & Recovery"
+                            + (root.recovery-health.symbol != "" ? " · " + root.recovery-health.symbol : "");
+                        color: VayrenPalette.text-bright;
+                        font-size: VayrenDesign.fs-body;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        height: 22px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: VayrenDesign.radius-sm;
+                        border-width: 1px;
+                        border-color: MarketTone.brush(root.recovery-health.overall-tone);
+                        background: root.recovery-health.overall-tone == 3 ? VayrenPalette.flash-neg-bg
+                            : root.recovery-health.overall-tone == 2 ? VayrenPalette.flash-warn-bg
+                            : root.recovery-health.overall-tone == 1 ? VayrenPalette.flash-pos-bg
+                            : VayrenPalette.bg2;
+                        HorizontalLayout {
+                            padding-left: VayrenDesign.sp-md;
+                            padding-right: VayrenDesign.sp-md;
+                            Text {
+                                text: root.recovery-health.overall-state != ""
+                                    ? root.recovery-health.overall-state : "UNLOADED";
+                                color: MarketTone.brush(root.recovery-health.overall-tone);
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    SmallButton {
+                        label: root.recovery-health.loading ? "Refreshing..." : "Refresh";
+                        enabled: !root.recovery-health.loading;
+                        picked => { root.recovery-refresh(); }
+                    }
+                    SmallButton {
+                        label: root.recovery-health.loading ? "Working..." : "Recover Gaps";
+                        primary: true;
+                        enabled: !root.recovery-health.loading;
+                        picked => { root.recovery-run(); }
+                    }
+                    SmallButton {
+                        label: "×";
+                        picked => { root.recovery-toggle(false); }
+                    }
+                }
+
+                // Alert / STORAGE_BLOCKED banner
+                if root.recovery-health.storage-blocked || root.recovery-health.alert-message != "": Rectangle {
+                    border-radius: VayrenDesign.radius;
+                    border-width: 1px;
+                    border-color: root.recovery-health.storage-blocked ? VayrenPalette.neg : VayrenPalette.amber;
+                    background: root.recovery-health.storage-blocked ? VayrenPalette.flash-neg-bg : VayrenPalette.flash-warn-bg;
+                    VerticalLayout {
+                        padding: VayrenDesign.sp-md;
+                        spacing: VayrenDesign.sp-xs;
+                        Text {
+                            text: root.recovery-health.storage-blocked
+                                ? "STORAGE_BLOCKED — EC2 stopped collecting new buffered candles (unacked rows preserved, never auto-deleted)."
+                                : "Recovery Notice";
+                            color: root.recovery-health.storage-blocked ? VayrenPalette.neg : VayrenPalette.amber;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                        if root.recovery-health.alert-message != "": Text {
+                            text: root.recovery-health.alert-message;
+                            color: VayrenPalette.text;
+                            font-size: VayrenDesign.fs-label;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Two-column Watermarks & Capacity/Gap cards
+                HorizontalLayout {
+                    spacing: VayrenDesign.sp-md;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: VayrenDesign.radius;
+                        border-width: 1px;
+                        border-color: VayrenPalette.hairline;
+                        background: VayrenPalette.bg1;
+                        VerticalLayout {
+                            padding: VayrenDesign.sp-md;
+                            spacing: VayrenDesign.sp-sm;
+                            Text {
+                                text: "WATERMARKS & SYNC STATE";
+                                color: VayrenPalette.accent;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Last tick: " + (root.recovery-health.last-received-tick != "" ? root.recovery-health.last-received-tick : "—");
+                                color: VayrenPalette.text;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Last EC2 buffer bar: " + (root.recovery-health.last-buffered-candle != "" ? root.recovery-health.last-buffered-candle : "—");
+                                color: VayrenPalette.text;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Last local verified 15m: " + (root.recovery-health.last-locally-verified-candle != "" ? root.recovery-health.last-locally-verified-candle : "—");
+                                color: VayrenPalette.text;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Last sync: " + (root.recovery-health.last-successful-sync-at != "" ? root.recovery-health.last-successful-sync-at : "—");
+                                color: VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Oldest unacked EC2 bar: " + (root.recovery-health.oldest-unacked-candle != "" ? root.recovery-health.oldest-unacked-candle : "None");
+                                color: root.recovery-health.oldest-unacked-candle != "" ? VayrenPalette.amber : VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: VayrenDesign.radius;
+                        border-width: 1px;
+                        border-color: VayrenPalette.hairline;
+                        background: VayrenPalette.bg1;
+                        VerticalLayout {
+                            padding: VayrenDesign.sp-md;
+                            spacing: VayrenDesign.sp-sm;
+                            Text {
+                                text: "CAPACITY, LOOKBACK & GAPS";
+                                color: VayrenPalette.accent;
+                                font-size: VayrenDesign.fs-label;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "EC2 buffer: " + (root.recovery-health.ec2-buffer-usage != "" ? root.recovery-health.ec2-buffer-usage : "Not polled yet");
+                                color: VayrenPalette.text;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "EC2 disk reserve: " + (root.recovery-health.ec2-disk-reserve != "" ? root.recovery-health.ec2-disk-reserve : "—");
+                                color: VayrenPalette.text;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Broker limit: " + (root.recovery-health.fyers-lookback-label != "" ? root.recovery-health.fyers-lookback-label : "366d (chunk <= 60d / 99d max)");
+                                color: VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Pending gaps: " + (root.recovery-health.pending-gaps-summary != "" ? root.recovery-health.pending-gaps-summary : "—");
+                                color: root.recovery-health.complete ? VayrenPalette.pos : VayrenPalette.amber;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Recoverable <=366d: " + (root.recovery-health.recoverable-period != "" ? root.recovery-health.recoverable-period : "None");
+                                color: VayrenPalette.text;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Unrecoverable >366d: " + (root.recovery-health.unrecoverable-period != "" ? root.recovery-health.unrecoverable-period : "None");
+                                color: root.recovery-health.unrecoverable-period != "" && root.recovery-health.unrecoverable-period != "None"
+                                    ? VayrenPalette.neg : VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                // 5-stage pipeline list
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: VayrenDesign.radius;
+                    border-width: 1px;
+                    border-color: VayrenPalette.hairline;
+                    background: VayrenPalette.bg;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        viewport-width: self.width;
+                        VerticalLayout {
+                            padding: VayrenDesign.sp-md;
+                            spacing: VayrenDesign.sp-sm;
+                            for st in root.recovery-health.stages: Rectangle {
+                                border-radius: VayrenDesign.radius-sm;
+                                border-width: 1px;
+                                border-color: VayrenPalette.hairline-soft;
+                                background: VayrenPalette.bg1;
+                                HorizontalLayout {
+                                    padding: VayrenDesign.sp-md;
+                                    spacing: VayrenDesign.sp-md;
+                                    VerticalLayout {
+                                        width: 185px;
+                                        spacing: VayrenDesign.sp-xs;
+                                        Text {
+                                            text: st.name;
+                                            color: VayrenPalette.text-bright;
+                                            font-size: VayrenDesign.fs-label;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: "Owner: " + st.owner;
+                                            color: VayrenPalette.faint;
+                                            font-size: VayrenDesign.fs-label;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    Rectangle {
+                                        width: 118px;
+                                        height: 22px;
+                                        border-radius: VayrenDesign.radius-sm;
+                                        border-width: 1px;
+                                        border-color: MarketTone.brush(st.tone);
+                                        background: st.tone == 3 ? VayrenPalette.flash-neg-bg
+                                            : st.tone == 2 ? VayrenPalette.flash-warn-bg
+                                            : st.tone == 1 ? VayrenPalette.flash-pos-bg
+                                            : VayrenPalette.bg2;
+                                        Text {
+                                            text: st.status;
+                                            color: MarketTone.brush(st.tone);
+                                            font-size: VayrenDesign.fs-label;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        text: st.detail;
+                                        color: VayrenPalette.muted;
+                                        font-size: VayrenDesign.fs-label;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            if root.recovery-health.stages.length == 0: Text {
+                                text: "Click Refresh to inspect live Tick -> EC2 Buffer -> Sync -> 15m DB -> Chart pipeline health.";
+                                color: VayrenPalette.faint;
+                                font-size: VayrenDesign.fs-label;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // Footer
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: VayrenDesign.sp-md;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.recovery-health.action-note != ""
+                            ? root.recovery-health.action-note
+                            : (root.recovery-health.collector-selection-active
+                                ? "Auto-collector selection: ACTIVE"
+                                : "Auto-collector production HOLD · Recovery runs on demand only");
+                        color: VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.recovery-health.complete ? "Truth: COMPLETE" : "Truth: INCOMPLETE";
+                        color: root.recovery-health.complete ? VayrenPalette.pos : VayrenPalette.amber;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: 700;
+                        vertical-alignment: center;
                     }
                 }
             }

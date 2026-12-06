@@ -121,7 +121,11 @@ def test_download_queue_never_plans_the_excluded_day() -> None:
         assert not (job.from_dt <= datetime(2026, 12, 5, 12) <= job.to_dt)
 
 
-def test_commit_chunk_drops_excluded_rows_for_every_interval(tmp_path: Path) -> None:
+def test_commit_chunk_drops_excluded_rows_and_blocks_non_15m_checkpoints(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
     db_path = tmp_path / "POLICY.db"
     db = CandleDB(str(db_path))
     db.connect()
@@ -152,9 +156,15 @@ def test_commit_chunk_drops_excluded_rows_for_every_interval(tmp_path: Path) -> 
                 "volume": 5,
             },
         ]
+        with pytest.raises(ValueError, match="only 15m intervals"):
+            db.commit_chunk(
+                candles,
+                checkpoint_type="CHECKPOINT_30m",
+                checkpoint_value="2026-12-04..2026-12-06|rows=3",
+            )
         inserted = db.commit_chunk(
             candles,
-            checkpoint_type="CHECKPOINT_30m",
+            checkpoint_type="CHECKPOINT_15m",
             checkpoint_value="2026-12-04..2026-12-06|rows=3",
         )
         assert inserted == 2

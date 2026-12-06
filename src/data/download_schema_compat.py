@@ -10,12 +10,13 @@ inventing boundary dates. It is deliberately outside
 
 from __future__ import annotations
 
-import re
 import shutil
 import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+from data.candle_store import normalize_store_symbol
 
 _MISSING_COLUMN_DDL = {
     "boundary_date": "ALTER TABLE history_boundaries ADD COLUMN boundary_date TEXT",
@@ -72,7 +73,10 @@ def ensure_download_schema(
         if symbols is not None:
             targets: list[Path] = []
             for sym in symbols:
-                safe = re.sub(r"[^A-Za-z0-9_]", "", str(sym or "").strip().upper())
+                try:
+                    safe = normalize_store_symbol(sym)
+                except ValueError:
+                    safe = ""
                 if safe:
                     targets.append(root / f"{safe}.db")
         else:

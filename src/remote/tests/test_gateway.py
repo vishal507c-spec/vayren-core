@@ -1,5 +1,6 @@
 """Gateway tests: delegation without logic, bounded event diffing."""
 
+from pathlib import Path
 from typing import Any
 
 from remote.gateway import BackendGateway, HeadlessGateway, entry_signature, new_entries
@@ -233,3 +234,242 @@ def test_broker_history_proxy_does_not_touch_gateway_candle_dbs(monkeypatch, tmp
 
     assert db_file.stat().st_mtime_ns == mtime_before
     assert db_file.read_bytes() == b"untouched"
+
+
+def test_ec2_gateway_blocks_all_historical_download_writes(tmp_path: Path) -> None:
+    """EC2 remote gateway refuses all local-PC historical download write actions."""
+    gateway = HeadlessGateway(str(tmp_path), str(tmp_path))
+    try:
+        for wire in ("dl:download", "dl:retry", "dl:retry-failed", "dl:include-missing"):
+            result = gateway.apply_command({"action": "download_action", "wire": wire})
+            assert result["ok"] is False, wire
+            assert "EC2 candle DB writes are disabled" in result["reason"]
+    finally:
+        gateway.close()
+
+
+def test_ec2_gateway_candle_buffer_rpc_and_server_translation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """EC2 candle_buffer RPC collects only selected closed 15m bars into bounded buffer."""
+    from datetime import datetime
+
+    from remote.auth import RemoteRole, TokenEntry
+    from remote.server import RemoteServer
+
+    class _BufferAdapter:
+        def fetch_candles(
+            self, symbol: str, interval: str, _start: datetime, _end: datetime
+        ) -> list[dict[str, Any]]:
+            assert symbol == "ZEEL"
+            assert interval == "15m"
+            return [
+                {
+                    "date": datetime(2026, 12, 4, 9, 15, 0),
+                    "open": 120.0,
+                    "high": 122.0,
+                    "low": 119.5,
+                    "close": 121.0,
+                    "volume": 500,
+                },
+                {
+                    "date": datetime(2026, 12, 4, 15, 30, 0),  # closed=False (after 15:15)
+                    "open": 121.0,
+                    "high": 121.5,
+                    "low": 120.5,
+                    "close": 121.2,
+                    "volume": 100,
+                },
+            ]
+
+    class _ConnectedMgr:
+        def snapshot(self) -> dict[str, object]:
+            return {"active_broker": "fyers", "brokers": []}
+
+        def is_connected(self, broker_id: str) -> bool:
+            return broker_id == "fyers"
+
+        def get_session_snapshot(self, _broker_id: str) -> dict[str, object]:
+            return {"state": "CONNECTED", "auth_valid": True}
+
+        def read_only_adapter(self, _broker_id: str) -> _BufferAdapter:
+            return _BufferAdapter()
+
+    ec2_data = tmp_path / "ec2_data"
+    ec2_data.mkdir()
+    untouched = ec2_data / "ZEEL.db"
+    untouched.write_bytes(b"do-not-touch")
+
+    monkeypatch.setattr(HeadlessGateway, "_ensure_manager", lambda _self: _ConnectedMgr())
+    gateway = HeadlessGateway(str(ec2_data), str(tmp_path / "strats"))
+    server = RemoteServer(
+        gateway,
+        {"op": TokenEntry(name="op", role=RemoteRole.TRADE, secret="t" * 32)},
+    )
+    try:
+        sub_cmd = server._translate_command(
+            "candle_buffer",
+            {"op": "set_subscription", "symbols": ["ZEEL"], "source": "test"},
+            "req-1",
+        )
+        assert sub_cmd is not None
+        sub_raw = gateway.apply_command(sub_cmd)
+        sub_wrapped = server._command_result("candle_buffer", sub_raw)
+        assert sub_wrapped["ok"] is True
+        assert sub_wrapped["candle_buffer"]["symbols"] == ["ZEEL"]
+
+        col_cmd = server._translate_command(
+            "candle_buffer",
+            {"op": "collect_once", "now_iso": "2026-12-04T15:35:00", "lookback_days": 1},
+            "req-2",
+        )
+        assert col_cmd is not None
+        col_raw = gateway.apply_command(col_cmd)
+        assert col_raw["inserted_this_cycle"] == 1
+        assert col_raw["quarantined_count"] == 1
+
+        pull_cmd = server._translate_command(
+            "candle_buffer",
+            {"op": "pull_candles", "symbols": ["ZEEL"], "limit": 50},
+            "req-3",
+        )
+        assert pull_cmd is not None
+        pull_raw = gateway.apply_command(pull_cmd)
+        assert len(pull_raw["candles"]) == 1
+        assert pull_raw["candles"][0]["candle_time"] == "2026-12-04 09:15:00"
+
+        ack_cmd = server._translate_command(
+            "candle_buffer",
+            {
+                "op": "ack_candles",
+                "items": [["ZEEL", "2026-12-04 09:15:00"]],
+                "ack_token": "rpc-test",
+            },
+            "req-4",
+        )
+        assert ack_cmd is not None
+        ack_raw = gateway.apply_command(ack_cmd)
+        assert ack_raw["acked_count"] == 1
+        assert ack_raw["remaining_unacked"] == 0
+    finally:
+        gateway.close()
+
+    assert untouched.read_bytes() == b"do-not-touch"
+
+
+def test_headless_gateway_market_stream_non_stealing(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    from remote.auth import RemoteRole, TokenEntry
+    from remote.server import RemoteServer
+
+    class _FanoutMarketData:
+        def __init__(self) -> None:
+            self.subscribed: list[tuple[str, ...]] = []
+            self.consumers: set[str] = {"default"}
+            self.queues: dict[str, list[dict[str, Any]]] = {"default": []}
+            self.data_age_s = 0.25
+
+        def health(self) -> tuple[bool, str]:
+            return True, "connected"
+
+        def register_consumer(self, consumer_id: str) -> None:
+            self.consumers.add(consumer_id)
+            self.queues.setdefault(consumer_id, [])
+
+        def unregister_consumer(self, consumer_id: str) -> None:
+            self.consumers.discard(consumer_id)
+            self.queues.pop(consumer_id, None)
+
+        def subscribe(self, symbols: tuple[str, ...]) -> None:
+            self.subscribed.append(tuple(symbols))
+
+        def push_tick(self, tick: dict[str, Any]) -> None:
+            for cid in list(self.consumers):
+                self.queues.setdefault(cid, []).append(dict(tick))
+
+        def poll(self, consumer_id: str = "default") -> tuple[dict[str, Any], ...]:
+            items = tuple(self.queues.get(consumer_id, []))
+            self.queues[consumer_id] = []
+            return items
+
+    md = _FanoutMarketData()
+
+    class _ConnectedMgr:
+        def snapshot(self) -> dict[str, object]:
+            return {"active_broker": "fyers", "brokers": []}
+
+        def is_connected(self, broker_id: str) -> bool:
+            return broker_id == "fyers"
+
+        def get_session_snapshot(self, _broker_id: str) -> dict[str, object]:
+            return {"state": "CONNECTED", "auth_valid": True}
+
+        def market_data_face(self, _broker_id: str) -> _FanoutMarketData:
+            return md
+
+    monkeypatch.setattr(HeadlessGateway, "_ensure_manager", lambda _self: _ConnectedMgr())
+    gateway = HeadlessGateway(str(tmp_path / "data"), str(tmp_path / "strats"))
+    server = RemoteServer(
+        gateway,
+        {"op": TokenEntry(name="op", role=RemoteRole.TRADE, secret="t" * 32)},
+    )
+    try:
+        sub_cmd = server._translate_command(
+            "market_stream", {"op": "subscribe", "symbol": "ZEEL"}, "req-m1"
+        )
+        assert sub_cmd is not None
+        sub_out = gateway.apply_command(sub_cmd)
+        assert sub_out["ok"] is True
+        assert sub_out["subscribed_symbol"] == "ZEEL"
+        assert "market_chart" in md.consumers
+        assert md.subscribed == [("NSE:ZEEL-EQ",)]
+
+        md.push_tick(
+            {
+                "symbol": "NSE:ZEEL-EQ",
+                "price": 124.5,
+                "timestamp": "2026-12-04T09:16:00+05:30",
+                "volume": 1200.0,
+                "volume_kind": "cumulative_day",
+                "raw_ltp_present": True,
+            }
+        )
+        md.push_tick(
+            {
+                "symbol": "NSE:KEC-EQ",
+                "price": 900.0,
+                "timestamp": "2026-12-04T09:16:01+05:30",
+                "volume": 300.0,
+                "volume_kind": "cumulative_day",
+                "raw_ltp_present": True,
+            }
+        )
+
+        poll_cmd = server._translate_command(
+            "market_stream", {"op": "poll_ticks", "symbol": "ZEEL"}, "req-m2"
+        )
+        assert poll_cmd is not None
+        poll_out = gateway.apply_command(poll_cmd)
+        assert poll_out["ok"] is True
+        assert len(poll_out["ticks"]) == 1
+        assert poll_out["ticks"][0]["symbol"] == "ZEEL"
+        assert poll_out["ticks"][0]["price"] == 124.5
+        assert poll_out["ticks"][0]["volume_kind"] == "cumulative_day"
+
+        # Default LIVE consumer still retains BOTH queued ticks untouched.
+        assert len(md.poll(consumer_id="default")) == 2
+
+        st_cmd = server._translate_command(
+            "market_stream", {"op": "status", "symbol": "ZEEL"}, "req-m3"
+        )
+        assert st_cmd is not None
+        st_out = gateway.apply_command(st_cmd)
+        assert st_out["ok"] is True
+        assert st_out["connected"] is True
+
+        unsub_cmd = server._translate_command("market_stream", {"op": "unsubscribe"}, "req-m4")
+        assert unsub_cmd is not None
+        unsub_out = gateway.apply_command(unsub_cmd)
+        assert unsub_out == {"ok": True, "subscribed_symbol": ""}
+        assert "market_chart" not in md.consumers
+    finally:
+        gateway.close()

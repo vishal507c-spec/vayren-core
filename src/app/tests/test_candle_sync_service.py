@@ -39,17 +39,27 @@ class FakeManager:
 
 
 def _rows(close: float = 100.0) -> list[tuple]:
-    base = 1_790_000_000
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    base = int(datetime(2026, 10, 28, 9, 15, tzinfo=ist).timestamp())
     return [
         (base, close - 1.0, close + 2.0, close - 2.0, close, 10),
-        (base + 1800, close - 1.0, close + 3.0, close - 2.0, close + 1.0, 20),
+        (base + 900, close - 1.0, close + 3.0, close - 2.0, close + 1.0, 20),
     ]
 
 
 def test_stores_real_venue_rows(tmp_path: Path) -> None:
     adapter = FakeAdapter({"KAYNES": _rows()})
-    report = sync_candles(
+    blocked = sync_candles(
         str(tmp_path), ["NSE:KAYNES"], FakeManager(adapter), timeframe="30m", days=30
+    )
+    assert blocked["written_total"] == 0
+    assert blocked["results"][0]["status"] == "FAILED"
+    assert adapter.calls == []
+
+    report = sync_candles(
+        str(tmp_path), ["NSE:KAYNES"], FakeManager(adapter), timeframe="15m", days=30
     )
 
     assert report["detail"].startswith("1/1")
@@ -59,7 +69,7 @@ def test_stores_real_venue_rows(tmp_path: Path) -> None:
     assert row["written"] == 2
     assert row["symbol"] == "KAYNES"
     assert adapter.calls[0][0] == "KAYNES"
-    assert adapter.calls[0][1] == "30"
+    assert adapter.calls[0][1] == "15"
 
     latest = latest_candle(tmp_path, "KAYNES")
     assert latest is not None
@@ -110,7 +120,7 @@ def test_without_a_session_nothing_is_stored(tmp_path: Path) -> None:
 def test_unsupported_timeframe_is_refused(tmp_path: Path) -> None:
     adapter = FakeAdapter({"KAYNES": _rows()})
     report = sync_candles(str(tmp_path), ["NSE:KAYNES"], FakeManager(adapter), timeframe="7m")
-    assert "unsupported timeframe" in report["detail"]
+    assert "only 15m" in report["detail"]
     assert adapter.calls == []
 
 

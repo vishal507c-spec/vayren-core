@@ -158,6 +158,8 @@ def _epoch(date_value: date) -> int:
 
 
 def _valid_ohlcv(o: float, h: float, lo: float, c: float) -> bool:
+    if isinstance(o, bool) or isinstance(h, bool) or isinstance(lo, bool) or isinstance(c, bool):
+        return False
     if not (
         isinstance(o, (int, float))
         and isinstance(h, (int, float))
@@ -165,11 +167,11 @@ def _valid_ohlcv(o: float, h: float, lo: float, c: float) -> bool:
         and isinstance(c, (int, float))
     ):
         return False
-    if o <= 0 or h <= 0 or lo <= 0 or c <= 0:
-        return False
     if not (math.isfinite(o) and math.isfinite(h) and math.isfinite(lo) and math.isfinite(c)):
         return False
-    return h >= lo
+    if o <= 0 or h <= 0 or lo <= 0 or c <= 0:
+        return False
+    return h >= lo and h >= o and h >= c and lo <= o and lo <= c
 
 
 _CachedRows = list[tuple[str, float, float, float, float, int]]
@@ -187,6 +189,7 @@ class MarketDataService:
         self._base_seconds_cache: dict[str, int] = {}
         self._bars_cache: dict[tuple, tuple] = {}
         self._bars_cache_rows = 0
+        self._ambiguity_cache: tuple[float, set[str]] | None = None
         report = self.discovery_report()
         logger.info(
             "Market data ready: data_dir=%s discovered=%d valid=%d skipped=%d",
@@ -203,6 +206,7 @@ class MarketDataService:
         self._discovery = None
         self._row_cache.clear()
         self._base_seconds_cache.clear()
+        self._ambiguity_cache = None
         return self.discovery_report()
 
     @property
@@ -210,10 +214,19 @@ class MarketDataService:
         """The resolved candle store folder."""
         return self._data_dir
 
-    def _db_path(self, symbol: str) -> Path:
+    def _db_path(self, symbol: str, *, skip_ambiguity: bool = False) -> Path:
         safe = "".join(c for c in symbol if c.isalnum() or c in "-_").strip().upper()
         if not safe or safe != symbol.upper():
             raise MarketDataError(f"Invalid symbol name: {symbol!r}")
+        if not skip_ambiguity:
+            from data.candle_store import detect_symbol_ambiguity
+
+            try:
+                ambig = detect_symbol_ambiguity(self._data_dir, safe)
+            except ValueError as exc:
+                raise MarketDataError(str(exc)) from exc
+            if ambig is not None:
+                raise MarketDataError(ambig.reason)
         return self._data_dir / f"{safe}.db"
 
     @staticmethod
@@ -242,13 +255,22 @@ class MarketDataService:
         """List real symbols; one invalid file never aborts discovery."""
         if self._discovery is not None:
             return self._discovery
+        from data.candle_store import detect_store_ambiguities
+
         try:
             entries = sorted(self._data_dir.glob("*.db"))
         except OSError as exc:
             raise MarketDataError(f"Cannot list data directory {self._data_dir}: {exc}") from exc
+        ambiguous_reasons: dict[Path, str] = {}
+        for issue in detect_store_ambiguities(self._data_dir):
+            for cpath in issue.conflicting_paths:
+                ambiguous_reasons[Path(cpath)] = issue.reason
         symbols: list[str] = []
         skipped: list[tuple[str, str]] = []
         for path in entries:
+            if path in ambiguous_reasons:
+                skipped.append((path.name, ambiguous_reasons[path]))
+                continue
             stem, problem = MarketDataService._probe_file(path)
             if stem is not None:
                 symbols.append(stem)
@@ -350,6 +372,9 @@ class MarketDataService:
         by_stamp: dict[str, tuple[str, float, float, float, float, int]] = {}
         invalid = 0
         duplicates = 0
+        from data.candle_policy import EXCLUDED_SESSIONS
+
+        excluded_days = frozenset(day.isoformat() for day in EXCLUDED_SESSIONS)
         for row in raw:
             stamp_raw, o, h, lo, c, v = row[0], row[1], row[2], row[3], row[4], row[5]
             moment = _parse_stamp(stamp_raw)
@@ -357,11 +382,14 @@ class MarketDataService:
                 invalid += 1
                 continue
             stamp = _format_stamp(moment)
+            if stamp[:10] in excluded_days:
+                continue
             if (
                 isinstance(o, bool)
                 or isinstance(h, bool)
                 or isinstance(lo, bool)
                 or isinstance(c, bool)
+                or isinstance(v, bool)
             ):
                 invalid += 1
                 continue
@@ -373,14 +401,18 @@ class MarketDataService:
             if not _valid_ohlcv(fo, fh, fl, fc):
                 invalid += 1
                 continue
-            fh = max(fh, fo, fc)
-            fl = min(fl, fo, fc)
-            try:
-                volume = int(v) if v is not None and not isinstance(v, bool) else 0
-            except (TypeError, ValueError):
+            if v is None:
                 volume = 0
-            if volume < 0:
-                volume = 0
+            else:
+                try:
+                    v_num = float(v)
+                except (TypeError, ValueError):
+                    invalid += 1
+                    continue
+                if not math.isfinite(v_num) or v_num < 0 or v_num != int(v_num):
+                    invalid += 1
+                    continue
+                volume = int(v_num)
             if start is not None and stamp[:10] < start:
                 continue
             if end is not None and stamp[:10] > end:
@@ -678,8 +710,8 @@ class MarketDataService:
         return Bar(
             symbol=symbol.upper(),
             open=bo,
-            high=max(bh, bo, bc),
-            low=min(bl, bo, bc),
+            high=bh,
+            low=bl,
             close=bc,
             volume=int(v),
             timestamp=text,
@@ -709,10 +741,23 @@ class MarketDataService:
                 ) from exc
         finally:
             con.close()
+        from data.candle_policy import EXCLUDED_SESSIONS
+
+        excluded_days = frozenset(day.isoformat() for day in EXCLUDED_SESSIONS)
         closes: list[tuple[str, float]] = []
         for row in reversed(raw):
             moment = _parse_stamp(row[0])
             if moment is None:
+                continue
+            stamp = moment.strftime(_STAMP_FORMAT)
+            if stamp[:10] in excluded_days:
+                continue
+            if (
+                isinstance(row[1], bool)
+                or isinstance(row[2], bool)
+                or isinstance(row[3], bool)
+                or isinstance(row[4], bool)
+            ):
                 continue
             try:
                 fo, fh, fl, fc = float(row[1]), float(row[2]), float(row[3]), float(row[4])
@@ -720,7 +765,7 @@ class MarketDataService:
                 continue
             if not _valid_ohlcv(fo, fh, fl, fc):
                 continue
-            closes.append((moment.strftime(_STAMP_FORMAT), fc))
+            closes.append((stamp, fc))
         return closes
 
     def _quote_cache_path(self) -> Path:
@@ -785,17 +830,39 @@ class MarketDataService:
         except Exception:
             pass
 
+    def _ambiguous_db_paths(self) -> set[str]:
+        from data.candle_store import detect_store_ambiguities
+
+        try:
+            dir_mtime = self._data_dir.stat().st_mtime
+        except OSError:
+            dir_mtime = -1.0
+        cached = self._ambiguity_cache
+        if cached is not None and dir_mtime >= 0.0 and cached[0] == dir_mtime:
+            return cached[1]
+        ambiguous_paths: set[str] = set()
+        for issue in detect_store_ambiguities(self._data_dir):
+            ambiguous_paths.add(issue.canonical_path.upper())
+            for cp in issue.conflicting_paths:
+                ambiguous_paths.add(str(cp).upper())
+        if dir_mtime >= 0.0:
+            self._ambiguity_cache = (dir_mtime, ambiguous_paths)
+        return ambiguous_paths
+
     def get_quotes(self, symbols: list[str]) -> list[Quote]:
         """Latest close + session change for each symbol (honest N/A on gaps).
 
         Cached per file-mtime: stores only change when a download lands, so
-        repeated snapshots (symbol switches) stay instant.
+        repeated snapshots (symbol switches) stay instant. Ambiguity is checked
+        per directory mtime rather than scanning per symbol.
         """
+        ambiguous_paths = self._ambiguous_db_paths()
+
         quotes: list[Quote] = []
         dirty = False
         for symbol in symbols:
             had = symbol in self._quote_cache
-            quote = self._cached_quote(symbol)
+            quote = self._cached_quote(symbol, ambiguous_paths=ambiguous_paths)
             if not had and symbol in self._quote_cache:
                 dirty = True
             quotes.append(quote if quote is not None else Quote(symbol, None, None))
@@ -805,10 +872,20 @@ class MarketDataService:
 
     def get_previous_close(self, symbol: str, as_of: str | None = None) -> float | None:
         """Official closing price of the previous trading day strictly before as_of (YYYY-MM-DD)."""
-        clean = symbol.split(":")[-1].strip().upper()
-        if clean.endswith("-EQ"):
-            clean = clean[:-3]
+        from data.candle_policy import EXCLUDED_SESSIONS
+        from data.candle_store import normalize_store_symbol
+
+        try:
+            clean = normalize_store_symbol(symbol)
+        except ValueError:
+            return None
         path = self._db_path(clean)
+        if not path.is_file() and clean.endswith("-EQ"):
+            bare = clean[:-3]
+            if bare:
+                alt = self._db_path(bare)
+                if alt.is_file():
+                    path = alt
         if not path.is_file():
             return None
         if not as_of:
@@ -816,17 +893,31 @@ class MarketDataService:
 
             as_of = datetime.now(_VENUE_TZ).strftime("%Y-%m-%d")
         cutoff = f"{as_of} 00:00:00"
+        excluded_days = frozenset(day.isoformat() for day in EXCLUDED_SESSIONS)
         try:
             con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
             try:
                 query = (
-                    "SELECT candle_time, close FROM ohlcv "
-                    "WHERE candle_time < ? ORDER BY candle_time DESC LIMIT 1"
+                    "SELECT candle_time, open, high, low, close FROM ohlcv "
+                    "WHERE candle_time < ? ORDER BY candle_time DESC LIMIT 32"
                 )
-                row = con.execute(query, (cutoff,)).fetchone()
-                if row and row[1] is not None:
-                    fc = float(row[1])
-                    if fc > 0 and math.isfinite(fc):
+                rows = con.execute(query, (cutoff,)).fetchall()
+                for row in rows:
+                    moment = _parse_stamp(row[0])
+                    if moment is None:
+                        continue
+                    if moment.strftime("%Y-%m-%d") in excluded_days:
+                        continue
+                    try:
+                        fo, fh, fl, fc = (
+                            float(row[1]),
+                            float(row[2]),
+                            float(row[3]),
+                            float(row[4]),
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                    if _valid_ohlcv(fo, fh, fl, fc):
                         return fc
             finally:
                 con.close()
@@ -834,11 +925,15 @@ class MarketDataService:
             return None
         return None
 
-    def _cached_quote(self, symbol: str) -> Quote | None:
+    def _cached_quote(
+        self, symbol: str, *, ambiguous_paths: set[str] | None = None
+    ) -> Quote | None:
         try:
-            path = self._db_path(symbol)
+            path = self._db_path(symbol, skip_ambiguity=ambiguous_paths is not None)
+            if ambiguous_paths is not None and str(path).upper() in ambiguous_paths:
+                return None
             mtime = path.stat().st_mtime
-        except OSError:
+        except (OSError, MarketDataError):
             return None
         cached = self._quote_cache.get(symbol)
         if cached is not None and cached[0] == mtime:

@@ -7,7 +7,7 @@
 //! to Slint properties: every displayed value comes from backend facts,
 //! never from UI inference.
 
-use crate::broker_connection::{BrokerWorkspace, ConnectionState};
+use crate::broker_connection::{BrokerWorkspace, CandleDataHealthState, ConnectionState};
 use crate::lab::{self, LabMode, LabState, LibFilter, RunState};
 use crate::live::{self, ExecMode, Gate, GateStatus, LiveState, SymbolPick};
 use crate::market;
@@ -18,20 +18,22 @@ use crate::view_model::{BrokerPanel, CapabilityStatus, Environment};
 use crate::viewport::ChartViewportZoom;
 pub use crate::ShellScreen;
 use crate::{
-    ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CapabilityRowView, CredentialFieldView,
-    DlCalDay, DlPlan, DlStatus, DlStock, DlSymbolRow, LabBoardCell, LabCheckData, LabDetailMetric,
-    LabHeader, LabKpi, LabLibraryRow, LabMatrixRow, LabParam, LabPoint, LabPreset, LabRankRow,
-    LabTradeMetric, LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow,
-    LiveEventRow, LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder,
-    LivePipelineStep, LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat,
-    LiveSymbolRow, LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle,
-    MarketIndicator, MarketMarker, MarketPlotSeg, MarketPopupRow, MarketRayLevel,
-    MarketSettingsRow, MarketStrategyStatus, MarketTick, MarketTimeframe, MarketTradeContext,
-    MarketWatchRow, PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder,
-    PortfolioPosition, PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow,
-    ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow,
-    ResearchField, ResearchKv, ResearchKvGroup, ResearchMetric, ResearchRobustRow,
-    ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
+    ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CandleDataHealthView,
+    CandleHealthAlertView, CandleHealthBackupView, CandleHealthStageView, CandleHealthSymbolView,
+    CapabilityRowView, CredentialFieldView, DlCalDay, DlPlan, DlStatus, DlStock, DlSymbolRow,
+    LabBoardCell, LabCheckData, LabDetailMetric, LabHeader, LabKpi, LabLibraryRow, LabMatrixRow,
+    LabParam, LabPoint, LabPreset, LabRankRow, LabTradeMetric, LabTradeRow, LiveActiveStrategy,
+    LiveBar, LiveEligibility, LiveEligibilityRow, LiveEventRow, LiveFill, LiveFooter, LiveGate,
+    LiveKv, LiveMarket, LiveMarketData, LiveOrder, LivePipelineStep, LivePosition,
+    LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow, LiveWatchlistRow,
+    LiveWebSocket, MarketAddStockRow, MarketCandle, MarketIndicator, MarketMarker, MarketPlotSeg,
+    MarketPopupRow, MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage, MarketSettingsRow,
+    MarketStrategyStatus, MarketTick, MarketTimeframe, MarketTradeContext, MarketWatchRow,
+    PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition,
+    PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup,
+    ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv,
+    ResearchKvGroup, ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow,
+    ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -360,6 +362,121 @@ pub fn apply_connection(ui: &AppWindow, workspace: &BrokerWorkspace) {
     }
 }
 
+/// Bind the Phase 6 Candle Data Health, Backup & Restore view-model to the
+/// SYSTEM screen without touching LIVE trading or order state.
+pub fn apply_candle_data_health(ui: &AppWindow, state: &CandleDataHealthState) {
+    ui.set_candle_health(CandleDataHealthView {
+        loading: state.loading,
+        overall_state: state.overall_state.clone().into(),
+        overall_tone: state.overall_tone,
+        zero_gaps_verified: state.zero_gaps_verified,
+        collector_selection_active: state.collector_selection_active,
+        live_trading_isolated: state.live_trading_isolated,
+        live_isolation_note: state.live_isolation_note.clone().into(),
+        selection_source: state.selection_source.clone().into(),
+        data_dir: state.data_dir.clone().into(),
+        scanned_db_count: state.scanned_db_count,
+        selected_count: state.selected_count,
+        selected_summary: state.selected_summary.clone().into(),
+        checked_range_label: state.checked_range_label.clone().into(),
+        fyers_floor: state.fyers_floor.clone().into(),
+        total_missing_slots: state.total_missing_slots,
+        oldest_gap: state.oldest_gap.clone().into(),
+        last_verified_candle: state.last_verified_candle.clone().into(),
+        ec2_buffer_summary: state.ec2_buffer_summary.clone().into(),
+        ec2_unacked_rows: state.ec2_unacked_rows,
+        oldest_unacked: state.oldest_unacked.clone().into(),
+        sync_lag_label: state.sync_lag_label.clone().into(),
+        broker_available: state.broker_available,
+        broker_feed_label: state.broker_feed_label.clone().into(),
+        last_successful_sync_at: state.last_successful_sync_at.clone().into(),
+        last_error: state.last_error.clone().into(),
+        scan_duration_label: state.scan_duration_label.clone().into(),
+        latest_backup_id: state.latest_backup_id.clone().into(),
+        has_verified_backup: state.has_verified_backup,
+        backup_summary: state.backup_summary.clone().into(),
+        action_feedback: state.action_feedback.clone().into(),
+        action_ok: state.action_ok,
+        preview_ready: state.restore_preview.ready,
+        preview_can_restore: state.restore_preview.can_restore,
+        preview_backup_id: state.restore_preview.backup_id.clone().into(),
+        preview_summary_line: state.restore_preview.summary_line.clone().into(),
+    });
+    ui.set_candle_health_symbols(
+        Rc::new(slint::VecModel::from(
+            state
+                .symbols
+                .iter()
+                .map(|r| CandleHealthSymbolView {
+                    symbol: r.symbol.clone().into(),
+                    last_verified_candle: r.last_verified_candle.clone().into(),
+                    missing_slots_count: r.missing_slots_count,
+                    oldest_gap: r.oldest_gap.clone().into(),
+                    interval_status: r.interval_status.clone().into(),
+                    status: r.status.clone().into(),
+                    tone: r.tone,
+                    integrity_ok: r.integrity_ok,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    ui.set_candle_health_alerts(
+        Rc::new(slint::VecModel::from(
+            state
+                .alerts
+                .iter()
+                .map(|a| CandleHealthAlertView {
+                    code: a.code.clone().into(),
+                    severity: a.severity.clone().into(),
+                    symbol: a.symbol.clone().into(),
+                    first_seen_at: a.first_seen_at.clone().into(),
+                    occurrences: a.occurrences,
+                    evidence: a.evidence.clone().into(),
+                    next_action: a.next_action.clone().into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    ui.set_candle_health_backups(
+        Rc::new(slint::VecModel::from(
+            state
+                .backups
+                .iter()
+                .map(|b| CandleHealthBackupView {
+                    backup_id: b.backup_id.clone().into(),
+                    scope: b.scope.clone().into(),
+                    created_at: b.created_at.clone().into(),
+                    db_count: b.db_count,
+                    size_label: b.size_label.clone().into(),
+                    verified: b.verified,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    ui.set_candle_health_stages(
+        Rc::new(slint::VecModel::from(
+            state
+                .stages
+                .iter()
+                .map(|s| CandleHealthStageView {
+                    name: s.name.clone().into(),
+                    owner: s.owner.clone().into(),
+                    last_event_time: s.last_event_time.clone().into(),
+                    last_verified_candle: s.last_verified_candle.clone().into(),
+                    pending_gaps: s.pending_gaps,
+                    status: s.status.clone().into(),
+                    tone: s.tone,
+                    error_source: s.error_source.clone().into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+}
+
 /// Testing-backend init shared with headless perf/UI tests (test-only).
 #[cfg(test)]
 pub(crate) fn init_test_backend() {
@@ -515,6 +632,9 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_exchange_label(view.exchange_label.into());
     ui.set_market_status_message(view.status_message.into());
     ui.set_market_has_data(view.has_data);
+    ui.set_market_live_badge_label(view.live_badge_label.into());
+    ui.set_market_live_badge_tone(view.live_badge_tone);
+    ui.set_market_live_detail_message(view.live_detail_message.into());
     ui.set_market_watch_rows(market_model(
         view.watch_rows
             .into_iter()
@@ -890,6 +1010,100 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_dl_remaining_symbols(dl.remaining_symbols_text.clone().into());
     ui.set_market_dl_missing_symbols_text(dl.missing_symbols_text.clone().into());
     ui.set_market_dl_symbols_completed_text(dl.symbols_completed_text.clone().into());
+    apply_market_recovery_health(ui, state);
+}
+
+/// Update only the Phase 5 recovery-health modal/badge properties on [`AppWindow`].
+pub fn apply_market_recovery_health(ui: &AppWindow, state: &market::MarketState) {
+    let rh = &state.recovery_health;
+    ui.set_market_recovery_health(MarketRecoveryHealth {
+        panel_open: rh.panel_open,
+        loading: rh.loading,
+        overall_state: rh.overall_state.clone().into(),
+        overall_tone: rh.overall_tone,
+        complete: rh.complete,
+        storage_blocked: rh.storage_blocked,
+        symbol: rh.symbol.clone().into(),
+        last_received_tick: rh.last_received_tick.clone().into(),
+        last_buffered_candle: rh.last_buffered_candle.clone().into(),
+        last_locally_verified_candle: rh.last_locally_verified_candle.clone().into(),
+        last_successful_sync_at: rh.last_successful_sync_at.clone().into(),
+        oldest_unacked_candle: rh.oldest_unacked_candle.clone().into(),
+        ec2_buffer_usage: rh.ec2_buffer_usage.clone().into(),
+        ec2_disk_reserve: rh.ec2_disk_reserve.clone().into(),
+        fyers_lookback_label: rh.fyers_lookback_label.clone().into(),
+        pending_gaps_summary: rh.pending_gaps_summary.clone().into(),
+        recoverable_period: rh.recoverable_period.clone().into(),
+        unrecoverable_period: rh.unrecoverable_period.clone().into(),
+        alert_message: rh.alert_message.clone().into(),
+        action_note: rh.action_note.clone().into(),
+        collector_selection_active: rh.collector_selection_active,
+        stages: market_model(
+            rh.stages
+                .iter()
+                .map(|s| MarketRecoveryStage {
+                    name: s.name.clone().into(),
+                    owner: s.owner.clone().into(),
+                    status: s.status.clone().into(),
+                    tone: s.tone,
+                    detail: s.detail.clone().into(),
+                })
+                .collect(),
+        ),
+    });
+}
+
+/// Wire the Phase 5 health pill & recovery drawer callbacks independently of
+/// viewport/chart wiring so explicit user clicks refresh or recover gaps on demand.
+pub fn wire_market_recovery(
+    ui: &AppWindow,
+    state: Rc<RefCell<market::MarketState>>,
+    refresh_rh: Rc<dyn Fn(String)>,
+    run_rh: Rc<dyn Fn(String)>,
+) {
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_recovery_toggle(move |open: bool| {
+            let Some(ui) = weak.upgrade() else { return };
+            let changed = strong
+                .borrow_mut()
+                .apply(market::MarketAction::ToggleRecoveryHealth(open));
+            if changed {
+                apply_market_recovery_health(&ui, &strong.borrow());
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let dispatch = refresh_rh.clone();
+        ui.on_market_recovery_refresh(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let sym = {
+                let mut st = strong.borrow_mut();
+                st.recovery_health.loading = true;
+                st.selected_symbol.clone()
+            };
+            apply_market_recovery_health(&ui, &strong.borrow());
+            dispatch(sym);
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let dispatch = run_rh;
+        ui.on_market_recovery_run(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let sym = {
+                let mut st = strong.borrow_mut();
+                st.recovery_health.loading = true;
+                st.selected_symbol.clone()
+            };
+            apply_market_recovery_health(&ui, &strong.borrow());
+            dispatch(sym);
+        });
+    }
 }
 
 /// Wire the Market chart interactions: Slint reports, Rust mutates centrally,
@@ -914,6 +1128,7 @@ fn candles_model(rows: Vec<market::CandlePoint>) -> slint::ModelRc<MarketCandle>
                 top: c.top,
                 body: c.body,
                 tone: c.tone.cell(),
+                provisional: c.provisional,
             })
             .collect(),
     )
@@ -1020,12 +1235,107 @@ pub fn apply_market_viewport(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_markers(markers_model(view.markers));
     ui.set_market_status_message(view.status_message.into());
     ui.set_market_has_data(view.has_data);
+    ui.set_market_live_badge_label(view.live_badge_label.into());
+    ui.set_market_live_badge_tone(view.live_badge_tone);
+    ui.set_market_live_detail_message(view.live_detail_message.into());
     apply_flags_props(
         ui,
         view.scale_mode,
         view.scale_label.as_str(),
         view.cross_visible,
     );
+    apply_hover_props(ui, &market::project_hover(state));
+}
+
+/// Apply live-candle status scalars and (only when bar data changed) update
+/// either the trailing candle row in-place or viewport geometry — never
+/// touching the 530-row watchlist or list panels.
+pub fn apply_market_live_delta(ui: &AppWindow, state: &market::MarketState, bars_changed: bool) {
+    ui.set_market_live_badge_label(state.live_badge_label.clone().into());
+    ui.set_market_live_badge_tone(state.live_badge_tone);
+    ui.set_market_live_detail_message(state.live_detail_message.clone().into());
+    if !bars_changed {
+        return;
+    }
+    #[cfg(test)]
+    chart_counters::note_refresh();
+    let view = market::project_viewport(state);
+    ui.set_market_last_price(view.last_price.into());
+    ui.set_market_last_price_pos(view.last_price_pos);
+    ui.set_market_last_price_up(view.last_price_up);
+    ui.set_market_has_last_price(view.has_last_price);
+    ui.set_market_volume_max_label(view.volume_max_label.into());
+    ui.set_market_last_volume(view.last_volume.into());
+    ui.set_market_last_volume_pos(view.last_volume_pos);
+    ui.set_market_last_volume_up(view.last_volume_up);
+    ui.set_market_has_last_volume(view.has_last_volume);
+    ui.set_market_status_message(view.status_message.into());
+    ui.set_market_has_data(view.has_data);
+
+    use slint::Model;
+    let existing = ui.get_market_candles();
+    let same_scale_trailing_only = if !view.candles.is_empty()
+        && existing.row_count() == view.candles.len()
+        && ui.get_market_plot_slots() == view.plot_slots
+    {
+        let last_idx = view.candles.len() - 1;
+        let unchanged_prefix = (0..last_idx).all(|idx| {
+            let Some(prev) = existing.row_data(idx) else {
+                return false;
+            };
+            let cur = &view.candles[idx];
+            prev.x.to_bits() == cur.x.to_bits()
+                && prev.o.to_bits() == cur.open.to_bits()
+                && prev.h.to_bits() == cur.high.to_bits()
+                && prev.l.to_bits() == cur.low.to_bits()
+                && prev.c.to_bits() == cur.close.to_bits()
+                && prev.top.to_bits() == cur.top.to_bits()
+                && prev.body.to_bits() == cur.body.to_bits()
+                && prev.tone == cur.tone.cell()
+                && prev.provisional == cur.provisional
+        });
+        if unchanged_prefix {
+            if let Some(vec_model) = existing
+                .as_any()
+                .downcast_ref::<slint::VecModel<MarketCandle>>()
+            {
+                let c = &view.candles[last_idx];
+                vec_model.set_row_data(
+                    last_idx,
+                    MarketCandle {
+                        x: c.x,
+                        o: c.open,
+                        h: c.high,
+                        l: c.low,
+                        c: c.close,
+                        vol: c.volume,
+                        top: c.top,
+                        body: c.body,
+                        tone: c.tone.cell(),
+                        provisional: c.provisional,
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !same_scale_trailing_only {
+        ui.set_market_plot_slots(view.plot_slots);
+        ui.set_market_candles(candles_model(view.candles));
+        ui.set_market_price_ticks(ticks_model(view.price_ticks));
+        ui.set_market_price_axis_w(view.price_axis_w);
+        ui.set_market_time_ticks(ticks_model(view.time_ticks));
+        ui.set_market_ray_levels(ray_levels_model(view.ray_levels));
+        ui.set_market_plot_segments(segments_model(view.plot_segments));
+        ui.set_market_markers(markers_model(view.markers));
+    }
     apply_hover_props(ui, &market::project_hover(state));
 }
 

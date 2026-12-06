@@ -7,16 +7,17 @@
 import { VayrenPalette, VayrenDesign } from "palette.slint";
 import { VBadge, VButton } from "components.slint";
 import { StrategyLabScreen, LabHeader, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabPoint, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow, LabPreset, RankWindow } from "lab.slint";
-import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketStrategyStatus, MarketTradeContext, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow } from "market.slint";
+import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketStrategyStatus, MarketTradeContext, MarketRecoveryStage, MarketRecoveryHealth, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow } from "market.slint";
 import { ResearchScreen, ResearchMetric, ResearchSignalRow, ResearchTradeRow, ResearchRobustRow, ResearchKv, ResearchCompareRow, ResearchStrategyRow, ResearchExperimentRow, ResearchField, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchKvGroup } from "research.slint";
 import { PortfolioKpi, PortfolioGate, PortfolioPosition, PortfolioAlloc, PortfolioOrder, PortfolioFill, PortfolioRisk } from "portfolio.slint";
 import { LiveScreen, LiveBar, LiveSetup, LiveMarket, LiveSymbolRow, LiveGate, LiveKv, LiveStat, LivePosition, LiveOrder, LiveFill, LiveEventRow, LiveTiers, LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveEligibility, LiveEligibilityRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway } from "live.slint";
 import { BrokerCheckRow } from "broker.slint";
-import { BrokerConnectionWorkspace, BrokerRowView, CredentialFieldView, ProgressStepView } from "broker_connection.slint";
+import { BrokerConnectionWorkspace, BrokerRowView, CredentialFieldView, ProgressStepView, CandleDataHealthView, CandleHealthSymbolView, CandleHealthAlertView, CandleHealthBackupView, CandleHealthStageView } from "broker_connection.slint";
 
 import { ShellScreen, VGlobalHeader, VGlobalNavItem } from "global_header.slint";
 export { ShellScreen }
 export { LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway }
+export { CandleDataHealthView, CandleHealthSymbolView, CandleHealthAlertView, CandleHealthBackupView, CandleHealthStageView }
 
 export struct CapabilityRowView {
     id: string,
@@ -98,6 +99,12 @@ export component AppWindow inherits Window {
     callback server-op-backup();
     callback server-op-logs();
     callback refresh-server-code();
+
+    // Candle Data Health, Backup & Restore (SYSTEM view)
+    callback candle-health-refresh(bool);
+    callback candle-backup-run(string);
+    callback candle-restore-preview(string);
+    callback candle-restore-execute(string, bool);
 
     // Strategy Lab interactions (Slint reports; Rust view-model owns state).
     callback lab-library-picked(int);
@@ -282,6 +289,9 @@ export component AppWindow inherits Window {
     callback market-dl-cancel-clear-log();
     callback market-dl-log-clear();
     callback market-dl-select-watchlist(string);
+    callback market-recovery-toggle(bool);
+    callback market-recovery-refresh();
+    callback market-recovery-run();
 
     in-out property <ShellScreen> active-screen: ShellScreen.broker;
     in-out property <string> screen-title: "BROKER";
@@ -380,6 +390,50 @@ export component AppWindow inherits Window {
     in-out property <bool> server-op-busy: false;
     in-out property <bool> server-restart-active: false;
 
+    // Candle Data Health, Backup & Restore (SYSTEM view)
+    in-out property <bool> candle-health-open: false;
+    in-out property <CandleDataHealthView> candle-health: {
+        loading: false,
+        overall_state: "NOT_LOADED",
+        overall_tone: 0,
+        zero_gaps_verified: false,
+        collector_selection_active: false,
+        live_trading_isolated: true,
+        live_isolation_note: "Isolated from LIVE trading & order placement",
+        selection_source: "",
+        data_dir: "",
+        scanned_db_count: 0,
+        selected_count: 0,
+        selected_summary: "Click Refresh to inspect selected stocks",
+        checked_range_label: "",
+        fyers_floor: "",
+        total_missing_slots: 0,
+        oldest_gap: "",
+        last_verified_candle: "",
+        ec2_buffer_summary: "—",
+        ec2_unacked_rows: 0,
+        oldest_unacked: "",
+        sync_lag_label: "—",
+        broker_available: false,
+        broker_feed_label: "Unknown",
+        last_successful_sync_at: "",
+        last_error: "",
+        scan_duration_label: "",
+        latest_backup_id: "",
+        has_verified_backup: false,
+        backup_summary: "No verified backup inspected yet",
+        action_feedback: "",
+        action_ok: true,
+        preview_ready: false,
+        preview_can_restore: false,
+        preview_backup_id: "",
+        preview_summary_line: "",
+    };
+    in-out property <[CandleHealthSymbolView]> candle-health-symbols: [];
+    in-out property <[CandleHealthAlertView]> candle-health-alerts: [];
+    in-out property <[CandleHealthBackupView]> candle-health-backups: [];
+    in-out property <[CandleHealthStageView]> candle-health-stages: [];
+
     // Native Market chart (Rust `MarketState` projection; render data only).
     in-out property <bool> market-panel-visible: true;
     in-out property <string> market-symbol-title: "";
@@ -388,6 +442,9 @@ export component AppWindow inherits Window {
     in-out property <string> market-status-message: "";
     in-out property <bool> market-has-data: false;
     in-out property <string> market-header-ohlc: "";
+    in-out property <string> market-live-badge-label: "";
+    in-out property <int> market-live-badge-tone: 0;
+    in-out property <string> market-live-detail-message: "";
     in-out property <[MarketWatchRow]> market-watch-rows;
     in-out property <[string]> market-watchlists;
     in-out property <[string]> market-custom-watchlists;
@@ -506,6 +563,7 @@ export component AppWindow inherits Window {
     in-out property <string> market-dl-remaining-symbols: "";
     in-out property <string> market-dl-missing-symbols-text: "";
     in-out property <string> market-dl-symbols-completed-text: "";
+    in-out property <MarketRecoveryHealth> market-recovery-health;
 
     // Chart viewport zoom (Rust-owned state; Slint only renders + reports
     // the Reset Zoom action).
@@ -785,6 +843,9 @@ export component AppWindow inherits Window {
                     status-message: root.market-status-message;
                     has-data: root.market-has-data;
                     header-ohlc: root.market-header-ohlc;
+                    live-badge-label: root.market-live-badge-label;
+                    live-badge-tone: root.market-live-badge-tone;
+                    live-detail-message: root.market-live-detail-message;
                     watch-rows: root.market-watch-rows;
                     watchlists: root.market-watchlists;
                     custom-watchlists: root.market-custom-watchlists;
@@ -988,6 +1049,10 @@ export component AppWindow inherits Window {
                     dl-cancel-clear-log() => { root.market-dl-cancel-clear-log(); }
                     dl-log-clear() => { root.market-dl-log-clear(); }
                     dl-select-watchlist(w) => { root.market-dl-select-watchlist(w); }
+                    recovery-health: root.market-recovery-health;
+                    recovery-toggle(open) => { root.market-recovery-toggle(open); }
+                    recovery-refresh() => { root.market-recovery-refresh(); }
+                    recovery-run() => { root.market-recovery-run(); }
                 }
                 if !root.screen-pending && root.active-screen == ShellScreen.broker: BrokerConnectionWorkspace {
                     width: 100%;
@@ -1050,6 +1115,16 @@ export component AppWindow inherits Window {
                     server-op-logs() => { root.server-op-logs(); }
                     server-code-status: root.server-code-status;
                     refresh-server-code => { root.refresh-server-code(); }
+                    candle-health-open <=> root.candle-health-open;
+                    candle-health: root.candle-health;
+                    candle-health-symbols: root.candle-health-symbols;
+                    candle-health-alerts: root.candle-health-alerts;
+                    candle-health-backups: root.candle-health-backups;
+                    candle-health-stages: root.candle-health-stages;
+                    candle-health-refresh(fast) => { root.candle-health-refresh(fast); }
+                    candle-backup-run(scope) => { root.candle-backup-run(scope); }
+                    candle-restore-preview(id) => { root.candle-restore-preview(id); }
+                    candle-restore-execute(id, confirm) => { root.candle-restore-execute(id, confirm); }
                 }
                 if !root.screen-pending && root.active-screen == ShellScreen.lab: StrategyLabScreen {
                     head-roomy: root.width >= 1210px;

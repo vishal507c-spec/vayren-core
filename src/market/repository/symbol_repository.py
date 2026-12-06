@@ -18,6 +18,7 @@ migration target that removes the overlap.
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -31,6 +32,34 @@ logger = logging.getLogger(__name__)
 
 _SESSION_ANCHOR = "09:15"
 _DETECTION_SAMPLE = 2000
+# Read-side defense matching data.candle_policy.EXCLUDED_SESSIONS exact date.
+_EXCLUDED_SESSION_DATES = frozenset({"2026-12-05"})
+
+
+def _normalize_store_symbol(symbol: object) -> str:
+    """Resolve one NSE Equity symbol to its bare storage file key."""
+    text = str(symbol or "").strip().upper()
+    if not text:
+        raise ValueError(f"invalid symbol for store: {symbol!r}")
+    if ":" in text:
+        parts = [part.strip() for part in text.split(":")]
+        if len(parts) == 2 and all(parts):
+            exchange, bare = parts
+            segment = "EQUITY"
+        elif len(parts) == 3 and all(parts):
+            exchange, segment, bare = parts
+        else:
+            raise ValueError(f"invalid symbol reference for store: {symbol!r}")
+        if exchange != "NSE":
+            raise ValueError(f"unsupported exchange {exchange!r} for store: {symbol!r}")
+        if segment != "EQUITY":
+            raise ValueError(f"unsupported segment {segment!r} for store: {symbol!r}")
+    else:
+        bare = text
+    safe = "".join(c for c in bare if c.isalnum() or c in "-_").strip().upper()
+    if not safe or safe != bare:
+        raise ValueError(f"invalid symbol for store: {symbol!r}")
+    return safe
 
 
 class SymbolRepository:
@@ -46,14 +75,53 @@ class SymbolRepository:
     # ── store access ───────────────────────────────────────────────────
 
     def _path(self, symbol: str) -> Path:
-        """Store file for `symbol`, tolerating the `VENUE:SYMBOL` convention.
+        """Store file for `symbol`, enforcing NSE Equity identity without collisions.
 
-        Configured symbols arrive venue-qualified (`NSE:KAYNES`) while the
-        store is one file per bare symbol (`KAYNES.db`) — the same split the
-        app-level market adapter resolves at its call sites.
+        Configured symbols arrive venue-qualified (`NSE:KAYNES`, `NSE:KAYNES-EQ`,
+        `NSE:EQUITY:KAYNES`) while historical DBs are keyed as `<SYMBOL>.db`.
+        Foreign exchanges (`BSE:RELIANCE`), unsupported segments, and ambiguous
+        duplicate/stripped filenames fail closed.
         """
-        clean = str(symbol).split(":")[-1].strip().upper()
-        return self._directory / f"{clean}.db"
+        clean = _normalize_store_symbol(symbol)
+        bare = clean[:-3] if clean.endswith("-EQ") else clean
+        eq_name = f"{bare}-EQ"
+        stripped = "".join(c for c in bare if c.isalnum() or c == "_")
+        plain_db = self._directory / f"{bare}.db"
+        eq_db = self._directory / f"{eq_name}.db"
+        if plain_db.is_file() and eq_db.is_file():
+            raise ValueError(
+                f"Ambiguous candle DB files for {clean}: {plain_db.name}, {eq_db.name}"
+            )
+        if stripped and stripped != bare:
+            stripped_db = self._directory / f"{stripped}.db"
+            if stripped_db.is_file():
+                raise ValueError(f"Ambiguous candle DB files for {clean}: {stripped_db.name}")
+        for prefix_db in (
+            self._directory / f"NSE{bare}.db",
+            self._directory / f"NSE{stripped}.db",
+        ):
+            if prefix_db.is_file() and clean != prefix_db.stem.upper():
+                raise ValueError(
+                    f"Ambiguous NSE-prefixed candle DB file for {clean}: {prefix_db.name}"
+                )
+        if self._directory.is_dir():
+            for cand in sorted(self._directory.glob("*.db")):
+                cstem = cand.stem.upper()
+                if cstem in (bare, eq_name):
+                    continue
+                cfold = "".join(
+                    c
+                    for c in (cstem[:-3] if cstem.endswith("-EQ") else cstem)
+                    if c.isalnum() or c == "_"
+                )
+                if cfold == stripped and cstem != clean:
+                    raise ValueError(f"Ambiguous candle DB files for {clean}: {cand.name}")
+        exact = self._directory / f"{clean}.db"
+        if exact.is_file() or not clean.endswith("-EQ"):
+            return exact
+        if bare and plain_db.is_file():
+            return plain_db
+        return exact
 
     def list_symbols(self) -> tuple[str, ...]:
         """Every symbol with a store file, sorted (never invented)."""
@@ -146,9 +214,29 @@ class SymbolRepository:
             raw = list(reversed(raw))
         rows: list[tuple[str, float, float, float, float, int]] = []
         for stamp, o, h, low, c, v in raw:
+            stamp_str = str(stamp or "").strip()
+            if len(stamp_str) < 10:
+                continue
+            try:
+                datetime.fromisoformat(stamp_str)
+            except ValueError:
+                continue
+            if stamp_str[:10] in _EXCLUDED_SESSION_DATES:
+                continue
+            if (
+                isinstance(o, bool)
+                or isinstance(h, bool)
+                or isinstance(low, bool)
+                or isinstance(c, bool)
+            ):
+                continue
             try:
                 fo, fh, fl, fc = float(o), float(h), float(low), float(c)
             except (TypeError, ValueError):
+                continue
+            if not (
+                math.isfinite(fo) and math.isfinite(fh) and math.isfinite(fl) and math.isfinite(fc)
+            ):
                 continue
             if fo <= 0 or fh <= 0 or fl <= 0 or fc <= 0 or fh < fl:
                 continue
@@ -162,11 +250,19 @@ class SymbolRepository:
                     fc,
                 )
                 continue
-            try:
-                volume = int(v) if v is not None else 0
-            except (TypeError, ValueError):
+            if isinstance(v, bool):
+                continue
+            if v is None:
                 volume = 0
-            rows.append((str(stamp), fo, fh, fl, fc, max(0, volume)))
+            else:
+                try:
+                    v_num = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(v_num) or v_num < 0 or v_num != int(v_num):
+                    continue
+                volume = int(v_num)
+            rows.append((stamp_str, fo, fh, fl, fc, volume))
         return rows
 
     # ── kernel-backed detection ────────────────────────────────────────

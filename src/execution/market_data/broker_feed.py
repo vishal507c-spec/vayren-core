@@ -23,8 +23,8 @@ from __future__ import annotations
 import contextlib
 import math
 import time
-from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from collections.abc import Callable, Collection
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from execution.events import CandleEvent, MarketEvent
@@ -118,12 +118,22 @@ class BrokerFeedProvider(MarketDataProvider):
         clock: Callable[[], float] | None = None,
         stale_after_s: float | None = None,
         history_face: Any | None = None,
+        holidays: Collection[str] = (),
+        special_sessions: dict[str, Any] | None = None,
+        excluded_dates: Collection[date | str] = (date(2026, 12, 5),),
     ) -> None:
         self._face = face
         self._timeframe = timeframe
         self._anchor_s = session_anchor_seconds(session_anchor)
         self._session_start = session_start
         self._clock = clock or time.time
+        self._holidays = tuple(holidays)
+        self._special_sessions = special_sessions
+        self._excluded_dates = tuple(excluded_dates)
+        self._excluded_iso = frozenset(
+            item.isoformat() if isinstance(item, date) else str(item)[:10]
+            for item in self._excluded_dates
+        )
         # Candle-close feeds are not tick feeds: 300s would flag every 15m+
         # timeframe as stale between legitimate candles. Rust derives the
         # window from the timeframe unless the caller pins one explicitly.
@@ -338,7 +348,14 @@ class BrokerFeedProvider(MarketDataProvider):
                 continue
             try:
                 recovered = backfill_candle_gap(
-                    self._history_face, symbol, self._timeframe, last_ts, now_dt=now_dt
+                    self._history_face,
+                    symbol,
+                    self._timeframe,
+                    last_ts,
+                    now_dt=now_dt,
+                    holidays=self._holidays,
+                    special_sessions=self._special_sessions,
+                    excluded_dates=self._excluded_dates,
                 )
                 for ev in recovered:
                     self._seq[symbol] = self._seq.get(symbol, 0) + 1
@@ -368,19 +385,39 @@ class BrokerFeedProvider(MarketDataProvider):
         except Exception:
             return None
 
+    @staticmethod
+    def _parse_nse_equity_key(raw: str) -> str | None:
+        text = str(raw or "").strip().upper()
+        if not text:
+            return None
+        if ":" in text:
+            parts = [part.strip() for part in text.split(":")]
+            if len(parts) == 2 and all(parts):
+                exchange, bare = parts
+                segment = "EQUITY"
+            elif len(parts) == 3 and all(parts):
+                exchange, segment, bare = parts
+            else:
+                return None
+            if exchange != "NSE" or segment != "EQUITY":
+                return None
+        else:
+            bare = text
+        if bare.endswith("-EQ"):
+            bare = bare[:-3]
+        return bare or None
+
     def _match_symbol(self, raw_sym: str) -> str | None:
         if raw_sym in self._subscribed:
             return raw_sym
-        bare_raw = raw_sym.split(":")[-1].strip().upper()
-        if bare_raw.endswith("-EQ"):
-            bare_raw = bare_raw[:-3]
+        bare_raw = self._parse_nse_equity_key(raw_sym)
+        if bare_raw is None:
+            return None
         for sub in self._subscribed:
             if sub == raw_sym:
                 return sub
-            bare_sub = sub.split(":")[-1].strip().upper()
-            if bare_sub.endswith("-EQ"):
-                bare_sub = bare_sub[:-3]
-            if bare_raw == bare_sub:
+            bare_sub = self._parse_nse_equity_key(sub)
+            if bare_sub is not None and bare_raw == bare_sub:
                 return sub
         return None
 
@@ -393,6 +430,8 @@ class BrokerFeedProvider(MarketDataProvider):
             return None
         stamp = _normalize_venue_stamp(quote.get("timestamp"))
         if stamp is None or len(stamp) < 19:
+            return None
+        if stamp[:10] in self._excluded_iso:
             return None
         # Pre-open ticks must never form a candle: a 08:45 bucket shifts C1,
         # reference and C4 by one bar and silently disables MetaLabel.

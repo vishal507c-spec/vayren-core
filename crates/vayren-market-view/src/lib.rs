@@ -89,6 +89,9 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
     ui.set_status_message(view.status_message.into());
     ui.set_has_data(view.has_data);
     ui.set_header_ohlc(view.header_ohlc.into());
+    ui.set_live_badge_label(view.live_badge_label.into());
+    ui.set_live_badge_tone(view.live_badge_tone);
+    ui.set_live_detail_message(view.live_detail_message.into());
     ui.set_watch_rows(model(
         view.watch_rows
             .into_iter()
@@ -181,6 +184,7 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
                 top: c.top,
                 body: c.body,
                 tone: c.tone.cell(),
+                provisional: c.provisional,
             })
             .collect(),
     ));
@@ -307,6 +311,45 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
         r: view.trade_context.r.into(),
     });
     set_dl(ui, &view.download);
+    set_recovery_health(ui, &view.recovery_health);
+}
+
+fn set_recovery_health(ui: &MarketHostWindow, rh: &market::RecoveryHealthState) {
+    ui.set_recovery_health(MarketRecoveryHealth {
+        panel_open: rh.panel_open,
+        loading: rh.loading,
+        overall_state: rh.overall_state.clone().into(),
+        overall_tone: rh.overall_tone,
+        complete: rh.complete,
+        storage_blocked: rh.storage_blocked,
+        symbol: rh.symbol.clone().into(),
+        last_received_tick: rh.last_received_tick.clone().into(),
+        last_buffered_candle: rh.last_buffered_candle.clone().into(),
+        last_locally_verified_candle: rh.last_locally_verified_candle.clone().into(),
+        last_successful_sync_at: rh.last_successful_sync_at.clone().into(),
+        oldest_unacked_candle: rh.oldest_unacked_candle.clone().into(),
+        ec2_buffer_usage: rh.ec2_buffer_usage.clone().into(),
+        ec2_disk_reserve: rh.ec2_disk_reserve.clone().into(),
+        fyers_lookback_label: rh.fyers_lookback_label.clone().into(),
+        pending_gaps_summary: rh.pending_gaps_summary.clone().into(),
+        recoverable_period: rh.recoverable_period.clone().into(),
+        unrecoverable_period: rh.unrecoverable_period.clone().into(),
+        alert_message: rh.alert_message.clone().into(),
+        action_note: rh.action_note.clone().into(),
+        collector_selection_active: rh.collector_selection_active,
+        stages: model(
+            rh.stages
+                .iter()
+                .map(|s| MarketRecoveryStage {
+                    name: s.name.clone().into(),
+                    owner: s.owner.clone().into(),
+                    status: s.status.clone().into(),
+                    tone: s.tone,
+                    detail: s.detail.clone().into(),
+                })
+                .collect(),
+        ),
+    });
 }
 
 /// Bind the Historical-Download console view (flat → host pass-through props).
@@ -870,6 +913,20 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
             report(&ui, &strong, "", MarketAction::PriceDrag(notches, anchor));
         });
     }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_recovery_toggle(move |open: bool| {
+            let Some(ui) = weak.upgrade() else { return };
+            report(&ui, &strong, "", MarketAction::ToggleRecoveryHealth(open));
+        });
+    }
+    bind!(
+        on_recovery_refresh,
+        "recovery:refresh",
+        MarketAction::ResetView
+    );
+    bind!(on_recovery_run, "recovery:run", MarketAction::ResetView);
 }
 
 fn view_of<'a>(ptr: *mut MarketView) -> Result<&'a mut MarketView, i32> {

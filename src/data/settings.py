@@ -13,7 +13,9 @@ in events, logs, manifests or the system model.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 DEFAULT_PROVIDER_BROKER_ID = "zerodha"
@@ -101,9 +103,12 @@ NSE_HOLIDAYS: frozenset[str] = frozenset(
 
 
 # NSE special trading sessions (Muhurat trading, disaster recovery drills, etc.)
-# Date -> tuple of session dicts with start, end (HH:MM IST) and session name.
+# Every newly verified entry must record exact exchange, segment, date,
+# normal CTS start/end (IST), optional cas_end, security_category, pre_open
+# bounds (kept separate from normal trading), circular_ref, source_url, and verified_at.
+# NEVER copy or roll forward prior-year special-session timings onto another year.
 NSE_SPECIAL_SESSIONS: dict[str, tuple[dict[str, str], ...]] = {
-    # 2024
+    # 2024 (historical entries prior to source-verification metadata enforcement)
     "2024-03-02": (
         {"start": "09:15", "end": "10:00", "name": "Disaster Recovery Session 1"},
         {"start": "11:30", "end": "12:30", "name": "Disaster Recovery Session 2"},
@@ -115,15 +120,205 @@ NSE_SPECIAL_SESSIONS: dict[str, tuple[dict[str, str], ...]] = {
     "2024-11-01": (
         {"start": "18:00", "end": "19:15", "name": "Diwali Laxmi Pujan (Muhurat Trading)"},
     ),
-    # 2025
+    # 2025 (historical entry prior to source-verification metadata enforcement)
     "2025-10-21": (
         {"start": "18:15", "end": "19:15", "name": "Diwali Laxmi Pujan (Muhurat Trading)"},
     ),
-    # 2026
+    # 2026 — Official NSE Capital Market circular NSE/CMTR/76941 (149/2026), 19 Oct 2026:
+    # Block deal: 13:50-14:05; Pre-open: 14:05-14:20; Normal CTS open: 14:20 IST.
+    # CAS continuous close: 15:15 (CAS auction phases 15:15-15:35 separate);
+    # Non-CAS Normal CTS close: 15:30 IST. FYERS 15m clock-grid bars: 14:15..15:15.
     "2026-11-08": (
-        {"start": "18:00", "end": "19:15", "name": "Diwali Laxmi Pujan (Muhurat Trading)"},
+        {
+            "start": "14:20",
+            "end": "15:30",
+            "cas_end": "15:15",
+            "pre_open_start": "14:05",
+            "pre_open_end": "14:20",
+            "cas_phase": "15:15-15:35",
+            "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+            "exchange": "NSE",
+            "segment": "CAPITAL_MARKET",
+            "date": "2026-11-08",
+            "timezone": "Asia/Kolkata",
+            "session_type": "NORMAL_CTS",
+            "security_category": "NON_CAS",
+            "circular_ref": "NSE/CMTR/76941 (149/2026)",
+            "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf",
+            "verified_at": "2026-12-06",
+            "verified_provider": "FYERS_15M",
+            "verified_15m_grid": "14:15,14:30,14:45,15:00,15:15",
+        },
     ),
 }
+
+_REQUIRED_SPECIAL_METADATA_FIELDS: tuple[str, ...] = (
+    "exchange",
+    "segment",
+    "date",
+    "security_category",
+    "circular_ref",
+    "source_url",
+    "verified_at",
+)
+
+
+@dataclass(frozen=True)
+class SpecialSessionWindow:
+    """Resolved special trading session bounds and source verification state."""
+
+    start: str
+    end: str
+    non_cas_end: str
+    cas_end: str | None
+    pre_open_start: str | None
+    pre_open_end: str | None
+    name: str
+    exchange: str
+    segment: str
+    date: str
+    verified: bool
+    verification_reason: str
+    category_status: str
+    verified_provider: str
+
+
+def _parse_hhmm(raw: str) -> tuple[int, int] | None:
+    parts = str(raw or "").strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh, mm
+
+
+def validate_special_session_entry(date_iso: str, spec: Mapping[str, str]) -> tuple[bool, str]:
+    """Validate bounds and official exchange verification metadata for one special session."""
+    try:
+        date.fromisoformat(str(date_iso))
+    except ValueError:
+        return False, f"Invalid calendar date key: {date_iso!r}"
+    s_hm = _parse_hhmm(spec.get("start", ""))
+    e_hm = _parse_hhmm(spec.get("end", ""))
+    if s_hm is None or e_hm is None or s_hm >= e_hm:
+        return False, f"Invalid start/end session bounds for {date_iso}"
+    cas_raw = str(spec.get("cas_end") or "").strip()
+    if cas_raw:
+        c_hm = _parse_hhmm(cas_raw)
+        if c_hm is None or not (s_hm < c_hm <= e_hm):
+            return False, f"Invalid CAS continuous close bound {cas_raw!r} for {date_iso}"
+    pre_s_raw = str(spec.get("pre_open_start") or "").strip()
+    pre_e_raw = str(spec.get("pre_open_end") or "").strip()
+    if pre_s_raw or pre_e_raw:
+        ps_hm = _parse_hhmm(pre_s_raw)
+        pe_hm = _parse_hhmm(pre_e_raw)
+        if ps_hm is None or pe_hm is None or not (ps_hm < pe_hm <= s_hm):
+            return False, f"Invalid pre-open bounds for {date_iso}"
+    missing = [k for k in _REQUIRED_SPECIAL_METADATA_FIELDS if not str(spec.get(k) or "").strip()]
+    if missing:
+        return False, f"Missing source verification metadata ({', '.join(missing)})"
+    if str(spec.get("date") or "").strip() != date_iso:
+        return (
+            False,
+            f"Metadata date {spec.get('date')!r} != {date_iso!r} "
+            "(prior-year copy/roll-forward forbidden)",
+        )
+    src_url = str(spec.get("source_url") or "").strip()
+    if not (src_url.startswith("https://") or src_url.startswith("http://")):
+        return False, f"Invalid official source_url {src_url!r}"
+    try:
+        date.fromisoformat(str(spec.get("verified_at") or "").strip())
+    except ValueError:
+        return False, f"Invalid verified_at date {spec.get('verified_at')!r}"
+    return True, ""
+
+
+def special_session_status(
+    day: date | str,
+    *,
+    sessions: Mapping[str, Sequence[Mapping[str, str]]] | None = None,
+) -> tuple[str, str]:
+    """Return ``('VERIFIED' | 'UNVERIFIED' | 'NONE', reason)`` for exact ``day``."""
+    iso = day.isoformat() if isinstance(day, date) else str(day)[:10]
+    table = NSE_SPECIAL_SESSIONS if sessions is None else sessions
+    specs = table.get(iso)
+    if not specs:
+        return "NONE", ""
+    for spec in specs:
+        ok, reason = validate_special_session_entry(iso, spec)
+        if not ok:
+            return "UNVERIFIED", reason
+    return "VERIFIED", ""
+
+
+def resolve_special_session_windows(
+    day: date | str,
+    *,
+    security_category: str | None = None,
+    sessions: Mapping[str, Sequence[Mapping[str, str]]] | None = None,
+) -> tuple[SpecialSessionWindow, ...]:
+    """Resolve special-session windows by exact date without prior-year fallback."""
+    iso = day.isoformat() if isinstance(day, date) else str(day)[:10]
+    table = NSE_SPECIAL_SESSIONS if sessions is None else sessions
+    specs = table.get(iso)
+    if not specs:
+        return ()
+    cat = str(security_category or "").strip().upper()
+    out: list[SpecialSessionWindow] = []
+    for spec in specs:
+        s_str = str(spec.get("start") or "").strip()
+        e_str = str(spec.get("end") or "").strip()
+        s_hm = _parse_hhmm(s_str)
+        e_hm = _parse_hhmm(e_str)
+        if s_hm is None or e_hm is None or s_hm >= e_hm:
+            continue
+        ok, ver_reason = validate_special_session_entry(iso, spec)
+        cas_raw = str(spec.get("cas_end") or "").strip() or None
+        cas_hm = _parse_hhmm(cas_raw) if cas_raw else None
+        if cas_raw and (cas_hm is None or not (s_hm < cas_hm <= e_hm)):
+            cas_raw = None
+        if cas_raw and cas_raw != e_str:
+            if cat == "CAS":
+                eff_end = cas_raw
+                cat_status = "VERIFIED_CAS"
+            elif cat == "NON_CAS":
+                eff_end = e_str
+                cat_status = "VERIFIED_NON_CAS"
+            else:
+                eff_end = cas_raw
+                cat_status = "UNKNOWN_CATEGORY"
+        else:
+            eff_end = e_str
+            declared = str(spec.get("security_category") or "").strip().upper()
+            if cat in ("CAS", "NON_CAS"):
+                cat_status = f"VERIFIED_{cat}"
+            elif declared:
+                cat_status = f"VERIFIED_{declared}"
+            else:
+                cat_status = "UNSPECIFIED"
+        out.append(
+            SpecialSessionWindow(
+                start=s_str,
+                end=eff_end,
+                non_cas_end=e_str,
+                cas_end=cas_raw,
+                pre_open_start=str(spec.get("pre_open_start") or "").strip() or None,
+                pre_open_end=str(spec.get("pre_open_end") or "").strip() or None,
+                name=str(spec.get("name") or "Special Session"),
+                exchange=str(spec.get("exchange") or ""),
+                segment=str(spec.get("segment") or ""),
+                date=str(spec.get("date") or iso),
+                verified=ok,
+                verification_reason=ver_reason,
+                category_status=cat_status,
+                verified_provider=str(spec.get("verified_provider") or "").strip(),
+            )
+        )
+    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -162,7 +357,7 @@ class DownloadSettings:
 
     market_open_h: int = 9
     market_open_m: int = 15
-    market_close_h: int = 12
+    market_close_h: int = 15
     market_close_m: int = 40
 
     min_inter_call_seconds: float = 0.5

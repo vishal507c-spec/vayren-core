@@ -207,6 +207,80 @@ fn bench_apply_tiers_single_window() {
     // No geometry churn on hover, no reloads on pan: same bars throughout.
     assert_eq!(st.bars.len(), 20_000);
     eprintln!("PERF tier-gain hover-vs-full: {full_mean:.3}ms -> {hover_mean:.3}ms per refresh");
+
+    // AFTER reference (Phase 4 live candle): tick update on 60k-bar store using
+    // `apply_live_delta` + `apply_market_live_delta` trailing single-row VecModel update.
+    let mut live_st = loaded_state(60_000);
+    live_st.symbols = (0..530)
+        .map(|idx| crate::market::WatchEntry {
+            symbol: format!("SYM{idx:03}"),
+            price: Some(100.0 + idx as f64),
+            change_pct: Some(0.5),
+            trend: vec![100.0; 16],
+        })
+        .collect();
+    apply_market(&ui, &live_st);
+    let mut full_60k = Stats::default();
+    for _ in 0..10 {
+        let t = Instant::now();
+        apply_market(&ui, &live_st);
+        full_60k.push(t.elapsed());
+    }
+    let (full60_mean, full60_p95, _) = full_60k.report("apply_market 60k+530-watch full (BEFORE)");
+
+    let mut delta_60k = Stats::default();
+    let seed_delta = serde_json::json!({
+        "ok": true,
+        "symbol": "PERF",
+        "timeframe": "15m",
+        "series_generation": 1,
+        "connection_state": "LIVE",
+        "market_open": true,
+        "session_label": "OPEN",
+        "candle_state": "PROVISIONAL",
+        "closed_bars": [],
+        "provisional_bar": {
+            "time": "2024-01-03 10:00:00",
+            "open": 1600.0,
+            "high": 1605.0,
+            "low": 1599.0,
+            "close": 1602.0,
+            "volume": 500
+        }
+    });
+    let init_out = live_st.apply_live_delta(&seed_delta);
+    crate::shell::apply_market_live_delta(&ui, &live_st, init_out.bars_changed);
+    for tick in 1..=50 {
+        let px = 1602.0 + (tick as f64) * 0.05;
+        let d = serde_json::json!({
+            "ok": true,
+            "symbol": "PERF",
+            "timeframe": "15m",
+            "series_generation": 1,
+            "connection_state": "LIVE",
+            "market_open": true,
+            "session_label": "OPEN",
+            "candle_state": "PROVISIONAL",
+            "closed_bars": [],
+            "provisional_bar": {
+                "time": "2024-01-03 10:00:00",
+                "open": 1600.0,
+                "high": 1605.0f64.max(px),
+                "low": 1599.0,
+                "close": px,
+                "volume": 500 + tick * 10
+            }
+        });
+        let t = Instant::now();
+        let out = live_st.apply_live_delta(&d);
+        crate::shell::apply_market_live_delta(&ui, &live_st, out.bars_changed);
+        delta_60k.push(t.elapsed());
+    }
+    let (delta_mean, delta_p95, _) =
+        delta_60k.report("apply_live_delta + apply_market_live_delta 60k x50 (AFTER)");
+    eprintln!(
+        "PERF phase4-live-delta-speedup: full={full60_mean:.3}ms (p95={full60_p95:.3}ms) -> delta={delta_mean:.3}ms (p95={delta_p95:.3}ms)"
+    );
 }
 
 #[test]

@@ -30,6 +30,43 @@ pub struct MarketBar {
     pub volume: f64,
 }
 
+/// One stage in the 5-stage live candle failure/recovery map (Tick -> Buffer -> Sync -> DB -> Chart).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RecoveryStageRow {
+    pub name: String,
+    pub owner: String,
+    pub status: String,
+    pub tone: i32,
+    pub detail: String,
+}
+
+/// Consolidated recovery, capacity, and gap health telemetry for MARKET.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RecoveryHealthState {
+    pub panel_open: bool,
+    pub loading: bool,
+    pub overall_state: String,
+    pub overall_tone: i32,
+    pub complete: bool,
+    pub storage_blocked: bool,
+    pub symbol: String,
+    pub last_received_tick: String,
+    pub last_buffered_candle: String,
+    pub last_locally_verified_candle: String,
+    pub last_successful_sync_at: String,
+    pub oldest_unacked_candle: String,
+    pub ec2_buffer_usage: String,
+    pub ec2_disk_reserve: String,
+    pub fyers_lookback_label: String,
+    pub pending_gaps_summary: String,
+    pub recoverable_period: String,
+    pub unrecoverable_period: String,
+    pub alert_message: String,
+    pub action_note: String,
+    pub collector_selection_active: bool,
+    pub stages: Vec<RecoveryStageRow>,
+}
+
 pub const ALL_SYMBOLS_WATCHLIST: &str = "All Symbols";
 
 pub fn normalize_watchlist_name(raw: &str) -> String {
@@ -428,6 +465,8 @@ pub enum MarketAction {
     CycleScaleMode,
     /// Toggle crosshair visibility (display only, no geometry rebuild).
     ToggleCrosshair,
+    /// Open/close the Phase 5 live-candle recovery & capacity health modal.
+    ToggleRecoveryHealth(bool),
 }
 
 // Viewport numbers ported 1:1 from `CandleChartWidget` (behavior parity).
@@ -641,6 +680,16 @@ pub struct MarketState {
     /// Derived from `price_axis_h`: how many price levels the axis may show
     /// at the current height. See [`MarketState::set_plot_metrics`].
     pub price_tick_max: usize,
+    /// Monotonic backend generation guarding live candle deltas against stale series replies.
+    pub live_series_gen: u64,
+    pub live_badge_label: String,
+    pub live_badge_tone: i32,
+    pub live_detail_message: String,
+    pub live_is_active: bool,
+    /// Exact timestamp of the currently forming provisional candle (`None` when closed/confirmed).
+    pub provisional_bar_time: Option<String>,
+    /// Phase 5 recovery, capacity, and gap health state (modal drawer + header pill).
+    pub recovery_health: RecoveryHealthState,
 }
 
 /// Optional diagnostic trace for live desktop reproduction. Set
@@ -726,6 +775,13 @@ impl Default for MarketState {
             price_axis_h: 0.0,
             cached_price_range: std::cell::Cell::new(None),
             price_tick_max: 6,
+            live_series_gen: 0,
+            live_badge_label: String::new(),
+            live_badge_tone: 0,
+            live_detail_message: String::new(),
+            live_is_active: false,
+            provisional_bar_time: None,
+            recovery_health: RecoveryHealthState::default(),
         }
     }
 }
@@ -812,7 +868,7 @@ impl MarketState {
     }
 
     /// Leftmost whole bar index the viewport touches (`first` is fractional).
-    fn first_floor(&self) -> usize {
+    pub fn first_floor(&self) -> usize {
         self.first.floor().max(0.0) as usize
     }
 
@@ -919,6 +975,12 @@ impl MarketState {
             self.trade_markers.clear();
             self.focused = None;
             self.focused_trade = None;
+            self.provisional_bar_time = None;
+            self.live_series_gen = 0;
+            self.live_badge_label.clear();
+            self.live_badge_tone = 0;
+            self.live_detail_message.clear();
+            self.live_is_active = false;
         }
         chart_trace(format!(
             "set_bars symbol={symbol} tf={timeframe} same_series={same_series} \
@@ -1823,6 +1885,14 @@ impl MarketState {
             MarketAction::ToggleCrosshair => {
                 self.cross_visible = !self.cross_visible;
                 true
+            }
+            MarketAction::ToggleRecoveryHealth(open) => {
+                if self.recovery_health.panel_open == open {
+                    false
+                } else {
+                    self.recovery_health.panel_open = open;
+                    true
+                }
             }
         }
     }
@@ -2877,6 +2947,7 @@ pub struct CandlePoint {
     pub tone: Tone,
     pub top: f32,
     pub body: f32,
+    pub provisional: bool,
 }
 
 /// One strategy-owned REF level tag: fractional axis position plus the
@@ -2975,6 +3046,9 @@ pub struct MarketView {
     /// away - and the screen marks it stale instead.
     pub bars_stale: bool,
     pub header_ohlc: String,
+    pub live_badge_label: String,
+    pub live_badge_tone: i32,
+    pub live_detail_message: String,
     pub watch_rows: Vec<WatchRow>,
     pub watchlists: Vec<String>,
     pub custom_watchlists: Vec<String>,
@@ -3052,6 +3126,7 @@ pub struct MarketView {
     pub scale_label: String,
     pub cross_visible: bool,
     pub download: DownloadView,
+    pub recovery_health: RecoveryHealthState,
 }
 
 fn last_change(bars: &[MarketBar]) -> (String, Tone) {
@@ -3138,12 +3213,18 @@ pub fn project_hover(state: &MarketState) -> HoverView {
     };
     if state.has_data() {
         if let Some(last) = state.bars.last() {
+            let tag = if state.provisional_bar_time.as_deref() == Some(last.time.as_str()) {
+                "  [PROVISIONAL]"
+            } else {
+                ""
+            };
             out.header_ohlc = format!(
-                "O {}  H {}  L {}  C {}",
+                "O {}  H {}  L {}  C {}{}",
                 fmt_price(last.open),
                 fmt_price(last.high),
                 fmt_price(last.low),
-                fmt_price(last.close)
+                fmt_price(last.close),
+                tag
             );
         }
     }
@@ -3206,12 +3287,18 @@ pub fn project_hover(state: &MarketState) -> HoverView {
             };
             out.hover_vol_pos = (bv / vol_max).clamp(0.0, 1.0) as f32;
             out.hover_bull = bar.close >= bar.open;
+            let tag = if state.provisional_bar_time.as_deref() == Some(bar.time.as_str()) {
+                "  [PROVISIONAL]"
+            } else {
+                ""
+            };
             out.header_ohlc = format!(
-                "O {}  H {}  L {}  C {}",
+                "O {}  H {}  L {}  C {}{}",
                 fmt_price(bar.open),
                 fmt_price(bar.high),
                 fmt_price(bar.low),
-                fmt_price(bar.close)
+                fmt_price(bar.close),
+                tag
             );
         }
     }
@@ -3756,6 +3843,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 tone: tone_of_bar(bar),
                 top: open.min(close),
                 body: (open - close).abs().max(0.004),
+                provisional: state.provisional_bar_time.as_deref() == Some(bar.time.as_str()),
             });
         }
         // TradingView parity: round levels across the visible frame, never
@@ -4508,6 +4596,11 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
     } else {
         mdownload::project_download(&state.download)
     };
+    let recovery_health = if viewport_only {
+        RecoveryHealthState::default()
+    } else {
+        state.recovery_health.clone()
+    };
 
     let price_axis_w =
         compute_price_axis_width(&price_ticks, &last_price, has_last_price, &ray_levels);
@@ -4521,6 +4614,9 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         has_data,
         bars_stale: state.bars_stale,
         header_ohlc,
+        live_badge_label: state.live_badge_label.clone(),
+        live_badge_tone: state.live_badge_tone,
+        live_detail_message: state.live_detail_message.clone(),
         watch_rows,
         watchlists: state.watchlists.clone(),
         custom_watchlists,
@@ -4587,6 +4683,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         scale_label: state.scale_mode.label().to_string(),
         cross_visible: state.cross_visible,
         download,
+        recovery_health,
     }
 }
 
@@ -5224,6 +5321,339 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
         }
     }
     state.sync_download_from_market(false);
+    if let Some(lc) = value.get("live_candle") {
+        state.apply_live_delta(lc);
+    }
+    if let Some(rh) = value.get("recovery_health") {
+        if rh.is_object() {
+            state.apply_recovery_health_json(rh);
+        }
+    }
+}
+
+fn parse_live_bar(value: &serde_json::Value) -> Option<MarketBar> {
+    let time = snap_str(value, "time");
+    if time.is_empty() {
+        return None;
+    }
+    let open = snap_f64(value, "open")?;
+    let high = snap_f64(value, "high")?;
+    let low = snap_f64(value, "low")?;
+    let close = snap_f64(value, "close")?;
+    let volume = snap_f64(value, "volume").unwrap_or(0.0);
+    if !open.is_finite()
+        || !high.is_finite()
+        || !low.is_finite()
+        || !close.is_finite()
+        || !volume.is_finite()
+        || open <= 0.0
+        || close <= 0.0
+        || high < low
+        || volume < 0.0
+    {
+        return None;
+    }
+    Some(MarketBar {
+        time,
+        open,
+        high,
+        low,
+        close,
+        volume,
+    })
+}
+
+fn bars_approx_eq(a: &MarketBar, b: &MarketBar) -> bool {
+    a.time == b.time
+        && a.open.to_bits() == b.open.to_bits()
+        && a.high.to_bits() == b.high.to_bits()
+        && a.low.to_bits() == b.low.to_bits()
+        && a.close.to_bits() == b.close.to_bits()
+        && a.volume.to_bits() == b.volume.to_bits()
+}
+
+fn upsert_bar_ordered(bars: &mut Vec<MarketBar>, bar: MarketBar) -> (bool, usize) {
+    if let Some(last) = bars.last_mut() {
+        if last.time == bar.time {
+            if bars_approx_eq(last, &bar) {
+                return (false, 0);
+            }
+            *last = bar;
+            return (true, 0);
+        }
+        if bar.time > last.time {
+            bars.push(bar);
+            return (true, 1);
+        }
+    } else {
+        bars.push(bar);
+        return (true, 1);
+    }
+    match bars.binary_search_by(|existing| existing.time.cmp(&bar.time)) {
+        Ok(idx) => {
+            if bars_approx_eq(&bars[idx], &bar) {
+                (false, 0)
+            } else {
+                bars[idx] = bar;
+                (true, 0)
+            }
+        }
+        Err(idx) => {
+            bars.insert(idx, bar);
+            (true, 1)
+        }
+    }
+}
+
+/// Outcome of applying one live-candle delta (drives zero-waste coalesced UI redraws).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveDeltaOutcome {
+    pub any_changed: bool,
+    pub bars_changed: bool,
+    pub closed_arrived: bool,
+}
+
+impl MarketState {
+    /// Apply one incremental live-candle delta without reloading full DB history.
+    ///
+    /// Guards against stale symbol/timeframe/generation replies and never jumps `first`
+    /// while the user is panned away from the live edge (`follow_latest == false`).
+    pub fn apply_live_delta(&mut self, delta: &serde_json::Value) -> LiveDeltaOutcome {
+        if !delta.is_object() || snap_bool(delta, "ok") == Some(false) {
+            return LiveDeltaOutcome::default();
+        }
+        let d_sym = normalize_watch_symbol(&snap_str(delta, "symbol"));
+        let s_sym = normalize_watch_symbol(&self.selected_symbol);
+        if !d_sym.is_empty() && !s_sym.is_empty() && d_sym != s_sym {
+            return LiveDeltaOutcome::default();
+        }
+        let d_tf = snap_str(delta, "timeframe");
+        if !d_tf.is_empty()
+            && !self.timeframe.is_empty()
+            && !d_tf.eq_ignore_ascii_case(&self.timeframe)
+        {
+            return LiveDeltaOutcome::default();
+        }
+        let gen = delta
+            .get("series_generation")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if self.live_series_gen > 0 && gen > 0 && gen < self.live_series_gen {
+            return LiveDeltaOutcome::default();
+        }
+        if gen > self.live_series_gen {
+            self.live_series_gen = gen;
+        }
+
+        let mut bars_changed = false;
+        let mut closed_arrived = false;
+        let mut added_bars = 0usize;
+        if let Some(arr) = delta.get("closed_bars").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(bar) = parse_live_bar(item) {
+                    if self.provisional_bar_time.as_deref() == Some(bar.time.as_str()) {
+                        self.provisional_bar_time = None;
+                        bars_changed = true;
+                    }
+                    let (changed, added) = upsert_bar_ordered(&mut self.bars, bar);
+                    bars_changed |= changed;
+                    closed_arrived |= changed;
+                    added_bars += added;
+                }
+            }
+        }
+        match delta.get("provisional_bar") {
+            Some(prov) if prov.is_object() => {
+                if let Some(bar) = parse_live_bar(prov) {
+                    let stamp = bar.time.clone();
+                    let (changed, added) = upsert_bar_ordered(&mut self.bars, bar);
+                    if self.provisional_bar_time.as_deref() != Some(stamp.as_str()) {
+                        self.provisional_bar_time = Some(stamp);
+                        bars_changed = true;
+                    }
+                    bars_changed |= changed;
+                    added_bars += added;
+                }
+            }
+            Some(prov) if prov.is_null() => {
+                if self.provisional_bar_time.take().is_some() {
+                    bars_changed = true;
+                }
+            }
+            _ => {}
+        }
+
+        if bars_changed {
+            self.cached_price_range.set(None);
+            self.bars_stale = false;
+            if self.bars_series.is_empty() && !self.selected_symbol.is_empty() {
+                self.bars_series = format!("{}\u{1}{}", self.selected_symbol, self.timeframe);
+            }
+            if !self.bars.is_empty() && self.status != MarketStatus::Ready {
+                self.status = MarketStatus::Ready;
+                self.notice.clear();
+                let total = self.bars.len();
+                self.count = self.initial_count(total);
+                self.first = self.anchor_first(total, self.count) as f64;
+                self.follow_latest = true;
+            } else if added_bars > 0 && self.follow_latest {
+                let total = self.bars.len();
+                let count = self
+                    .count
+                    .max(MIN_VISIBLE_BARS)
+                    .min(total.max(1))
+                    .min(self.max_visible_bars());
+                self.count = count;
+                self.first = self.anchor_first(total, count) as f64;
+            }
+        }
+
+        let conn_state = snap_str(delta, "connection_state");
+        let conn_reason = snap_str(delta, "connection_reason");
+        let market_open = snap_bool(delta, "market_open").unwrap_or(false);
+        let session_label = snap_str(delta, "session_label");
+        let candle_state = snap_str(delta, "candle_state");
+        let volume_unverified = snap_bool(delta, "volume_unverified").unwrap_or(false);
+        let gap_status = snap_str(delta, "gap_status");
+        let missing_count = delta
+            .get("missing_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let revision_status = snap_str(delta, "revision_status");
+        let last_error = snap_str(delta, "last_error");
+
+        let (badge_label, badge_tone) = if session_label == "UNVERIFIED_SESSION" {
+            ("UNVERIFIED".to_string(), 2)
+        } else if missing_count > 0 || !gap_status.is_empty() {
+            let lbl = if candle_state == "PROVISIONAL" {
+                "LIVE · GAP"
+            } else {
+                "GAP"
+            };
+            (lbl.to_string(), 2)
+        } else if !market_open {
+            ("CLOSED".to_string(), 0)
+        } else if conn_state == "LIVE" {
+            let lbl = if candle_state == "PROVISIONAL" {
+                if volume_unverified {
+                    "LIVE · PROVISIONAL · VOL*"
+                } else {
+                    "LIVE · PROVISIONAL"
+                }
+            } else {
+                "LIVE"
+            };
+            (lbl.to_string(), 1)
+        } else if conn_state == "RECONNECTING" || conn_state == "STALE" {
+            (conn_state.clone(), 2)
+        } else {
+            ("OFFLINE".to_string(), 3)
+        };
+
+        let mut details: Vec<String> = Vec::new();
+        if !gap_status.is_empty() {
+            details.push(gap_status);
+        } else if missing_count > 0 {
+            details.push(format!("GAP: {missing_count} missing 15m"));
+        }
+        if !revision_status.is_empty() {
+            details.push(revision_status);
+        }
+        if volume_unverified && market_open {
+            details.push("Vol unverified".to_string());
+        }
+        if market_open && conn_state != "LIVE" && !conn_reason.is_empty() && conn_reason.len() <= 48
+        {
+            details.push(conn_reason);
+        } else if session_label == "UNVERIFIED_SESSION"
+            && !last_error.is_empty()
+            && details.is_empty()
+        {
+            details.push(last_error);
+        }
+        let detail_message = details.join("  ·  ");
+
+        let status_changed = self.live_badge_label != badge_label
+            || self.live_badge_tone != badge_tone
+            || self.live_detail_message != detail_message
+            || self.live_is_active != (market_open && conn_state == "LIVE");
+
+        self.live_badge_label = badge_label;
+        self.live_badge_tone = badge_tone;
+        self.live_detail_message = detail_message;
+        self.live_is_active = market_open && conn_state == "LIVE";
+        LiveDeltaOutcome {
+            any_changed: bars_changed || status_changed,
+            bars_changed,
+            closed_arrived,
+        }
+    }
+
+    /// Ingest the backend `recovery_health` payload while preserving `panel_open`.
+    pub fn apply_recovery_health_json(&mut self, value: &serde_json::Value) -> bool {
+        if !value.is_object() {
+            return false;
+        }
+        let panel_open = self.recovery_health.panel_open;
+        let sym = snap_str(value, "symbol");
+        let stages = value
+            .get("stages")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| RecoveryStageRow {
+                        name: snap_str(item, "name"),
+                        owner: snap_str(item, "owner"),
+                        status: snap_str(item, "status"),
+                        tone: item
+                            .get("tone")
+                            .and_then(|t| t.as_i64())
+                            .unwrap_or(0)
+                            .clamp(0, 3) as i32,
+                        detail: snap_str(item, "detail"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next = RecoveryHealthState {
+            panel_open,
+            loading: false,
+            overall_state: snap_str(value, "overall_state"),
+            overall_tone: value
+                .get("overall_tone")
+                .and_then(|t| t.as_i64())
+                .unwrap_or(0)
+                .clamp(0, 3) as i32,
+            complete: snap_bool(value, "complete").unwrap_or(true),
+            storage_blocked: snap_bool(value, "storage_blocked").unwrap_or(false),
+            symbol: if sym.is_empty() {
+                self.selected_symbol.clone()
+            } else {
+                sym
+            },
+            last_received_tick: snap_str(value, "last_received_tick"),
+            last_buffered_candle: snap_str(value, "last_buffered_candle"),
+            last_locally_verified_candle: snap_str(value, "last_locally_verified_candle"),
+            last_successful_sync_at: snap_str(value, "last_successful_sync_at"),
+            oldest_unacked_candle: snap_str(value, "oldest_unacked_candle"),
+            ec2_buffer_usage: snap_str(value, "ec2_buffer_usage"),
+            ec2_disk_reserve: snap_str(value, "ec2_disk_reserve"),
+            fyers_lookback_label: snap_str(value, "fyers_lookback_label"),
+            pending_gaps_summary: snap_str(value, "pending_gaps_summary"),
+            recoverable_period: snap_str(value, "recoverable_period"),
+            unrecoverable_period: snap_str(value, "unrecoverable_period"),
+            alert_message: snap_str(value, "alert_message"),
+            action_note: snap_str(value, "action_note"),
+            collector_selection_active: snap_bool(value, "collector_selection_active")
+                .unwrap_or(false),
+            stages,
+        };
+        if self.recovery_health == next {
+            return false;
+        }
+        self.recovery_health = next;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -8481,5 +8911,181 @@ mod tests {
         assert!(st.strategy_lines.is_empty());
         assert!(!st.strategy_status.visible);
         assert_eq!(st.pending_actions, vec!["indicator:clear".to_string()]);
+    }
+
+    #[test]
+    fn live_candle_delta_updates_provisional_closes_and_respects_pan_and_generation() {
+        let mut st = MarketState::default();
+        let snap = serde_json::json!({
+            "selected_symbol": "ZEEL",
+            "timeframe": "15m",
+            "bars": [
+                {"time": "2026-12-04 09:15:00", "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 1000.0},
+                {"time": "2026-12-04 09:30:00", "open": 101.0, "high": 103.0, "low": 100.5, "close": 102.0, "volume": 1200.0},
+                {"time": "2026-12-04 09:45:00", "open": 102.0, "high": 104.0, "low": 101.0, "close": 103.0, "volume": 1300.0},
+                {"time": "2026-12-04 10:00:00", "open": 103.0, "high": 105.0, "low": 102.0, "close": 104.0, "volume": 1400.0},
+            ],
+            "live_candle": {
+                "ok": true,
+                "symbol": "ZEEL",
+                "timeframe": "15m",
+                "series_generation": 2,
+                "connection_state": "LIVE",
+                "market_open": true,
+                "session_label": "OPEN",
+                "candle_state": "PROVISIONAL",
+                "volume_unverified": false,
+                "gap_status": "",
+                "missing_count": 0,
+                "revision_status": "",
+                "closed_bars": [],
+                "provisional_bar": {
+                    "time": "2026-12-04 10:15:00",
+                    "open": 104.0,
+                    "high": 106.0,
+                    "low": 103.5,
+                    "close": 105.5,
+                    "volume": 500
+                }
+            }
+        });
+        apply_snapshot_json(&mut st, &snap);
+        assert_eq!(st.bars.len(), 5);
+        assert_eq!(st.live_series_gen, 2);
+        assert_eq!(
+            st.provisional_bar_time.as_deref(),
+            Some("2026-12-04 10:15:00")
+        );
+        let v0 = project(&st);
+        assert_eq!(v0.live_badge_label, "LIVE · PROVISIONAL");
+        assert_eq!(v0.live_badge_tone, 1);
+        assert!(v0.candles.last().unwrap().provisional);
+        assert!(!v0.candles[0].provisional);
+        assert!(v0.header_ohlc.contains("[PROVISIONAL]"));
+
+        // Stale symbol or stale generation rejected cleanly.
+        let stale_gen = serde_json::json!({
+            "ok": true, "symbol": "ZEEL", "timeframe": "15m", "series_generation": 1,
+            "connection_state": "OFFLINE", "market_open": true,
+            "closed_bars": [], "provisional_bar": null
+        });
+        assert!(!st.apply_live_delta(&stale_gen).any_changed);
+        let stale_sym = serde_json::json!({
+            "ok": true, "symbol": "KEC", "timeframe": "15m", "series_generation": 3,
+            "connection_state": "LIVE", "market_open": true,
+            "closed_bars": [], "provisional_bar": null
+        });
+        assert!(!st.apply_live_delta(&stale_sym).any_changed);
+
+        // Pan away from latest (`follow_latest = false`), then close 10:15 + open 10:30:
+        // viewport `first` must NOT jump back to live edge!
+        st.apply(MarketAction::WheelPanX(-1.0));
+        assert!(!st.follow_latest);
+        let panned_first = st.first;
+        let rollover = serde_json::json!({
+            "ok": true,
+            "symbol": "ZEEL",
+            "timeframe": "15m",
+            "series_generation": 2,
+            "connection_state": "LIVE",
+            "market_open": true,
+            "session_label": "OPEN",
+            "candle_state": "PROVISIONAL",
+            "closed_bars": [
+                {"time": "2026-12-04 10:15:00", "open": 104.0, "high": 106.0, "low": 103.5, "close": 105.8, "volume": 750}
+            ],
+            "provisional_bar": {
+                "time": "2026-12-04 10:30:00",
+                "open": 105.8, "high": 106.5, "low": 105.2, "close": 106.1, "volume": 120
+            }
+        });
+        let outcome = st.apply_live_delta(&rollover);
+        assert!(outcome.any_changed && outcome.bars_changed && outcome.closed_arrived);
+        assert_eq!(st.bars.len(), 6);
+        assert_eq!(st.first, panned_first);
+        assert!(!st.follow_latest);
+        assert_eq!(
+            st.provisional_bar_time.as_deref(),
+            Some("2026-12-04 10:30:00")
+        );
+        assert!(
+            !project_viewport(&st)
+                .candles
+                .iter()
+                .rev()
+                .nth(1)
+                .unwrap()
+                .provisional
+        );
+
+        // Market closed / gap status reflects honestly.
+        let closed_gap = serde_json::json!({
+            "ok": true, "symbol": "ZEEL", "timeframe": "15m", "series_generation": 2,
+            "connection_state": "DISCONNECTED", "market_open": false, "session_label": "CLOSED",
+            "candle_state": "MARKET_CLOSED", "gap_status": "GAP: 2 missing 15m slot(s)",
+            "missing_count": 2, "closed_bars": [], "provisional_bar": null
+        });
+        assert!(st.apply_live_delta(&closed_gap).any_changed);
+        assert_eq!(st.live_badge_label, "GAP");
+        assert_eq!(st.live_badge_tone, 2);
+        assert!(st.live_detail_message.contains("GAP: 2"));
+    }
+
+    #[test]
+    fn recovery_health_ingests_storage_blocked_and_unrecoverable_split() {
+        let mut st = MarketState::default();
+        assert!(!st.recovery_health.panel_open);
+        assert!(st.apply(MarketAction::ToggleRecoveryHealth(true)));
+        assert!(st.recovery_health.panel_open);
+
+        let snap = serde_json::json!({
+            "symbol": "ZEEL",
+            "timeframe": "15m",
+            "bars": [
+                {"time": "2026-12-04 09:15:00", "open": 100.0, "high": 102.0, "low": 99.5, "close": 101.0, "volume": 500.0}
+            ],
+            "recovery_health": {
+                "ok": true,
+                "symbol": "ZEEL",
+                "overall_state": "STORAGE_BLOCKED",
+                "overall_tone": 3,
+                "complete": false,
+                "storage_blocked": true,
+                "last_received_tick": "2026-12-04 15:29:58",
+                "last_buffered_candle": "2026-12-04 15:15:00",
+                "last_locally_verified_candle": "2026-12-03 15:15:00",
+                "last_successful_sync_at": "2026-12-03T15:31:00+05:30",
+                "oldest_unacked_candle": "2026-12-04 09:15:00",
+                "ec2_buffer_usage": "512.0 MiB / 512.0 MiB (100%)",
+                "ec2_disk_reserve": "1.20 GiB free (reserve 2.00 GiB)",
+                "fyers_lookback_label": "366d (>= 2025-12-06, chunk <= 60d / 99d max)",
+                "pending_gaps_summary": "5 missing (2 recoverable, 3 >366d)",
+                "recoverable_period": "2026-12-04..2026-12-04 (2 bars)",
+                "unrecoverable_period": "2024-08-01..2024-08-01 (3 bars >366d)",
+                "alert_message": "EC2 buffer stopped collecting: low disk reserve; unacked bars preserved.",
+                "action_note": "Refused new buffering while unacked rows remain.",
+                "collector_selection_active": false,
+                "stages": [
+                    {"name": "1. Live Tick Stream", "owner": "market_stream", "status": "ONLINE", "tone": 1, "detail": "tick 15:29:58"},
+                    {"name": "2. EC2 Temp Buffer", "owner": "ec2_buffer", "status": "STORAGE_BLOCKED", "tone": 3, "detail": "512 MiB cap reached"}
+                ]
+            }
+        });
+        apply_snapshot_json(&mut st, &snap);
+        assert!(st.recovery_health.panel_open);
+        assert_eq!(st.recovery_health.overall_state, "STORAGE_BLOCKED");
+        assert_eq!(st.recovery_health.overall_tone, 3);
+        assert!(st.recovery_health.storage_blocked);
+        assert!(!st.recovery_health.complete);
+        assert!(!st.recovery_health.collector_selection_active);
+        assert_eq!(st.recovery_health.stages.len(), 2);
+        assert_eq!(st.recovery_health.stages[1].status, "STORAGE_BLOCKED");
+        assert!(st.recovery_health.unrecoverable_period.contains(">366d"));
+
+        let view = project(&st);
+        assert!(view.recovery_health.panel_open);
+        assert_eq!(view.recovery_health.overall_state, "STORAGE_BLOCKED");
+        assert!(st.apply(MarketAction::ToggleRecoveryHealth(false)));
+        assert!(!st.recovery_health.panel_open);
     }
 }

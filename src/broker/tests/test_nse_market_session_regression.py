@@ -154,32 +154,61 @@ class TestNseMarketSessionRegression:
         assert is_nse_market_open(rep_day.timestamp()) is False
         assert get_nse_market_session(rep_day.timestamp())["session"] == "HOLIDAY"
 
-    # Scenario 6: Special trading sessions
-    def test_scenario_6_special_trading_sessions(self):
-        # Sunday 8 November 2026 - Diwali Laxmi Pujan Muhurat Trading: 18:00 - 19:15 IST
+    # Scenario 6: Special trading sessions (NSE/CMTR/76941 — 08 Nov 2026)
+    def test_scenario_6_special_trading_sessions(self, monkeypatch: pytest.MonkeyPatch):
+        # Sunday 8 November 2026 - Diwali Muhurat Trading:
+        # Pre-Open: 14:05–14:20; Normal CTS open: 14:20 IST;
+        # CAS close: 15:15 IST; Non-CAS close: 15:30 IST.
         assert "2026-11-08" in NSE_SPECIAL_SESSIONS
 
-        # A: During Muhurat session (18:30 IST) -> OPEN
-        muhurat_open = datetime.datetime(2026, 11, 8, 18, 30, 0, tzinfo=IST)
+        # A: 14:15 IST falls in Pre-Open (14:15 candle label is NOT live opening) -> NOT OPEN
+        muhurat_1415 = datetime.datetime(2026, 11, 8, 14, 15, 0, tzinfo=IST)
+        info_preopen = get_nse_market_session(muhurat_1415.timestamp())
+        assert info_preopen["session"] == "PRE_OPEN"
+        assert info_preopen["is_open"] is False
+        assert is_nse_market_open(muhurat_1415.timestamp()) is False
+
+        # B: Core continuous session (14:30 IST) -> OPEN for all securities
+        muhurat_open = datetime.datetime(2026, 11, 8, 14, 30, 0, tzinfo=IST)
         info_open = get_nse_market_session(muhurat_open.timestamp())
         assert info_open["session"] == "OPEN"
         assert info_open["is_open"] is True
         assert is_nse_market_open(muhurat_open.timestamp()) is True
         assert "Muhurat Trading" in info_open["description"]
 
-        # B: Before Muhurat session on the same Sunday (15:00 IST) -> CLOSED
-        muhurat_before = datetime.datetime(2026, 11, 8, 15, 0, 0, tzinfo=IST)
-        info_before = get_nse_market_session(muhurat_before.timestamp())
-        assert info_before["session"] == "CLOSED"
-        assert info_before["is_open"] is False
-        assert is_nse_market_open(muhurat_before.timestamp()) is False
+        # C: 15:20 IST (between CAS close 15:15 and Non-CAS close 15:30)
+        muhurat_1520 = datetime.datetime(2026, 11, 8, 15, 20, 0, tzinfo=IST)
+        info_non_cas = get_nse_market_session(muhurat_1520.timestamp(), security_category="NON_CAS")
+        assert info_non_cas["session"] == "OPEN"
+        assert info_non_cas["is_open"] is True
+        info_cas = get_nse_market_session(muhurat_1520.timestamp(), security_category="CAS")
+        assert info_cas["session"] == "CLOSED"
+        assert info_cas["is_open"] is False
+        info_unknown = get_nse_market_session(muhurat_1520.timestamp())
+        assert info_unknown["session"] == "UNKNOWN"
+        assert info_unknown["is_open"] is False
+        assert info_unknown.get("uncertain") is True
 
-        # C: After Muhurat session on the same Sunday (19:30 IST) -> CLOSED
-        muhurat_after = datetime.datetime(2026, 11, 8, 19, 30, 0, tzinfo=IST)
-        info_after = get_nse_market_session(muhurat_after.timestamp())
-        assert info_after["session"] == "CLOSED"
-        assert info_after["is_open"] is False
-        assert is_nse_market_open(muhurat_after.timestamp()) is False
+        # D: Before pre-open (13:55 IST), post-close (15:35 IST), and stale 18:30 -> CLOSED
+        for hh, mm in ((13, 55), (15, 35), (18, 30)):
+            ts = datetime.datetime(2026, 11, 8, hh, mm, 0, tzinfo=IST)
+            info = get_nse_market_session(ts.timestamp())
+            assert info["session"] == "CLOSED"
+            assert info["is_open"] is False
+            assert is_nse_market_open(ts.timestamp()) is False
+
+        # E: Unverified/copied future special session fails closed with uncertainty
+        copied = {
+            **NSE_SPECIAL_SESSIONS,
+            "2027-10-29": ({"start": "14:20", "end": "15:30", "date": "2026-11-08"},),
+        }
+        monkeypatch.setattr("data.settings.NSE_SPECIAL_SESSIONS", copied)
+        unver_ts = datetime.datetime(2027, 10, 29, 14, 30, 0, tzinfo=IST)
+        unver_info = get_nse_market_session(unver_ts.timestamp())
+        assert unver_info["session"] == "UNKNOWN"
+        assert unver_info["is_open"] is False
+        assert unver_info.get("uncertain") is True
+        assert unver_info.get("verified") is False
 
     # Scenario 7: Server running in UTC
     def test_scenario_7_server_running_in_utc(self):

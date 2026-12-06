@@ -89,6 +89,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("remote transport failed to start: %s", exc)
         gateway.close()
         return 1
+    gateway.start_candle_buffer_loop()
     logger.info("remote transport serving (backend idle; trading starts only via client command)")
     try:
         from app.observable import pump_events
