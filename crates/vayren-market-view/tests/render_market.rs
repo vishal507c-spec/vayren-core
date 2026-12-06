@@ -1206,3 +1206,42 @@ fn market_renders_universal_dummy_strategy_overlays_and_status() {
     );
     vayren_market_view_destroy(view);
 }
+
+#[test]
+fn market_screen_renders_at_hidpi_scale_factors() {
+    // Windows DPI scaling: layout must still paint real content (no blank or
+    // clipped screen) at the common scale factors. Pointer-coordinate tests
+    // stay at 1.0; this covers the layout/render side of DPI.
+    for scale in [1.25f32, 1.5, 2.0] {
+        let (w, h) = (1280u32, 720u32);
+        let view = vayren_market_view_create(w, h, scale);
+        assert!(!view.is_null(), "create at scale {scale}");
+        let json = CString::new(snapshot(160)).unwrap();
+        assert_eq!(vayren_market_view_set_snapshot(view, json.as_ptr()), 0);
+        assert_eq!(vayren_market_view_resize(view, w, h, scale), 0);
+        assert_eq!(vayren_market_view_tick(view), 0);
+        let mut out = vec![0u8; (w * h * 3) as usize];
+        assert_eq!(
+            vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
+            1,
+            "must paint at scale {scale}"
+        );
+        let bg = [out[0], out[1], out[2]];
+        let mut hits = 0usize;
+        let mut sampled = 0usize;
+        for y in (0..h).step_by(6) {
+            for x in (0..w).step_by(8) {
+                sampled += 1;
+                let i = ((y * w + x) * 3) as usize;
+                if out[i] != bg[0] || out[i + 1] != bg[1] || out[i + 2] != bg[2] {
+                    hits += 1;
+                }
+            }
+        }
+        assert!(
+            hits * 10 >= sampled * 3,
+            "scale {scale}: only {hits}/{sampled} content samples"
+        );
+        vayren_market_view_destroy(view);
+    }
+}

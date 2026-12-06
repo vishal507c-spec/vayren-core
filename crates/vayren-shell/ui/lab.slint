@@ -69,6 +69,7 @@ export struct LabHeader {
     mode: int,       // 0 LONG, 1 SHORT, 2 COMPARE
     outdated: bool,
     run-enabled: bool,
+    run-hint: string,       // why RUN is unavailable (shown beside the button)
     universe: string,
     timeframe: string,
     dates: string,
@@ -1955,11 +1956,6 @@ export component StrategyLabScreen inherits Rectangle {
                                             spacing: 16px; alignment: start;
                                             for chk in root.lab.cfg-checks: HorizontalLayout {
                                                 spacing: 6px; alignment: center;
-                                                Rectangle {
-                                                    width: 6px; height: 6px;
-                                                    border-radius: 3px;
-                                                    background: chk.kind == 0 ? LabPalette.green : chk.kind == 1 ? LabPalette.lab-amber : LabPalette.lab-red;
-                                                }
                                                 Text {
                                                     text: chk.label;
                                                     font-size: 10.5px;
@@ -1973,6 +1969,16 @@ export component StrategyLabScreen inherits Rectangle {
                                         // state matrix, unchanged.
                                         HorizontalLayout {
                                             spacing: 16px; alignment: center;
+                                            // Why RUN is unavailable is shown NEXT TO the
+                                            // control, not hidden in a tooltip.
+                                            if root.lab.run-hint != "" && !root.lab.run-enabled: Text {
+                                                text: root.lab.run-hint;
+                                                color: LabPalette.lab-amber;
+                                                font-size: 10.5px;
+                                                max-width: 260px;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                            }
                                             // "● READY" status text removed by request.
                                             // The run button keeps its own state matrix,
                                             // so no run feedback is lost.

@@ -247,6 +247,7 @@ export struct DlStatus {
     verification-note: string,
     range-rows: string,
     db-total-rows: string,
+    exclusion-notice: string,
 }
 
 export struct DlCalDay {
@@ -331,7 +332,7 @@ component WatchTextField inherits Rectangle {
 }
 
 component RailButton inherits Rectangle {
-    in property <string> code;
+    in property <image> icon;
     in property <bool> active: false;
     callback picked();
 
@@ -343,13 +344,13 @@ component RailButton inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.picked(); }
     }
-    Text {
-        text: root.code;
-        color: root.active ? VayrenPalette.accent : VayrenPalette.muted;
-        font-size: VayrenDesign.fs-label;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    Image {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        image-fit: contain;
     }
     // Active-state vertical accent line removed by request.
 }
@@ -1922,10 +1923,12 @@ component DownloadDock inherits Rectangle {
         : (root.status.progress-note != "" ? root.status.progress-note
             : (root.status.complete-status != "" ? root.status.complete-status : ""));
     // Always-visible explanation for a disabled primary action / next step.
+    // While the error card is shown its message is the single warning source.
     property <string> action-hint: root.plan.error != "" ? root.plan.error
-        : (root.status.next-action != "" ? root.status.next-action
-            : (root.status.broker-action != "" ? root.status.broker-action
-                : root.status.verification-note));
+        : (root.show-error-card ? ""
+            : (root.status.next-action != "" ? root.status.next-action
+                : (root.status.broker-action != "" ? root.status.broker-action
+                    : root.status.verification-note)));
     property <bool> show-live-card: root.is-active || (root.status.symbol != "" && root.run-state != "IDLE");
     property <bool> show-error-card: root.status.failed-count > 0 || root.status.simple-error != "" || root.status.error-line != "";
     property <string> overview-saved-rows: root.status.saved-rows != "" ? root.status.saved-rows
@@ -2019,6 +2022,7 @@ component DownloadDock inherits Rectangle {
                     }
                     Text {
                         text: root.symbols-completed-text + " symbols";
+                        visible: root.is-active || root.overall-pct > 0;
                         color: VayrenPalette.muted;
                         font-size: VayrenDesign.fs-label;
                         vertical-alignment: center;
@@ -2033,7 +2037,7 @@ component DownloadDock inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
-                Rectangle {
+                if root.is-active || root.overall-pct > 0 || root.show-error-card: Rectangle {
                     height: 6px;
                     border-radius: 3px;
                     background: VayrenPalette.bg2;
@@ -2057,67 +2061,41 @@ component DownloadDock inherits Rectangle {
                     font-size: VayrenDesign.fs-label;
                     wrap: word-wrap;
                 }
-            }
-        }
-        Rectangle { height: 1px; background: VayrenPalette.hairline; }
-
-        // ── Sticky Primary Action Bar (Download / Cancel always accessible)
-        Rectangle {
-            background: VayrenPalette.bg1;
-            VerticalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 6px;
-                HorizontalLayout {
-                    spacing: 6px;
-                    if root.can-download: SmallButton {
-                        horizontal-stretch: 1;
-                        label: "Download Data";
-                        primary: true;
-                        enabled: root.can-download && root.selected-count > 0 && root.plan.error == "";
-                        picked => { root.download(); }
-                    }
-                    if root.can-cancel: SmallButton {
-                        horizontal-stretch: 1;
-                        label: root.cancel-button-text;
-                        outlined: true;
-                        enabled: root.cancel-button-enabled;
-                        picked => { root.cancel(); }
-                    }
-                    SmallButton {
-                        label: "Check Coverage";
-                        enabled: !root.is-active;
-                        picked => { root.coverage(); }
-                    }
-                }
-                if root.action-hint != "": Text {
-                    text: root.action-hint;
-                    color: root.plan.error != "" ? VayrenPalette.amber : VayrenPalette.faint;
+                if root.status.exclusion-notice != "": Text {
+                    text: root.status.exclusion-notice;
+                    color: VayrenPalette.amber;
                     font-size: VayrenDesign.fs-label;
                     wrap: word-wrap;
                 }
-                if root.can-retry-failed || root.show-error-card || root.log.length > 0 || root.details-visible: HorizontalLayout {
-                    spacing: 6px;
-                    if root.can-retry-failed: SmallButton {
-                        label: root.retry-button-text;
-                        outlined: true;
-                        enabled: !root.is-active;
-                        picked => { root.retry(); }
+                HorizontalLayout {
+                    spacing: 12px;
+                    if root.status.symbol != "": Text {
+                        text: "Stock: " + root.status.symbol;
+                        color: VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        overflow: elide;
+                        vertical-alignment: center;
                     }
-                    SmallButton {
-                        label: root.details-visible ? "Hide Details" : "View Details";
-                        active: root.details-visible;
-                        picked => { root.error-details(); }
+                    if root.status.rows != "": Text {
+                        text: "Saved this run: " + root.status.rows;
+                        color: VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        overflow: elide;
+                        vertical-alignment: center;
                     }
-                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    if root.status.failed-count > 0: Text {
+                        text: root.status.failed-count + " failed";
+                        color: VayrenPalette.neg;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
         Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
-        // ── Scrollable Body (Cards shown cleanly without duplication) ────
+        // ── Scrollable Body (single main scroll area) ─────────────────────
         ScrollView {
             horizontal-stretch: 1;
             vertical-stretch: 1;
@@ -2260,7 +2238,7 @@ component DownloadDock inherits Rectangle {
                 }
 
                 // ── B. Coverage Summary (exact selection + range) ─────────
-                DlCard {
+                if root.details-visible: DlCard {
                     VerticalLayout {
                         padding: 10px;
                         spacing: 4px;
@@ -2295,7 +2273,7 @@ component DownloadDock inherits Rectangle {
                 }
 
                 // ── C. Single Live Activity Card ──────────────────────────
-                if root.show-live-card: DlCard {
+                if root.details-visible && root.show-live-card: DlCard {
                     VerticalLayout {
                         padding: 10px;
                         spacing: 4px;
@@ -2372,7 +2350,7 @@ component DownloadDock inherits Rectangle {
                 }
 
                 // ── E. Symbol Status Table ────────────────────────────────
-                DlCard {
+                if root.details-visible: DlCard {
                     VerticalLayout {
                         padding: 10px;
                         spacing: 4px;
@@ -2498,9 +2476,64 @@ component DownloadDock inherits Rectangle {
                 }
             }
         }
-    }
 
-    // Calendar overlay (native popup)
+        // ── Bottom Action Area (reserved space, always visible) ──────────
+        Rectangle { height: 1px; background: VayrenPalette.hairline; }
+        Rectangle {
+            background: VayrenPalette.bg1;
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    if root.can-download: SmallButton {
+                        horizontal-stretch: 1;
+                        label: root.run-state == "AWAITING_APPROVAL" ? "Include missing period and download" : "Download Data";
+                        primary: true;
+                        enabled: root.can-download && root.selected-count > 0 && root.plan.error == "";
+                        picked => { root.download(); }
+                    }
+                    if root.can-cancel: SmallButton {
+                        horizontal-stretch: 1;
+                        label: root.cancel-button-text;
+                        outlined: true;
+                        enabled: root.cancel-button-enabled;
+                        picked => { root.cancel(); }
+                    }
+                    if root.can-retry-failed: SmallButton {
+                        horizontal-stretch: 1;
+                        label: root.retry-button-text;
+                        outlined: true;
+                        enabled: !root.is-active;
+                        picked => { root.retry(); }
+                    }
+                }
+                if root.action-hint != "": Text {
+                    text: root.action-hint;
+                    color: root.plan.error != "" ? VayrenPalette.amber : VayrenPalette.faint;
+                    font-size: VayrenDesign.fs-label;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    SmallButton {
+                        label: "Check Coverage";
+                        enabled: !root.is-active;
+                        picked => { root.coverage(); }
+                    }
+                    SmallButton {
+                        label: root.details-visible ? "Hide Details" : "View Details";
+                        active: root.details-visible;
+                        picked => { root.error-details(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                }
+            }
+        }
+    }
     if root.cal-open: Rectangle {
         x: 0;
         y: 0;
@@ -2799,12 +2832,12 @@ export component MarketScreen inherits Rectangle {
                     padding: 5px;
                     spacing: 2px;
                     RailButton {
-                        code: "WL";
+                        icon: @image-url("icons/watchlist.png");
                         active: root.panel-visible;
                         picked => { root.panel-toggle(); }
                     }
                     RailButton {
-                        code: "DL";
+                        icon: @image-url("icons/download.png");
                         active: root.dl-open;
                         picked => { root.dl-toggle(); }
                     }
@@ -3963,7 +3996,7 @@ export component MarketScreen inherits Rectangle {
                 }
             }
 
-            // â”€â”€ Historical-Download console (right dock; rail "DL" toggles) â”€â”€
+            // â”€â”€ Historical-Download console (right dock; rail download icon toggles) â”€â”€
             if root.dl-open: Rectangle {
                 width: 1px;
                 background: VayrenPalette.hairline;

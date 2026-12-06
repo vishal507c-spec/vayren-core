@@ -1166,7 +1166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         LabCoverage(u64, Option<serde_json::Value>),
         /// Result of one stock-universe save: `(strategy_id, saved, error)`.
         /// The domain drops a reply whose strategy is no longer selected.
-        LabUniverse(String, bool, String, Option<u64>),
+        LabUniverse(String, bool, String, Option<u64>, Vec<String>),
         /// A measured progress event, applied on the UI thread as it arrives.
         /// The run sequence rides along so a progress event from a SUPERSEDED
         /// run can be dropped: without it, a run that was cancelled and
@@ -1295,15 +1295,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | Ok(BackendResponse::MarketSnapshot { data }) => Some(data),
                     Ok(BackendResponse::Error { data }) => {
                         eprintln!("Run failed: {}", data.message);
-                        None
+                        // Surface the rejection on the RUN bar; a worker
+                        // error is not a silent failed job.
+                        Some(serde_json::json!({
+                            "run": "failed",
+                            "cfg_edit": {"config_error": format!("Run failed: {}", data.message)}
+                        }))
                     }
                     Ok(other) => {
                         eprintln!("Run unexpected response ({other:?})");
-                        None
+                        Some(serde_json::json!({
+                            "run": "failed",
+                            "cfg_edit": {"config_error": format!("Run failed: unexpected response ({other:?})")}
+                        }))
                     }
                     Err(err) => {
                         eprintln!("Run failed: {err}");
-                        None
+                        Some(serde_json::json!({
+                            "run": "failed",
+                            "cfg_edit": {"config_error": format!("Run failed: {err}")}
+                        }))
                     }
                 };
                 let _ = tx.send(FetchResult::LabRun(id, payload));
@@ -1904,7 +1915,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     symbols,
                                     expected_revision,
                                 };
-                                let (saved, error, revision) =
+                                let (saved, error, revision, acknowledged) =
                                     match PythonBackend::lock_send(&backend, command) {
                                         Ok(BackendResponse::LabUniverse { data }) => {
                                             let ok = data
@@ -1917,17 +1928,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 .unwrap_or("")
                                                 .to_string();
                                             let revision = data.get("revision").and_then(|v| v.as_u64());
-                                            (ok, err, revision)
+                                            let symbols = data
+                                                .get("symbols")
+                                                .and_then(|v| v.as_array())
+                                                .map(|arr| {
+                                                    arr.iter()
+                                                        .filter_map(|s| s.as_str().map(str::to_string))
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            (ok, err, revision, symbols)
                                         }
                                         Ok(other) => (
                                             false,
                                             format!("unexpected universe response ({other:?})"),
                                             None,
+                                            Vec::new(),
                                         ),
                                         Err(err) => (
                                             false,
                                             format!("universe save failed: {err}"),
                                             None,
+                                            Vec::new(),
                                         ),
                                     };
                                 let _ = tx.send(FetchResult::LabUniverse(
@@ -1935,6 +1957,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     saved,
                                     error,
                                     revision,
+                                    acknowledged,
                                 ));
                             });
                         }
@@ -2526,7 +2549,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut latest_lab_coverage: Option<(u64, Option<serde_json::Value>)> = None;
                 // Every universe reply applies (none may be coalesced away: each
                 // one is a distinct save outcome for its own strategy).
-                let mut lab_universe_results: Vec<(String, bool, String, Option<u64>)> =
+                let mut lab_universe_results: Vec<(String, bool, String, Option<u64>, Vec<String>)> =
                     Vec::new();
                 let mut latest_system: Option<Option<serde_json::Value>> = None;
                 // The gateway link, if any, owns the broker panel's facts.
@@ -2651,8 +2674,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 latest_lab_select = Some((id, data));
                             }
                         }
-                        FetchResult::LabUniverse(strategy, saved, error, revision) => {
-                            lab_universe_results.push((strategy, saved, error, revision));
+                        FetchResult::LabUniverse(strategy, saved, error, revision, acknowledged) => {
+                            lab_universe_results.push((strategy, saved, error, revision, acknowledged));
                         }
                         FetchResult::LabRun(id, data) => {
                             if id > last_run
@@ -2891,20 +2914,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     last_download = id;
                     if let Some(data) = data {
                         let mut st = market_state.borrow_mut();
-                        let was_complete = st.download.status.run_state == "COMPLETED";
+                        let terminal = |s: &str| {
+                            matches!(
+                                s,
+                                "COMPLETED"
+                                    | "PARTIAL"
+                                    | "FAILED"
+                                    | "CANCELLED"
+                                    | "COMPLETED_WITH_ERRORS"
+                            )
+                        };
+                        let was_terminal = terminal(st.download.status.run_state.as_str());
                         market_download::apply_download_snapshot(&mut st.download, &data);
                         st.sync_download_from_market(false);
-                        // A verified completion (never a progress bar) is the
-                        // only trigger for a chart reload. The panel's
-                        // run_state is COMPLETED only after the service read
-                        // the exact range back from SQLite.
-                        let completed_now = !was_complete
-                            && st.download.status.run_state == "COMPLETED";
+                        // Any terminal outcome may have committed candles
+                        // (partial, cancelled, completed-with-errors): refresh
+                        // the chart so saved data appears without a restart.
+                        // Repeated terminal snapshots never reload twice.
+                        let terminal_now = terminal(st.download.status.run_state.as_str());
+                        let should_reload = !was_terminal && terminal_now;
                         let symbol = st.selected_symbol.clone();
                         let timeframe = st.timeframe.clone();
                         drop(st);
                         shell::apply_market(&ui, &market_state.borrow());
-                        if completed_now {
+                        if should_reload {
                             reload_market(
                                 (!symbol.is_empty()).then_some(symbol),
                                 (!timeframe.is_empty()).then_some(timeframe),
@@ -2939,13 +2972,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if !lab_universe_results.is_empty() {
                     let mut any_saved = false;
-                    for (strategy, saved, error, revision) in lab_universe_results {
+                    for (strategy, saved, error, revision, acknowledged) in lab_universe_results {
                         if saved {
                             any_saved = true;
                         }
-                        lab_state
-                            .borrow_mut()
-                            .apply_universe_result_with_revision(&strategy, saved, &error, revision);
+                        lab_state.borrow_mut().apply_universe_ack(
+                            &acknowledged,
+                            &strategy,
+                            saved,
+                            &error,
+                            revision,
+                        );
                     }
                     shell::apply_lab(&ui, &lab_state.borrow());
                     if any_saved && !is_remote {

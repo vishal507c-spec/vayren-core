@@ -30,6 +30,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from data.candle_policy import is_excluded
 from data.candle_store import write_candles
 from data.settings import NSE_HOLIDAYS
 from execution.recovery import (
@@ -85,7 +86,7 @@ def expected_completed_session_intervals(
     """
     now = now_dt.replace(tzinfo=VENUE_TZ) if now_dt.tzinfo is None else now_dt.astimezone(VENUE_TZ)
 
-    if not is_trading_day(now, holidays):
+    if not is_trading_day(now, holidays) or is_excluded(now):
         return []
 
     today = now.date()

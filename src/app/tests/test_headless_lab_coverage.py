@@ -41,6 +41,14 @@ def _write_db(path: Path, stamps: list[str]) -> None:
 
 @pytest.fixture()
 def store(tmp_path: Path) -> MarketDataService:
+    from strategy.instrument_registry import get_instrument_registry
+
+    # Synthetic but KNOWN identities: the probe must resolve them through the
+    # real registry, then report their real (possibly empty) bar counts. An
+    # unresolved identity is a different, explicit failure — never "0 bars".
+    registry = get_instrument_registry()
+    for name in ("AAA", "BBB", "NOPE", *(f"S{index:03d}" for index in range(30))):
+        registry.register_display(f"NSE:{name}")
     _write_db(
         tmp_path / "AAA.db",
         ["2019-09-19 09:15:00", "2019-09-19 09:30:00", "2026-08-18 09:15:00"],
