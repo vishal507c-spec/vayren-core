@@ -5557,8 +5557,12 @@ class LiveTradingService:
                             "reason": reason,
                         }
                     )
-                elif live_feed == "live":
-                    # Socket is connected but symbol marks are missing or not live ticks
+                elif live_feed == "live" and market_open:
+                    # Socket connected, market open, but symbol marks are missing or not
+                    # live ticks. Closed-market + live socket falls through to
+                    # the pipeline-ready branch below: with no session there
+                    # can be no fresh tick stamp, and the engine must stay
+                    # startable into WAITING_FOR_MARKET.
                     gates.append(
                         {
                             "name": "Market Data Streaming",
@@ -5575,7 +5579,7 @@ class LiveTradingService:
                                 "name": "Market Data Streaming",
                                 "status": "READY",
                                 "reason": (
-                                    f"{store_reason}; pipeline {pipe_status} "
+                                    f"{reason}; pipeline {pipe_status} "
                                     "(market closed, awaiting 09:15 IST open)"
                                 ),
                             }

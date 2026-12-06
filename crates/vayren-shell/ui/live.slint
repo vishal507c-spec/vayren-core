@@ -1199,6 +1199,7 @@ export component LiveScreen inherits Rectangle {
     in property <int> timeframe-selected: -1;
     in property <[LiveGate]> gates;
     in property <[string]> blockers;
+    in property <string> blockers-line;
     in property <[string]> venue-blockers;
     in property <[LiveKv]> strategy-rows;
     in property <[LiveKv]> position-rows;
@@ -1320,7 +1321,7 @@ property <string> expanded-order-id: "";
     // The exact reason START is unavailable, or the outcome of the last
     // click. Rendered on the LIVE screen so a press is never silent — this
     // is the difference between "nothing happened" and "here is why".
-    property <string> start-reason: root.setup.pending-start ? "waiting for backend confirmation…" : (root.setup.pending-stop ? "halting execution and closing entries…" : (root.blockers.length > 0 ? root.blockers[0] : ""));
+    property <string> start-reason: root.setup.pending-start ? "waiting for backend confirmation…" : (root.setup.pending-stop ? "halting execution and closing entries…" : (root.blockers.length > 0 ? (root.blockers-line != "" ? root.blockers-line : root.blockers[0]) : ""));
     property <int> start-reason-tone: root.blockers.length > 0 ? 3 : ((root.setup.pending-start || root.setup.pending-stop) ? 2 : ((root.setup.session-label == "● RUNNING" || root.setup.can-stop) ? 1 : 2));
 
     // The events search box owns its text like the watchlist search above:

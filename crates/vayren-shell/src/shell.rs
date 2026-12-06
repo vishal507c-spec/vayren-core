@@ -2422,6 +2422,7 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         mode: view.mode,
         outdated: view.outdated,
         run_enabled: view.run_enabled,
+        run_hint: view.run_hint.into(),
         universe: view.universe.into(),
         timeframe: view.timeframe.into(),
         dates: view.dates.into(),
@@ -2887,20 +2888,26 @@ impl LabRunRequest {
     /// request at all, so RUN stays disabled until the value is real.
     pub fn gather(state: &LabState) -> Option<Self> {
         let name = state.selected_strategy()?.name.clone();
-        let known = |s: &String| state.universe_symbols.iter().any(|u| u == s);
-        let mut symbols: Vec<String> = state
+        // Only the backend-acknowledged selection may become a job. A draft,
+        // a CSV echo or a stale snapshot is not a run request.
+        if state.universe_apply_pending || !state.universe_stale_notice.is_empty() {
+            return None;
+        }
+        let known = |s: &String| {
+            let token = crate::lab::normalize_symbol_token(s);
+            state
+                .universe_symbols
+                .iter()
+                .any(|u| crate::lab::normalize_symbol_token(u) == token)
+        };
+        let symbols: Vec<String> = state
             .universe_selected
             .iter()
             .filter(|s| known(s))
             .cloned()
             .collect();
         if symbols.is_empty() {
-            symbols = state
-                .cfg_universe_csv
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && known(&s))
-                .collect();
+            return None;
         }
         let timeframe = if state.timeframe_index < 0 {
             String::new()
@@ -3112,16 +3119,23 @@ pub fn wire_lab(
             // Running — the control stays honestly disabled.
             let request = { LabRunRequest::gather(&strong.borrow()) };
             let Some(request) = request else {
+                // Never return silently: the operator must see WHY no job was
+                // queued (empty draft, pending Apply, stale/bad config…).
+                strong.borrow_mut().note_run_blocked();
                 apply_lab(&ui, &strong.borrow());
                 return;
             };
             {
                 let mut guard = strong.borrow_mut();
-                guard.interaction_run();
                 if !guard.start_run() {
+                    // A second click while a run owns the slot is also
+                    // reported, not swallowed — and no duplicate action is
+                    // queued because the slot check comes FIRST.
+                    guard.note_run_blocked();
                     apply_lab(&ui, &strong.borrow());
                     return;
                 }
+                guard.interaction_run();
             }
             apply_lab(&ui, &strong.borrow());
             fetch(request);
@@ -4637,6 +4651,7 @@ pub fn apply_live(ui: &AppWindow, state: &LiveState) {
         |m| ui.set_live_venue_blockers(m),
         next_venue_blockers,
     );
+    ui.set_live_blockers_line(view.setup.blockers_line.clone().into());
     let kv_rows = |rows: Vec<live::KvRow>| -> Vec<LiveKv> {
         rows.into_iter()
             .map(|r| LiveKv {
@@ -6587,11 +6602,29 @@ mod tests {
         assert_eq!(request.end, "2026-06-10");
         assert_eq!(request.capital, 1000000.0);
         assert_eq!(request.mode, "buy");
-        // Unknown symbols in the echo can never be queued.
+        // Unknown symbols in the applied echo can never be queued, and a CSV
+        // echo is NOT a fallback source for a run request.
         state.universe_selected = vec!["BOGUS".into()];
         state.cfg_universe_csv = "RELIANCE, BOGUS".into();
+        assert!(LabRunRequest::gather(&state).is_none());
+    }
+
+    #[test]
+    fn lab_run_uses_only_the_two_acknowledged_symbols_out_of_523() {
+        let mut state = demo_lab_state();
+        state.engine_wired = true;
+        state.selected = Some(0);
+        state.universe_symbols = (0..523).map(|i| format!("NSE:S{i:03}")).collect();
+        // Only two are applied; the other 521 are merely AVAILABLE.
+        state.universe_selected = vec!["NSE:S000".into(), "NSE:S001".into()];
+        state.timeframes = vec!["30m".into()];
+        state.timeframe_index = 0;
+        state.cfg_dates_start = "2026-08-03".into();
+        state.cfg_dates_end = "2026-08-17".into();
+        state.cfg_capital = "10000".into();
         let request = LabRunRequest::gather(&state).expect("request");
-        assert_eq!(request.symbols, vec!["RELIANCE".to_string()]);
+        assert_eq!(request.symbols.len(), 2);
+        assert_eq!(request.symbols, vec!["NSE:S000", "NSE:S001"]);
     }
 
     #[test]
@@ -6654,6 +6687,8 @@ mod tests {
         state.interaction_symtoggle("TCS");
         state.interaction_symsearch("");
         state.interaction_symapply();
+        // Apply does not become applied until the backend acknowledges it.
+        state.apply_universe_ack(&["RELIANCE".into(), "TCS".into()], "OBR", true, "", Some(1));
         state.interaction_timeframe("1h");
         state.interaction_dates("2024-01-01", "2024-03-31");
         state.interaction_capital("500000");
@@ -6662,7 +6697,7 @@ mod tests {
         assert_eq!(select.strategy, "OBR");
         assert_eq!(
             select.symbols,
-            vec!["RELIANCE".to_string(), "TCS".to_string()]
+            vec!["NSE:RELIANCE".to_string(), "NSE:TCS".to_string()]
         );
         assert_eq!(select.timeframe, "1h");
         assert_eq!(select.start, "2024-01-01");
