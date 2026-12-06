@@ -1527,6 +1527,81 @@
         "crates/vayren-system-view/src",
         "crates/vayren-system-view/ui"
       ]
+    },
+    {
+      "key": "historical-download",
+      "aliases": [
+        "historical download",
+        "download panel",
+        "candle db",
+        "candle store",
+        "broker history"
+      ],
+      "domain": "DATA_PROCESSING",
+      "owner_module": "src/app download composition over src/data (Rust-owned kernel)",
+      "language": "PYTHON",
+      "primary_files": [
+        "src/app/services/historical_download_service.py",
+        "src/app/headless.py"
+      ],
+      "secondary_files": [
+        "src/app/services/session_recovery.py",
+        "src/app/services/download_universe_service.py"
+      ],
+      "depends_on": [
+        "src/core",
+        "src/market",
+        "src/broker"
+      ],
+      "depended_on_by": [
+        "src/app"
+      ],
+      "tests": {
+        "files": [
+          "src/app/tests/test_historical_download_service.py",
+          "src/data/tests/test_historical_download_integration.py",
+          "src/data/tests/test_candle_policy.py",
+          "src/data/tests/test_download_tail_truthfulness.py",
+          "crates/vayren-market-view/tests/render_market.rs"
+        ],
+        "note": "focused suites first; full gate only at task end"
+      },
+      "validation": [
+        "python -m pytest src/app/tests/test_historical_download_service.py -q",
+        "python -m pytest src/data/tests/test_candle_policy.py -q",
+        "cargo test -p vayren-domain --lib market_download",
+        "python tools/validate_imports.py"
+      ],
+      "owner_paths": [
+        "src/data",
+        "src/app/services",
+        "crates/vayren-core/src",
+        "crates/vayren-domain/src",
+        "crates/vayren-shell/src",
+        "crates/vayren-shell/ui"
+      ],
+      "forbidden": [
+        "src/execution/*",
+        "src/risk/*"
+      ],
+      "contract": "docs/module_contracts.md section 5.3",
+      "change_surface": {
+        "likely_changed": [
+          "src/app/services/historical_download_service.py",
+          "src/data/historical_download_engine.py",
+          "crates/vayren-domain/src/market_download.rs",
+          "crates/vayren-shell/ui/market.slint"
+        ],
+        "affected_interfaces": [
+          "download snapshot JSON consumed by the Rust DownloadDock",
+          "broker history seam (selected SYSTEM session or EC2 proxy)"
+        ],
+        "affected_modules": [
+          "src/app (composition)",
+          "crates/vayren-shell (panel)"
+        ],
+        "required_tests": "python -m pytest src/app/tests/test_historical_download_service.py -q"
+      }
     }
   ]
 }

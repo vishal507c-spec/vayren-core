@@ -63,19 +63,48 @@ class SymbolRepository:
             logger.warning("Symbol discovery failed for %s: %s", self._directory, exc)
             return ()
 
-    def store_fingerprint(self, symbol: str) -> tuple[int, int] | None:
-        """`(mtime_ns, size)` of the symbol's store file, or None when absent.
+    def store_fingerprint(self, symbol: str) -> tuple[int, int, int, int, int, int] | None:
+        """Store change signal, or None when absent.
 
-        A cheap change signal for caches that must never outlive the rows they
-        were computed from: existence alone misses new bars landing in an
-        existing file, and re-reading the store is exactly the cost the cache
-        exists to avoid.
+        `(mtime_ns, size, change_counter, wal_size, wal_mtime_ns, inode)`.
+        Three change sources are covered because each alone has a blind spot:
+        * ``(mtime_ns, size)`` can collide when a same-size rewrite lands
+          inside one filesystem timestamp tick;
+        * the SQLite header change counter (bytes 24..28) increments on
+          direct main-file transactions but NOT on WAL commits (measured:
+          it stayed constant across WAL commit and checkpoint);
+        * the WAL sidecar ``(size, mtime_ns)`` moves on every WAL append and
+          truncate - the same fields ``store_connection._fingerprint`` uses.
+        The file index additionally separates a replaced store file. Header
+        is one 28-byte read; an unreadable header yields -1, an absent WAL
+        yields -1 for both WAL fields.
         """
+        path = self._path(symbol)
         try:
-            stat = self._path(symbol).stat()
+            stat = path.stat()
         except OSError:
             return None
-        return (stat.st_mtime_ns, stat.st_size)
+        change_counter = -1
+        try:
+            with path.open("rb") as handle:
+                header = handle.read(28)
+            if len(header) == 28:
+                change_counter = int.from_bytes(header[24:28], "big")
+        except OSError:
+            logger.warning("Cannot read store header for fingerprint: %s", symbol)
+        try:
+            wal = Path(f"{path}-wal").stat()
+            wal_size, wal_mtime_ns = wal.st_size, wal.st_mtime_ns
+        except OSError:
+            wal_size, wal_mtime_ns = -1, -1
+        return (
+            stat.st_mtime_ns,
+            stat.st_size,
+            change_counter,
+            wal_size,
+            wal_mtime_ns,
+            stat.st_ino,
+        )
 
     def _rows(
         self,

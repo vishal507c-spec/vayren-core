@@ -111,3 +111,55 @@ def test_store_fingerprint_tracks_absence_and_change(tmp_path: Path) -> None:
         connection.close()
     second = repository.store_fingerprint("TESTCO")
     assert second is not None and second != first
+    # No intervening write -> fingerprint is stable (cache stays valid).
+    assert repository.store_fingerprint("TESTCO") == second
+
+
+def test_store_fingerprint_tracks_wal_commits_before_checkpoint(tmp_path: Path) -> None:
+    """WAL-mode stores: fingerprint must move on WAL appends, not just checkpoints.
+
+    The production candle DBs are WAL mode. A committed insert that lives only
+    in the -wal file leaves main-file size/mtime/header-counter unchanged, so
+    a fingerprint without the WAL sidecar would serve stale cached rows until
+    the next checkpoint. Reads themselves go through the locking path and
+    must already see the new row.
+    """
+    db_path = tmp_path / "TESTCO.db"
+    writer = sqlite3.connect(db_path)
+    try:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "CREATE TABLE ohlcv(candle_time TEXT PRIMARY KEY, open REAL, high REAL,"
+            " low REAL, close REAL, volume INTEGER)"
+        )
+        writer.executemany(
+            "INSERT INTO ohlcv VALUES (?, 100, 101, 99, 100.5, 10)",
+            [(f"2026-10-16 09:{minute:02d}:00",) for minute in (15, 30, 45)],
+        )
+        writer.commit()
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        repository = SymbolRepository(str(tmp_path))
+        before = repository.store_fingerprint("TESTCO")
+        assert before is not None
+        assert len(repository.get_candles("TESTCO", None)) == 3
+
+        writer.execute("INSERT INTO ohlcv VALUES ('2026-10-16 10:15:00', 108, 109, 107, 108.5, 90)")
+        writer.commit()
+        after_commit = repository.store_fingerprint("TESTCO")
+        assert after_commit is not None and after_commit != before
+        bars = repository.get_candles("TESTCO", None)
+        assert len(bars) == 4 and bars[-1].timestamp == "2026-10-16 10:15:00"
+
+        writer.execute("BEGIN")
+        writer.execute("INSERT INTO ohlcv VALUES ('2026-10-16 10:30:00', 1, 1, 1, 1, 1)")
+        writer.rollback()
+        assert repository.store_fingerprint("TESTCO") == after_commit
+
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        after_checkpoint = repository.store_fingerprint("TESTCO")
+        assert after_checkpoint is not None and after_checkpoint != after_commit
+        assert len(repository.get_candles("TESTCO", None)) == 4
+    finally:
+        writer.close()

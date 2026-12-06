@@ -1,8 +1,10 @@
 """Tests for the partitioned runner's fail-closed --skip-build (run_tests.py).
 
-The freshness gate must never skip a needed build: missing artifacts,
-older artifacts, and unreadable trees all force the build. Only a fully
-fresh tree may skip.
+The freshness gate must never skip a needed build: a missing stamp, an
+inputs-hash mismatch (source content, toolchain or flags changed - even
+with preserved timestamps), a missing artifact, or artifact bytes that
+differ from the stamped build all force the build. Only a stamp-verified
+tree may skip.
 """
 
 from __future__ import annotations
@@ -40,7 +42,12 @@ def _make_tree(root: Path, *, fresh: bool) -> None:
     for artifact in run_tests._expected_artifacts():
         _touch(root / artifact.relative_to(run_tests.ROOT), base + 100)
     source = root / "crates" / "vayren-core" / "src" / "lib.rs"
-    _touch(source, base if fresh else base + 200)
+    _touch(source, base)
+    run_tests._write_build_stamp()
+    if not fresh:
+        # Content changed after the stamped build (mtime-only touches with
+        # identical content correctly stay fresh under the hash gate).
+        source.write_text("y", encoding="utf-8")
 
 
 def test_expected_artifacts_cover_build_chain() -> None:
@@ -69,6 +76,7 @@ def test_lean_fresh_ignores_missing_view_dlls(_fake_root: Path) -> None:
         _touch(_fake_root / artifact.relative_to(run_tests.ROOT), base + 100)
     source = _fake_root / "crates" / "vayren-core" / "src" / "lib.rs"
     _touch(source, base)
+    run_tests._write_build_stamp()
     assert run_tests.native_fresh(lean=True) is True
     assert run_tests.native_fresh() is False  # full set still needs the views
 
@@ -87,23 +95,58 @@ def test_stale_source_forces_build(_fake_root: Path) -> None:
     assert run_tests.native_fresh() is False
 
 
-def test_unreadable_tree_forces_build(_fake_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_preserved_mtime_edit_is_not_fresh(_fake_root: Path) -> None:
+    import os as _os
+
     _make_tree(_fake_root, fresh=True)
-    monkeypatch.setattr(
-        run_tests.Path,
-        "stat",
-        lambda self: (_ for _ in ()).throw(OSError()),  # noqa: ARG005
-    )
+    assert run_tests.native_fresh() is True
+    source = _fake_root / "crates" / "vayren-core" / "src" / "lib.rs"
+    before = source.stat()
+    source.write_text("y", encoding="utf-8")
+    _os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    # Content changed but timestamp preserved: hash gate must still refuse.
+    assert run_tests.native_fresh() is False
+
+
+def test_touch_changed_inputs_only_touches_changed_files(_fake_root: Path) -> None:
+    import os as _os
+
+    _make_tree(_fake_root, fresh=True)
+    source = _fake_root / "crates" / "vayren-core" / "src" / "lib.rs"
+    other = _fake_root / "crates" / "vayren-core" / "src" / "other.rs"
+    _touch(other, 1_700_000_100_000_000_000)
+    run_tests._write_build_stamp()
+    source_before = source.stat().st_mtime_ns
+    other_before = other.stat().st_mtime_ns
+    source.write_text("z", encoding="utf-8")
+    _os.utime(source, ns=(source_before, source_before))
+
+    touched = run_tests._touch_changed_inputs(run_tests._input_files())
+    assert touched == ["crates/vayren-core/src/lib.rs"]
+    assert source.stat().st_mtime_ns > source_before
+    assert other.stat().st_mtime_ns == other_before
+
+
+def test_unreadable_tree_forces_build(monkeypatch: pytest.MonkeyPatch, _fake_root: Path) -> None:
+    _make_tree(_fake_root, fresh=True)
+
+    def _boom(root: Path | None = None) -> str:  # noqa: ARG001
+        raise OSError("unreadable inputs")
+
+    monkeypatch.setattr(run_tests, "_inputs_hash", _boom)
     assert run_tests.native_fresh() is False
 
 
 def test_skip_build_skips_subprocess(_fake_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _make_tree(_fake_root, fresh=True)
     calls: list[list[str]] = []
+    real_run = run_tests.subprocess.run
 
     def _fail(argv: list[str], **kwargs: object) -> object:  # noqa: ARG001
-        calls.append(argv)
-        raise AssertionError("build must be skipped")
+        if any("build_rust.py" in str(part) for part in argv):
+            calls.append(argv)
+            raise AssertionError("build must be skipped")
+        return real_run(argv, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(run_tests.subprocess, "run", _fail)
     assert run_tests.ensure_native({}, True) == 0
@@ -124,7 +167,9 @@ def test_stale_tree_builds_even_with_skip_flag(
     assert run_tests.ensure_native({}, True) == 0
 
 
-def test_lean_fallback_builds_lean_test(_fake_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lean_fallback_builds_lean_build_only(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cmds: list[list[str]] = []
 
     class _Proc:
@@ -138,7 +183,9 @@ def test_lean_fallback_builds_lean_test(_fake_root: Path, monkeypatch: pytest.Mo
 
     monkeypatch.setattr(run_tests.subprocess, "run", _record)
     assert run_tests.ensure_native({}, False, lean=True) == 0
-    assert cmds == [[run_tests.sys.executable, "tools/build_rust.py", "--lean-test"]]
+    # Build-only fallback: cargo decides freshness (flags/toolchain included);
+    # workspace tests belong to the rust stage, never duplicated here.
+    assert cmds == [[run_tests.sys.executable, "tools/build_rust.py", "--lean-build"]]
     assert run_tests.ensure_native({}, False, lean=False) == 0
     assert cmds[-1] == [run_tests.sys.executable, "tools/build_rust.py"]
 
@@ -151,3 +198,103 @@ def test_parts_stays_tuple_literal() -> None:
     # tests/ dir.
     assert isinstance(run_tests.PARTS, tuple)
     assert all(isinstance(part, str) and part.endswith("/tests") for part in run_tests.PARTS)
+
+
+def test_artifact_guard_accepts_expected_release(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = run_tests._expected_artifact(lean=True)
+    expected.parent.mkdir(parents=True, exist_ok=True)
+    expected.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(run_tests, "_resolve_library", lambda: expected)
+    monkeypatch.delenv("VAYREN_NATIVE_LIB", raising=False)
+    assert run_tests._verify_loaded_artifact(lean=True) is None
+
+
+def test_artifact_guard_rejects_debug_fallback(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = run_tests._expected_artifact(lean=True)
+    debug_path = _fake_root / "target" / "debug" / expected.name
+    debug_path.parent.mkdir(parents=True, exist_ok=True)
+    debug_path.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(run_tests, "_resolve_library", lambda: debug_path)
+    monkeypatch.delenv("VAYREN_NATIVE_LIB", raising=False)
+    error = run_tests._verify_loaded_artifact(lean=True)
+    assert error is not None and "expected release artifact" in error
+
+
+def test_artifact_guard_honours_explicit_override(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    custom = tmp_path / "custom_core.dll"
+    custom.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(run_tests, "_resolve_library", lambda: custom)
+    monkeypatch.setattr(run_tests, "_load_for_handshake", lambda: object())
+    monkeypatch.setenv("VAYREN_NATIVE_LIB", str(custom))
+    assert run_tests._verify_loaded_artifact(lean=True) is None
+
+
+def _record_launches(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    import subprocess as _sp
+
+    real_run = run_tests.subprocess.run
+    launches: list[list[str]] = []
+
+    def _recording(argv: list[str], **kwargs: object) -> object:
+        if argv and "rustc" in str(argv[0]):
+            return real_run(argv, **kwargs)  # type: ignore[arg-type]
+        launches.append(list(argv))
+        return _sp.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(run_tests.subprocess, "run", _recording)
+    monkeypatch.setattr(
+        run_tests,
+        "_build_steps",
+        lambda *_a, **_k: [("fake-part", ["src/data/tests"], [])],
+    )
+    return launches
+
+
+def test_main_launches_tests_when_inputs_stable(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_tree(_fake_root, fresh=True)
+    expected = run_tests._expected_artifact(lean=True)
+    monkeypatch.setattr(run_tests, "_resolve_library", lambda: expected)
+    monkeypatch.setattr(run_tests, "ensure_native", lambda *_a, **_k: 0)
+    monkeypatch.delenv("VAYREN_NATIVE_LIB", raising=False)
+    launches = _record_launches(monkeypatch)
+    assert run_tests.main(["--lean"]) == 0
+    assert len(launches) == 1
+
+
+def test_main_stops_when_inputs_change_during_build(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _make_tree(_fake_root, fresh=True)
+    source = _fake_root / "crates" / "vayren-core" / "src" / "lib.rs"
+
+    def _ensure_then_change(*_a: object, **_k: object) -> int:
+        # Deterministic during-build change: input mutates after the build
+        # (and its stamp) completed, inside the same invocation.
+        source.write_text("changed-during-build", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(run_tests, "ensure_native", _ensure_then_change)
+    monkeypatch.delenv("VAYREN_NATIVE_LIB", raising=False)
+    launches = _record_launches(monkeypatch)
+    assert run_tests.main(["--lean"]) == 1
+    assert launches == []
+    out = capsys.readouterr().out
+    assert "Build inputs changed during compilation. Run verification again." in out
+
+
+def test_main_never_launches_tests_when_build_fails(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_tree(_fake_root, fresh=True)
+    monkeypatch.setattr(run_tests, "ensure_native", lambda *_a, **_k: 1)
+    launches = _record_launches(monkeypatch)
+    assert run_tests.main(["--lean"]) == 1
+    assert launches == []

@@ -10,6 +10,8 @@ tree.
 
 Usage::
 
+    python tools/gate_guard.py --run-check   (used by `make check`: records
+                                              PASS/FAIL/INTERRUPTED attempts)
     python tools/gate_guard.py --record [--duration 120.5]
     python tools/gate_guard.py --verify --target merge
     python tools/gate_guard.py --verify --target deploy --require-clean
@@ -21,12 +23,19 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
+import shutil
 import subprocess
+import sys
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STAMP_FILENAME = "vayren_gate_stamp.json"
+START_FILENAME = "vayren_gate_start.json"
+TIMINGS_FILENAME = "vayren_gate_timings.jsonl"
 DEFAULT_MAX_AGE_HOURS = 24.0
 
 # Runtime/generated paths excluded from dirty-tree invalidation (never product/test code).
@@ -68,10 +77,10 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _stamp_path(root: Path = ROOT) -> Path:
-    """Resolve worktree-isolated stamp path (separate per git worktree)."""
+def _git_path_file(filename: str, root: Path = ROOT) -> Path:
+    """Resolve one worktree-local git-path file (separate per git worktree)."""
     proc = subprocess.run(
-        ["git", "rev-parse", "--git-path", STAMP_FILENAME],
+        ["git", "rev-parse", "--git-path", filename],
         cwd=root,
         capture_output=True,
         text=True,
@@ -80,7 +89,115 @@ def _stamp_path(root: Path = ROOT) -> Path:
     if proc.returncode == 0 and proc.stdout.strip():
         candidate = Path(proc.stdout.strip())
         return candidate if candidate.is_absolute() else (root / candidate).resolve()
-    return (root / ".git" / STAMP_FILENAME).resolve()
+    return (root / ".git" / filename).resolve()
+
+
+def _stamp_path(root: Path = ROOT) -> Path:
+    """Resolve worktree-isolated stamp path (separate per git worktree)."""
+    return _git_path_file(STAMP_FILENAME, root)
+
+
+def mark_gate_start(root: Path = ROOT) -> Path:
+    """Record the gate start instant (wall + monotonic) for duration timing."""
+    target = _git_path_file(START_FILENAME, root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(
+            {
+                "monotonic": time.monotonic(),
+                "wall": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
+def _read_gate_start(root: Path = ROOT) -> float | None:
+    try:
+        data = json.loads(_git_path_file(START_FILENAME, root).read_text(encoding="utf-8"))
+        value = float(data["monotonic"])
+        return value
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _append_timing(
+    *,
+    root: Path,
+    fingerprint: str,
+    head: str,
+    branch: str,
+    duration_s: float,
+    status: str,
+    run_id: str | None = None,
+    failed_stage: str | None = None,
+    exit_code: int | None = None,
+    log_path: str | None = None,
+) -> Path:
+    """Append one attempt record (history across gate runs; statuses kept apart)."""
+    target = _git_path_file(TIMINGS_FILENAME, root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    record: dict[str, object] = {
+        "recorded_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        "duration_s": round(float(duration_s), 2),
+        "status": status,
+        "head": head,
+        "branch": branch,
+        "fingerprint": fingerprint,
+    }
+    if run_id is not None:
+        record["run_id"] = run_id
+    if failed_stage is not None:
+        record["failed_stage"] = failed_stage
+    if exit_code is not None:
+        record["exit_code"] = exit_code
+    if log_path is not None:
+        record["log_path"] = log_path
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+    return target
+
+
+def _sweep_incomplete_starts(root: Path, *, exclude: Path | None = None) -> list[str]:
+    """Record orphaned START markers from hard-killed runs as incomplete.
+
+    A start file that survived its run (power loss / SIGKILL) can never be
+    completed retroactively; the next invocation recognises it, appends an
+    ``incomplete`` attempt and removes it. Concurrent live runs keep their
+    own per-run files, so only files that are not the current run are swept.
+    """
+    swept: list[str] = []
+    git_dir = _git_path_file(START_FILENAME, root).parent
+    candidates = sorted(git_dir.glob("vayren_gate_start*.json"))
+    for path in candidates:
+        if exclude is not None and path.resolve() == exclude.resolve():
+            continue
+        run_id = path.stem.removeprefix("vayren_gate_start_") or "legacy"
+        duration_s = 0.0
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            wall = datetime.datetime.fromisoformat(str(data["wall"]))
+            duration_s = max(
+                0.0,
+                (datetime.datetime.now(datetime.UTC) - wall).total_seconds(),
+            )
+        except (OSError, ValueError, KeyError):
+            duration_s = 0.0
+        fp, head, branch, _dirty = tree_fingerprint(root)
+        _append_timing(
+            root=root,
+            fingerprint=fp,
+            head=head,
+            branch=branch,
+            duration_s=duration_s,
+            status="incomplete",
+            run_id=run_id,
+        )
+        path.unlink(missing_ok=True)
+        swept.append(run_id)
+    return swept
 
 
 def is_runtime_noise(relpath: str) -> bool:
@@ -149,14 +266,22 @@ def tree_fingerprint(root: Path = ROOT) -> tuple[str, str, str, list[str]]:
 def record_gate(
     *,
     duration_s: float = 0.0,
+    started_monotonic: float | None = None,
     steps: list[str] | None = None,
     root: Path = ROOT,
     stamp_path: Path | None = None,
+    run_id: str | None = None,
+    log_path: str | None = None,
 ) -> Path:
     """Persist a verified Level 3 full-gate stamp for the current worktree state."""
     fp, head, branch, dirty = tree_fingerprint(root)
     target = stamp_path or _stamp_path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
+    measured = (
+        max(0.0, time.monotonic() - started_monotonic)
+        if started_monotonic is not None
+        else float(duration_s)
+    )
     payload = {
         "schema_version": 1,
         "gate": "level-3-make-check",
@@ -165,11 +290,21 @@ def record_gate(
         "branch": branch,
         "dirty_entries_at_pass": dirty,
         "clean_at_pass": len(dirty) == 0,
-        "duration_s": round(float(duration_s), 2),
+        "duration_s": round(measured, 2),
         "steps": steps or [],
         "recorded_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
     }
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    _append_timing(
+        root=root,
+        fingerprint=fp,
+        head=head,
+        branch=branch,
+        duration_s=measured,
+        status="pass",
+        run_id=run_id,
+        log_path=log_path,
+    )
     return target
 
 
@@ -280,11 +415,185 @@ def verify_gate(
     )
 
 
+# Stage order mirrors `make check` (cheap deterministic checks first, pytest
+# last). Each stage is a make target so the target recipes stay the single
+# definition of the commands themselves.
+CHECK_STAGES: tuple[str, ...] = (
+    "validate-repo-graph",
+    "lint",
+    "typecheck",
+    "validate-structure",
+    "validate-imports",
+    "validate-language",
+    "validate-architecture",
+    "validate-authority",
+    "validate-routes",
+    "validate-scope",
+    "context-check",
+    "rust",
+    "test",
+)
+
+
+def _make_executable() -> str | None:
+    return os.environ.get("MAKE") or shutil.which("make")
+
+
+def run_check(
+    stages: list[tuple[str, list[str]]] | None = None,
+    *,
+    root: Path = ROOT,
+) -> int:
+    """Run every gate stage, recording PASS/FAIL/INTERRUPTED attempts.
+
+    The green stamp is written only when every stage passes. A failed stage
+    stops the run and returns that stage's exit code; Ctrl+C terminates the
+    child, records ``interrupted`` and returns 130. Orphaned START markers
+    from hard-killed runs are swept as ``incomplete`` at entry. Concurrent
+    runs use unique run ids/start files, so attempts never overwrite each
+    other. Stage output streams to the terminal and to a per-run log file.
+    """
+    run_id = uuid.uuid4().hex[:12]
+    started = time.monotonic()
+    git_dir = _git_path_file(START_FILENAME, root).parent
+    start_path = git_dir / f"vayren_gate_start_{run_id}.json"
+    log_path = git_dir / f"vayren_gate_{run_id}.log"
+    _sweep_incomplete_starts(root, exclude=start_path)
+    git_dir.mkdir(parents=True, exist_ok=True)
+    start_path.write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "monotonic": started,
+                "wall": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fp, head, branch, _dirty = tree_fingerprint(root)
+    if stages is None:
+        make_exe = _make_executable()
+        if make_exe is None:
+            _append_timing(
+                root=root,
+                fingerprint=fp,
+                head=head,
+                branch=branch,
+                duration_s=time.monotonic() - started,
+                status="fail",
+                run_id=run_id,
+                failed_stage="runner",
+                exit_code=2,
+                log_path=str(log_path),
+            )
+            start_path.unlink(missing_ok=True)
+            print("GATE FAIL: `make` not found on PATH (set MAKE)", flush=True)
+            return 2
+        stages = [(target, [make_exe, target]) for target in CHECK_STAGES]
+
+    failed_stage: str | None = None
+    current_stage = ""
+    failed_rc = 0
+    interrupted = False
+    with log_path.open("w", encoding="utf-8") as log:
+        for name, argv in stages:
+            current_stage = name
+            header = f"\n=== GATE STAGE {name}: {' '.join(argv)} ===\n"
+            sys.stdout.write(header)
+            log.write(header)
+            log.flush()
+            stage_start = time.monotonic()
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=root,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    log.write(line)
+                rc = proc.wait()
+            except KeyboardInterrupt:
+                interrupted = True
+                if proc is not None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                break
+            elapsed = time.monotonic() - stage_start
+            log.write(f"=== STAGE {name} rc={rc} in {elapsed:.1f}s ===\n")
+            log.flush()
+            print(f"[gate] {name}: rc={rc} in {elapsed:.1f}s", flush=True)
+            if rc != 0:
+                failed_stage = name
+                failed_rc = rc
+                break
+
+    duration = time.monotonic() - started
+    start_path.unlink(missing_ok=True)
+    if interrupted:
+        _append_timing(
+            root=root,
+            fingerprint=fp,
+            head=head,
+            branch=branch,
+            duration_s=duration,
+            status="interrupted",
+            run_id=run_id,
+            failed_stage=current_stage,
+            exit_code=130,
+            log_path=str(log_path),
+        )
+        print(f"GATE INTERRUPTED during {current_stage} (recorded, run {run_id})", flush=True)
+        return 130
+    if failed_stage is not None:
+        _append_timing(
+            root=root,
+            fingerprint=fp,
+            head=head,
+            branch=branch,
+            duration_s=duration,
+            status="fail",
+            run_id=run_id,
+            failed_stage=failed_stage,
+            exit_code=failed_rc,
+            log_path=str(log_path),
+        )
+        print(f"GATE FAIL at {failed_stage}: rc={failed_rc} (recorded, run {run_id})", flush=True)
+        return failed_rc
+    record_gate(
+        started_monotonic=started,
+        steps=[name for name, _argv in stages],
+        root=root,
+        run_id=run_id,
+        log_path=str(log_path),
+    )
+    print(f"GATE PASS in {duration:.1f}s (run {run_id})", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Level 3 gate verification & stamp guard")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--record", action="store_true", help="Record current green Level 3 stamp")
     mode.add_argument("--verify", action="store_true", help="Verify current green Level 3 stamp")
+    mode.add_argument(
+        "--mark-start", action="store_true", help="Record gate start instant for duration timing"
+    )
+    mode.add_argument(
+        "--run-check",
+        action="store_true",
+        help="Run all gate stages, recording PASS/FAIL/INTERRUPTED attempts",
+    )
     parser.add_argument("--duration", type=float, default=0.0, help="Measured gate duration (s)")
     parser.add_argument(
         "--target",
@@ -301,8 +610,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.run_check:
+        return run_check()
+
+    if args.mark_start:
+        print(f"GATE START MARKED: {mark_gate_start()}")
+        return 0
+
     if args.record:
-        path = record_gate(duration_s=args.duration)
+        path = record_gate(
+            duration_s=args.duration,
+            started_monotonic=_read_gate_start(),
+        )
         print(f"GATE STAMP RECORDED: {path}")
         return 0
 

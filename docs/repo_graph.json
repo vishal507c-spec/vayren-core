@@ -111,7 +111,8 @@
       "kind": "declared",
       "sources": [
         "DOMAIN_DEPS:app",
-        "route:app-composition"
+        "route:app-composition",
+        "route:historical-download"
       ],
       "to": "src/broker"
     },
@@ -144,7 +145,8 @@
       "kind": "declared",
       "sources": [
         "DOMAIN_DEPS:app",
-        "route:app-composition"
+        "route:app-composition",
+        "route:historical-download"
       ],
       "to": "src/core"
     },
@@ -185,7 +187,8 @@
       "kind": "declared",
       "sources": [
         "DOMAIN_DEPS:app",
-        "route:app-composition"
+        "route:app-composition",
+        "route:historical-download"
       ],
       "to": "src/market"
     },
@@ -256,7 +259,8 @@
       "from": "src/app/services",
       "kind": "declared",
       "sources": [
-        "route:app-composition"
+        "route:app-composition",
+        "route:historical-download"
       ],
       "to": "src/broker"
     },
@@ -285,7 +289,8 @@
       "from": "src/app/services",
       "kind": "declared",
       "sources": [
-        "route:app-composition"
+        "route:app-composition",
+        "route:historical-download"
       ],
       "to": "src/core"
     },
@@ -327,7 +332,8 @@
       "from": "src/app/services",
       "kind": "declared",
       "sources": [
-        "route:app-composition"
+        "route:app-composition",
+        "route:historical-download"
       ],
       "to": "src/market"
     },
@@ -558,7 +564,8 @@
       "kind": "declared",
       "sources": [
         "DOMAIN_DEPS:data",
-        "route:download-config"
+        "route:download-config",
+        "route:historical-download"
       ],
       "to": "src/broker"
     },
@@ -575,7 +582,8 @@
       "kind": "declared",
       "sources": [
         "DOMAIN_DEPS:data",
-        "route:download-config"
+        "route:download-config",
+        "route:historical-download"
       ],
       "to": "src/core"
     },
@@ -586,6 +594,14 @@
         "src/data/native_download.py"
       ],
       "to": "src/core/native"
+    },
+    {
+      "from": "src/data",
+      "kind": "declared",
+      "sources": [
+        "route:historical-download"
+      ],
+      "to": "src/market"
     },
     {
       "from": "src/data/provider",
@@ -600,7 +616,8 @@
       "from": "src/data/provider",
       "kind": "declared",
       "sources": [
-        "route:download-config"
+        "route:download-config",
+        "route:historical-download"
       ],
       "to": "src/broker"
     },
@@ -616,7 +633,8 @@
       "from": "src/data/provider",
       "kind": "declared",
       "sources": [
-        "route:download-config"
+        "route:download-config",
+        "route:historical-download"
       ],
       "to": "src/core"
     },
@@ -627,6 +645,14 @@
         "src/data/provider/factory.py"
       ],
       "to": "src/data"
+    },
+    {
+      "from": "src/data/provider",
+      "kind": "declared",
+      "sources": [
+        "route:historical-download"
+      ],
+      "to": "src/market"
     },
     {
       "from": "src/execution",
@@ -907,7 +933,8 @@
       "from": "tools",
       "kind": "actual",
       "sources": [
-        "tools/build_rust.py"
+        "tools/build_rust.py",
+        "tools/run_tests.py"
       ],
       "to": "src/core/native"
     }
@@ -1246,6 +1273,11 @@
       "to": "src/core/native"
     },
     {
+      "from": "src/data",
+      "kind": "declared-without-actual",
+      "to": "src/market"
+    },
+    {
       "from": "src/data/provider",
       "kind": "actual-without-declared",
       "to": "src/broker/providers"
@@ -1259,6 +1291,11 @@
       "from": "src/data/provider",
       "kind": "actual-without-declared",
       "to": "src/data"
+    },
+    {
+      "from": "src/data/provider",
+      "kind": "declared-without-actual",
+      "to": "src/market"
     },
     {
       "from": "src/execution",
@@ -1346,7 +1383,7 @@
       "to": "src/core/native"
     }
   ],
-  "entity_count": 7645,
+  "entity_count": 7685,
   "files": [
     {
       "domain": "CORE",
@@ -7479,7 +7516,7 @@
       "retention_state": null
     }
   ],
-  "inputs_hash": "a530d52009405904cdaaa11146628493c2cec2f211e0655009d4575362bb27b4",
+  "inputs_hash": "77f9b2885b1bb14be156fb60160ad5d739315b99b3107729bb4c407bb5ef3992",
   "languages": [
     {
       "id": "RUST"
@@ -7550,6 +7587,7 @@
         "backtest",
         "core-bus",
         "download-flow",
+        "historical-download",
         "market-read",
         "native-bridge",
         "order-lifecycle",
@@ -7589,6 +7627,7 @@
       "owner": "crates/vayren-domain",
       "owner_source": "synthetic",
       "route_keys": [
+        "historical-download",
         "live-dashboard",
         "portfolio-view",
         "strategy-lab-view",
@@ -7762,6 +7801,7 @@
       "owner": "crates/vayren-shell",
       "owner_source": "synthetic",
       "route_keys": [
+        "historical-download",
         "live-dashboard",
         "ui-screen"
       ]
@@ -7906,7 +7946,8 @@
       "owner": "route:app-composition",
       "owner_source": "route",
       "route_keys": [
-        "app-composition"
+        "app-composition",
+        "historical-download"
       ]
     },
     {
@@ -7960,7 +8001,8 @@
       "owner": "PYTHON_APP",
       "owner_source": "policy",
       "route_keys": [
-        "app-composition"
+        "app-composition",
+        "historical-download"
       ]
     },
     {
@@ -8312,7 +8354,8 @@
       ],
       "depends_on_declared": [
         "src/broker",
-        "src/core"
+        "src/core",
+        "src/market"
       ],
       "domain": "DATA_PROCESSING",
       "files": [
@@ -8342,7 +8385,8 @@
       "owner_source": "policy",
       "route_keys": [
         "download-config",
-        "download-flow"
+        "download-flow",
+        "historical-download"
       ]
     },
     {
@@ -8355,7 +8399,8 @@
       ],
       "depends_on_declared": [
         "src/broker",
-        "src/core"
+        "src/core",
+        "src/market"
       ],
       "domain": "PROVIDER_BOUNDARY",
       "files": [
@@ -8512,6 +8557,8 @@
         "src/app/services",
         "src/app/ui",
         "src/backtest",
+        "src/data",
+        "src/data/provider",
         "src/execution",
         "src/strategy"
       ],
@@ -8982,7 +9029,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 19272,
+  "relationship_count": 19431,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -16953,7 +17000,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 23,
+      "line": 24,
       "module": "src/app",
       "name": "_Manager",
       "public": false,
@@ -16972,7 +17019,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 330,
+      "line": 331,
       "module": "src/app",
       "name": "_catalog_payload",
       "public": false,
@@ -16996,7 +17043,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 343,
+      "line": 344,
       "module": "src/app",
       "name": "_catalog_service",
       "public": false,
@@ -17015,11 +17062,32 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 18,
+      "line": 19,
       "module": "src/app",
       "name": "_emit",
       "public": false,
       "qualified": "app.tests.test_historical_download_service:_emit",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_historical_download_service:test_headless_ui_flow_aaatech_15m_updates_db_and_status",
+        "app.tests.test_historical_download_service:test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun",
+        "app.tests.test_historical_download_service:test_rate_limit_retry_works_safely_and_updates_status",
+        "app.tests.test_historical_download_service:test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency",
+        "app.tests.test_historical_download_service:test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_historical_download_service._freeze_clock",
+      "file": "src/app/tests/test_historical_download_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1497,
+      "module": "src/app",
+      "name": "_freeze_clock",
+      "public": false,
+      "qualified": "app.tests.test_historical_download_service:_freeze_clock",
       "tests": []
     },
     {
@@ -17041,7 +17109,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1476,
+      "line": 1477,
       "module": "src/app",
       "name": "_patch_fast_engine",
       "public": false,
@@ -17058,7 +17126,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 350,
+      "line": 351,
       "module": "src/app",
       "name": "_seed_candle_db",
       "public": false,
@@ -17077,7 +17145,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2330,
+      "line": 2338,
       "module": "src/app",
       "name": "_seed_session_db",
       "public": false,
@@ -17102,7 +17170,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1467,
+      "line": 1468,
       "module": "src/app",
       "name": "_set_range_days",
       "public": false,
@@ -17130,7 +17198,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1457,
+      "line": 1458,
       "module": "src/app",
       "name": "_wait_done",
       "public": false,
@@ -17188,7 +17256,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 54,
+      "line": 55,
       "module": "src/app",
       "name": "service",
       "public": true,
@@ -17207,7 +17275,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1085,
+      "line": 1086,
       "module": "src/app",
       "name": "test_active_broker_switch_even_when_old_connected_aborts_safely",
       "public": true,
@@ -17226,7 +17294,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 974,
+      "line": 975,
       "module": "src/app",
       "name": "test_active_job_events_separate_fields_handle_circuit_open_and_hide_empty_warning",
       "public": true,
@@ -17245,7 +17313,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1491,
+      "line": 1520,
       "module": "src/app",
       "name": "test_active_watchlist_scopes_22_symbols_never_loads_3154_and_keeps_all_symbols_explicit",
       "public": true,
@@ -17264,7 +17332,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 582,
+      "line": 583,
       "module": "src/app",
       "name": "test_broker_switch_during_download_aborts_safely",
       "public": true,
@@ -17285,7 +17353,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1108,
+      "line": 1109,
       "module": "src/app",
       "name": "test_cancel_and_restart_via_service_resumes_from_committed_candles",
       "public": true,
@@ -17306,7 +17374,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1533,
+      "line": 1562,
       "module": "src/app",
       "name": "test_complete_local_db_causes_zero_broker_requests",
       "public": true,
@@ -17326,7 +17394,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2415,
+      "line": 2423,
       "module": "src/app",
       "name": "test_continuity_gap_requires_explicit_approval",
       "public": true,
@@ -17346,7 +17414,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2469,
+      "line": 2477,
       "module": "src/app",
       "name": "test_continuity_proposal_can_be_discarded",
       "public": true,
@@ -17364,7 +17432,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2204,
+      "line": 2212,
       "module": "src/app",
       "name": "test_coverage_counts_only_rows_inside_the_selected_range",
       "public": true,
@@ -17385,7 +17453,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1704,
+      "line": 1728,
       "module": "src/app",
       "name": "test_crash_restart_resumes_from_last_checkpoint",
       "public": true,
@@ -17403,7 +17471,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1327,
+      "line": 1328,
       "module": "src/app",
       "name": "test_db_first_coverage_plan_and_download_use_same_store_and_skip_existing_range",
       "public": true,
@@ -17422,7 +17490,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 552,
+      "line": 553,
       "module": "src/app",
       "name": "test_disconnected_or_unauthenticated_broker_blocks_download",
       "public": true,
@@ -17440,7 +17508,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 159,
+      "line": 160,
       "module": "src/app",
       "name": "test_double_start_never_runs_two_jobs",
       "public": true,
@@ -17458,7 +17526,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 130,
+      "line": 131,
       "module": "src/app",
       "name": "test_download_after_date_change_runs_without_manual_coverage",
       "public": true,
@@ -17477,7 +17545,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 521,
+      "line": 522,
       "module": "src/app",
       "name": "test_download_uses_exactly_the_system_broker",
       "public": true,
@@ -17499,7 +17567,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2486,
+      "line": 2494,
       "module": "src/app",
       "name": "test_engine_complete_with_tail_gap_is_partial_not_completed",
       "public": true,
@@ -17519,7 +17587,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2247,
+      "line": 2255,
       "module": "src/app",
       "name": "test_engine_completion_without_local_rows_is_not_reported_as_complete",
       "public": true,
@@ -17538,7 +17606,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 641,
+      "line": 642,
       "module": "src/app",
       "name": "test_engine_derived_local_coverage_never_rewrites_requested_dates",
       "public": true,
@@ -17558,7 +17626,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 883,
+      "line": 884,
       "module": "src/app",
       "name": "test_engine_own_abort_is_reported_as_failure_not_success",
       "public": true,
@@ -17578,7 +17646,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 910,
+      "line": 911,
       "module": "src/app",
       "name": "test_engine_print_progress_is_actually_parsed",
       "public": true,
@@ -17596,7 +17664,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1431,
+      "line": 1432,
       "module": "src/app",
       "name": "test_ensure_download_schema_scopes_to_selected_symbols_and_remote_fallback",
       "public": true,
@@ -17618,7 +17686,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 438,
+      "line": 439,
       "module": "src/app",
       "name": "test_failed_catalog_refresh_keeps_last_good_universe_and_selection",
       "public": true,
@@ -17635,7 +17703,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2290,
+      "line": 2298,
       "module": "src/app",
       "name": "test_headless_action_surfaces_rejection_reason_to_the_panel",
       "public": true,
@@ -17655,7 +17723,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 421,
+      "line": 422,
       "module": "src/app",
       "name": "test_headless_download_snapshot_refreshes_from_catalog",
       "public": true,
@@ -17667,13 +17735,14 @@
       "callers_complete": true,
       "calls": [
         "app.tests.test_historical_download_service:_Manager",
+        "app.tests.test_historical_download_service:_freeze_clock",
         "app.tests.test_historical_download_service:_wait_done"
       ],
       "dotted": "app.tests.test_historical_download_service.test_headless_ui_flow_aaatech_15m_updates_db_and_status",
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1215,
+      "line": 1216,
       "module": "src/app",
       "name": "test_headless_ui_flow_aaatech_15m_updates_db_and_status",
       "public": true,
@@ -17695,7 +17764,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1860,
+      "line": 1879,
       "module": "src/app",
       "name": "test_http_422_invalid_range_classified_never_complete_and_all_error_categories",
       "public": true,
@@ -17715,7 +17784,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 468,
+      "line": 469,
       "module": "src/app",
       "name": "test_large_selection_coverage_is_bounded_and_labelled",
       "public": true,
@@ -17733,7 +17802,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2307,
+      "line": 2315,
       "module": "src/app",
       "name": "test_late_broker_probe_does_not_erase_completed_run_verification",
       "public": true,
@@ -17752,7 +17821,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 240,
+      "line": 241,
       "module": "src/app",
       "name": "test_late_coverage_probe_does_not_overwrite_failed_mode",
       "public": true,
@@ -17772,7 +17841,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 760,
+      "line": 761,
       "module": "src/app",
       "name": "test_local_first_only_supported_missing_range_requested",
       "public": true,
@@ -17789,7 +17858,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2348,
+      "line": 2356,
       "module": "src/app",
       "name": "test_missing_segments_reports_a_real_tail_even_within_five_calendar_days",
       "public": true,
@@ -17807,7 +17876,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2560,
+      "line": 2568,
       "module": "src/app",
       "name": "test_mixed_range_keeps_eligible_days_and_shows_notice_once",
       "public": true,
@@ -17826,7 +17895,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 221,
+      "line": 222,
       "module": "src/app",
       "name": "test_no_connected_broker_does_not_start_the_engine",
       "public": true,
@@ -17844,7 +17913,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 842,
+      "line": 843,
       "module": "src/app",
       "name": "test_no_downloadable_range_disables_download_with_exact_message",
       "public": true,
@@ -17862,7 +17931,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2533,
+      "line": 2541,
       "module": "src/app",
       "name": "test_only_excluded_session_makes_no_broker_request",
       "public": true,
@@ -17875,6 +17944,7 @@
       "calls": [
         "app.services.historical_download_service:HistoricalDownloadService",
         "app.tests.test_historical_download_service:_Manager",
+        "app.tests.test_historical_download_service:_freeze_clock",
         "app.tests.test_historical_download_service:_patch_fast_engine",
         "app.tests.test_historical_download_service:_set_range_days",
         "app.tests.test_historical_download_service:_wait_done",
@@ -17884,7 +17954,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1599,
+      "line": 1628,
       "module": "src/app",
       "name": "test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun",
       "public": true,
@@ -17902,7 +17972,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 108,
+      "line": 109,
       "module": "src/app",
       "name": "test_quick_range_updates_authoritative_dates_and_refreshes_coverage",
       "public": true,
@@ -17920,7 +17990,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 704,
+      "line": 705,
       "module": "src/app",
       "name": "test_quick_ranges_update_dates_and_clear_stale_plan",
       "public": true,
@@ -17933,6 +18003,7 @@
       "calls": [
         "app.services.historical_download_service:HistoricalDownloadService",
         "app.tests.test_historical_download_service:_Manager",
+        "app.tests.test_historical_download_service:_freeze_clock",
         "app.tests.test_historical_download_service:_patch_fast_engine",
         "app.tests.test_historical_download_service:_set_range_days",
         "app.tests.test_historical_download_service:_wait_done"
@@ -17941,7 +18012,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1789,
+      "line": 1813,
       "module": "src/app",
       "name": "test_rate_limit_retry_works_safely_and_updates_status",
       "public": true,
@@ -17954,6 +18025,7 @@
       "calls": [
         "app.services.historical_download_service:HistoricalDownloadService",
         "app.tests.test_historical_download_service:_Manager",
+        "app.tests.test_historical_download_service:_freeze_clock",
         "app.tests.test_historical_download_service:_patch_fast_engine",
         "app.tests.test_historical_download_service:_wait_done"
       ],
@@ -17961,7 +18033,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2013,
+      "line": 2026,
       "module": "src/app",
       "name": "test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency",
       "public": true,
@@ -17981,7 +18053,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 502,
+      "line": 503,
       "module": "src/app",
       "name": "test_refresh_never_starts_a_download",
       "public": true,
@@ -17994,6 +18066,7 @@
       "calls": [
         "app.services.historical_download_service:HistoricalDownloadService",
         "app.tests.test_historical_download_service:_Manager",
+        "app.tests.test_historical_download_service:_freeze_clock",
         "app.tests.test_historical_download_service:_patch_fast_engine",
         "app.tests.test_historical_download_service:_set_range_days",
         "app.tests.test_historical_download_service:_wait_done"
@@ -18002,7 +18075,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1921,
+      "line": 1939,
       "module": "src/app",
       "name": "test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts",
       "public": true,
@@ -18021,7 +18094,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 664,
+      "line": 665,
       "module": "src/app",
       "name": "test_selected_2016_range_stays_authoritative_and_pre_2017_rows_survive",
       "public": true,
@@ -18039,7 +18112,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 95,
+      "line": 96,
       "module": "src/app",
       "name": "test_selection_and_interval_wires_update_the_snapshot",
       "public": true,
@@ -18057,7 +18130,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2395,
+      "line": 2403,
       "module": "src/app",
       "name": "test_selection_change_does_not_block_on_a_coverage_scan",
       "public": true,
@@ -18076,7 +18149,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 622,
+      "line": 623,
       "module": "src/app",
       "name": "test_selection_count_tracks_exactly_checked_stocks",
       "public": true,
@@ -18094,7 +18167,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2383,
+      "line": 2391,
       "module": "src/app",
       "name": "test_snapshot_exposes_calendar_bounds_for_the_date_fields",
       "public": true,
@@ -18112,7 +18185,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 60,
+      "line": 61,
       "module": "src/app",
       "name": "test_snapshot_matches_the_rust_download_contract",
       "public": true,
@@ -18131,7 +18204,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2364,
+      "line": 2372,
       "module": "src/app",
       "name": "test_stale_capability_upper_bound_is_discarded",
       "public": true,
@@ -18150,7 +18223,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 190,
+      "line": 191,
       "module": "src/app",
       "name": "test_stale_coverage_probe_generation_is_discarded",
       "public": true,
@@ -18169,7 +18242,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 268,
+      "line": 269,
       "module": "src/app",
       "name": "test_start_runs_preserved_engine_with_ui_selection",
       "public": true,
@@ -18188,7 +18261,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 741,
+      "line": 742,
       "module": "src/app",
       "name": "test_symbols_can_have_different_local_ranges",
       "public": true,
@@ -18207,7 +18280,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 567,
+      "line": 568,
       "module": "src/app",
       "name": "test_system_broker_change_refreshes_download_state",
       "public": true,
@@ -18226,7 +18299,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 943,
+      "line": 944,
       "module": "src/app",
       "name": "test_transient_broker_snapshot_does_not_cancel",
       "public": true,
@@ -18248,7 +18321,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 384,
+      "line": 385,
       "module": "src/app",
       "name": "test_universe_follows_catalog_changes_and_prunes_only_stale_choices",
       "public": true,
@@ -18269,7 +18342,7 @@
       "file": "src/app/tests/test_historical_download_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 357,
+      "line": 358,
       "module": "src/app",
       "name": "test_universe_is_the_nse_catalog_not_the_candle_inventory",
       "public": true,
@@ -45346,7 +45419,8 @@
         "core.native.loader:load_vayren_core",
         "core.tests.native_loader_test:test_blank_env_var_raises_value_error",
         "core.tests.native_loader_test:test_missing_env_var_file_raises_native_bridge_error",
-        "core.tests.native_loader_test:test_valid_env_var_finds_library"
+        "core.tests.native_loader_test:test_valid_env_var_finds_library",
+        "tools.run_tests:_resolve_library"
       ],
       "callers_complete": true,
       "calls": [
@@ -45368,7 +45442,8 @@
       "called_by": [
         "core.tests.native_loader_test:test_load_vayren_core_abi_handshake",
         "market.native_bar:_lib_handle",
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl",
+        "tools.run_tests:_load_for_handshake"
       ],
       "callers_complete": true,
       "calls": [
@@ -77457,7 +77532,7 @@
       "file": "src/data/tests/test_historical_download_integration.py",
       "kind": "function",
       "language": "RUST",
-      "line": 508,
+      "line": 520,
       "module": "src/data",
       "name": "test_head_sweep_fetches_newest_to_oldest_and_commits_before_older_422",
       "public": true,
@@ -95759,6 +95834,7 @@
         "market.tests.test_symbol_repository_timeframe:test_finer_than_base_returns_no_relabeled_rows",
         "market.tests.test_symbol_repository_timeframe:test_non_aligned_multiple_returns_no_bucket_approximation",
         "market.tests.test_symbol_repository_timeframe:test_store_fingerprint_tracks_absence_and_change",
+        "market.tests.test_symbol_repository_timeframe:test_store_fingerprint_tracks_wal_commits_before_checkpoint",
         "market.tests.test_symbol_repository_timeframe:test_unknown_label_still_returns_no_rows",
         "market.tests.test_symbol_repository_timeframe:test_whole_multiple_aggregates"
       ],
@@ -95797,7 +95873,7 @@
       "file": "src/market/repository/symbol_repository.py",
       "kind": "function",
       "language": "RUST",
-      "line": 311,
+      "line": 340,
       "module": "src/market",
       "name": "_label_of",
       "public": false,
@@ -96405,6 +96481,23 @@
       "name": "test_store_fingerprint_tracks_absence_and_change",
       "public": true,
       "qualified": "market.tests.test_symbol_repository_timeframe:test_store_fingerprint_tracks_absence_and_change",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "market.repository.symbol_repository:SymbolRepository"
+      ],
+      "dotted": "market.tests.test_symbol_repository_timeframe.test_store_fingerprint_tracks_wal_commits_before_checkpoint",
+      "file": "src/market/tests/test_symbol_repository_timeframe.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 118,
+      "module": "src/market",
+      "name": "test_store_fingerprint_tracks_wal_commits_before_checkpoint",
+      "public": true,
+      "qualified": "market.tests.test_symbol_repository_timeframe:test_store_fingerprint_tracks_wal_commits_before_checkpoint",
       "tests": []
     },
     {
@@ -116645,7 +116738,7 @@
       "called_by": [
         "tools.build_rust:_build_shell_debug",
         "tools.build_rust:_build_shell_package",
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116664,7 +116757,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [
@@ -116686,7 +116779,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [
@@ -116727,7 +116820,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116746,7 +116839,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116765,7 +116858,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116787,6 +116880,41 @@
         "tools.build_rust:main"
       ],
       "callers_complete": true,
+      "calls": [
+        "core.native.loader:load_vayren_core",
+        "tools.build_rust:_bin_name",
+        "tools.build_rust:_build_shell_debug",
+        "tools.build_rust:_build_shell_package",
+        "tools.build_rust:_lab_lib_name",
+        "tools.build_rust:_lib_name",
+        "tools.build_rust:_live_lib_name",
+        "tools.build_rust:_market_lib_name",
+        "tools.build_rust:_phase",
+        "tools.build_rust:_research_lib_name",
+        "tools.build_rust:_run",
+        "tools.build_rust:_run_workspace_tests",
+        "tools.build_rust:_sync_desktop_shortcut",
+        "tools.build_rust:_system_lib_name",
+        "tools.build_rust:_view_lib_name"
+      ],
+      "dotted": "tools.build_rust._main_impl",
+      "file": "tools/build_rust.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 237,
+      "module": "tools",
+      "name": "_main_impl",
+      "public": false,
+      "qualified": "tools.build_rust:_main_impl",
+      "tests": [
+        "tools/tests/test_build_rust.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.build_rust:_main_impl"
+      ],
+      "callers_complete": true,
       "calls": [],
       "dotted": "tools.build_rust._market_lib_name",
       "file": "tools/build_rust.py",
@@ -116803,7 +116931,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116822,7 +116950,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116843,8 +116971,8 @@
       "called_by": [
         "tools.build_rust:_build_shell_debug",
         "tools.build_rust:_build_shell_package",
-        "tools.build_rust:_run_workspace_tests",
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl",
+        "tools.build_rust:_run_workspace_tests"
       ],
       "callers_complete": true,
       "calls": [
@@ -116865,7 +116993,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [
@@ -116886,7 +117014,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116905,7 +117033,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116924,7 +117052,7 @@
     },
     {
       "called_by": [
-        "tools.build_rust:main"
+        "tools.build_rust:_main_impl"
       ],
       "callers_complete": true,
       "calls": [],
@@ -116942,30 +117070,36 @@
       ]
     },
     {
+      "called_by": [
+        "tools.build_rust:main"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.build_rust._write_stamp",
+      "file": "tools/build_rust.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 374,
+      "module": "tools",
+      "name": "_write_stamp",
+      "public": false,
+      "qualified": "tools.build_rust:_write_stamp",
+      "tests": [
+        "tools/tests/test_build_rust.py"
+      ]
+    },
+    {
       "called_by": [],
       "callers_complete": true,
       "calls": [
-        "core.native.loader:load_vayren_core",
-        "tools.build_rust:_bin_name",
-        "tools.build_rust:_build_shell_debug",
-        "tools.build_rust:_build_shell_package",
-        "tools.build_rust:_lab_lib_name",
-        "tools.build_rust:_lib_name",
-        "tools.build_rust:_live_lib_name",
-        "tools.build_rust:_market_lib_name",
-        "tools.build_rust:_phase",
-        "tools.build_rust:_research_lib_name",
-        "tools.build_rust:_run",
-        "tools.build_rust:_run_workspace_tests",
-        "tools.build_rust:_sync_desktop_shortcut",
-        "tools.build_rust:_system_lib_name",
-        "tools.build_rust:_view_lib_name"
+        "tools.build_rust:_main_impl",
+        "tools.build_rust:_write_stamp"
       ],
       "dotted": "tools.build_rust.main",
       "file": "tools/build_rust.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 237,
+      "line": 392,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -121965,11 +122099,32 @@
       "file": "tools/gate_guard.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 47,
+      "line": 56,
       "module": "tools",
       "name": "GateStatus",
       "public": true,
       "qualified": "tools.gate_guard:GateStatus",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.gate_guard:_sweep_incomplete_starts",
+        "tools.gate_guard:record_gate",
+        "tools.gate_guard:run_check"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.gate_guard:_git_path_file"
+      ],
+      "dotted": "tools.gate_guard._append_timing",
+      "file": "tools/gate_guard.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 126,
+      "module": "tools",
+      "name": "_append_timing",
+      "public": false,
+      "qualified": "tools.gate_guard:_append_timing",
       "tests": []
     },
     {
@@ -121984,7 +122139,7 @@
       "file": "tools/gate_guard.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 94,
+      "line": 211,
       "module": "tools",
       "name": "_filtered_status_lines",
       "public": false,
@@ -121999,7 +122154,7 @@
       "file": "tools/gate_guard.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 59,
+      "line": 68,
       "module": "tools",
       "name": "_git",
       "public": false,
@@ -122008,20 +122163,101 @@
     },
     {
       "called_by": [
+        "tools.gate_guard:_append_timing",
+        "tools.gate_guard:_read_gate_start",
+        "tools.gate_guard:_stamp_path",
+        "tools.gate_guard:_sweep_incomplete_starts",
+        "tools.gate_guard:mark_gate_start",
+        "tools.gate_guard:run_check"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.gate_guard._git_path_file",
+      "file": "tools/gate_guard.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 80,
+      "module": "tools",
+      "name": "_git_path_file",
+      "public": false,
+      "qualified": "tools.gate_guard:_git_path_file",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.gate_guard:run_check"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.gate_guard._make_executable",
+      "file": "tools/gate_guard.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 438,
+      "module": "tools",
+      "name": "_make_executable",
+      "public": false,
+      "qualified": "tools.gate_guard:_make_executable",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.gate_guard:main"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.gate_guard:_git_path_file"
+      ],
+      "dotted": "tools.gate_guard._read_gate_start",
+      "file": "tools/gate_guard.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 117,
+      "module": "tools",
+      "name": "_read_gate_start",
+      "public": false,
+      "qualified": "tools.gate_guard:_read_gate_start",
+      "tests": []
+    },
+    {
+      "called_by": [
         "tools.gate_guard:record_gate",
         "tools.gate_guard:verify_gate"
       ],
       "callers_complete": true,
-      "calls": [],
+      "calls": [
+        "tools.gate_guard:_git_path_file"
+      ],
       "dotted": "tools.gate_guard._stamp_path",
       "file": "tools/gate_guard.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 71,
+      "line": 95,
       "module": "tools",
       "name": "_stamp_path",
       "public": false,
       "qualified": "tools.gate_guard:_stamp_path",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.gate_guard:run_check"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.gate_guard:_append_timing",
+        "tools.gate_guard:_git_path_file",
+        "tools.gate_guard:tree_fingerprint"
+      ],
+      "dotted": "tools.gate_guard._sweep_incomplete_starts",
+      "file": "tools/gate_guard.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 163,
+      "module": "tools",
+      "name": "_sweep_incomplete_starts",
+      "public": false,
+      "qualified": "tools.gate_guard:_sweep_incomplete_starts",
       "tests": []
     },
     {
@@ -122034,7 +122270,7 @@
       "file": "tools/gate_guard.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 86,
+      "line": 203,
       "module": "tools",
       "name": "is_runtime_noise",
       "public": true,
@@ -122045,14 +122281,17 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [
+        "tools.gate_guard:_read_gate_start",
+        "tools.gate_guard:mark_gate_start",
         "tools.gate_guard:record_gate",
+        "tools.gate_guard:run_check",
         "tools.gate_guard:verify_gate"
       ],
       "dotted": "tools.gate_guard.main",
       "file": "tools/gate_guard.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 283,
+      "line": 584,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -122065,6 +122304,27 @@
       ],
       "callers_complete": true,
       "calls": [
+        "tools.gate_guard:_git_path_file"
+      ],
+      "dotted": "tools.gate_guard.mark_gate_start",
+      "file": "tools/gate_guard.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 100,
+      "module": "tools",
+      "name": "mark_gate_start",
+      "public": true,
+      "qualified": "tools.gate_guard:mark_gate_start",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.gate_guard:main",
+        "tools.gate_guard:run_check"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.gate_guard:_append_timing",
         "tools.gate_guard:_stamp_path",
         "tools.gate_guard:tree_fingerprint"
       ],
@@ -122072,7 +122332,7 @@
       "file": "tools/gate_guard.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 149,
+      "line": 266,
       "module": "tools",
       "name": "record_gate",
       "public": true,
@@ -122081,7 +122341,33 @@
     },
     {
       "called_by": [
+        "tools.gate_guard:main"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.gate_guard:_append_timing",
+        "tools.gate_guard:_git_path_file",
+        "tools.gate_guard:_make_executable",
+        "tools.gate_guard:_sweep_incomplete_starts",
         "tools.gate_guard:record_gate",
+        "tools.gate_guard:tree_fingerprint"
+      ],
+      "dotted": "tools.gate_guard.run_check",
+      "file": "tools/gate_guard.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 442,
+      "module": "tools",
+      "name": "run_check",
+      "public": true,
+      "qualified": "tools.gate_guard:run_check",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.gate_guard:_sweep_incomplete_starts",
+        "tools.gate_guard:record_gate",
+        "tools.gate_guard:run_check",
         "tools.gate_guard:verify_gate"
       ],
       "callers_complete": true,
@@ -122092,7 +122378,7 @@
       "file": "tools/gate_guard.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 118,
+      "line": 235,
       "module": "tools",
       "name": "tree_fingerprint",
       "public": true,
@@ -122113,7 +122399,7 @@
       "file": "tools/gate_guard.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 176,
+      "line": 311,
       "module": "tools",
       "name": "verify_gate",
       "public": true,
@@ -125519,6 +125805,89 @@
     },
     {
       "called_by": [
+        "tools.run_tests:_inputs_hash",
+        "tools.run_tests:_write_build_stamp"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.run_tests._aggregate_hash",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 171,
+      "module": "tools",
+      "name": "_aggregate_hash",
+      "public": false,
+      "qualified": "tools.run_tests:_aggregate_hash",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:_write_build_stamp",
+        "tools.run_tests:native_fresh"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.run_tests._artifact_sha",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 248,
+      "module": "tools",
+      "name": "_artifact_sha",
+      "public": false,
+      "qualified": "tools.run_tests:_artifact_sha",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:main"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.run_tests._build_steps",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 420,
+      "module": "tools",
+      "name": "_build_steps",
+      "public": false,
+      "qualified": "tools.run_tests:_build_steps",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:_verify_loaded_artifact"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_tests:_expected_artifacts"
+      ],
+      "dotted": "tools.run_tests._expected_artifact",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 309,
+      "module": "tools",
+      "name": "_expected_artifact",
+      "public": false,
+      "qualified": "tools.run_tests:_expected_artifact",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:_expected_artifact",
+        "tools.run_tests:_touch_changed_inputs",
+        "tools.run_tests:_write_build_stamp",
         "tools.run_tests:native_fresh"
       ],
       "callers_complete": true,
@@ -125527,11 +125896,203 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 51,
+      "line": 105,
       "module": "tools",
       "name": "_expected_artifacts",
       "public": false,
       "qualified": "tools.run_tests:_expected_artifacts",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:_inputs_hash",
+        "tools.run_tests:_write_build_stamp"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.run_tests._input_files",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 139,
+      "module": "tools",
+      "name": "_input_files",
+      "public": false,
+      "qualified": "tools.run_tests:_input_files",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:native_fresh"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_tests:_aggregate_hash",
+        "tools.run_tests:_input_files"
+      ],
+      "dotted": "tools.run_tests._inputs_hash",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 198,
+      "module": "tools",
+      "name": "_inputs_hash",
+      "public": false,
+      "qualified": "tools.run_tests:_inputs_hash",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:_verify_loaded_artifact"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "core.native.loader:load_vayren_core"
+      ],
+      "dotted": "tools.run_tests._load_for_handshake",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 324,
+      "module": "tools",
+      "name": "_load_for_handshake",
+      "public": false,
+      "qualified": "tools.run_tests:_load_for_handshake",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:main"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_tests:native_fresh"
+      ],
+      "dotted": "tools.run_tests._post_build_freshness_error",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 334,
+      "module": "tools",
+      "name": "_post_build_freshness_error",
+      "public": false,
+      "qualified": "tools.run_tests:_post_build_freshness_error",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:_verify_loaded_artifact"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "core.native.loader:find_library"
+      ],
+      "dotted": "tools.run_tests._resolve_library",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 314,
+      "module": "tools",
+      "name": "_resolve_library",
+      "public": false,
+      "qualified": "tools.run_tests:_resolve_library",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:_touch_changed_inputs",
+        "tools.run_tests:_write_build_stamp",
+        "tools.run_tests:native_fresh"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.run_tests._stamp_path",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 135,
+      "module": "tools",
+      "name": "_stamp_path",
+      "public": false,
+      "qualified": "tools.run_tests:_stamp_path",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_tests:_expected_artifacts",
+        "tools.run_tests:_stamp_path"
+      ],
+      "dotted": "tools.run_tests._touch_changed_inputs",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 203,
+      "module": "tools",
+      "name": "_touch_changed_inputs",
+      "public": false,
+      "qualified": "tools.run_tests:_touch_changed_inputs",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:main"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_tests:_expected_artifact",
+        "tools.run_tests:_load_for_handshake",
+        "tools.run_tests:_resolve_library"
+      ],
+      "dotted": "tools.run_tests._verify_loaded_artifact",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 347,
+      "module": "tools",
+      "name": "_verify_loaded_artifact",
+      "public": false,
+      "qualified": "tools.run_tests:_verify_loaded_artifact",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_tests:_aggregate_hash",
+        "tools.run_tests:_artifact_sha",
+        "tools.run_tests:_expected_artifacts",
+        "tools.run_tests:_input_files",
+        "tools.run_tests:_stamp_path"
+      ],
+      "dotted": "tools.run_tests._write_build_stamp",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 252,
+      "module": "tools",
+      "name": "_write_build_stamp",
+      "public": false,
+      "qualified": "tools.run_tests:_write_build_stamp",
       "tests": [
         "tools/tests/test_run_tests.py"
       ]
@@ -125548,7 +126109,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 105,
+      "line": 386,
       "module": "tools",
       "name": "ensure_native",
       "public": true,
@@ -125561,13 +126122,16 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [
+        "tools.run_tests:_build_steps",
+        "tools.run_tests:_post_build_freshness_error",
+        "tools.run_tests:_verify_loaded_artifact",
         "tools.run_tests:ensure_native"
       ],
       "dotted": "tools.run_tests.main",
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 139,
+      "line": 456,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -125578,17 +126142,21 @@
     },
     {
       "called_by": [
+        "tools.run_tests:_post_build_freshness_error",
         "tools.run_tests:ensure_native"
       ],
       "callers_complete": true,
       "calls": [
-        "tools.run_tests:_expected_artifacts"
+        "tools.run_tests:_artifact_sha",
+        "tools.run_tests:_expected_artifacts",
+        "tools.run_tests:_inputs_hash",
+        "tools.run_tests:_stamp_path"
       ],
       "dotted": "tools.run_tests.native_fresh",
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 81,
+      "line": 283,
       "module": "tools",
       "name": "native_fresh",
       "public": true,
@@ -129394,6 +129962,46 @@
       "tests": []
     },
     {
+      "called_by": [
+        "tools.tests.test_gate_workflow:test_run_check_fail_records_attempt_without_stamp",
+        "tools.tests.test_gate_workflow:test_run_check_interrupt_records_and_cleans_child",
+        "tools.tests.test_gate_workflow:test_run_check_pass_records_attempt_and_stamp",
+        "tools.tests.test_gate_workflow:test_run_check_sweeps_incomplete_start"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_gate_workflow._init_git_repo",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 182,
+      "module": "tools",
+      "name": "_init_git_repo",
+      "public": false,
+      "qualified": "tools.tests.test_gate_workflow:_init_git_repo",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.tests.test_gate_workflow:test_run_check_fail_records_attempt_without_stamp",
+        "tools.tests.test_gate_workflow:test_run_check_interrupt_records_and_cleans_child",
+        "tools.tests.test_gate_workflow:test_run_check_pass_records_attempt_and_stamp",
+        "tools.tests.test_gate_workflow:test_run_check_sweeps_incomplete_start"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_gate_workflow._timings",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 198,
+      "module": "tools",
+      "name": "_timings",
+      "public": false,
+      "qualified": "tools.tests.test_gate_workflow:_timings",
+      "tests": []
+    },
+    {
       "called_by": [],
       "callers_complete": true,
       "calls": [],
@@ -129416,7 +130024,7 @@
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 295,
+      "line": 467,
       "module": "tools",
       "name": "test_ast_cache_single_flight_under_concurrent_reads",
       "public": true,
@@ -129431,7 +130039,7 @@
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 213,
+      "line": 385,
       "module": "tools",
       "name": "test_changed_files_preserves_renames_and_deletes",
       "public": true,
@@ -129457,11 +130065,26 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [],
-      "dotted": "tools.tests.test_gate_workflow.test_impact_plan_docs_graph_gitignore_mixed_rename_unknown",
+      "dotted": "tools.tests.test_gate_workflow.test_gate_timing_mark_and_record",
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
       "line": 141,
+      "module": "tools",
+      "name": "test_gate_timing_mark_and_record",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_gate_timing_mark_and_record",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_gate_workflow.test_impact_plan_docs_graph_gitignore_mixed_rename_unknown",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 313,
       "module": "tools",
       "name": "test_impact_plan_docs_graph_gitignore_mixed_rename_unknown",
       "public": true,
@@ -129516,6 +130139,78 @@
     {
       "called_by": [],
       "callers_complete": true,
+      "calls": [
+        "tools.tests.test_gate_workflow:_init_git_repo",
+        "tools.tests.test_gate_workflow:_timings"
+      ],
+      "dotted": "tools.tests.test_gate_workflow.test_run_check_fail_records_attempt_without_stamp",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 223,
+      "module": "tools",
+      "name": "test_run_check_fail_records_attempt_without_stamp",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_run_check_fail_records_attempt_without_stamp",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_gate_workflow:_init_git_repo",
+        "tools.tests.test_gate_workflow:_timings"
+      ],
+      "dotted": "tools.tests.test_gate_workflow.test_run_check_interrupt_records_and_cleans_child",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 242,
+      "module": "tools",
+      "name": "test_run_check_interrupt_records_and_cleans_child",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_run_check_interrupt_records_and_cleans_child",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_gate_workflow:_init_git_repo",
+        "tools.tests.test_gate_workflow:_timings"
+      ],
+      "dotted": "tools.tests.test_gate_workflow.test_run_check_pass_records_attempt_and_stamp",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 207,
+      "module": "tools",
+      "name": "test_run_check_pass_records_attempt_and_stamp",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_run_check_pass_records_attempt_and_stamp",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_gate_workflow:_init_git_repo",
+        "tools.tests.test_gate_workflow:_timings"
+      ],
+      "dotted": "tools.tests.test_gate_workflow.test_run_check_sweeps_incomplete_start",
+      "file": "tools/tests/test_gate_workflow.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 285,
+      "module": "tools",
+      "name": "test_run_check_sweeps_incomplete_start",
+      "public": true,
+      "qualified": "tools.tests.test_gate_workflow:test_run_check_sweeps_incomplete_start",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
       "calls": [],
       "dotted": "tools.tests.test_gate_workflow.test_run_validators_covers_all_canonical_checks",
       "file": "tools/tests/test_gate_workflow.py",
@@ -129536,7 +130231,7 @@
       "file": "tools/tests/test_gate_workflow.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 249,
+      "line": 421,
       "module": "tools",
       "name": "test_run_validators_shares_scan_and_ast_cache",
       "public": true,
@@ -131843,11 +132538,17 @@
     },
     {
       "called_by": [
+        "tools.tests.test_run_tests:test_artifact_guard_rejects_debug_fallback",
         "tools.tests.test_run_tests:test_fresh_tree_may_skip",
         "tools.tests.test_run_tests:test_lean_fresh_ignores_missing_view_dlls",
+        "tools.tests.test_run_tests:test_main_launches_tests_when_inputs_stable",
+        "tools.tests.test_run_tests:test_main_never_launches_tests_when_build_fails",
+        "tools.tests.test_run_tests:test_main_stops_when_inputs_change_during_build",
+        "tools.tests.test_run_tests:test_preserved_mtime_edit_is_not_fresh",
         "tools.tests.test_run_tests:test_skip_build_skips_subprocess",
         "tools.tests.test_run_tests:test_stale_source_forces_build",
         "tools.tests.test_run_tests:test_stale_tree_builds_even_with_skip_flag",
+        "tools.tests.test_run_tests:test_touch_changed_inputs_only_touches_changed_files",
         "tools.tests.test_run_tests:test_unreadable_tree_forces_build"
       ],
       "callers_complete": true,
@@ -131856,7 +132557,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 22,
+      "line": 24,
       "module": "tools",
       "name": "_fake_root",
       "public": false,
@@ -131866,9 +132567,14 @@
     {
       "called_by": [
         "tools.tests.test_run_tests:test_fresh_tree_may_skip",
+        "tools.tests.test_run_tests:test_main_launches_tests_when_inputs_stable",
+        "tools.tests.test_run_tests:test_main_never_launches_tests_when_build_fails",
+        "tools.tests.test_run_tests:test_main_stops_when_inputs_change_during_build",
+        "tools.tests.test_run_tests:test_preserved_mtime_edit_is_not_fresh",
         "tools.tests.test_run_tests:test_skip_build_skips_subprocess",
         "tools.tests.test_run_tests:test_stale_source_forces_build",
         "tools.tests.test_run_tests:test_stale_tree_builds_even_with_skip_flag",
+        "tools.tests.test_run_tests:test_touch_changed_inputs_only_touches_changed_files",
         "tools.tests.test_run_tests:test_unreadable_tree_forces_build"
       ],
       "callers_complete": true,
@@ -131879,7 +132585,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 38,
+      "line": 40,
       "module": "tools",
       "name": "_make_tree",
       "public": false,
@@ -131888,8 +132594,28 @@
     },
     {
       "called_by": [
+        "tools.tests.test_run_tests:test_main_launches_tests_when_inputs_stable",
+        "tools.tests.test_run_tests:test_main_never_launches_tests_when_build_fails",
+        "tools.tests.test_run_tests:test_main_stops_when_inputs_change_during_build"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_run_tests._record_launches",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 238,
+      "module": "tools",
+      "name": "_record_launches",
+      "public": false,
+      "qualified": "tools.tests.test_run_tests:_record_launches",
+      "tests": []
+    },
+    {
+      "called_by": [
         "tools.tests.test_run_tests:_make_tree",
-        "tools.tests.test_run_tests:test_lean_fresh_ignores_missing_view_dlls"
+        "tools.tests.test_run_tests:test_lean_fresh_ignores_missing_view_dlls",
+        "tools.tests.test_run_tests:test_touch_changed_inputs_only_touches_changed_files"
       ],
       "callers_complete": true,
       "calls": [],
@@ -131897,7 +132623,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 30,
+      "line": 32,
       "module": "tools",
       "name": "_touch",
       "public": false,
@@ -131908,11 +132634,58 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [],
+      "dotted": "tools.tests.test_run_tests.test_artifact_guard_accepts_expected_release",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 203,
+      "module": "tools",
+      "name": "test_artifact_guard_accepts_expected_release",
+      "public": true,
+      "qualified": "tools.tests.test_run_tests:test_artifact_guard_accepts_expected_release",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_run_tests.test_artifact_guard_honours_explicit_override",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 227,
+      "module": "tools",
+      "name": "test_artifact_guard_honours_explicit_override",
+      "public": true,
+      "qualified": "tools.tests.test_run_tests:test_artifact_guard_honours_explicit_override",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_run_tests:_fake_root"
+      ],
+      "dotted": "tools.tests.test_run_tests.test_artifact_guard_rejects_debug_fallback",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 214,
+      "module": "tools",
+      "name": "test_artifact_guard_rejects_debug_fallback",
+      "public": true,
+      "qualified": "tools.tests.test_run_tests:test_artifact_guard_rejects_debug_fallback",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
       "dotted": "tools.tests.test_run_tests.test_core_only_artifacts_cover_kernel_only",
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 60,
+      "line": 67,
       "module": "tools",
       "name": "test_core_only_artifacts_cover_kernel_only",
       "public": true,
@@ -131927,7 +132700,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 46,
+      "line": 53,
       "module": "tools",
       "name": "test_expected_artifacts_cover_build_chain",
       "public": true,
@@ -131945,7 +132718,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 80,
+      "line": 88,
       "module": "tools",
       "name": "test_fresh_tree_may_skip",
       "public": true,
@@ -131960,7 +132733,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 53,
+      "line": 60,
       "module": "tools",
       "name": "test_lean_artifacts_cover_kernel_and_shell_only",
       "public": true,
@@ -131971,15 +132744,15 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [],
-      "dotted": "tools.tests.test_run_tests.test_lean_fallback_builds_lean_test",
+      "dotted": "tools.tests.test_run_tests.test_lean_fallback_builds_lean_build_only",
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 127,
+      "line": 170,
       "module": "tools",
-      "name": "test_lean_fallback_builds_lean_test",
+      "name": "test_lean_fallback_builds_lean_build_only",
       "public": true,
-      "qualified": "tools.tests.test_run_tests:test_lean_fallback_builds_lean_test",
+      "qualified": "tools.tests.test_run_tests:test_lean_fallback_builds_lean_build_only",
       "tests": []
     },
     {
@@ -131993,11 +132766,68 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 66,
+      "line": 73,
       "module": "tools",
       "name": "test_lean_fresh_ignores_missing_view_dlls",
       "public": true,
       "qualified": "tools.tests.test_run_tests:test_lean_fresh_ignores_missing_view_dlls",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_run_tests:_fake_root",
+        "tools.tests.test_run_tests:_make_tree",
+        "tools.tests.test_run_tests:_record_launches"
+      ],
+      "dotted": "tools.tests.test_run_tests.test_main_launches_tests_when_inputs_stable",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 259,
+      "module": "tools",
+      "name": "test_main_launches_tests_when_inputs_stable",
+      "public": true,
+      "qualified": "tools.tests.test_run_tests:test_main_launches_tests_when_inputs_stable",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_run_tests:_fake_root",
+        "tools.tests.test_run_tests:_make_tree",
+        "tools.tests.test_run_tests:_record_launches"
+      ],
+      "dotted": "tools.tests.test_run_tests.test_main_never_launches_tests_when_build_fails",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 293,
+      "module": "tools",
+      "name": "test_main_never_launches_tests_when_build_fails",
+      "public": true,
+      "qualified": "tools.tests.test_run_tests:test_main_never_launches_tests_when_build_fails",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_run_tests:_fake_root",
+        "tools.tests.test_run_tests:_make_tree",
+        "tools.tests.test_run_tests:_record_launches"
+      ],
+      "dotted": "tools.tests.test_run_tests.test_main_stops_when_inputs_change_during_build",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 272,
+      "module": "tools",
+      "name": "test_main_stops_when_inputs_change_during_build",
+      "public": true,
+      "qualified": "tools.tests.test_run_tests:test_main_stops_when_inputs_change_during_build",
       "tests": []
     },
     {
@@ -132008,7 +132838,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 76,
+      "line": 84,
       "module": "tools",
       "name": "test_missing_artifacts_force_build",
       "public": true,
@@ -132023,7 +132853,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 146,
+      "line": 193,
       "module": "tools",
       "name": "test_parts_stays_tuple_literal",
       "public": true,
@@ -132037,11 +132867,29 @@
         "tools.tests.test_run_tests:_fake_root",
         "tools.tests.test_run_tests:_make_tree"
       ],
+      "dotted": "tools.tests.test_run_tests.test_preserved_mtime_edit_is_not_fresh",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 98,
+      "module": "tools",
+      "name": "test_preserved_mtime_edit_is_not_fresh",
+      "public": true,
+      "qualified": "tools.tests.test_run_tests:test_preserved_mtime_edit_is_not_fresh",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_run_tests:_fake_root",
+        "tools.tests.test_run_tests:_make_tree"
+      ],
       "dotted": "tools.tests.test_run_tests.test_skip_build_skips_subprocess",
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 100,
+      "line": 140,
       "module": "tools",
       "name": "test_skip_build_skips_subprocess",
       "public": true,
@@ -132059,7 +132907,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 85,
+      "line": 93,
       "module": "tools",
       "name": "test_stale_source_forces_build",
       "public": true,
@@ -132077,11 +132925,30 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 113,
+      "line": 156,
       "module": "tools",
       "name": "test_stale_tree_builds_even_with_skip_flag",
       "public": true,
       "qualified": "tools.tests.test_run_tests:test_stale_tree_builds_even_with_skip_flag",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "tools.tests.test_run_tests:_fake_root",
+        "tools.tests.test_run_tests:_make_tree",
+        "tools.tests.test_run_tests:_touch"
+      ],
+      "dotted": "tools.tests.test_run_tests.test_touch_changed_inputs_only_touches_changed_files",
+      "file": "tools/tests/test_run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 111,
+      "module": "tools",
+      "name": "test_touch_changed_inputs_only_touches_changed_files",
+      "public": true,
+      "qualified": "tools.tests.test_run_tests:test_touch_changed_inputs_only_touches_changed_files",
       "tests": []
     },
     {
@@ -132095,7 +132962,7 @@
       "file": "tools/tests/test_run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 90,
+      "line": 130,
       "module": "tools",
       "name": "test_unreadable_tree_forces_build",
       "public": true,

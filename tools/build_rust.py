@@ -234,7 +234,7 @@ def _run_workspace_tests() -> int:
     return _run(["cargo", "test", "--workspace", "--manifest-path", "Cargo.toml"])
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main_impl(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build the Rust workspace")
     parser.add_argument("--test", action="store_true", help="run `cargo test` too")
     parser.add_argument(
@@ -369,6 +369,48 @@ def main(argv: list[str] | None = None) -> int:
         if rc != 0:
             return rc
     return 0
+
+
+def _write_stamp(files: dict[str, str] | None = None) -> None:
+    """Record the build stamp (pre-build inputs manifest + artifact hashes).
+
+    Lazy import: run_tests' freshness gate is the consumer, and importing it
+    at module load would couple every build invocation to its full surface.
+    A stamp failure must never fail an otherwise-successful build; the next
+    run_tests invocation simply treats the artifacts as not fresh. The
+    manifest passed in is computed BEFORE the build, so inputs changed
+    during the build keep their old hash here and are caught next time.
+    """
+    try:
+        import run_tests
+
+        run_tests._write_build_stamp(files=files)
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING: could not write build stamp: {exc}", flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    effective = list(argv) if argv is not None else sys.argv[1:]
+    pre_files: dict[str, str] | None = None
+    if "--check-only" not in effective:
+        try:
+            import run_tests
+
+            pre_files = run_tests._input_files()
+            touched = run_tests._touch_changed_inputs(pre_files)
+            if touched:
+                print(
+                    f"[build] touched {len(touched)} input(s) changed vs stamp "
+                    "so cargo recompiles exactly those crates",
+                    flush=True,
+                )
+        except Exception as exc:  # noqa: BLE001 - freshness prep must not mask build errors
+            print(f"WARNING: input-touch prep failed: {exc}", flush=True)
+            pre_files = None
+    rc = _main_impl(argv)
+    if rc == 0 and "--check-only" not in effective:
+        _write_stamp(pre_files)
+    return rc
 
 
 if __name__ == "__main__":

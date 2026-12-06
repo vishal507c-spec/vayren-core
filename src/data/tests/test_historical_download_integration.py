@@ -431,7 +431,19 @@ def test_cancel_and_restart_resumes_from_committed_db_candles(
     # counts depend on the wall-clock date. The exclusion has its own tests.
     monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
 
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    # Fixed trading Wednesday (after close): chunk shapes and job counts must
+    # never depend on the real calendar date of the run.
+    today = datetime(2026, 11, 18, 16, 0)
+    monkeypatch.setattr(
+        historical_download_engine,
+        "ist_now",
+        lambda: today.replace(tzinfo=historical_download_engine.IST),
+    )
+    monkeypatch.setattr(
+        historical_download_engine,
+        "today_end_dt",
+        lambda: today.replace(hour=23, minute=59, second=59),
+    )
     start_dt = today - timedelta(days=365)
     mid_dt = today - timedelta(days=90)
     old_end = today - timedelta(days=120)

@@ -6,6 +6,7 @@ import csv
 import sqlite3
 import threading
 import time
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -1108,7 +1109,7 @@ def test_active_broker_switch_even_when_old_connected_aborts_safely(tmp_path: Pa
 def test_cancel_and_restart_via_service_resumes_from_committed_candles(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     monkeypatch.setattr(engine_module, "DATA_FOLDER", str(tmp_path))
     monkeypatch.setattr(engine_module, "CHUNK_DELAY_MIN", 0.0)
@@ -1215,7 +1216,7 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
 def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     from app import headless
 
@@ -1231,7 +1232,7 @@ def test_headless_ui_flow_aaatech_15m_updates_db_and_status(
     monkeypatch.setattr(engine_module, "is_market_open", lambda: False)
     monkeypatch.setattr(engine_module, "_jitter_sleep", lambda *_a, **_kw: True)
 
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = _freeze_clock(monkeypatch)
     prior_day = today - timedelta(days=10)
     head_day = today - timedelta(days=28)
 
@@ -1464,12 +1465,12 @@ def _wait_done(progress: list[dict[str, Any]], timeout_s: float = 5.0) -> dict[s
     raise AssertionError(f"Download did not finish within {timeout_s}s: {progress!r}")
 
 
-def _set_range_days(svc: HistoricalDownloadService, days: int) -> None:
+def _set_range_days(svc: HistoricalDownloadService, days: int, today: date | None = None) -> None:
     """Apply a real user date range and re-check coverage through the public wires."""
-    from datetime import date, timedelta
+    from datetime import timedelta
 
-    today = date.today()
-    svc._apply_date_change_locked(today - timedelta(days=days), today)
+    end = today or date.today()
+    svc._apply_date_change_locked(end - timedelta(days=days), end)
     assert svc.handle_wire("dl:coverage")["ok"] is True
 
 
@@ -1486,6 +1487,34 @@ def _patch_fast_engine(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> None:
     monkeypatch.setattr(engine_module, "is_market_open", lambda: False)
     monkeypatch.setattr(engine_module, "_jitter_sleep", lambda *_a, **_kw: True)
     monkeypatch.setattr(engine_module, "_sleep_interruptible", lambda *_a, **_kw: True)
+
+
+# Explicit trading Wednesday (after NSE close) for date-sensitive tests: counts
+# and chunk shapes must never depend on the real calendar date of the run.
+_FIXED_NOW = datetime(2026, 11, 18, 16, 0)
+
+
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch, now: datetime = _FIXED_NOW) -> datetime:
+    """Pin 'now' in the engine and service so the run is fully deterministic."""
+    import app.services.historical_download_service as svc_module
+
+    end = now.replace(hour=23, minute=59, second=59, microsecond=0)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return cls(now.year, now.month, now.day, now.hour, now.minute, tzinfo=tz)
+
+    class _FixedDate(date):
+        @classmethod
+        def today(cls) -> date:
+            return cls(now.year, now.month, now.day)
+
+    monkeypatch.setattr(engine_module, "ist_now", lambda: now.replace(tzinfo=engine_module.IST))
+    monkeypatch.setattr(engine_module, "today_end_dt", lambda: end)
+    monkeypatch.setattr(svc_module, "datetime", _FixedDatetime)
+    monkeypatch.setattr(svc_module, "date", _FixedDate)
+    return now
 
 
 def test_active_watchlist_scopes_22_symbols_never_loads_3154_and_keeps_all_symbols_explicit(
@@ -1599,15 +1628,10 @@ def test_complete_local_db_causes_zero_broker_requests(
 def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
-    # Exact job/row counts are the subject here, not the session-exclusion
-    # policy: an excluded day splits the tail into an extra job, which makes
-    # the counts depend on the wall-clock date. The exclusion has its own
-    # dedicated tests; keep this flow deterministic.
-    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = _freeze_clock(monkeypatch)
     target_min = today - timedelta(days=40)
     existing_last = today - timedelta(days=10)
     # The tail bar must land on a real, non-excluded trading day: an excluded
@@ -1679,7 +1703,7 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
     svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc.refresh_universe(["PARTSYM"])
     svc.handle_wire("dl:select:PARTSYM")
-    _set_range_days(svc, 40)
+    _set_range_days(svc, 40, today.date())
     progress: list[dict[str, Any]] = []
     svc.set_progress_emitter(progress.append)
     assert svc.handle_wire("dl:download")["ok"] is True
@@ -1704,7 +1728,7 @@ def test_partial_local_data_downloads_missing_range_only_and_idempotent_rerun(
 def test_crash_restart_resumes_from_last_checkpoint(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
 
@@ -1789,15 +1813,10 @@ def test_crash_restart_resumes_from_last_checkpoint(
 def test_rate_limit_retry_works_safely_and_updates_status(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
-    # Exact job/row counts are the subject here, not the session-exclusion
-    # policy: an excluded day splits the tail into an extra job, which makes
-    # the counts depend on the wall-clock date. The exclusion has its own
-    # dedicated tests; keep this flow deterministic.
-    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = _freeze_clock(monkeypatch)
     target_min = today - timedelta(days=30)
 
     attempts = {"n": 0}
@@ -1839,7 +1858,7 @@ def test_rate_limit_retry_works_safely_and_updates_status(
     svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
     svc.refresh_universe(["RLSYM"])
     svc.handle_wire("dl:select:RLSYM")
-    _set_range_days(svc, 30)
+    _set_range_days(svc, 30, today.date())
     orig_event = svc._on_engine_event
 
     def _spy_event(ev: dict[str, Any]) -> None:
@@ -1860,7 +1879,6 @@ def test_rate_limit_retry_works_safely_and_updates_status(
 def test_http_422_invalid_range_classified_never_complete_and_all_error_categories(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime
 
     from app.services.historical_download_service import _format_classified_error
 
@@ -1921,15 +1939,10 @@ def test_http_422_invalid_range_classified_never_complete_and_all_error_categori
 def test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
-    # Exact job/row counts are the subject here, not the session-exclusion
-    # policy: an excluded day splits the tail into an extra job, which makes
-    # the counts depend on the wall-clock date. The exclusion has its own
-    # dedicated tests; keep this flow deterministic.
-    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = _freeze_clock(monkeypatch)
     target_min = today - timedelta(days=30)
 
     state = {"fail_sym": True}
@@ -1977,7 +1990,7 @@ def test_retry_remaining_downloads_only_failed_symbols_and_busy_blocks_conflicts
         preserve_custom=False,
     )
     svc.handle_wire("dl:select-all")
-    _set_range_days(svc, 30)
+    _set_range_days(svc, 30, today.date())
 
     # Conflicting controls are rejected while active.
     svc._busy = True
@@ -2023,15 +2036,10 @@ def test_redesign_buttons_cancel_abort_clear_log_retry_failed_and_idempotency(
     - Retry Failed runs ONLY failed symbols
     - Stall detection projects "No progress for X seconds" + "WAITING FOR BROKER"
     """
-    from datetime import datetime, timedelta
+    from datetime import timedelta
 
     _patch_fast_engine(monkeypatch, tmp_path)
-    # Exact job/row counts are the subject here, not the session-exclusion
-    # policy: an excluded day splits the tail into an extra job, which makes
-    # the counts depend on the wall-clock date. The exclusion has its own
-    # dedicated tests; keep this flow deterministic.
-    monkeypatch.setattr("data.candle_policy.EXCLUDED_SESSIONS", {})
-    today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today = _freeze_clock(monkeypatch)
     target_min = today - timedelta(days=30)
     monkeypatch.setattr(engine_module.FetchEngine, "ABORT_INFLIGHT_TIMEOUT_S", 0.25)
 

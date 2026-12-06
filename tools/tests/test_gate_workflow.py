@@ -138,6 +138,178 @@ def test_gate_guard_blocks_unstamped_or_modified_worktree(tmp_path: Path) -> Non
     assert invalidated.ok is False
 
 
+def test_gate_timing_mark_and_record(tmp_path: Path) -> None:
+    import json as _json
+    import time as _time
+
+    subprocess.run(["git", "init"], cwd=tmp_path, capture_output=True, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=tmp_path,
+        capture_output=True,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"], cwd=tmp_path, capture_output=True, check=True
+    )
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=tmp_path, capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, capture_output=True, check=True)
+
+    start_path = gate_guard.mark_gate_start(root=tmp_path)
+    assert start_path.is_file()
+    started = gate_guard._read_gate_start(root=tmp_path)
+    assert started is not None and started <= _time.monotonic()
+
+    stamp = gate_guard.record_gate(
+        started_monotonic=_time.monotonic() - 5.0,
+        root=tmp_path,
+        stamp_path=tmp_path / ".git" / "vayren_gate_stamp.json",
+    )
+    payload = _json.loads(stamp.read_text(encoding="utf-8"))
+    assert payload["duration_s"] >= 5.0
+
+    timings = (
+        (tmp_path / ".git" / gate_guard.TIMINGS_FILENAME).read_text(encoding="utf-8").splitlines()
+    )
+    assert len(timings) == 1
+    entry = _json.loads(timings[0])
+    assert entry["status"] == "pass"
+    assert entry["duration_s"] >= 5.0
+    assert entry["fingerprint"] == payload["fingerprint"]
+
+
+def _init_git_repo(tmp_path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, capture_output=True, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=tmp_path,
+        capture_output=True,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"], cwd=tmp_path, capture_output=True, check=True
+    )
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=tmp_path, capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=tmp_path, capture_output=True, check=True)
+
+
+def _timings(tmp_path: Path) -> list[dict]:
+    import json as _json
+
+    path = tmp_path / ".git" / gate_guard.TIMINGS_FILENAME
+    if not path.is_file():
+        return []
+    return [_json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def test_run_check_pass_records_attempt_and_stamp(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    import sys as _sys
+
+    rc = gate_guard.run_check(
+        [("ok-stage", [_sys.executable, "-c", "print('stage-ok')"])],
+        root=tmp_path,
+    )
+    assert rc == 0
+    assert (tmp_path / ".git" / "vayren_gate_stamp.json").is_file()
+    entries = _timings(tmp_path)
+    assert [e["status"] for e in entries] == ["pass"]
+    assert entries[0]["run_id"]
+    assert entries[0]["log_path"]
+
+
+def test_run_check_fail_records_attempt_without_stamp(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    import sys as _sys
+
+    rc = gate_guard.run_check(
+        [
+            ("boom-stage", [_sys.executable, "-c", "import sys; sys.exit(3)"]),
+            ("never", [_sys.executable, "-c", "print('unreached')"]),
+        ],
+        root=tmp_path,
+    )
+    assert rc == 3
+    assert not (tmp_path / ".git" / "vayren_gate_stamp.json").exists()
+    entries = _timings(tmp_path)
+    assert [e["status"] for e in entries] == ["fail"]
+    assert entries[0]["failed_stage"] == "boom-stage"
+    assert entries[0]["exit_code"] == 3
+
+
+def test_run_check_interrupt_records_and_cleans_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_git_repo(tmp_path)
+
+    real_popen = gate_guard.subprocess.Popen
+
+    class _FakeProc:
+        terminated = False
+        killed = False
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            def _lines():
+                yield "starting\n"
+                raise KeyboardInterrupt
+
+            self.stdout = _lines()
+
+        def wait(self, timeout: float | None = None) -> int:  # noqa: ARG002
+            return -15
+
+        def terminate(self) -> None:
+            type(self).terminated = True
+
+        def kill(self) -> None:
+            type(self).killed = True
+
+    def _factory(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        argv = args[0] if args else kwargs.get("args", [])
+        if list(argv) == ["ignored"]:  # type: ignore[arg-type]
+            return _FakeProc()
+        return real_popen(*args, **kwargs)  # type: ignore[operator]
+
+    monkeypatch.setattr(gate_guard.subprocess, "Popen", _factory)
+    rc = gate_guard.run_check([("sleep-stage", ["ignored"])], root=tmp_path)
+    assert rc == 130
+    assert _FakeProc.terminated is True
+    entries = _timings(tmp_path)
+    assert [e["status"] for e in entries] == ["interrupted"]
+    assert entries[0]["exit_code"] == 130
+    assert entries[0]["failed_stage"] == "sleep-stage"
+
+
+def test_run_check_sweeps_incomplete_start(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    import json as _json
+    import sys as _sys
+
+    stale = tmp_path / ".git" / "vayren_gate_start_deadbeef00.json"
+    stale.write_text(
+        _json.dumps(
+            {
+                "run_id": "deadbeef00",
+                "monotonic": 0.0,
+                "wall": "2026-12-05T00:00:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc = gate_guard.run_check(
+        [("ok-stage", [_sys.executable, "-c", "print('ok')"])],
+        root=tmp_path,
+    )
+    assert rc == 0
+    assert not stale.exists()
+    statuses = [(e["status"], e.get("run_id")) for e in _timings(tmp_path)]
+    assert ("incomplete", "deadbeef00") in statuses
+    assert ("pass", statuses[-1][1]) in statuses
+
+
 def test_impact_plan_docs_graph_gitignore_mixed_rename_unknown() -> None:
     # Ordinary docs-only: lightweight, never full gate
     docs_only = benchmark.impact_plan(["docs/ai_memory.md"])

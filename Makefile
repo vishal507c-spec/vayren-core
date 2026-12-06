@@ -1,4 +1,4 @@
-.PHONY: setup dev fast check-fast module gate-status test test-coverage bench lint format typecheck check validate-structure validate-imports validate-language validate-architecture validate-routes validate-authority validate-repo-graph validate-scope context-check rust release exe clean
+.PHONY: setup dev fast check-fast module gate-status gate-timing-start test test-coverage bench lint format typecheck check validate-structure validate-imports validate-language validate-architecture validate-routes validate-authority validate-repo-graph validate-scope context-check rust release exe clean
 
 # ═══════════════════════════════════════════════════════════════
 # VAYREN — MAKEFILE
@@ -34,7 +34,7 @@ check-fast:
 # ── Quality ────────────────────────────────────────────────────
 
 test:
-	pytest
+	python tools/run_tests.py --lean --safe-parallel
 
 # Performance benchmarks (frame budgets, million-row projections, scroll and
 # projection cost). They are `#[ignore]`d so the default gate asks only "is it
@@ -82,7 +82,7 @@ validate-authority:
 	python tools/validate_authority.py
 
 validate-repo-graph:
-	python tools/validate_repo_graph.py --fix
+	python tools/validate_repo_graph.py
 
 validate-scope:
 	python tools/validate_scope.py --stats
@@ -103,18 +103,30 @@ module:
 gate-status:
 	python tools/gate_guard.py --verify --target merge --require-clean
 
+# Records the gate start instant so the green stamp carries a real measured
+# duration (and an append-only timings history) instead of 0.0.
+gate-timing-start:
+	python tools/gate_guard.py --mark-start
+
 # ── Full Check ─────────────────────────────────────────────────
 # Every gate command lives here exactly once: the CI `validators`
 # job mirrors this list, and `make check` is the local superset.
-
-# Validators run BEFORE the pytest suites on purpose. Several suites mutate the
-# live tree (scope benchmarks append probes to real files, then restore them),
-# so a validator that runs afterwards can be left checking a tree the tests
-# have already dirtied — the repo graph in particular is regenerated from
-# canonical inputs and was reporting "stale" purely because it was hashed while
-# a probe was in flight. Static checks see the clean tree; the suites run last.
-check: rust lint typecheck validate-structure validate-imports validate-language validate-architecture validate-authority validate-routes validate-repo-graph validate-scope context-check test
-	python tools/gate_guard.py --record
+#
+# Order is failure-first: the cheapest deterministic checks run first
+# (repo-graph freshness is a ~0.3s read-only gate - a stale artifact fails
+# here instead of being silently regenerated), then lint/typecheck and the
+# governance validators, then the expensive Rust build/tests, then pytest.
+# Validators still run BEFORE the pytest suites on purpose. Several suites
+# mutate the live tree (scope benchmarks append probes to real files, then
+# restore them), so a validator that runs afterwards can be left checking a
+# tree the tests have already dirtied. Static checks see the clean tree;
+# the suites run last. Refresh a stale graph with
+# `python tools/repo_graph.py --build` (or `make format`) and commit it.
+# The runner (gate_guard --run-check) owns stage order, per-attempt timing
+# records (PASS/FAIL/INTERRUPTED) and the green stamp; this target is only
+# the entry point.
+check:
+	python tools/gate_guard.py --run-check
 
 # ── Release (mechanics only; run `make check` first, CI validates on push) ─
 
