@@ -368,16 +368,29 @@ def test_execute_op_check_code(tmp_path, monkeypatch):
     s = tmp_path / "strategies"
     s.mkdir()
 
-    # The dispatcher test owns only the ok/shape contract. Keep the three SHA
-    # reads hermetic: a CI runner may have no git remote / no EC2 checkout,
-    # which makes the real reads environment-dependent even though the
-    # dispatcher itself is fine.
+    # The dispatcher test owns only the ok/shape contract. Keep the whole
+    # status read hermetic at the get_server_code_status boundary: patching
+    # only the three SHA reads still left repo-dir resolution, git-status
+    # subprocesses and module caches environment-dependent, which flaked on
+    # loaded CI runners. Real tri-SHA computation is covered by
+    # test_server_code_status.py.
     from remote import server_code_status as scs
 
     sha = "a" * 40
-    monkeypatch.setattr(scs, "fetch_github_origin_sha", lambda _repo: sha)
-    monkeypatch.setattr(scs, "_read_head_commit_sha", lambda _repo: sha)
-    monkeypatch.setattr(scs, "get_running_sha", lambda _repo=None: sha)
+    canned_status = {
+        "status": "SERVER CODE: UPDATED",
+        "state": "UPDATED",
+        "updated": True,
+        "github_sha": sha,
+        "deployed_sha": sha,
+        "running_sha": sha,
+        "dirty_tracked_count": 0,
+        "detail": "All versions in sync: aaaaaaa",
+        "last_checked": "2026-12-09T00:00:00+00:00",
+    }
+    monkeypatch.setattr(
+        scs, "get_server_code_status", lambda _repo=None, **_kw: dict(canned_status)
+    )
 
     res = execute_server_op(
         op_name="check_code",
@@ -385,7 +398,7 @@ def test_execute_op_check_code(tmp_path, monkeypatch):
         data_dir=str(d),
         strategy_dir=str(s),
     )
-    assert res["ok"] is True
+    assert res["ok"] is True, res
     assert res["status"] in (
         "SERVER CODE: UPDATED",
         "SERVER CODE: NOT UPDATED",

@@ -576,6 +576,11 @@ def test_large_selection_coverage_is_bounded_and_labelled(tmp_path: Path) -> Non
     service.refresh_universe_from_catalog()
     service.handle_wire("dl:select-all")
 
+    # Warm-up (untimed): cold interpreter/import/SQLite caches on shared CI
+    # runners can dominate the first snapshot and flake the budget below;
+    # the timed reads then measure the selection-size cost itself.
+    service.snapshot()
+
     started = time.monotonic()
     snap = service.snapshot()
     first_ms = (time.monotonic() - started) * 1000.0
