@@ -27,6 +27,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from app.services.candle_reconciliation_service import (
+    ConflictResolutionPolicy,
+    append_mismatch_event,
+    guarded_replace_15m_candle,
+    ohlcv_equal,
+    reconcile_pending_symbol_conflicts,
+    summarize_unresolved_mismatches,
+    verify_broker_15m_candle,
+)
 from app.services.ec2_candle_buffer_service import (
     DEFAULT_HARD_BUFFER_BYTES,
     DEFAULT_MIN_FREE_DISK_BYTES,
@@ -335,6 +344,7 @@ class CandleCollectorSyncService:
         backfill_lookback_days: int = 30,
         max_retries: int = 3,
         retry_delay_s: float = 0.25,
+        conflict_policy: ConflictResolutionPolicy | None = None,
     ) -> None:
         self._dir = Path(data_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -346,6 +356,7 @@ class CandleCollectorSyncService:
         )
         self._max_retries = max(1, int(max_retries))
         self._retry_delay_s = max(0.0, float(retry_delay_s))
+        self._conflict_policy = conflict_policy or ConflictResolutionPolicy()
         self._quarantine_path = collector_quarantine_path(self._dir)
         self._status_path = collector_status_path(self._dir)
         self._mismatch_dir = sync_mismatch_dir(self._dir)
@@ -376,13 +387,8 @@ class CandleCollectorSyncService:
         }
 
     def _append_mismatch_audit(self, symbol: str, records: Sequence[Mapping[str, Any]]) -> None:
-        if not records:
-            return
-        self._mismatch_dir.mkdir(parents=True, exist_ok=True)
-        out_path = self._mismatch_dir / f"{symbol}.jsonl"
-        with open(out_path, "a", encoding="utf-8") as fh:
-            for rec in records:
-                fh.write(json.dumps(dict(rec)) + "\n")
+        for rec in records:
+            append_mismatch_event(self._dir, symbol, rec, deduplicate=True)
 
     def _commit_validated_rows(
         self,
@@ -390,6 +396,7 @@ class CandleCollectorSyncService:
         valid_rows: Sequence[Any],
         *,
         source_label: str = "ec2_buffer",
+        now_naive: datetime | None = None,
     ) -> _CommitOutcome:
         """Write closed 15m rows via guarded CandleDB, audit conflicts, & read-back verify."""
         ambig = detect_symbol_ambiguity(self._dir, symbol)
@@ -423,45 +430,68 @@ class CandleCollectorSyncService:
 
         to_insert_rows: list[Any] = []
         identical_rows: list[Any] = []
+        conflict_candidates: list[
+            tuple[
+                Any, tuple[float, float, float, float, int], tuple[float, float, float, float, int]
+            ]
+        ] = []
+        repaired_rows: list[Any] = []
         conflict_stamps: list[str] = []
         mismatches: list[dict[str, Any]] = []
-        detected_at = datetime.now(VENUE_TZ).isoformat()
+        eff_now = _to_naive_ist(now_naive)
+        detected_at = eff_now.isoformat()
+
+        _, _, active_existing = summarize_unresolved_mismatches(self._mismatch_dir, symbol)
+        active_stamps = {str(r.get("candle_time") or "").strip() for r in active_existing}
 
         for row in valid_rows:
             cur = existing.get(row.candle_time)
+            incoming_tuple = (
+                float(row.open),
+                float(row.high),
+                float(row.low),
+                float(row.close),
+                int(row.volume),
+            )
             if cur is None:
                 to_insert_rows.append(row)
                 continue
-            if (
-                abs(cur[0] - row.open) <= 1e-6
-                and abs(cur[1] - row.high) <= 1e-6
-                and abs(cur[2] - row.low) <= 1e-6
-                and abs(cur[3] - row.close) <= 1e-6
-                and cur[4] == row.volume
-            ):
+            if ohlcv_equal(cur, incoming_tuple):
                 identical_rows.append(row)
+                if row.candle_time in active_stamps:
+                    c_dt = datetime.fromisoformat(row.candle_time) + timedelta(minutes=15)
+                    age_s = max(0.0, (eff_now - c_dt).total_seconds())
+                    append_mismatch_event(
+                        self._dir,
+                        symbol,
+                        {
+                            "detected_at": detected_at,
+                            "symbol": symbol,
+                            "candle_time": row.candle_time,
+                            "interval": BASE_STORE_INTERVAL,
+                            "source": source_label,
+                            "action": "CONFLICT_RESOLVED_TO_FYERS_15M",
+                            "resolved": True,
+                            "age_seconds": round(age_s, 1),
+                            "local": {
+                                "o": cur[0],
+                                "h": cur[1],
+                                "l": cur[2],
+                                "c": cur[3],
+                                "v": cur[4],
+                            },
+                            "broker": {
+                                "o": row.open,
+                                "h": row.high,
+                                "l": row.low,
+                                "c": row.close,
+                                "v": row.volume,
+                            },
+                            "reason": "Local DB already matches verified closed 15m candle",
+                        },
+                    )
                 continue
-            conflict_stamps.append(row.candle_time)
-            mismatches.append(
-                {
-                    "detected_at": detected_at,
-                    "symbol": symbol,
-                    "candle_time": row.candle_time,
-                    "source": source_label,
-                    "action": "CONFLICT_KEPT_LOCAL",
-                    "local": {"o": cur[0], "h": cur[1], "l": cur[2], "c": cur[3], "v": cur[4]},
-                    "incoming": {
-                        "o": row.open,
-                        "h": row.high,
-                        "l": row.low,
-                        "c": row.close,
-                        "v": row.volume,
-                    },
-                }
-            )
-
-        if mismatches:
-            self._append_mismatch_audit(symbol, mismatches)
+            conflict_candidates.append((row, cur, incoming_tuple))
 
         inserted = 0
         if to_insert_rows:
@@ -485,7 +515,106 @@ class CandleCollectorSyncService:
             finally:
                 cdb.close()
 
-        verified = _verify_committed_rows_readback(db_path, [*to_insert_rows, *identical_rows])
+        day_hist_cache: dict[Any, list[Any]] = {}
+
+        def _cached_hist(
+            sym_arg: str, iv_arg: str, lo_arg: datetime, hi_arg: datetime
+        ) -> Sequence[Any]:
+            assert self._direct_history_fn is not None
+            if lo_arg.date() == hi_arg.date() and lo_arg.date() in day_hist_cache:
+                return day_hist_cache[lo_arg.date()]
+            rows_raw = list(self._direct_history_fn(sym_arg, iv_arg, lo_arg, hi_arg))
+            if lo_arg.date() == hi_arg.date():
+                day_hist_cache[lo_arg.date()] = rows_raw
+            return rows_raw
+
+        for row, cur, incoming_tuple in conflict_candidates:
+            c_dt = datetime.fromisoformat(row.candle_time) + timedelta(minutes=15)
+            age_s = max(0.0, (eff_now - c_dt).total_seconds())
+            can_attempt_repair = False
+            broker_verified = incoming_tuple
+            keep_reason = "Awaiting FYERS historical confirmation"
+
+            if source_label == "fyers_historical_downloader":
+                can_attempt_repair = True
+            elif self._direct_history_fn is not None:
+                verified_bar, v_err = verify_broker_15m_candle(
+                    symbol,
+                    row.candle_time,
+                    _cached_hist,
+                    now_ist=eff_now,
+                    security_category=self._security_category,
+                )
+                if verified_bar is None:
+                    keep_reason = v_err or "FYERS historical confirmation unavailable"
+                else:
+                    vb_tuple = (
+                        verified_bar[1],
+                        verified_bar[2],
+                        verified_bar[3],
+                        verified_bar[4],
+                        verified_bar[5],
+                    )
+                    if not ohlcv_equal(vb_tuple, incoming_tuple):
+                        keep_reason = "EC2 buffer disagrees with FYERS historical 15m bar"
+                    else:
+                        can_attempt_repair = True
+                        broker_verified = vb_tuple
+
+            if can_attempt_repair:
+                rep_res = guarded_replace_15m_candle(
+                    self._dir,
+                    symbol,
+                    row.candle_time,
+                    broker_verified,
+                    source_label=source_label,
+                    now_ist=eff_now,
+                    security_category=self._security_category,
+                    policy=self._conflict_policy,
+                    explicit_operator_repair=False,
+                    check_external_blocker=False,
+                    create_rollback_copy=False,
+                )
+                if rep_res.get("ok"):
+                    repaired_rows.append(row)
+                    continue
+                if rep_res.get("action") != "MANUAL_REVIEW_REQUIRED":
+                    return _CommitOutcome(
+                        inserted,
+                        (),
+                        tuple(conflict_stamps),
+                        tuple(mismatches),
+                        str(rep_res.get("error") or "Conflict repair verification failed"),
+                    )
+                keep_reason = str(rep_res.get("error") or keep_reason)
+
+            rec = {
+                "detected_at": detected_at,
+                "symbol": symbol,
+                "candle_time": row.candle_time,
+                "interval": BASE_STORE_INTERVAL,
+                "source": source_label,
+                "action": "CONFLICT_KEPT_LOCAL",
+                "resolved": False,
+                "manual_review_required": can_attempt_repair,
+                "age_seconds": round(age_s, 1),
+                "local": {"o": cur[0], "h": cur[1], "l": cur[2], "c": cur[3], "v": cur[4]},
+                "incoming": {
+                    "o": row.open,
+                    "h": row.high,
+                    "l": row.low,
+                    "c": row.close,
+                    "v": row.volume,
+                },
+                "reason": keep_reason,
+            }
+            conflict_stamps.append(row.candle_time)
+            mismatches.append(rec)
+            append_mismatch_event(self._dir, symbol, rec, deduplicate=True)
+
+        verified = _verify_committed_rows_readback(
+            db_path, [*to_insert_rows, *identical_rows, *repaired_rows]
+        )
         verified_stamps = tuple(item[0] for item in verified)
         return _CommitOutcome(
             inserted=inserted,
@@ -629,7 +758,10 @@ class CandleCollectorSyncService:
                 self._quarantine(batch.quarantined)
                 if batch.valid_rows:
                     outcome = self._commit_validated_rows(
-                        sym, batch.valid_rows, source_label="fyers_historical_downloader"
+                        sym,
+                        batch.valid_rows,
+                        source_label="fyers_historical_downloader",
+                        now_naive=now_naive,
                     )
                     mismatches_all.extend(outcome.mismatch_records)
                     if outcome.error:
@@ -742,6 +874,7 @@ class CandleCollectorSyncService:
         acked_total = 0
         retry_total = 0
         mismatch_total = 0
+        unresolved_total = 0
         sync_error = ""
         symbol_errors: dict[str, str] = {}
         mismatches_by_sym: dict[str, list[dict[str, Any]]] = {}
@@ -810,7 +943,10 @@ class CandleCollectorSyncService:
                         self._quarantine(batch.quarantined)
                         if batch.valid_rows:
                             outcome = self._commit_validated_rows(
-                                sym, batch.valid_rows, source_label="ec2_buffer"
+                                sym,
+                                batch.valid_rows,
+                                source_label="ec2_buffer",
+                                now_naive=now_naive,
                             )
                             inserted_buffer += outcome.inserted
                             if outcome.mismatch_records:
@@ -879,6 +1015,16 @@ class CandleCollectorSyncService:
                         symbol_errors[sym] = rep.reason
                         pending_gaps[sym] = {"blocked": True, "reason": rep.reason}
                         continue
+                    if self._direct_history_fn is not None:
+                        reconcile_pending_symbol_conflicts(
+                            self._dir,
+                            sym,
+                            history_fn=self._direct_history_fn,
+                            now_ist=now_naive,
+                            security_category=self._security_category,
+                            policy=self._conflict_policy,
+                            check_external_blocker=False,
+                        )
 
                 scan_from = self._scan_horizon_start(sym, db_path, now_naive, rec_state)
                 cov = inspect_range_coverage(
@@ -917,7 +1063,9 @@ class CandleCollectorSyncService:
 
                 recoverable_slots = [s for s in cov.missing_slots if s >= fyers_floor_stamp]
                 unrecoverable_slots = [s for s in cov.missing_slots if s < fyers_floor_stamp]
-                sym_mismatches = mismatches_by_sym.get(sym, [])
+                rem_unresolved_cnt, _, _ = summarize_unresolved_mismatches(self._mismatch_dir, sym)
+                if rem_unresolved_cnt > 0:
+                    unresolved_total += rem_unresolved_cnt
 
                 latest = latest_candle(self._dir, sym)
                 if latest is not None:
@@ -932,7 +1080,7 @@ class CandleCollectorSyncService:
                     or extra_uncertain
                     or cov.invalid_rows
                     or sym in symbol_errors
-                    or sym_mismatches
+                    or rem_unresolved_cnt > 0
                 ):
                     pending_gaps[sym] = {
                         "missing_count": len(cov.missing_slots),
@@ -953,7 +1101,7 @@ class CandleCollectorSyncService:
                         ),
                         "invalid_rows": cov.invalid_rows,
                         "uncertain_special_sessions": tuple(extra_uncertain),
-                        "mismatch_count": len(sym_mismatches),
+                        "mismatch_count": rem_unresolved_cnt,
                         "error": symbol_errors.get(sym, ""),
                     }
 
@@ -980,12 +1128,12 @@ class CandleCollectorSyncService:
                         else ""
                     ),
                     "unverified_special_sessions": list(extra_uncertain),
-                    "mismatch_count": int(existing_sym_rec.get("mismatch_count") or 0)
-                    + len(sym_mismatches),
+                    "mismatch_count": rem_unresolved_cnt,
                     "last_error": symbol_errors.get(sym, ""),
                     "updated_at": now_naive.isoformat(),
                 }
 
+            mismatch_total = max(mismatch_total, unresolved_total)
             latest_overall = max(per_symbol_latest.values()) if per_symbol_latest else ""
             broker_avail = bool(ec2_status.get("broker_available", False)) if ec2_status else False
             ec2_state = str(ec2_status.get("state") or "")
@@ -1075,6 +1223,7 @@ def build_recovery_health_snapshot(
     live_delta: Mapping[str, Any] | None = None,
     ec2_status: Mapping[str, Any] | None = None,
     collector_status: Mapping[str, Any] | None = None,
+    fast: bool = False,
 ) -> dict[str, Any]:
     """Build consolidated Phase 5 read-only failure map, watermarks, capacity & recovery view."""
     root = Path(data_dir)
@@ -1121,10 +1270,11 @@ def build_recovery_health_snapshot(
         else:
             db_path = store_path(root, sym)
             if db_path.is_file():
-                rep = inspect_store_interval(db_path)
-                db_writable = rep.writable
-                if not rep.writable:
-                    db_err = rep.reason
+                if not fast:
+                    rep = inspect_store_interval(db_path)
+                    db_writable = rep.writable
+                    if not rep.writable:
+                        db_err = rep.reason
                 lt = latest_candle(root, sym)
                 if lt is not None:
                     local_latest_db = str(lt["candle_time"])

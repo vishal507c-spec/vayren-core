@@ -25,6 +25,7 @@ import math
 import os
 import sqlite3
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -175,6 +176,26 @@ def _valid_ohlcv(o: float, h: float, lo: float, c: float) -> bool:
 
 
 _CachedRows = list[tuple[str, float, float, float, float, int]]
+_DbRev = tuple[int, int, int, int]
+
+
+def _file_rev(path: Path) -> _DbRev:
+    """Revision signature tracking both main DB and SQLite WAL/SHM changes."""
+    try:
+        st = path.stat()
+        db_mtime_ns = st.st_mtime_ns
+        db_size = st.st_size
+    except OSError:
+        return (-1, -1, -1, -1)
+    wal_mtime_ns = 0
+    wal_size = 0
+    try:
+        wst = Path(f"{path}-wal").stat()
+        wal_mtime_ns = wst.st_mtime_ns
+        wal_size = wst.st_size
+    except OSError:
+        pass
+    return (db_mtime_ns, db_size, wal_mtime_ns, wal_size)
 
 
 class MarketDataService:
@@ -182,14 +203,15 @@ class MarketDataService:
 
     def __init__(self, data_dir: str | Path | None = None) -> None:
         self._data_dir = resolve_data_dir(data_dir)
+        self._cache_lock = threading.RLock()
         self._discovery: DiscoveryReport | None = None
-        self._row_cache: dict[str, tuple[float, _CachedRows]] = {}
-        self._quote_cache: dict[str, tuple[float, Quote]] = {}
+        self._row_cache: dict[str, tuple[_DbRev, _CachedRows]] = {}
+        self._quote_cache: dict[str, tuple[_DbRev | float, Quote]] = {}
         self._load_persisted_quote_cache()
         self._base_seconds_cache: dict[str, int] = {}
         self._bars_cache: dict[tuple, tuple] = {}
         self._bars_cache_rows = 0
-        self._ambiguity_cache: tuple[float, set[str]] | None = None
+        self._ambiguity_cache: tuple[int, dict[str, str]] | None = None
         report = self.discovery_report()
         logger.info(
             "Market data ready: data_dir=%s discovered=%d valid=%d skipped=%d",
@@ -203,11 +225,14 @@ class MarketDataService:
 
     def refresh(self) -> DiscoveryReport:
         """Rescan the store (new downloads); returns the fresh report."""
-        self._discovery = None
-        self._row_cache.clear()
-        self._base_seconds_cache.clear()
-        self._ambiguity_cache = None
-        return self.discovery_report()
+        with self._cache_lock:
+            self._discovery = None
+            self._row_cache.clear()
+            self._base_seconds_cache.clear()
+            self._bars_cache.clear()
+            self._bars_cache_rows = 0
+            self._ambiguity_cache = None
+            return self.discovery_report()
 
     @property
     def data_dir(self) -> Path:
@@ -218,16 +243,13 @@ class MarketDataService:
         safe = "".join(c for c in symbol if c.isalnum() or c in "-_").strip().upper()
         if not safe or safe != symbol.upper():
             raise MarketDataError(f"Invalid symbol name: {symbol!r}")
+        path = self._data_dir / f"{safe}.db"
         if not skip_ambiguity:
-            from data.candle_store import detect_symbol_ambiguity
-
-            try:
-                ambig = detect_symbol_ambiguity(self._data_dir, safe)
-            except ValueError as exc:
-                raise MarketDataError(str(exc)) from exc
-            if ambig is not None:
-                raise MarketDataError(ambig.reason)
-        return self._data_dir / f"{safe}.db"
+            ambig_map = self._ambiguous_db_reasons()
+            reason = ambig_map.get(str(path).upper())
+            if reason:
+                raise MarketDataError(reason)
+        return path
 
     @staticmethod
     def _probe_file(path: Path) -> tuple[str | None, tuple[str, str] | None]:
@@ -253,8 +275,9 @@ class MarketDataService:
 
     def discovery_report(self) -> DiscoveryReport:
         """List real symbols; one invalid file never aborts discovery."""
-        if self._discovery is not None:
-            return self._discovery
+        with self._cache_lock:
+            if self._discovery is not None:
+                return self._discovery
         from data.candle_store import detect_store_ambiguities
 
         try:
@@ -276,13 +299,15 @@ class MarketDataService:
                 symbols.append(stem)
             elif problem is not None:
                 skipped.append(problem)
-        self._discovery = DiscoveryReport(
+        report = DiscoveryReport(
             data_dir=str(self._data_dir),
             symbols=tuple(sorted(symbols)),
             valid_sources=len(symbols),
             skipped=tuple(sorted(skipped)),
         )
-        return self._discovery
+        with self._cache_lock:
+            self._discovery = report
+        return report
 
     def list_symbols(self) -> list[str]:
         """Real discovered symbols, sorted (never invented)."""
@@ -305,15 +330,14 @@ class MarketDataService:
         """
         if limit is not None and limit <= 0:
             return []
-        if start is None and end is None and limit is None and symbol in self._row_cache:
-            cached_mtime, cached_rows = self._row_cache[symbol]
-            try:
-                if self._db_path(symbol).stat().st_mtime == cached_mtime:
-                    return list(cached_rows)
-            except OSError:
-                pass
-            self._row_cache.pop(symbol, None)
         path = self._db_path(symbol)
+        cur_rev = _file_rev(path)
+        if start is None and end is None and limit is None:
+            with self._cache_lock:
+                hit = self._row_cache.get(symbol)
+                if hit is not None and hit[0] == cur_rev and cur_rev[0] >= 0:
+                    return list(hit[1])
+                self._row_cache.pop(symbol, None)
         if not path.is_file():
             raise MarketDataError(f"No database found for symbol {symbol}")
         if limit is not None and start is None and end is None:
@@ -434,15 +458,13 @@ class MarketDataService:
         if descending:
             rows.reverse()
         if start is None and end is None and limit is None:
-            try:
-                mtime = path.stat().st_mtime
-            except OSError:
-                mtime = -1.0
-            self._row_cache[symbol] = (mtime, rows)
-            if len(self._row_cache) > 64:
-                oldest = next(iter(self._row_cache))
-                if oldest != symbol:
-                    del self._row_cache[oldest]
+            rev = _file_rev(path)
+            with self._cache_lock:
+                self._row_cache[symbol] = (rev, rows)
+                if len(self._row_cache) > 64:
+                    oldest = next(iter(self._row_cache))
+                    if oldest != symbol:
+                        del self._row_cache[oldest]
         return list(rows)
 
     def _store_bars_cache(self, key: tuple | None, bars: tuple) -> None:
@@ -454,22 +476,25 @@ class MarketDataService:
         """
         if key is None or len(bars) > _BARS_CACHE_MAX_ROWS:
             return
-        if key in self._bars_cache:
-            self._bars_cache_rows -= len(self._bars_cache.pop(key))
-        self._bars_cache[key] = bars
-        self._bars_cache_rows += len(bars)
-        while len(self._bars_cache) > 1 and (
-            len(self._bars_cache) > _BARS_CACHE_MAX_ENTRIES
-            or self._bars_cache_rows > _BARS_CACHE_MAX_ROWS
-        ):
-            old_key = next(iter(self._bars_cache))
-            self._bars_cache_rows -= len(self._bars_cache.pop(old_key))
+        with self._cache_lock:
+            if key in self._bars_cache:
+                self._bars_cache_rows -= len(self._bars_cache.pop(key))
+            self._bars_cache[key] = bars
+            self._bars_cache_rows += len(bars)
+            while len(self._bars_cache) > 1 and (
+                len(self._bars_cache) > _BARS_CACHE_MAX_ENTRIES
+                or self._bars_cache_rows > _BARS_CACHE_MAX_ROWS
+            ):
+                old_key = next(iter(self._bars_cache))
+                self._bars_cache_rows -= len(self._bars_cache.pop(old_key))
 
     def _base_seconds(self, symbol: str) -> int:
         """Detected base bar duration via the kernel mode of timestamp deltas."""
         sym_key = symbol.upper()
-        if sym_key in self._base_seconds_cache:
-            return self._base_seconds_cache[sym_key]
+        with self._cache_lock:
+            cached_base = self._base_seconds_cache.get(sym_key)
+        if cached_base is not None:
+            return cached_base
         from market.native_aggregate import mode
 
         rows = self._read_rows(symbol, None, None, limit=200)
@@ -487,7 +512,8 @@ class MarketDataService:
         if base is None or base <= 0:
             raise MarketDataError(f"Cannot detect base timeframe for {symbol}")
         res = int(base)
-        self._base_seconds_cache[sym_key] = res
+        with self._cache_lock:
+            self._base_seconds_cache[sym_key] = res
         return res
 
     def available_timeframes(self, symbol: str) -> tuple[str, ...]:
@@ -584,26 +610,18 @@ class MarketDataService:
         # instead of re-reading SQLite. A changed DB (new mtime) misses and
         # re-reads, exactly like a cold run.
         sym = sys.intern(symbol.upper())
-        cache_key: tuple | None = None
-        try:
-            cache_key = (
-                sym,
-                wanted,
-                limit,
-                start,
-                end,
-                self._db_path(symbol).stat().st_mtime,
-            )
-        except OSError:
-            cache_key = None
+        db_path = self._db_path(symbol)
+        rev = _file_rev(db_path)
+        cache_key: tuple | None = (sym, wanted, limit, start, end, rev) if rev[0] >= 0 else None
         if cache_key is not None:
-            hit = self._bars_cache.get(cache_key)
-            if hit is not None:
-                # LRU refresh: a repeated universe scan must not evict the
-                # rows it is about to ask for again.
-                del self._bars_cache[cache_key]
-                self._bars_cache[cache_key] = hit
-                return hit
+            with self._cache_lock:
+                hit = self._bars_cache.get(cache_key)
+                if hit is not None:
+                    # LRU refresh: a repeated universe scan must not evict the
+                    # rows it is about to ask for again.
+                    del self._bars_cache[cache_key]
+                    self._bars_cache[cache_key] = hit
+                    return hit
         try:
             seconds = native_timeframe.seconds_of(wanted)
         except Exception as exc:
@@ -780,34 +798,51 @@ class MarketDataService:
             if not isinstance(data, dict):
                 return
             for sym, item in data.items():
-                if isinstance(item, dict):
-                    mtime = item.get("mtime")
-                    price = item.get("price")
-                    change_pct = item.get("change_pct")
-                    prev_close = item.get("prev_close")
-                    as_of = str(item.get("as_of") or "")
-                    raw_trend = item.get("trend")
-                    if isinstance(mtime, (int, float)) and isinstance(raw_trend, list):
-                        trend = tuple(
-                            float(x)
-                            for x in raw_trend
-                            if isinstance(x, (int, float)) and math.isfinite(float(x))
-                        )
-                        self._quote_cache[sym] = (
-                            float(mtime),
-                            Quote(
-                                symbol=sym,
-                                price=float(price) if isinstance(price, (int, float)) else None,
-                                change_pct=float(change_pct)
-                                if isinstance(change_pct, (int, float))
-                                else None,
-                                as_of=as_of,
-                                prev_close=float(prev_close)
-                                if isinstance(prev_close, (int, float))
-                                else None,
-                                trend=trend,
-                            ),
-                        )
+                if not isinstance(item, dict):
+                    continue
+                mtime = item.get("mtime")
+                price = item.get("price")
+                change_pct = item.get("change_pct")
+                prev_close = item.get("prev_close")
+                as_of = str(item.get("as_of") or "")
+                raw_trend = item.get("trend")
+                cached_rev = item.get("rev")
+                if (
+                    isinstance(cached_rev, list)
+                    and len(cached_rev) == 4
+                    and all(isinstance(x, int) for x in cached_rev)
+                ):
+                    rev_val: _DbRev | float = (
+                        cached_rev[0],
+                        cached_rev[1],
+                        cached_rev[2],
+                        cached_rev[3],
+                    )
+                elif isinstance(mtime, (int, float)):
+                    rev_val = float(mtime)
+                else:
+                    rev_val = -1.0
+                if isinstance(raw_trend, list) and rev_val != -1.0:
+                    trend = tuple(
+                        float(x)
+                        for x in raw_trend
+                        if isinstance(x, (int, float)) and math.isfinite(float(x))
+                    )
+                    self._quote_cache[sym] = (
+                        rev_val,
+                        Quote(
+                            symbol=sym,
+                            price=float(price) if isinstance(price, (int, float)) else None,
+                            change_pct=float(change_pct)
+                            if isinstance(change_pct, (int, float))
+                            else None,
+                            as_of=as_of,
+                            prev_close=float(prev_close)
+                            if isinstance(prev_close, (int, float))
+                            else None,
+                            trend=trend,
+                        ),
+                    )
         except Exception:
             pass
 
@@ -815,55 +850,64 @@ class MarketDataService:
         cache_file = self._quote_cache_path()
         try:
             to_save = {}
-            for sym, (mtime, q) in self._quote_cache.items():
-                to_save[sym] = {
-                    "mtime": mtime,
-                    "price": q.price,
-                    "change_pct": q.change_pct,
-                    "as_of": q.as_of,
-                    "prev_close": q.prev_close,
-                    "trend": list(q.trend),
-                }
+            with self._cache_lock:
+                for sym, (rev, q) in self._quote_cache.items():
+                    to_save[sym] = {
+                        "rev": list(rev) if isinstance(rev, tuple) else None,
+                        "mtime": rev if isinstance(rev, (int, float)) else None,
+                        "price": q.price,
+                        "change_pct": q.change_pct,
+                        "as_of": q.as_of,
+                        "prev_close": q.prev_close,
+                        "trend": list(q.trend),
+                    }
             tmp = cache_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(to_save), encoding="utf-8")
             tmp.replace(cache_file)
         except Exception:
             pass
 
-    def _ambiguous_db_paths(self) -> set[str]:
+    def _ambiguous_db_reasons(self) -> dict[str, str]:
         from data.candle_store import detect_store_ambiguities
 
         try:
-            dir_mtime = self._data_dir.stat().st_mtime
+            dir_mtime_ns = self._data_dir.stat().st_mtime_ns
         except OSError:
-            dir_mtime = -1.0
-        cached = self._ambiguity_cache
-        if cached is not None and dir_mtime >= 0.0 and cached[0] == dir_mtime:
-            return cached[1]
-        ambiguous_paths: set[str] = set()
+            dir_mtime_ns = -1
+        with self._cache_lock:
+            cached = self._ambiguity_cache
+            if cached is not None and dir_mtime_ns >= 0 and cached[0] == dir_mtime_ns:
+                return cached[1]
+        reasons: dict[str, str] = {}
         for issue in detect_store_ambiguities(self._data_dir):
-            ambiguous_paths.add(issue.canonical_path.upper())
+            reasons[issue.canonical_path.upper()] = issue.reason
             for cp in issue.conflicting_paths:
-                ambiguous_paths.add(str(cp).upper())
-        if dir_mtime >= 0.0:
-            self._ambiguity_cache = (dir_mtime, ambiguous_paths)
-        return ambiguous_paths
+                reasons[str(cp).upper()] = issue.reason
+        if dir_mtime_ns >= 0:
+            with self._cache_lock:
+                self._ambiguity_cache = (dir_mtime_ns, reasons)
+        return reasons
+
+    def _ambiguous_db_paths(self) -> set[str]:
+        return set(self._ambiguous_db_reasons().keys())
 
     def get_quotes(self, symbols: list[str]) -> list[Quote]:
         """Latest close + session change for each symbol (honest N/A on gaps).
 
-        Cached per file-mtime: stores only change when a download lands, so
-        repeated snapshots (symbol switches) stay instant. Ambiguity is checked
-        per directory mtime rather than scanning per symbol.
+        Cached per DB+WAL revision: stores only change when a download/collector
+        write lands, so repeated snapshots (symbol switches) stay sub-millisecond.
         """
         ambiguous_paths = self._ambiguous_db_paths()
 
         quotes: list[Quote] = []
         dirty = False
         for symbol in symbols:
-            had = symbol in self._quote_cache
+            with self._cache_lock:
+                prev_entry = self._quote_cache.get(symbol)
             quote = self._cached_quote(symbol, ambiguous_paths=ambiguous_paths)
-            if not had and symbol in self._quote_cache:
+            with self._cache_lock:
+                cur_entry = self._quote_cache.get(symbol)
+            if cur_entry is not None and cur_entry != prev_entry:
                 dirty = True
             quotes.append(quote if quote is not None else Quote(symbol, None, None))
         if dirty:
@@ -932,12 +976,18 @@ class MarketDataService:
             path = self._db_path(symbol, skip_ambiguity=ambiguous_paths is not None)
             if ambiguous_paths is not None and str(path).upper() in ambiguous_paths:
                 return None
-            mtime = path.stat().st_mtime
+            rev = _file_rev(path)
+            if rev[0] < 0:
+                return None
+            mtime_legacy = path.stat().st_mtime
         except (OSError, MarketDataError):
             return None
-        cached = self._quote_cache.get(symbol)
-        if cached is not None and cached[0] == mtime:
-            return cached[1]
+        with self._cache_lock:
+            cached = self._quote_cache.get(symbol)
+            if cached is not None and (cached[0] == rev or cached[0] == mtime_legacy):
+                if cached[0] != rev:
+                    self._quote_cache[symbol] = (rev, cached[1])
+                return cached[1]
         try:
             tail = self._read_tail(symbol, 16)
         except MarketDataError:
@@ -965,7 +1015,8 @@ class MarketDataService:
             prev_close=prev_close,
             trend=trend,
         )
-        self._quote_cache[symbol] = (mtime, quote)
-        if len(self._quote_cache) > 2048:
-            self._quote_cache.pop(next(iter(self._quote_cache)))
+        with self._cache_lock:
+            self._quote_cache[symbol] = (rev, quote)
+            if len(self._quote_cache) > 2048:
+                self._quote_cache.pop(next(iter(self._quote_cache)))
         return quote

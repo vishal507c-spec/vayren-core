@@ -24,11 +24,16 @@ path = "src/main.rs"
 vayren-core = { workspace = true }
 vayren-domain = { workspace = true }
 vayren-remote-client = { workspace = true }
-slint = { workspace = true, default-features = true }
+# raw-window-handle-06 exposes Window::window_handle(), needed to read the
+# native HWND for saved window placement (GetWindowPlacement / work area).
+slint = { workspace = true, default-features = true, features = ["raw-window-handle-06"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 clipboard-win = { workspace = true }
+# Reads the native HWND from Slint so window placement can be queried with
+# Win32 (`GetWindowPlacement`, monitor work areas) without guessing handles.
+raw-window-handle = "0.6"
 
 [build-dependencies]
 slint-build = { workspace = true }

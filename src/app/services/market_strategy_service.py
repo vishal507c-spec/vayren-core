@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -52,6 +53,79 @@ _PLOT_ARRAY_KEYS: tuple[str, ...] = (
     "plot_segments",
     "markers",
 )
+
+_BUILTIN_VOLUME_ID = "volume"
+
+
+@dataclass(frozen=True)
+class _BuiltinIndicatorDef:
+    """Built-in chart-native indicator handled without strategy code execution."""
+
+    id: str
+    name: str
+    kind: str
+    specs: tuple[ParameterSpec, ...]
+    aliases: tuple[str, ...]
+
+    @property
+    def params(self) -> dict[str, float]:
+        return {spec.key: float(spec.default) for spec in self.specs}
+
+
+_BUILTIN_INDICATORS: tuple[_BuiltinIndicatorDef, ...] = (
+    _BuiltinIndicatorDef(
+        id=_BUILTIN_VOLUME_ID,
+        name="Vol",
+        kind="__builtin_volume__",
+        aliases=("volume", "vol"),
+        specs=(
+            ParameterSpec(
+                key="pane_height",
+                label="Pane Height (px)",
+                default=92.0,
+                minimum=56.0,
+                maximum=240.0,
+                decimals=0,
+            ),
+            ParameterSpec(
+                key="ma_length",
+                label="Volume MA Length",
+                default=0.0,
+                minimum=0.0,
+                maximum=200.0,
+                decimals=0,
+            ),
+            ParameterSpec(
+                key="bar_opacity",
+                label="Bar Opacity (%)",
+                default=85.0,
+                minimum=25.0,
+                maximum=100.0,
+                decimals=0,
+            ),
+        ),
+    ),
+)
+
+_BUILTIN_BY_ALIAS: dict[str, _BuiltinIndicatorDef] = {
+    alias: defn for defn in _BUILTIN_INDICATORS for alias in defn.aliases
+}
+_BUILTIN_IDS: frozenset[str] = frozenset(defn.id for defn in _BUILTIN_INDICATORS)
+
+
+def _resolve_indicator_def(target: str, reg: StrategyRegistry) -> Any:
+    """Resolve either a built-in indicator alias or a registered strategy."""
+    builtin = _BUILTIN_BY_ALIAS.get(str(target or "").strip().lower())
+    if builtin is not None:
+        return builtin
+    return reg.get(target)
+
+
+def _specs_for_def(defn: Any, reg: StrategyRegistry) -> tuple[ParameterSpec, ...]:
+    """Return parameter specs uniformly for built-in and registered definitions."""
+    if isinstance(defn, _BuiltinIndicatorDef):
+        return defn.specs
+    return tuple(reg.param_specs(defn.kind))
 
 
 @dataclass(frozen=True)
@@ -189,6 +263,7 @@ class MarketStrategyService:
         self._last_restore_error: str = ""
         self._plot_revision: int = 0
         self._overlay_cache: _OverlayCache | None = None
+        self._lock = threading.RLock()
 
     def _get_registry(self, strategy_dir: str | None = None) -> StrategyRegistry:
         if self._injected_registry is not None:
@@ -205,28 +280,33 @@ class MarketStrategyService:
 
     def reset(self) -> None:
         """Reset all in-memory MARKET indicator state cleanly."""
-        self._active_ids.clear()
-        self._visible.clear()
-        self._param_overrides.clear()
-        self._row_order.clear()
-        self._unavailable.clear()
-        self._removed_names.clear()
-        self._last_selected_id = ""
-        self._last_action_error = ""
-        self._last_series_key = ("", "", "")
-        self._last_run_record = None
-        self._last_status = STRATEGY_NOT_SELECTED
-        self._restore_status = ""
-        self._restored_count = 0
-        self._unavailable_count = 0
-        self._restore_message = ""
-        self._last_restore_error = ""
-        self._plot_revision = 0
-        self._overlay_cache = None
-        self._bus.clear()
+        with self._lock:
+            self._active_ids.clear()
+            self._visible.clear()
+            self._param_overrides.clear()
+            self._row_order.clear()
+            self._unavailable.clear()
+            self._removed_names.clear()
+            self._last_selected_id = ""
+            self._last_action_error = ""
+            self._last_series_key = ("", "", "")
+            self._last_run_record = None
+            self._last_status = STRATEGY_NOT_SELECTED
+            self._restore_status = ""
+            self._restored_count = 0
+            self._unavailable_count = 0
+            self._restore_message = ""
+            self._last_restore_error = ""
+            self._plot_revision = 0
+            self._overlay_cache = None
+            self._bus.clear()
 
     def active_strategy_ids(self) -> tuple[str, ...]:
-        """Currently attached strategy IDs in display order."""
+        """Currently attached executable strategy IDs in display order."""
+        return tuple(sid for sid in self._active_ids if sid not in _BUILTIN_IDS)
+
+    def active_indicator_ids(self) -> tuple[str, ...]:
+        """All attached indicator IDs (built-ins + strategies) in display order."""
         return tuple(self._active_ids)
 
     def is_visible(self, strategy_id: str) -> bool:
@@ -234,7 +314,7 @@ class MarketStrategyService:
         if strategy_id in self._visible:
             return bool(self._visible[strategy_id])
         try:
-            sid = self._get_registry().get(strategy_id).id
+            sid = _resolve_indicator_def(strategy_id, self._get_registry()).id
         except StrategyRegistryError:
             return False
         return bool(self._visible.get(sid, False))
@@ -264,6 +344,10 @@ class MarketStrategyService:
         registry, keeps unknown ids visible as UNAVAILABLE, and falls back on
         invalid parameters with a warning. Idempotent across chart reopen.
         """
+        with self._lock:
+            return self._restore_locked(payload, strategy_dir=strategy_dir)
+
+    def _restore_locked(self, payload: Any, *, strategy_dir: str | None = None) -> dict[str, Any]:
         self._last_strategy_dir = strategy_dir
         self._restore_status = RESTORING
         self._last_restore_error = ""
@@ -290,9 +374,18 @@ class MarketStrategyService:
         if restore_error:
             # The settings file was unreadable and even the `.bak` copy failed:
             # surface the quarantine path instead of silently starting blank.
+            # The documented chart default (attached Volume) is still seeded
+            # so the pane behaves exactly like a fresh install; only the
+            # user's saved rows are lost with the corrupt file.
             self._restore_status = RESTORE_ERROR
             self._restore_message = restore_error
             self._last_restore_error = restore_error
+            for defn in _BUILTIN_INDICATORS:
+                if defn.id not in self._active_ids:
+                    self._active_ids.append(defn.id)
+                    self._visible[defn.id] = True
+                    self._row_order[defn.id] = len(self._row_order)
+                    self._restored_count += 1
             return self.restore_summary()
         rows_raw = payload.get("indicators", [])
         if rows_raw is None:
@@ -315,7 +408,7 @@ class MarketStrategyService:
             visible = bool(row.get("visible", True))
             order = _as_order(row.get("order", index))
             try:
-                defn = reg.get(target)
+                defn = _resolve_indicator_def(target, reg)
             except StrategyRegistryError:
                 self._unavailable_count += 1
                 key = raw_id or raw_name
@@ -367,7 +460,7 @@ class MarketStrategyService:
         params: dict[str, Any],
         reg: StrategyRegistry,
     ) -> tuple[dict[str, float], str]:
-        specs = reg.param_specs(defn.kind)
+        specs = _specs_for_def(defn, reg)
         cleaned: dict[str, float] = {}
         for key, value in params.items():
             try:
@@ -415,7 +508,7 @@ class MarketStrategyService:
         rows: list[dict[str, Any]] = []
         for sid in self._active_ids:
             try:
-                defn = reg.get(sid)
+                defn = _resolve_indicator_def(sid, reg)
             except StrategyRegistryError:
                 continue
             rows.append(
@@ -448,6 +541,15 @@ class MarketStrategyService:
         Returns ``(ok, error_or_status_message)``. Preserves watchlist/symbol state
         and prevents duplicate strategy instances.
         """
+        with self._lock:
+            return self._dispatch_locked(command, strategy_dir=strategy_dir)
+
+    def _dispatch_locked(
+        self,
+        command: str,
+        *,
+        strategy_dir: str | None = None,
+    ) -> tuple[bool, str]:
         self._last_action_error = ""
         self._last_strategy_dir = strategy_dir
         try:
@@ -463,7 +565,7 @@ class MarketStrategyService:
             reg = self._get_registry(strategy_dir)
             for sid in list(self._active_ids):
                 try:
-                    defn = reg.get(sid)
+                    defn = _resolve_indicator_def(sid, reg)
                     self._mark_removed(defn.name)
                 except StrategyRegistryError:
                     pass
@@ -493,7 +595,7 @@ class MarketStrategyService:
 
         reg = self._get_registry(strategy_dir)
         try:
-            defn = reg.get(target)
+            defn = _resolve_indicator_def(target, reg)
         except StrategyRegistryError:
             err = f"Unknown strategy: {target}"
             self._last_action_error = err
@@ -526,7 +628,7 @@ class MarketStrategyService:
             self._mark_removed(sid)
             if self._last_selected_id == sid:
                 self._last_selected_id = self._active_ids[-1] if self._active_ids else ""
-            if not self._active_ids:
+            if not any(s not in _BUILTIN_IDS for s in self._active_ids):
                 self._bus.clear()
                 self._last_status = STRATEGY_NOT_SELECTED
             self._invalidate_cache()
@@ -567,7 +669,7 @@ class MarketStrategyService:
                 raw_obj = json.loads(parsed.payload or "{}")
                 if not isinstance(raw_obj, dict):
                     raise ValueError("parameters payload must be a JSON object")
-                specs = reg.param_specs(defn.kind)
+                specs = _specs_for_def(defn, reg)
                 merged = dict(defn.params)
                 merged.update(self._param_overrides.get(sid, {}))
                 for k, v in raw_obj.items():
@@ -623,7 +725,9 @@ class MarketStrategyService:
     ) -> tuple[dict[str, Any], str]:
         if not run_results:
             primary_name = ", ".join(active_names)
-            primary_id = self._last_selected_id or (self._active_ids[0] if self._active_ids else "")
+            primary_id = (
+                self._last_selected_id if self._last_selected_id not in _BUILTIN_IDS else ""
+            ) or next((sid for sid in self._active_ids if sid not in _BUILTIN_IDS), "")
             runtime_status = "HIDDEN"
             message = "Strategy plots hidden (toggle eye icon to show)."
             data_status = f"READY ({len(bars)} bars)" if bars else "NO_DATA"
@@ -655,6 +759,18 @@ class MarketStrategyService:
                 else:
                     runtime_status = NO_EVENTS
                     message = ZERO_EVENT_MESSAGE
+
+        by_sid = {r.strategy_id: r for r in run_results}
+        for row in indicator_rows:
+            sid = str(row.get("id") or "")
+            res = by_sid.get(sid)
+            if res is None:
+                continue
+            if res.status == TIMEFRAME_UNSUPPORTED and res.manifest is not None:
+                supported = ", ".join(res.manifest.supported_timeframes)
+                row["error"] = f"{supported} only" if supported else TIMEFRAME_UNSUPPORTED
+            elif res.status in (STRATEGY_ERROR, PLOT_ERROR) and res.last_error:
+                row["error"] = res.last_error
 
         self._last_status = runtime_status
         status_payload = {
@@ -694,7 +810,112 @@ class MarketStrategyService:
         }
         return payload, _plot_signature(payload)
 
+    def lightweight_metadata(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        strategy_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Return indicator rows/params/manifests without executing strategy history."""
+        with self._lock:
+            self._last_strategy_dir = strategy_dir
+            reg = self._get_registry(strategy_dir)
+            indicator_rows = self._indicator_rows(strategy_dir)
+            indicators_map: dict[str, bool] = {}
+            indicator_params: dict[str, list[dict[str, Any]]] = {}
+            manifests = reg.market_manifests()
+            by_sid_manifest = {m.strategy_id: m for m in manifests}
+            clean_tf = str(timeframe or "").strip()
+            unsupported_msg = ""
+            for row in indicator_rows:
+                sid = str(row.get("id") or "")
+                m = by_sid_manifest.get(sid)
+                if m is not None and clean_tf and not m.supports_timeframe(clean_tf):
+                    sup = ", ".join(m.supported_timeframes)
+                    row["error"] = f"{sup} only" if sup else TIMEFRAME_UNSUPPORTED
+                    if not unsupported_msg:
+                        unsupported_msg = (
+                            f"Timeframe {clean_tf} is unsupported for {m.display_name} "
+                            f"(supported: {sup})."
+                        )
+            for defn_id in self._active_ids:
+                try:
+                    defn = _resolve_indicator_def(defn_id, reg)
+                except StrategyRegistryError:
+                    continue
+                indicators_map[defn.name] = bool(self._visible.get(defn.id, True))
+                indicator_params[defn.name] = _param_spec_rows(
+                    _specs_for_def(defn, reg),
+                    self._param_overrides.get(defn.id),
+                )
+            strategy_active_ids = [sid for sid in self._active_ids if sid not in _BUILTIN_IDS]
+            has_active = any(self._visible.get(sid, True) for sid in strategy_active_ids)
+            last_strategy_id = (
+                self._last_selected_id if self._last_selected_id not in _BUILTIN_IDS else ""
+            )
+            runtime_st = (
+                TIMEFRAME_UNSUPPORTED
+                if unsupported_msg and has_active
+                else ("DATA_LOADING" if has_active else STRATEGY_NOT_SELECTED)
+            )
+            return {
+                "indicators": indicators_map,
+                "indicators_authoritative": True,
+                "indicator_rows": indicator_rows,
+                "removed_indicators": list(self._removed_names),
+                "indicator_params": indicator_params,
+                "strategy_manifests": [m.to_dict() for m in manifests],
+                "strategy_status": {
+                    "visible": bool(strategy_active_ids or self._unavailable),
+                    "strategy": "",
+                    "strategy_id": last_strategy_id,
+                    "symbol": str(symbol or "").strip().upper(),
+                    "timeframe": clean_tf,
+                    "runtime_status": runtime_st,
+                    "events_generated": 0,
+                    "events_rendered": 0,
+                    "last_event_time": "",
+                    "last_error": unsupported_msg,
+                    "data_status": "READY",
+                    "message": unsupported_msg
+                    or ("Computing indicator overlays…" if has_active else ""),
+                    "tone": "error" if unsupported_msg else "info",
+                    "plots_unchanged": False,
+                    **self._restore_fields(),
+                },
+            }
+
     def build_overlay(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        bars: Sequence[Bar],
+        strategy_dir: str | None = None,
+        visible_start: int | None = None,
+        visible_end: int | None = None,
+        bar_count: int | None = None,
+        first_timestamp: str | None = None,
+        last_timestamp: str | None = None,
+        bars_revision: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute active strategies read-only and compile MARKET snapshot overlays."""
+        with self._lock:
+            return self._build_overlay_locked(
+                symbol=symbol,
+                timeframe=timeframe,
+                bars=bars,
+                strategy_dir=strategy_dir,
+                visible_start=visible_start,
+                visible_end=visible_end,
+                bar_count=bar_count,
+                first_timestamp=first_timestamp,
+                last_timestamp=last_timestamp,
+                bars_revision=bars_revision,
+            )
+
+    def _build_overlay_locked(
         self,
         *,
         symbol: str,
@@ -742,10 +963,11 @@ class MarketStrategyService:
         indicator_params: dict[str, list[dict[str, Any]]] = {}
         active_names: list[str] = []
         valid_active_ids: list[str] = []
+        strategy_ids: list[str] = []
 
         for sid in list(self._active_ids):
             try:
-                defn = reg.get(sid)
+                defn = _resolve_indicator_def(sid, reg)
             except StrategyRegistryError:
                 self._mark_removed(sid)
                 self._row_order.pop(sid, None)
@@ -753,9 +975,11 @@ class MarketStrategyService:
             valid_active_ids.append(sid)
             vis = bool(self._visible.get(sid, True))
             indicators_map[defn.name] = vis
-            active_names.append(defn.name)
+            if sid not in _BUILTIN_IDS:
+                strategy_ids.append(sid)
+                active_names.append(defn.name)
             try:
-                specs = reg.param_specs(defn.kind)
+                specs = _specs_for_def(defn, reg)
                 rows = _param_spec_rows(specs, self._param_overrides.get(sid))
                 if rows:
                     indicator_params[defn.name] = rows
@@ -767,7 +991,7 @@ class MarketStrategyService:
         self._removed_names.clear()
         indicator_rows = self._indicator_rows(strategy_dir)
 
-        if self._last_action_error and not self._active_ids:
+        if self._last_action_error and not strategy_ids:
             status_payload = {
                 "visible": True,
                 "strategy": "",
@@ -806,23 +1030,23 @@ class MarketStrategyService:
                 "plots_unchanged": False,
             }
 
-        if not self._active_ids:
+        if not strategy_ids:
             self._bus.clear()
             self._last_status = STRATEGY_NOT_SELECTED
             status_payload = {
-                "visible": False,
+                "visible": bool(self._unavailable),
                 "strategy": "",
                 "strategy_id": "",
                 "symbol": clean_sym,
                 "timeframe": clean_tf,
-                "runtime_status": STRATEGY_NOT_SELECTED,
+                "runtime_status": UNAVAILABLE if self._unavailable else STRATEGY_NOT_SELECTED,
                 "events_generated": 0,
                 "events_rendered": 0,
                 "last_event_time": "",
                 "last_error": "",
                 "data_status": f"READY ({count} bars)" if count else "NO_DATA",
                 "message": "",
-                "tone": "info",
+                "tone": "warn" if self._unavailable else "info",
                 **self._restore_fields(),
                 "plot_revision": self._plot_revision,
                 "plots_unchanged": False,
@@ -849,13 +1073,9 @@ class MarketStrategyService:
         params_sig = hashlib.sha256(
             json.dumps(
                 {
-                    "ids": list(self._active_ids),
-                    "visible": {
-                        sid: bool(self._visible.get(sid, True)) for sid in self._active_ids
-                    },
-                    "overrides": {
-                        sid: self._param_overrides.get(sid, {}) for sid in self._active_ids
-                    },
+                    "ids": strategy_ids,
+                    "visible": {sid: bool(self._visible.get(sid, True)) for sid in strategy_ids},
+                    "overrides": {sid: self._param_overrides.get(sid, {}) for sid in strategy_ids},
                 },
                 sort_keys=True,
                 default=str,
@@ -864,7 +1084,7 @@ class MarketStrategyService:
         ).hexdigest()[:16]
         data_sig = hashlib.sha256(f"{clean_sym}|{clean_tf}|{identity}".encode()).hexdigest()[:12]
         cache_key = (
-            *self._active_ids,
+            *strategy_ids,
             clean_sym.upper(),
             clean_tf.lower(),
             params_sig,
@@ -876,7 +1096,10 @@ class MarketStrategyService:
         if cached is not None and cached.key == cache_key:
             if cached.visible == visible_key:
                 payload = dict(cached.payload)
-                payload["removed_indicators"] = []
+                payload["indicators"] = indicators_map
+                payload["indicator_rows"] = indicator_rows
+                payload["indicator_params"] = indicator_params
+                payload["removed_indicators"] = removed
                 payload["plot_revision"] = cached.plot_revision
                 payload["plots_unchanged"] = True
                 status = dict(payload.get("strategy_status") or {})
@@ -914,7 +1137,7 @@ class MarketStrategyService:
                 indicator_params=indicator_params,
                 manifests=manifests,
                 active_names=active_names,
-                removed=[],
+                removed=removed,
                 bars=bars,
                 clean_sym=clean_sym,
                 clean_tf=clean_tf,
@@ -950,7 +1173,7 @@ class MarketStrategyService:
         self._bus.set_context(
             symbol=clean_sym,
             timeframe=clean_tf,
-            strategy_id=",".join(self._active_ids),
+            strategy_id=",".join(strategy_ids),
             date_range=date_range,
         )
 
@@ -960,7 +1183,7 @@ class MarketStrategyService:
         last_err = self._last_action_error
         self._last_action_error = ""
 
-        for sid in self._active_ids:
+        for sid in strategy_ids:
             if not self._visible.get(sid, True):
                 continue
             res = runtime.run(
@@ -986,7 +1209,7 @@ class MarketStrategyService:
             visible_events,
             symbol=clean_sym,
             timeframe=clean_tf,
-            strategy_id=",".join(self._active_ids),
+            strategy_id=",".join(strategy_ids),
             date_range=date_range,
             bar_timestamps=bar_timestamps,
             strict=False,

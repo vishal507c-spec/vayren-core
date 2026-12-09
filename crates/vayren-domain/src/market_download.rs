@@ -175,6 +175,7 @@ pub struct DownloadState {
     pub close_confirm_open: bool,
     pub close_after_cancel: bool,
     pub clear_log_confirm_open: bool,
+    pub coverage_loading: bool,
 }
 
 impl Default for DownloadState {
@@ -225,6 +226,7 @@ impl Default for DownloadState {
             close_confirm_open: false,
             close_after_cancel: false,
             clear_log_confirm_open: false,
+            coverage_loading: false,
         }
     }
 }
@@ -1084,6 +1086,7 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
     state.missing_rows = dl_str(value, "missing_rows");
     state.remaining_symbols_text = dl_str(value, "remaining_symbols_text");
     state.missing_symbols_text = dl_str(value, "missing_symbols_text");
+    state.coverage_loading = dl_bool(value, "coverage_loading");
     if let Some(rows) = value.get("symbol_rows").and_then(|x| x.as_array()) {
         state.symbol_rows = rows
             .iter()

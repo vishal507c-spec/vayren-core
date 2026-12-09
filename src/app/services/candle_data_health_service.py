@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from app.services.candle_backup_service import CandleBackupService
+from app.services.candle_reconciliation_service import summarize_unresolved_mismatches
 from app.services.candle_sync_client_service import (
     collector_quarantine_path,
     collector_status_path,
@@ -107,21 +108,7 @@ def _fast_sqlite_integrity(db_path: Path) -> tuple[bool, str]:
 
 
 def _count_mismatch_records(mismatch_dir: Path, sym: str) -> tuple[int, str]:
-    path = mismatch_dir / f"{sym}.jsonl"
-    if not path.is_file():
-        return 0, ""
-    count = 0
-    first_ts = ""
-    with contextlib.suppress(OSError):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line_s = line.strip()
-            if not line_s:
-                continue
-            count += 1
-            if not first_ts:
-                with contextlib.suppress(ValueError):
-                    obj = json.loads(line_s)
-                    first_ts = str(obj.get("candle_time") or obj.get("detected_at") or "")
+    count, first_ts, _ = summarize_unresolved_mismatches(mismatch_dir, sym)
     return count, first_ts
 
 

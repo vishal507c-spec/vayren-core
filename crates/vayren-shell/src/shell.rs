@@ -626,6 +626,7 @@ fn market_model<T: Clone + 'static>(rows: Vec<T>) -> slint::ModelRc<T> {
 /// bind target): every rendered value comes from `MarketState`.
 pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     let view = market::project(state);
+    apply_volume_view_props(ui, &view);
     ui.set_market_panel_visible(view.panel_visible);
     ui.set_market_symbol_title(view.symbol_title.into());
     ui.set_market_timeframe_label(view.timeframe_label.into());
@@ -718,10 +719,14 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_price_ticks(ticks_model(view.price_ticks));
     ui.set_market_price_axis_w(view.price_axis_w);
     ui.set_market_time_ticks(ticks_model(view.time_ticks));
-    ui.set_market_last_price(view.last_price.into());
+    ui.set_market_last_price(view.last_price.clone().into());
     ui.set_market_last_price_pos(view.last_price_pos);
     ui.set_market_last_price_up(view.last_price_up);
     ui.set_market_has_last_price(view.has_last_price);
+    ui.set_market_countdown_text(view.countdown_text.clone().into());
+    ui.set_market_countdown_visible(view.countdown_visible);
+    ui.set_market_countdown_live(view.countdown_live);
+    ui.set_market_countdown_pos(view.countdown_pos);
     ui.set_market_volume_max_label(view.volume_max_label.into());
     ui.set_market_last_volume(view.last_volume.into());
     ui.set_market_last_volume_pos(view.last_volume_pos);
@@ -736,31 +741,45 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
         view.scale_label.as_str(),
         view.cross_visible,
     );
+    ui.set_market_countdown_text(view.countdown_text.clone().into());
+    ui.set_market_countdown_visible(view.countdown_visible);
+    ui.set_market_countdown_live(view.countdown_live);
+    ui.set_market_volume_unverified(view.volume_unverified);
     apply_hover_props(
         ui,
         &market::HoverView {
             hover_x: view.hover_x,
             hover_y: view.hover_y,
+            hover_tag_pos: view.hover_tag_pos,
             hover_price: view.hover_price,
             hover_time: view.hover_time,
             hover_volume: view.hover_volume,
+            hover_volume_axis: view.hover_volume_axis,
+            hover_vol_ma: view.hover_vol_ma,
             hover_vol_pos: view.hover_vol_pos,
             hover_bull: view.hover_bull,
+            hover_in_volume: view.hover_in_volume,
+            hover_volume_unverified: view.hover_volume_unverified,
             has_hover: view.has_hover,
             header_ohlc: view.header_ohlc,
+            hover_details: view.hover_details,
         },
     );
+    ui.set_market_overlay_indicator_rows(market_model(
+        view.indicator_rows
+            .iter()
+            .filter(|i| {
+                !i.id.eq_ignore_ascii_case("volume")
+                    && !i.name.eq_ignore_ascii_case("vol")
+                    && !i.name.eq_ignore_ascii_case("volume")
+            })
+            .map(to_market_indicator)
+            .collect(),
+    ));
     ui.set_market_indicator_rows(market_model(
         view.indicator_rows
-            .into_iter()
-            .map(|i| MarketIndicator {
-                id: i.id.into(),
-                name: i.name.into(),
-                visible: i.visible,
-                order: i.order,
-                available: i.available,
-                error: i.error.into(),
-            })
+            .iter()
+            .map(to_market_indicator)
             .collect(),
     ));
     ui.set_market_popup_open(view.popup_open);
@@ -823,7 +842,12 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
         pnl: view.trade_context.pnl.into(),
         r: view.trade_context.r.into(),
     });
-    let dl = mdownload::project_download(&state.download);
+    apply_download_props(ui, &state.download);
+    apply_market_recovery_health(ui, state);
+}
+
+fn apply_download_props(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
+    let dl = mdownload::project_download(dl_state);
     ui.set_market_dl_open(dl.open);
     ui.set_market_dl_busy(dl.busy);
     ui.set_market_dl_is_active(dl.is_active);
@@ -1010,7 +1034,128 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_dl_remaining_symbols(dl.remaining_symbols_text.clone().into());
     ui.set_market_dl_missing_symbols_text(dl.missing_symbols_text.clone().into());
     ui.set_market_dl_symbols_completed_text(dl.symbols_completed_text.clone().into());
-    apply_market_recovery_health(ui, state);
+}
+
+/// Update ONLY the Historical-Download properties (used for streaming log frames
+/// so a single log line never rebuilds 530 watchlist rows or chart candles).
+pub fn apply_market_download(ui: &AppWindow, state: &market::MarketState) {
+    apply_download_props(ui, &state.download);
+}
+
+/// Update ONLY the 1-second right-axis MM:SS candle countdown scalar properties.
+pub fn apply_market_countdown(ui: &AppWindow, state: &market::MarketState) {
+    let (cd_vis, cd_text, cd_live) = state.countdown_at(market::MarketState::local_now_epoch_ms());
+    ui.set_market_countdown_visible(cd_vis);
+    ui.set_market_countdown_text(cd_text.into());
+    ui.set_market_countdown_live(cd_live);
+}
+
+/// Incremental watchlist selection highlight & header title on click (<0.2ms, zero 530-row rebuild).
+pub fn apply_market_selection(ui: &AppWindow, state: &market::MarketState) {
+    ui.set_market_symbol_title(state.selected_symbol.clone().into());
+    ui.set_market_timeframe_label(state.timeframe.clone().into());
+    let status_msg = if state.bars_stale {
+        if state.timeframe.is_empty() {
+            format!(
+                "Loading {} candles — showing the previous series",
+                state.selected_symbol
+            )
+        } else {
+            format!(
+                "Loading {} candles on {} — showing the previous series",
+                state.selected_symbol, state.timeframe
+            )
+        }
+    } else {
+        String::new()
+    };
+    if !status_msg.is_empty() {
+        ui.set_market_status_message(status_msg.into());
+    }
+    let visible_set: Vec<&str> = market::TIMEFRAME_VISIBLE_ORDER
+        .iter()
+        .copied()
+        .filter(|tf| state.timeframes.iter().any(|t| t == tf))
+        .collect();
+    let make_tf = |labels: Vec<&str>| {
+        market_model(
+            labels
+                .into_iter()
+                .map(|t| MarketTimeframe {
+                    label: t.into(),
+                    selected: t == state.timeframe,
+                })
+                .collect(),
+        )
+    };
+    ui.set_market_timeframes_visible(make_tf(visible_set.clone()));
+    let overflow: Vec<&str> = state
+        .timeframes
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|t| !visible_set.contains(t))
+        .collect();
+    ui.set_market_timeframes_overflow(make_tf(overflow));
+
+    use slint::Model;
+    let existing = ui.get_market_watch_rows();
+    if let Some(vec_model) = existing
+        .as_any()
+        .downcast_ref::<slint::VecModel<MarketWatchRow>>()
+    {
+        for idx in 0..vec_model.row_count() {
+            let Some(mut row) = vec_model.row_data(idx) else {
+                continue;
+            };
+            let should_select = row.symbol.as_str() == state.selected_symbol.as_str();
+            if row.selected != should_select {
+                row.selected = should_select;
+                vec_model.set_row_data(idx, row);
+            }
+        }
+    }
+}
+
+/// Incremental single-row watchlist LTP update from a live tick (exact same tick as candle).
+pub fn apply_market_watchlist_tick(ui: &AppWindow, state: &market::MarketState, symbol: &str) {
+    let Some(entry) = state
+        .symbols
+        .iter()
+        .find(|s| s.symbol.eq_ignore_ascii_case(symbol))
+    else {
+        return;
+    };
+    let price_str = entry
+        .price
+        .filter(|p| p.is_finite())
+        .map(market::fmt_price)
+        .unwrap_or_else(|| "—".to_string());
+    let chg_str = market::fmt_signed_pct(entry.change_pct);
+    let tone = match entry.change_pct {
+        Some(c) if c > 0.0 => 1,
+        Some(c) if c < 0.0 => 3,
+        _ => 0,
+    };
+
+    use slint::Model;
+    let existing = ui.get_market_watch_rows();
+    if let Some(vec_model) = existing
+        .as_any()
+        .downcast_ref::<slint::VecModel<MarketWatchRow>>()
+    {
+        for idx in 0..vec_model.row_count() {
+            let Some(mut row) = vec_model.row_data(idx) else {
+                continue;
+            };
+            if row.symbol.as_str().eq_ignore_ascii_case(symbol) {
+                row.price = price_str.clone().into();
+                row.change = chg_str.clone().into();
+                row.tone = tone;
+                vec_model.set_row_data(idx, row);
+                break;
+            }
+        }
+    }
 }
 
 /// Update only the Phase 5 recovery-health modal/badge properties on [`AppWindow`].
@@ -1115,23 +1260,51 @@ pub fn wire_market_recovery(
 /// Slint properties it can change. Full `apply_market` stays for data /
 /// selection / list changes; viewport ops rebuild geometry lists only;
 /// hover moves touch 9 scalar props and zero models.
+fn to_market_candle(c: market::CandlePoint) -> MarketCandle {
+    MarketCandle {
+        x: c.x,
+        o: c.open,
+        h: c.high,
+        l: c.low,
+        c: c.close,
+        vol: c.volume,
+        top: c.top,
+        body: c.body,
+        tone: c.tone.cell(),
+        provisional: c.provisional,
+        vol_unverified: c.vol_unverified,
+    }
+}
+
+fn to_market_indicator(i: &market::IndicatorRow) -> MarketIndicator {
+    MarketIndicator {
+        id: i.id.clone().into(),
+        name: i.name.clone().into(),
+        visible: i.visible,
+        order: i.order,
+        available: i.available,
+        error: i.error.clone().into(),
+    }
+}
+
+fn apply_volume_view_props(ui: &AppWindow, view: &market::MarketView) {
+    ui.set_market_volume_attached(view.volume_attached);
+    ui.set_market_volume_visible(view.volume_visible);
+    ui.set_market_volume_pane_height(view.volume_pane_height);
+    ui.set_market_volume_bar_opacity(view.volume_bar_opacity);
+    ui.set_market_volume_ma_length(view.volume_ma_length);
+    ui.set_market_last_vol_ma(view.last_vol_ma.clone().into());
+    ui.set_market_volume_segments(segments_model(view.volume_segments.clone()));
+    ui.set_market_volume_max_label(view.volume_max_label.clone().into());
+    ui.set_market_last_volume(view.last_volume.clone().into());
+    ui.set_market_last_volume_pos(view.last_volume_pos);
+    ui.set_market_last_volume_up(view.last_volume_up);
+    ui.set_market_has_last_volume(view.has_last_volume);
+    ui.set_market_last_volume_unverified(view.last_volume_unverified);
+}
+
 fn candles_model(rows: Vec<market::CandlePoint>) -> slint::ModelRc<MarketCandle> {
-    market_model(
-        rows.into_iter()
-            .map(|c| MarketCandle {
-                x: c.x,
-                o: c.open,
-                h: c.high,
-                l: c.low,
-                c: c.close,
-                vol: c.volume,
-                top: c.top,
-                body: c.body,
-                tone: c.tone.cell(),
-                provisional: c.provisional,
-            })
-            .collect(),
-    )
+    market_model(rows.into_iter().map(to_market_candle).collect())
 }
 
 fn ticks_model(rows: Vec<market::AxisTick>) -> slint::ModelRc<MarketTick> {
@@ -1140,6 +1313,7 @@ fn ticks_model(rows: Vec<market::AxisTick>) -> slint::ModelRc<MarketTick> {
             .map(|t| MarketTick {
                 pos: t.pos,
                 label: t.label.into(),
+                hidden: t.hidden,
             })
             .collect(),
     )
@@ -1193,13 +1367,19 @@ fn markers_model(rows: Vec<market::MarkerGlyph>) -> slint::ModelRc<MarketMarker>
 fn apply_hover_props(ui: &AppWindow, hover: &market::HoverView) {
     ui.set_market_hover_x(hover.hover_x);
     ui.set_market_hover_y(hover.hover_y);
+    ui.set_market_hover_tag_pos(hover.hover_tag_pos);
     ui.set_market_hover_price(hover.hover_price.clone().into());
     ui.set_market_hover_time(hover.hover_time.clone().into());
     ui.set_market_hover_volume(hover.hover_volume.clone().into());
+    ui.set_market_hover_volume_axis(hover.hover_volume_axis.clone().into());
+    ui.set_market_hover_vol_ma(hover.hover_vol_ma.clone().into());
     ui.set_market_hover_vol_pos(hover.hover_vol_pos);
     ui.set_market_hover_bull(hover.hover_bull);
+    ui.set_market_hover_in_volume(hover.hover_in_volume);
+    ui.set_market_hover_volume_unverified(hover.hover_volume_unverified);
     ui.set_market_has_hover(hover.has_hover);
     ui.set_market_header_ohlc(hover.header_ohlc.clone().into());
+    ui.set_market_hover_details(hover.hover_details.clone().into());
 }
 
 /// CROSSHAIR_DIRTY only: pointer moves never rebuild geometry or lists.
@@ -1216,15 +1396,20 @@ pub fn apply_market_viewport(ui: &AppWindow, state: &market::MarketState) {
     #[cfg(test)]
     chart_counters::note_refresh();
     let view = market::project_viewport(state);
+    apply_volume_view_props(ui, &view);
     ui.set_market_plot_slots(view.plot_slots);
     ui.set_market_candles(candles_model(view.candles));
     ui.set_market_price_ticks(ticks_model(view.price_ticks));
     ui.set_market_price_axis_w(view.price_axis_w);
     ui.set_market_time_ticks(ticks_model(view.time_ticks));
-    ui.set_market_last_price(view.last_price.into());
+    ui.set_market_last_price(view.last_price.clone().into());
     ui.set_market_last_price_pos(view.last_price_pos);
     ui.set_market_last_price_up(view.last_price_up);
     ui.set_market_has_last_price(view.has_last_price);
+    ui.set_market_countdown_text(view.countdown_text.clone().into());
+    ui.set_market_countdown_visible(view.countdown_visible);
+    ui.set_market_countdown_live(view.countdown_live);
+    ui.set_market_countdown_pos(view.countdown_pos);
     ui.set_market_volume_max_label(view.volume_max_label.into());
     ui.set_market_last_volume(view.last_volume.into());
     ui.set_market_last_volume_pos(view.last_volume_pos);
@@ -1238,6 +1423,10 @@ pub fn apply_market_viewport(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_live_badge_label(view.live_badge_label.into());
     ui.set_market_live_badge_tone(view.live_badge_tone);
     ui.set_market_live_detail_message(view.live_detail_message.into());
+    ui.set_market_countdown_text(view.countdown_text.clone().into());
+    ui.set_market_countdown_visible(view.countdown_visible);
+    ui.set_market_countdown_live(view.countdown_live);
+    ui.set_market_volume_unverified(view.volume_unverified);
     apply_flags_props(
         ui,
         view.scale_mode,
@@ -1254,16 +1443,30 @@ pub fn apply_market_live_delta(ui: &AppWindow, state: &market::MarketState, bars
     ui.set_market_live_badge_label(state.live_badge_label.clone().into());
     ui.set_market_live_badge_tone(state.live_badge_tone);
     ui.set_market_live_detail_message(state.live_detail_message.clone().into());
+    ui.set_market_volume_unverified(state.live_volume_unverified);
+    apply_market_countdown(ui, state);
     if !bars_changed {
+        // The countdown pill is a live scalar: refresh it cheaply even when
+        // no bar changed, so the MM:SS keeps ticking between bar closes.
+        let cd = market::project_countdown(state);
+        ui.set_market_countdown_text(cd.text.into());
+        ui.set_market_countdown_visible(cd.visible);
+        ui.set_market_countdown_live(cd.live);
+        ui.set_market_countdown_pos(cd.pos);
         return;
     }
     #[cfg(test)]
     chart_counters::note_refresh();
     let view = market::project_viewport(state);
-    ui.set_market_last_price(view.last_price.into());
+    ui.set_market_last_price(view.last_price.clone().into());
     ui.set_market_last_price_pos(view.last_price_pos);
     ui.set_market_last_price_up(view.last_price_up);
     ui.set_market_has_last_price(view.has_last_price);
+    apply_volume_view_props(ui, &view);
+    ui.set_market_countdown_text(view.countdown_text.clone().into());
+    ui.set_market_countdown_visible(view.countdown_visible);
+    ui.set_market_countdown_live(view.countdown_live);
+    ui.set_market_countdown_pos(view.countdown_pos);
     ui.set_market_volume_max_label(view.volume_max_label.into());
     ui.set_market_last_volume(view.last_volume.into());
     ui.set_market_last_volume_pos(view.last_volume_pos);
@@ -1289,6 +1492,8 @@ pub fn apply_market_live_delta(ui: &AppWindow, state: &market::MarketState, bars
                 && prev.h.to_bits() == cur.high.to_bits()
                 && prev.l.to_bits() == cur.low.to_bits()
                 && prev.c.to_bits() == cur.close.to_bits()
+                && prev.vol.to_bits() == cur.volume.to_bits()
+                && prev.vol_unverified == cur.vol_unverified
                 && prev.top.to_bits() == cur.top.to_bits()
                 && prev.body.to_bits() == cur.body.to_bits()
                 && prev.tone == cur.tone.cell()
@@ -1299,22 +1504,7 @@ pub fn apply_market_live_delta(ui: &AppWindow, state: &market::MarketState, bars
                 .as_any()
                 .downcast_ref::<slint::VecModel<MarketCandle>>()
             {
-                let c = &view.candles[last_idx];
-                vec_model.set_row_data(
-                    last_idx,
-                    MarketCandle {
-                        x: c.x,
-                        o: c.open,
-                        h: c.high,
-                        l: c.low,
-                        c: c.close,
-                        vol: c.volume,
-                        top: c.top,
-                        body: c.body,
-                        tone: c.tone.cell(),
-                        provisional: c.provisional,
-                    },
-                );
+                vec_model.set_row_data(last_idx, to_market_candle(view.candles[last_idx].clone()));
                 true
             } else {
                 false
@@ -1389,6 +1579,8 @@ pub fn market_chart_settings(state: &market::MarketState) -> ui_settings::Market
             first: state.first,
             count: state.count,
             follow_latest: state.follow_latest,
+            symbol: state.selected_symbol.clone(),
+            timeframe: state.timeframe.clone(),
         }),
         last_screen: None,
         extra: std::collections::BTreeMap::new(),
@@ -1432,7 +1624,7 @@ pub fn persist_market_settings_with(
 ) {
     let mut settings = writer.settings();
     apply_market_settings(&mut settings, state);
-    writer.store_now(settings);
+    writer.store_async(settings);
 }
 
 /// Debounced persistence for high-frequency layout changes (viewport, scale,
@@ -2162,6 +2354,48 @@ pub fn wire_market_with_settings(
             }
         });
     }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_hover_volume_moved(move |x: f32, y: f32| {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("", market::MarketAction::HoverVolumeMoved(x, y))
+            {
+                refresh_hover(&ui, &strong);
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_volume_resize(move |h: f32| {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("", market::MarketAction::ResizeVolumePane(h))
+            {
+                ui.set_market_volume_pane_height(strong.borrow().volume_pane_height());
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let dispatch_ind = dispatch_indicator.clone();
+        let persist = persist.clone();
+        ui.on_market_volume_resize_end(move || {
+            let h = strong.borrow().volume_pane_height();
+            let wire = format!("indicator:params:Vol:{{\"pane_height\":{h}}}");
+            if strong
+                .borrow_mut()
+                .interact(&wire, market::MarketAction::ResizeVolumePaneEnd)
+            {
+                persist(&strong.borrow());
+                flush_indicator_wires(&strong, &dispatch_ind);
+            }
+        });
+    }
     act_vp2_wheel!(on_market_wheel_zoom, |x, steps| (
         String::new(),
         market::MarketAction::WheelZoom(x, steps)
@@ -2193,7 +2427,7 @@ pub fn wire_market_with_settings(
                 market::MarketAction::SelectSymbol(name.to_string()),
             );
             persist(&strong.borrow());
-            refresh(&ui, &strong);
+            apply_market_selection(&ui, &strong.borrow());
             fetch(Some(name.to_string()), Some(timeframe));
         });
     }
@@ -2209,15 +2443,11 @@ pub fn wire_market_with_settings(
                 &format!("timeframe:select:{timeframe}"),
                 market::MarketAction::SelectTimeframe(timeframe.to_string()),
             );
-            refresh(&ui, &strong);
-            // Persist the user's actual pick for the next start (desktop
-            // client side). Validated against the supported set — anything
-            // else is never written; the shared writer keeps the debounced
-            // pending state and the base snapshot in sync.
+            apply_market_selection(&ui, &strong.borrow());
             if let Some(valid) = ui_settings::UiSettings::validate_chart_timeframe(&timeframe) {
                 let mut settings = writer.settings();
                 settings.chart_timeframe = Some(valid);
-                writer.store_now(settings);
+                writer.store_async(settings);
             }
             fetch(Some(symbol), Some(timeframe.to_string()));
         });
@@ -7079,5 +7309,199 @@ mod tests {
             ui.get_live_watchlist().row_data(0).unwrap().ltp.as_str(),
             "2505.00"
         );
+
+        // Startup banner & Retry recovery bindings: error banner is visible and
+        // interactive on timeout/failure, Retry clears error back to loading,
+        // and Ready hides the banner cleanly.
+        let mut banner = crate::startup::StartupBannerState::loading(1, "Starting…");
+        crate::startup::apply_startup_banner(&ui, &banner);
+        assert!(ui.get_startup_banner_visible());
+        assert!(!ui.get_startup_banner_error());
+        assert!(!ui.get_startup_retry_enabled());
+
+        assert!(banner.apply_error(1, "backend produced no response within 120s"));
+        crate::startup::apply_startup_banner(&ui, &banner);
+        assert!(ui.get_startup_banner_visible());
+        assert!(ui.get_startup_banner_error());
+        assert!(ui.get_startup_retry_enabled());
+        assert!(ui.get_startup_banner_message().as_str().contains("120s"));
+
+        let retried = Rc::new(RefCell::new(false));
+        let retried_cb = retried.clone();
+        ui.on_startup_retry_requested(move || {
+            *retried_cb.borrow_mut() = true;
+        });
+        ui.invoke_startup_retry_requested();
+        assert!(*retried.borrow());
+
+        assert!(banner.apply_ready(1));
+        crate::startup::apply_startup_banner(&ui, &banner);
+        assert!(!ui.get_startup_banner_visible());
+        assert!(!ui.get_startup_retry_enabled());
+    }
+
+    #[test]
+    fn market_incremental_selection_watchlist_tick_and_countdown_preserve_models() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().expect("AppWindow");
+        let mut state = market::MarketState::default();
+        state.symbols = vec![
+            market::WatchEntry {
+                symbol: "AAA".to_string(),
+                price: Some(100.0),
+                change_pct: Some(1.0),
+                trend: vec![99.0, 100.0],
+            },
+            market::WatchEntry {
+                symbol: "BBB".to_string(),
+                price: Some(200.0),
+                change_pct: Some(-0.5),
+                trend: vec![201.0, 200.0],
+            },
+        ];
+        state.set_bars("AAA", "15m", "NSE", Vec::new());
+        apply_market(&ui, &state);
+
+        use slint::Model;
+        let ptr_before = ui
+            .get_market_watch_rows()
+            .as_any()
+            .downcast_ref::<slint::VecModel<MarketWatchRow>>()
+            .unwrap() as *const slint::VecModel<MarketWatchRow>;
+
+        state.apply(market::MarketAction::SelectSymbol("BBB".into()));
+        apply_market_selection(&ui, &state);
+
+        let ptr_after = ui
+            .get_market_watch_rows()
+            .as_any()
+            .downcast_ref::<slint::VecModel<MarketWatchRow>>()
+            .unwrap() as *const slint::VecModel<MarketWatchRow>;
+        assert_eq!(ptr_before, ptr_after, "selection reuses VecModel in place");
+        assert!(!ui.get_market_watch_rows().row_data(0).unwrap().selected);
+        assert!(ui.get_market_watch_rows().row_data(1).unwrap().selected);
+
+        state.symbols[1].price = Some(212.5);
+        state.symbols[1].change_pct = Some(6.25);
+        apply_market_watchlist_tick(&ui, &state, "BBB");
+        assert_eq!(
+            ui.get_market_watch_rows()
+                .row_data(1)
+                .unwrap()
+                .change
+                .as_str(),
+            "+6.25%"
+        );
+
+        state.set_bars(
+            "BBB",
+            "15m",
+            "NSE",
+            vec![market::MarketBar {
+                time: "2026-12-07 09:15:00".to_string(),
+                open: 210.0,
+                high: 213.0,
+                low: 209.0,
+                close: 212.5,
+                volume: 1000.0,
+            }],
+        );
+        state.live_market_open = false;
+        state.live_conn_state = "CLOSED".to_string();
+        apply_market_countdown(&ui, &state);
+        assert!(ui.get_market_countdown_visible());
+        assert_eq!(ui.get_market_countdown_text().as_str(), "CLOSED");
+    }
+
+    #[test]
+    fn volume_subpane_slint_wiring_resize_hide_remove_and_unverified() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().expect("AppWindow");
+        let state = std::rc::Rc::new(std::cell::RefCell::new(market::MarketState::default()));
+        {
+            let mut st = state.borrow_mut();
+            st.ensure_default_volume();
+            st.set_bars(
+                "SAGILITY",
+                "15m",
+                "BSE",
+                vec![
+                    market::MarketBar {
+                        time: "2026-12-07 09:15:00".to_string(),
+                        open: 45.0,
+                        high: 46.0,
+                        low: 44.5,
+                        close: 45.8,
+                        volume: 24150.0,
+                    },
+                    market::MarketBar {
+                        time: "2026-12-07 09:30:00".to_string(),
+                        open: 45.8,
+                        high: 46.5,
+                        low: 45.2,
+                        close: 45.4,
+                        volume: 6600.0,
+                    },
+                ],
+            );
+            st.apply(market::MarketAction::AddIndicator("OBR C1C4".to_string()));
+        }
+
+        let dispatches = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let d_cb = dispatches.clone();
+        let settings_path =
+            std::env::temp_dir().join("vayren_vol_subpane_slint_test_settings.json");
+        let _ = std::fs::remove_file(&settings_path);
+        let writer = ui_settings::SettingsWriter::new(settings_path.clone());
+        wire_market_with_settings(
+            &ui,
+            state.clone(),
+            Rc::new(|_, _| {}),
+            Rc::new(|_| {}),
+            Rc::new(move |wire| d_cb.borrow_mut().push(wire)),
+            Rc::new(|_, _| {}),
+            writer,
+        );
+        apply_market(&ui, &state.borrow());
+
+        assert!(ui.get_market_volume_attached());
+        assert!(ui.get_market_volume_visible());
+        assert_eq!(ui.get_market_volume_pane_height(), 92.0);
+        // Top-left Price overlay bar lists only non-Volume indicators (no duplicate Volume row).
+        use slint::Model;
+        assert_eq!(ui.get_market_overlay_indicator_rows().row_count(), 1);
+        assert_eq!(
+            ui.get_market_overlay_indicator_rows()
+                .row_data(0)
+                .unwrap()
+                .name
+                .as_str(),
+            "OBR C1C4"
+        );
+        assert_eq!(ui.get_market_indicator_rows().row_count(), 2);
+
+        // Drag splitter resize + end queues pane_height override.
+        ui.invoke_market_volume_resize(144.0);
+        assert_eq!(ui.get_market_volume_pane_height(), 144.0);
+        ui.invoke_market_volume_resize_end();
+        assert!(dispatches
+            .borrow()
+            .iter()
+            .any(|w| w == "indicator:params:Vol:{\"pane_height\":144}"));
+
+        // Crosshair over Volume pane syncs X without fake price badge.
+        ui.invoke_market_hover_volume_moved(0.15, 0.5);
+        assert!(ui.get_market_has_hover());
+        assert!(ui.get_market_hover_in_volume());
+        assert!(ui.get_market_hover_price().as_str().is_empty());
+
+        // Hide -> visible=false while attached=true; Remove -> attached=false.
+        ui.invoke_market_toggle_indicator_visible("Vol".into());
+        assert!(ui.get_market_volume_attached());
+        assert!(!ui.get_market_volume_visible());
+        ui.invoke_market_remove_indicator("Vol".into());
+        assert!(!ui.get_market_volume_attached());
+        assert!(!ui.get_market_volume_visible());
+        let _ = std::fs::remove_file(&settings_path);
     }
 }

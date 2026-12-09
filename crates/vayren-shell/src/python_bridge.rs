@@ -14,9 +14,11 @@
 //! never left waiting.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -133,6 +135,14 @@ pub enum BackendCommand {
         /// subsequent fetches; the Python service treats it authoritatively.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restore: Option<serde_json::Value>,
+        /// Fast switch controls: avoid resending 530 watchlist sparklines or
+        /// blocking on full-history strategy compute during phase-1 render.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_symbols: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_strategy: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fast_switch: Option<bool>,
     },
     /// Pure viewport change: recompile the overlay for a new visible bar
     /// window WITHOUT re-sending bars, watchlist quotes or download state.
@@ -197,6 +207,10 @@ pub enum BackendCommand {
         visible_start: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         visible_end: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compact: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fast_switch: Option<bool>,
     },
     GetDownloadSnapshot,
     /// Forward SYSTEM's verified remote broker session to the local worker so
@@ -350,11 +364,42 @@ pub struct ErrorData {
     pub message: String,
 }
 
-/// Python backend process handle.
+enum PendingSink {
+    OneShot(mpsc::Sender<BridgeResult<String>>),
+    Stream(mpsc::Sender<BridgeResult<String>>),
+}
+
+fn splice_req_id(json: &str, req_id: u64) -> String {
+    let trimmed = json.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('{') {
+        format!("{{\"req_id\":{req_id},{rest}")
+    } else {
+        json.to_string()
+    }
+}
+
+fn extract_req_id(line: &str) -> Option<u64> {
+    let idx = line.rfind("\"req_id\"")?;
+    let after_key = line.get(idx + "\"req_id\"".len()..)?;
+    let colon = after_key.find(':')?;
+    let trimmed = after_key.get(colon + 1..)?.trim_start();
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return None;
+    }
+    trimmed[..end].parse::<u64>().ok()
+}
+
+/// Python backend process handle (thread-safe multiplexed stdin/stdout router).
 pub struct PythonBackend {
     process: Arc<Mutex<Child>>,
     stdin: Arc<Mutex<ChildStdin>>,
-    stdout: Arc<Mutex<BufReader<ChildStdout>>>,
+    next_req_id: AtomicU64,
+    waiters: Arc<Mutex<HashMap<u64, PendingSink>>>,
+    default_stream: Arc<Mutex<Option<mpsc::Sender<BridgeResult<String>>>>>,
+    reader_error: Arc<Mutex<Option<String>>>,
 }
 
 impl PythonBackend {
@@ -525,10 +570,97 @@ impl PythonBackend {
 
         match response {
             BackendResponse::Ready { data } => {
+                let waiters: Arc<Mutex<HashMap<u64, PendingSink>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let default_stream: Arc<Mutex<Option<mpsc::Sender<BridgeResult<String>>>>> =
+                    Arc::new(Mutex::new(None));
+                let reader_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                let r_waiters = Arc::clone(&waiters);
+                let r_stream = Arc::clone(&default_stream);
+                let r_err = Arc::clone(&reader_error);
+                let _ = std::thread::Builder::new()
+                    .name("vayren-ipc-reader".to_string())
+                    .spawn(move || {
+                        let Ok(mut guard) = reader.lock() else {
+                            return;
+                        };
+                        let mut buf = String::new();
+                        loop {
+                            buf.clear();
+                            match guard.read_line(&mut buf) {
+                                Ok(0) => {
+                                    let msg = "backend closed the stream".to_string();
+                                    if let Ok(mut err_slot) = r_err.lock() {
+                                        *err_slot = Some(msg.clone());
+                                    }
+                                    if let Ok(mut map) = r_waiters.lock() {
+                                        for (_, sink) in map.drain() {
+                                            let err = Err(bridge_error(&msg));
+                                            let _ = match sink {
+                                                PendingSink::OneShot(tx) => tx.send(err),
+                                                PendingSink::Stream(tx) => tx.send(err),
+                                            };
+                                        }
+                                    }
+                                    if let Ok(mut ds) = r_stream.lock() {
+                                        if let Some(tx) = ds.take() {
+                                            let _ = tx.send(Err(bridge_error(&msg)));
+                                        }
+                                    }
+                                    break;
+                                }
+                                Ok(_) => {
+                                    let line = std::mem::take(&mut buf);
+                                    let is_progress = line.contains("\"lab_progress\"");
+                                    let req_id = extract_req_id(&line);
+                                    if let Some(id) = req_id {
+                                        if let Ok(mut map) = r_waiters.lock() {
+                                            if is_progress {
+                                                if let Some(PendingSink::Stream(tx)) = map.get(&id)
+                                                {
+                                                    let _ = tx.send(Ok(line));
+                                                }
+                                            } else if let Some(sink) = map.remove(&id) {
+                                                let _ = match sink {
+                                                    PendingSink::OneShot(tx) => tx.send(Ok(line)),
+                                                    PendingSink::Stream(tx) => tx.send(Ok(line)),
+                                                };
+                                            }
+                                        }
+                                    } else if is_progress {
+                                        if let Ok(ds) = r_stream.lock() {
+                                            if let Some(ref tx) = *ds {
+                                                let _ = tx.send(Ok(line));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = format!("read: {err}");
+                                    if let Ok(mut err_slot) = r_err.lock() {
+                                        *err_slot = Some(msg.clone());
+                                    }
+                                    if let Ok(mut map) = r_waiters.lock() {
+                                        for (_, sink) in map.drain() {
+                                            let err = Err(bridge_error(&msg));
+                                            let _ = match sink {
+                                                PendingSink::OneShot(tx) => tx.send(err),
+                                                PendingSink::Stream(tx) => tx.send(err),
+                                            };
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
                 let backend = Self {
                     process: Arc::new(Mutex::new(child)),
                     stdin: Arc::new(Mutex::new(stdin)),
-                    stdout: reader,
+                    next_req_id: AtomicU64::new(1),
+                    waiters,
+                    default_stream,
+                    reader_error,
                 };
                 Ok((backend, data))
             }
@@ -540,71 +672,129 @@ impl PythonBackend {
         }
     }
 
-    /// Send a command and wait for the response, under a deadline.
-    ///
-    /// Fail-closed: any error stops the command. A backend that never answers
-    /// is killed by the watchdog and reported as an error — the caller is
-    /// never left blocked on a dead child.
+    /// Send a command and wait for its `req_id`-matched response under a deadline.
     pub fn send_command(&self, command: BackendCommand) -> BridgeResult<BackendResponse> {
-        let json =
+        if let Ok(err) = self.reader_error.lock() {
+            if let Some(ref msg) = *err {
+                return Err(bridge_error(msg));
+            }
+        }
+        let is_shutdown = matches!(command, BackendCommand::Shutdown);
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let raw_json =
             serde_json::to_string(&command).map_err(|e| bridge_error(format!("encode: {e}")))?;
+        let json = splice_req_id(&raw_json, req_id);
 
-        // Write command.
+        let (tx, rx) = mpsc::channel::<BridgeResult<String>>();
+        if !is_shutdown {
+            self.waiters
+                .lock()
+                .map_err(|e| bridge_error(format!("waiter lock: {e}")))?
+                .insert(req_id, PendingSink::OneShot(tx));
+        }
+
         {
             let mut stdin = self
                 .stdin
                 .lock()
                 .map_err(|e| bridge_error(format!("stdin lock: {e}")))?;
-            writeln!(stdin, "{json}").map_err(|e| bridge_error(format!("write: {e}")))?;
-            stdin
-                .flush()
-                .map_err(|e| bridge_error(format!("flush: {e}")))?;
+            if let Err(err) = writeln!(stdin, "{json}").and_then(|()| stdin.flush()) {
+                if let Ok(mut map) = self.waiters.lock() {
+                    map.remove(&req_id);
+                }
+                return Err(bridge_error(format!("write: {err}")));
+            }
         }
 
-        let line = read_line_within(&self.stdout, RESPONSE_TIMEOUT, || {
-            self.kill_child("response timeout")
-        })?;
+        if is_shutdown {
+            return Ok(BackendResponse::SystemSnapshot {
+                data: serde_json::Value::Null,
+            });
+        }
+
+        let line = match rx.recv_timeout(RESPONSE_TIMEOUT) {
+            Ok(res) => res?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut map) = self.waiters.lock() {
+                    map.remove(&req_id);
+                }
+                self.kill_child("response timeout");
+                return Err(bridge_error(format!(
+                    "backend produced no response within {}s — watchdog killed it",
+                    RESPONSE_TIMEOUT.as_secs()
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Ok(mut map) = self.waiters.lock() {
+                    map.remove(&req_id);
+                }
+                return Err(bridge_error("backend reader stopped before responding"));
+            }
+        };
 
         let response: BackendResponse =
             serde_json::from_str(&line).map_err(|e| bridge_error(format!("decode: {e}")))?;
-
         Ok(response)
     }
 
-    /// Send a command that STREAMS while it runs, handing every intermediate
-    /// `lab_progress` message to `on_progress` and returning the terminal
-    /// response.
-    ///
-    /// A 500+ symbol run occupies the backend for minutes; a plain round-trip
-    /// would leave the UI with a dead "RUNNING" and nothing to show. Progress
-    /// is read as it arrives so the screen tracks real completed work. Each
-    /// read carries its own idle deadline, so a run that keeps publishing
-    /// progress is never cut off, while one that goes silent is killed.
+    /// Send a command that STREAMS while it runs without blocking parallel market IPC.
     pub fn send_command_streaming(
         &self,
         command: BackendCommand,
         mut on_progress: impl FnMut(serde_json::Value),
         mut on_error: impl FnMut(String),
     ) -> BridgeResult<BackendResponse> {
-        let json =
+        if let Ok(err) = self.reader_error.lock() {
+            if let Some(ref msg) = *err {
+                return Err(bridge_error(msg));
+            }
+        }
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let raw_json =
             serde_json::to_string(&command).map_err(|e| bridge_error(format!("encode: {e}")))?;
+        let json = splice_req_id(&raw_json, req_id);
+
+        let (tx, rx) = mpsc::channel::<BridgeResult<String>>();
+        {
+            self.waiters
+                .lock()
+                .map_err(|e| bridge_error(format!("waiter lock: {e}")))?
+                .insert(req_id, PendingSink::Stream(tx.clone()));
+            if let Ok(mut ds) = self.default_stream.lock() {
+                *ds = Some(tx);
+            }
+        }
+
         {
             let mut stdin = self
                 .stdin
                 .lock()
                 .map_err(|e| bridge_error(format!("stdin lock: {e}")))?;
-            writeln!(stdin, "{json}").map_err(|e| bridge_error(format!("write: {e}")))?;
-            stdin
-                .flush()
-                .map_err(|e| bridge_error(format!("flush: {e}")))?;
+            if let Err(err) = writeln!(stdin, "{json}").and_then(|()| stdin.flush()) {
+                if let Ok(mut map) = self.waiters.lock() {
+                    map.remove(&req_id);
+                }
+                if let Ok(mut ds) = self.default_stream.lock() {
+                    *ds = None;
+                }
+                return Err(bridge_error(format!("write: {err}")));
+            }
         }
-        loop {
-            let line = read_line_within(&self.stdout, STREAM_IDLE_TIMEOUT, || {
-                self.kill_child("stream idle timeout")
-            })?;
-            // Single parse per line: progress lines carry `"lab_progress"`,
-            // terminal lines parse straight into the response enum — the old
-            // `from_str`→`Value` + `from_value`→`Response` double parse is gone.
+
+        let res = loop {
+            let line = match rx.recv_timeout(STREAM_IDLE_TIMEOUT) {
+                Ok(r) => r?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.kill_child("stream idle timeout");
+                    break Err(bridge_error(format!(
+                        "stream idle for {}s — watchdog killed backend",
+                        STREAM_IDLE_TIMEOUT.as_secs()
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(bridge_error("backend stream disconnected"));
+                }
+            };
             if line.contains("\"lab_progress\"") {
                 let value: serde_json::Value = serde_json::from_str(&line)
                     .map_err(|e| bridge_error(format!("decode: {e}")))?;
@@ -616,8 +806,16 @@ impl PythonBackend {
             }
             let response: BackendResponse =
                 serde_json::from_str(&line).map_err(|e| bridge_error(format!("decode: {e}")))?;
-            return Ok(response);
+            break Ok(response);
+        };
+
+        if let Ok(mut map) = self.waiters.lock() {
+            map.remove(&req_id);
         }
+        if let Ok(mut ds) = self.default_stream.lock() {
+            *ds = None;
+        }
+        res
     }
 
     /// Force-kill the backend child. A kill closes its stdout pipe, which is
@@ -627,89 +825,27 @@ impl PythonBackend {
         if let Ok(mut process) = self.process.lock() {
             match process.kill() {
                 Ok(()) => eprintln!("python bridge: killed backend ({reason})"),
-                // Already exited — nothing to kill, and the pending read will
-                // see EOF on its own.
                 Err(err) => eprintln!("python bridge: kill failed ({reason}): {err}"),
             }
         }
     }
 
-    /// One serialized command round-trip through a shared handle. A poisoned
-    /// mutex means a worker died mid-command — fail closed, never guess.
+    /// Concurrent multiplexed command round-trip through a shared handle.
     pub fn lock_send(
-        backend: &std::sync::Mutex<PythonBackend>,
+        backend: &Arc<PythonBackend>,
         command: BackendCommand,
     ) -> BridgeResult<BackendResponse> {
-        let guard = backend
-            .lock()
-            .map_err(|e| bridge_error(format!("backend lock: {e}")))?;
-        guard.send_command(command)
+        backend.send_command(command)
     }
 
-    /// Streaming round-trip through a shared handle, forwarding every
-    /// intermediate progress event to `on_progress` and malformed progress to
-    /// `on_error`. The outer handle lock is held only to clone the pipe
-    /// handles — never across the line-read loop — so a concurrent cancel can
-    /// still send while a run streams.
+    /// Concurrent multiplexed streaming round-trip through a shared handle.
     pub fn lock_send_streaming(
-        backend: &std::sync::Mutex<PythonBackend>,
+        backend: &Arc<PythonBackend>,
         command: BackendCommand,
         on_progress: impl FnMut(serde_json::Value),
         on_error: impl FnMut(String),
     ) -> BridgeResult<BackendResponse> {
-        // Clone the pipe handles under a brief lock, then stream lock-free.
-        let (stdin, stdout, process) = {
-            let guard = backend
-                .lock()
-                .map_err(|e| bridge_error(format!("backend lock: {e}")))?;
-            (
-                Arc::clone(&guard.stdin),
-                Arc::clone(&guard.stdout),
-                Arc::clone(&guard.process),
-            )
-        };
-        let json =
-            serde_json::to_string(&command).map_err(|e| bridge_error(format!("encode: {e}")))?;
-        {
-            let mut stdin = stdin
-                .lock()
-                .map_err(|e| bridge_error(format!("stdin lock: {e}")))?;
-            writeln!(stdin, "{json}").map_err(|e| bridge_error(format!("write: {e}")))?;
-            stdin
-                .flush()
-                .map_err(|e| bridge_error(format!("flush: {e}")))?;
-        }
-        Self::stream_lines(&stdout, &process, on_progress, on_error)
-    }
-
-    /// Line-read loop over already-cloned pipe handles (outer lock released).
-    fn stream_lines(
-        stdout: &Arc<Mutex<BufReader<ChildStdout>>>,
-        process: &Arc<Mutex<Child>>,
-        mut on_progress: impl FnMut(serde_json::Value),
-        mut on_error: impl FnMut(String),
-    ) -> BridgeResult<BackendResponse> {
-        loop {
-            let process_kill = Arc::clone(process);
-            let line = read_line_within(stdout, STREAM_IDLE_TIMEOUT, move || {
-                if let Ok(mut child) = process_kill.lock() {
-                    let _ = child.kill();
-                }
-                eprintln!("python bridge: killed backend (stream idle timeout)");
-            })?;
-            if line.contains("\"lab_progress\"") {
-                let value: serde_json::Value = serde_json::from_str(&line)
-                    .map_err(|e| bridge_error(format!("decode: {e}")))?;
-                match value.get("data") {
-                    Some(data) => on_progress(data.clone()),
-                    None => on_error("lab_progress without data".to_string()),
-                }
-                continue;
-            }
-            let response: BackendResponse =
-                serde_json::from_str(&line).map_err(|e| bridge_error(format!("decode: {e}")))?;
-            return Ok(response);
-        }
+        backend.send_command_streaming(command, on_progress, on_error)
     }
 
     /// Shut the backend down gracefully, then FORCE it down if it hangs.
@@ -806,6 +942,9 @@ mod tests {
             timeframe: None,
             limit: Some(150),
             restore: None,
+            include_symbols: None,
+            include_strategy: None,
+            fast_switch: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(
@@ -1179,6 +1318,8 @@ mod tests {
             restore: None,
             visible_start: None,
             visible_end: None,
+            compact: None,
+            fast_switch: None,
         };
         let raw = serde_json::to_value(&cmd).expect("serialize");
         assert_eq!(raw["type"], "market_action");

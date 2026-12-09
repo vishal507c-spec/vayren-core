@@ -1202,6 +1202,28 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
     requested_windows: list[tuple[str, datetime, datetime]] = []
     first_chunk_committed = threading.Event()
 
+    def _slot_at_or_after(dt: datetime, window_end: datetime) -> datetime:
+        # A real broker returns candles inside the requested window at valid
+        # closed 15m session slots on trading days. Chunk starts can sit a
+        # few minutes past a slot (segment chaining) or on a weekend/holiday,
+        # so return the first allowed slot at/after ``dt`` within the window
+        # instead of a bar the engine's exact-slot filter (correctly) drops.
+        from datetime import timedelta
+
+        from data import candle_store
+
+        day = dt.date()
+        for offset in range(12):
+            cur = day + timedelta(days=offset)
+            for stamp in candle_store.allowed_closed_15m_slots_for_day(cur, now_ist=window_end):
+                slot = datetime.strptime(str(stamp), "%Y-%m-%d %H:%M:%S")
+                if dt <= slot <= window_end:
+                    return slot
+        mins = dt.hour * 60 + dt.minute
+        rem = (mins - 555) % 15
+        out = dt + timedelta(minutes=(15 - rem) % 15)
+        return out.replace(second=0, microsecond=0)
+
     class _StepAdapter:
         def resolve_nse_symbols(self, symbols):
             return [
@@ -1221,7 +1243,7 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
                 first_chunk_committed.set()
                 return [
                     {
-                        "date": start.replace(hour=9, minute=15, second=0, microsecond=0),
+                        "date": _slot_at_or_after(start, end),
                         "open": 50.0,
                         "high": 52.0,
                         "low": 49.0,
@@ -1233,7 +1255,7 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
             bar_day = end.replace(hour=15, minute=15, second=0, microsecond=0)
             return [
                 {
-                    "date": start.replace(hour=9, minute=15, second=0, microsecond=0),
+                    "date": _slot_at_or_after(start, end),
                     "open": 51.0,
                     "high": 53.0,
                     "low": 50.0,

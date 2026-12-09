@@ -162,3 +162,37 @@ def test_quotes_and_ranges(store: Path) -> None:
     assert quotes["ZZZ"].price is None
     assert quotes["ZZZ"].trend == ()
     assert service.date_range("AAA") == ("2026-01-05", "2026-01-05")
+
+
+def test_wal_revision_invalidates_get_bars_cache(tmp_path: Path) -> None:
+    db_path = tmp_path / "WALSYM.db"
+    con = sqlite3.connect(db_path)
+    con.execute("PRAGMA journal_mode=WAL;")
+    con.execute("PRAGMA wal_autocheckpoint=0;")
+    con.execute(
+        "CREATE TABLE ohlcv "
+        "(candle_time TEXT PRIMARY KEY, open REAL, high REAL, low REAL, close REAL, volume INTEGER)"
+    )
+    con.execute("INSERT INTO ohlcv VALUES ('2026-12-07 09:15:00', 100.0, 102.0, 99.0, 101.0, 500)")
+    con.execute("INSERT INTO ohlcv VALUES ('2026-12-07 09:30:00', 101.0, 103.0, 100.0, 102.0, 600)")
+    con.commit()
+    con.close()
+
+    service = MarketDataService(tmp_path)
+    bars1 = service.get_bars("WALSYM", "15m", limit=10)
+    assert len(bars1) == 2
+    assert bars1[-1].close == 102.0
+
+    # Commit another row inside WAL without checkpointing: cache MUST see the new WAL rev.
+    wcon = sqlite3.connect(db_path)
+    wcon.execute("PRAGMA wal_autocheckpoint=0;")
+    wcon.execute(
+        "INSERT INTO ohlcv VALUES ('2026-12-07 09:45:00', 102.0, 105.0, 101.5, 104.5, 900)"
+    )
+    wcon.commit()
+    wcon.close()
+
+    bars2 = service.get_bars("WALSYM", "15m", limit=10)
+    assert len(bars2) == 3
+    assert bars2[-1].close == 104.5
+    assert bars2[-1].volume == 900

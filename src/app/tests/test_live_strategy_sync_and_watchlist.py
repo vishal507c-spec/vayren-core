@@ -336,3 +336,228 @@ def test_9_restore_config_auto_seeds_missing_universe_store(dirs: tuple[str, str
     assert "no symbols selected (pick from Market Watchlist)" not in (
         snap.get("start_blockers") or []
     )
+
+
+def test_10_jindworld_removed_from_obr_c1c4_live_universe_only(
+    dirs: tuple[str, str],
+) -> None:
+    """Excluding JINDWORLD from OBR C1C4 LIVE keeps 21 stocks, audit & 22 collector."""
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.services.candle_sync_client_service import (
+        load_collector_selection,
+        save_collector_selection,
+    )
+    from strategy.registry import OBR_C1C4_SYMBOLS
+
+    assert "NSE:JINDWORLD" in OBR_C1C4_SYMBOLS
+    symbols_21 = tuple(s for s in OBR_C1C4_SYMBOLS if s != "NSE:JINDWORLD")
+    assert len(symbols_21) == 21
+
+    data_dir = Path(dirs[0])
+    live_dir = data_dir / "live"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    _deploy(dirs, "OBR C1C4", list(symbols_21))
+
+    # Pre-existing session with JINDWORLD reject audit preserved & zero open exposure.
+    reject_order = {
+        "client_order_id": "obr-c1c4:1.0:3:1:20261207:NSE:JINDWORLD:o1",
+        "intent_id": "obr-c1c4:1.0:3:1:20261207:NSE:JINDWORLD",
+        "symbol": "NSE:JINDWORLD",
+        "side": "SELL",
+        "quantity": 2.0,
+        "order_type": "LIMIT",
+        "limit_price": 35.83,
+        "state": "REJECTED",
+        "filled_qty": 0.0,
+        "avg_fill_price": None,
+        "broker_order_id": None,
+        "reason": (
+            "venue error: RED:RULE:{Allowed Basket}in Basket NSE.MIS.NSE_MIS_BASKET "
+            "for JINDWORLD-EQ for C-XV29244 [FYERS_RISK_CUG]"
+        ),
+        "history": [
+            ["CREATED", "2026-12-07T05:45:10+00:00"],
+            ["REJECTED", "2026-12-07T05:45:12+00:00"],
+        ],
+        "session_date": "2026-12-07",
+    }
+    (live_dir / "live_session.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "strategy_name": "OBR C1C4",
+                    "symbols": list(symbols_21),
+                    "timeframe": "30m",
+                    "mode": "LIVE",
+                    "quantity": 1.0,
+                    "capital": 1000000.0,
+                },
+                "desired_state": {
+                    "status": "STOPPED",
+                    "armed": False,
+                    "mode": "LIVE",
+                    "strategy_name": "OBR C1C4",
+                    "symbols": list(symbols_21),
+                    "timeframe": "30m",
+                },
+                "checkpoints": {
+                    "NSE:JINDWORLD": {
+                        "mode": "LIVE",
+                        "session_date": "2026-12-07",
+                        "positions": [],
+                        "engine": {"orders": [reject_order]},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Restart simulation (new LiveTradingService instance) + refresh action.
+    restarted = LiveTradingService(dirs[0], dirs[1])
+    assert len(restarted.available_symbols("OBR C1C4")) == 21
+    assert "NSE:JINDWORLD" not in restarted.available_symbols("OBR C1C4")
+    assert len(restarted.config.symbols) == 21
+    assert "NSE:JINDWORLD" not in restarted.config.symbols
+
+    snap = restarted.snapshot()
+    assert len(snap["available_symbols"]) == 21
+    assert len(snap["selected_symbols"]) == 21
+    assert "NSE:JINDWORLD" not in snap["available_symbols"]
+    assert "NSE:JINDWORLD" not in snap["selected_symbols"]
+    assert snap["reconciliation"]["status"] == "SYNCED"
+    assert snap["reconciliation"]["blocks_live"] is False
+    jw_orders = [o for o in snap["orders"] if o.get("symbol") == "NSE:JINDWORLD"]
+    assert len(jw_orders) == 1 and jw_orders[0]["status"] == "REJECTED"
+    assert "NSE_MIS_BASKET" in jw_orders[0]["reason"]
+
+    # Refresh re-reads strategy_universes.json and keeps 21 symbols.
+    headless._TRADING_SERVICES.clear()
+    try:
+        ref_snap = headless._live_action(dirs[0], dirs[1], {"action": "refresh"})
+        assert len(ref_snap["available_symbols"]) == 21
+        assert len(ref_snap["selected_symbols"]) == 21
+        assert "NSE:JINDWORLD" not in ref_snap["selected_symbols"]
+    finally:
+        headless._TRADING_SERVICES.clear()
+
+    # Running LIVE session build creates sessions ONLY for the 21 symbols, never JINDWORLD.
+    from broker.capabilities import CapabilitySet, Caps, Domain
+    from broker.faces import FactoryPlugin
+    from broker.registry import BrokerRecord, default_registry
+    from market import Bar
+
+    class _StubTradingFace:
+        name = "test-live-excl"
+        capabilities = ("orders.market", "account.funds")
+        connected = True
+
+        def connect(self) -> None:
+            pass
+
+        def disconnect(self) -> None:
+            pass
+
+        def health(self) -> tuple[bool, str]:
+            return (True, "ok")
+
+        def funds(self) -> dict[str, object]:
+            return {"available": 10_000.0, "used": 0.0, "equity": 10_000.0}
+
+        def account(self) -> dict[str, object]:
+            return {"equity": 10_000.0, "account_id": "XV29244"}
+
+        def place_order(self, plan: object, client_order_id: str) -> str:
+            _ = plan, client_order_id
+            return "BROKER-1"
+
+        def cancel_order(self, broker_order_id: str) -> bool:
+            _ = broker_order_id
+            return False
+
+        def modify_order(self, broker_order_id: str, quantity=None, price=None) -> bool:
+            _ = broker_order_id, quantity, price
+            return False
+
+        def stream_events(self) -> tuple[object, ...]:
+            return ()
+
+        def on_market_price(self, symbol: str, price: float, timestamp: str) -> None:
+            _ = symbol, price, timestamp
+
+        def reference_spread(self, symbol: str) -> float | None:
+            _ = symbol
+            return 0.0
+
+        def positions(self) -> list[object]:
+            return []
+
+        def open_orders(self) -> list[object]:
+            return []
+
+    bar = Bar("KAYNES", 100.0, 101.0, 99.0, 100.5, 1000, "2026-12-07 14:45:00", "30m")
+    restarted._repository = SimpleNamespace(  # type: ignore[assignment]
+        list_symbols=lambda: [s.split(":")[-1] for s in OBR_C1C4_SYMBOLS],
+        detect_timeframes=lambda _s: ("30m",),
+        get_candles_timeframe=lambda _s, _tf, _n: [bar],
+        store_fingerprint=lambda _s: (1, 1),
+    )
+    registry = default_registry()
+    if "test-live-excl" in registry:
+        registry.unregister("test-live-excl")
+    registry.register(
+        BrokerRecord(
+            name="test-live-excl",
+            display_name="test-live-excl",
+            plugin=FactoryPlugin(
+                name="test-live-excl",
+                display_name="test-live-excl",
+                factories={Domain.TRADING: _StubTradingFace},
+                capabilities=CapabilitySet(
+                    domains=(Domain.TRADING,), items=frozenset([Caps.ORDERS_MARKET])
+                ),
+            ),
+            capabilities=CapabilitySet(
+                domains=(Domain.TRADING,), items=frozenset([Caps.ORDERS_MARKET])
+            ),
+            faces=(Domain.TRADING,),
+        )
+    )
+    try:
+        with (
+            patch.object(restarted, "validate", return_value=()),
+            patch.object(restarted, "_resolve_live_venue_id", return_value="test-live-excl"),
+            patch.object(restarted, "_probe_live_venue", return_value={}),
+            patch(
+                "app.services.session_recovery.fetch_and_validate_session_candles",
+                return_value=((), SimpleNamespace(status="OK")),
+            ),
+            patch.object(
+                restarted,
+                "_collect_session_recon_and_state",
+                wraps=restarted._collect_session_recon_and_state,
+            ),
+        ):
+            ok, reasons = restarted.start(confirmed=True)
+        assert ok is True, f"unexpected start failure: {reasons}"
+        try:
+            assert len(restarted._sessions) == 21
+            assert set(restarted._sessions.keys()) == set(symbols_21)
+            assert "NSE:JINDWORLD" not in restarted._sessions
+        finally:
+            restarted.stop()
+    finally:
+        if "test-live-excl" in registry:
+            registry.unregister("test-live-excl")
+
+    # Candle collector selection retains all 22 stocks including JINDWORLD.
+    clean_22 = [s.split(":")[-1] for s in OBR_C1C4_SYMBOLS]
+    saved_sel = save_collector_selection(data_dir, clean_22, source="test:22")
+    loaded_sel = load_collector_selection(data_dir)
+    assert loaded_sel is not None
+    assert len(saved_sel.symbols) == 22
+    assert len(loaded_sel.symbols) == 22
+    assert "JINDWORLD" in loaded_sel.symbols

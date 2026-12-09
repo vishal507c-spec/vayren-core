@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::window_geometry::SavedWindow;
+
 /// MARKET chart timeframes the desktop client persists and restores. Same
 /// set the backend `available_timeframes` list offers; an unsupported saved
 /// value falls back to the backend default (see [`UiSettings::load`]).
@@ -20,7 +22,27 @@ pub const SUPPORTED_MARKET_TIMEFRAMES: [&str; 7] = ["15m", "30m", "45m", "1h", "
 
 /// Current MARKET chart settings schema. Older/missing versions migrate to
 /// this; newer versions are preserved untouched and only known fields restore.
-pub const MARKET_CHART_SCHEMA_VERSION: u32 = 1;
+pub const MARKET_CHART_SCHEMA_VERSION: u32 = 2;
+
+pub fn default_volume_indicator(order: i32) -> SavedIndicator {
+    SavedIndicator {
+        id: "volume".to_string(),
+        name: "Vol".to_string(),
+        visible: true,
+        order,
+        parameters: BTreeMap::from([
+            ("bar_opacity".to_string(), 85.0),
+            ("ma_length".to_string(), 0.0),
+            ("pane_height".to_string(), 92.0),
+        ]),
+        extra: BTreeMap::new(),
+    }
+}
+
+fn is_volume_key(id: &str, name: &str) -> bool {
+    let raw = if id.is_empty() { name } else { id };
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "volume" | "vol")
+}
 
 fn default_true() -> bool {
     true
@@ -80,6 +102,10 @@ pub struct SavedViewport {
     pub count: usize,
     #[serde(default = "default_true")]
     pub follow_latest: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub timeframe: String,
 }
 
 impl Default for SavedViewport {
@@ -88,6 +114,8 @@ impl Default for SavedViewport {
             first: 0.0,
             count: default_viewport_count(),
             follow_latest: true,
+            symbol: String::new(),
+            timeframe: String::new(),
         }
     }
 }
@@ -170,6 +198,10 @@ pub struct UiSettings {
     /// Versioned MARKET chart preferences (indicators, layout, viewport, tab).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_chart: Option<MarketChartSettings>,
+    /// Last normal window bounds + maximize state. `None` = first launch
+    /// (open maximized) or geometry that failed validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<SavedWindow>,
     /// Preserve any unrecognized or legacy fields on disk so saving never strips user data.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -273,6 +305,7 @@ impl UiSettings {
             }
         }
         self.pinned_symbols = dedupe_symbols(pins);
+        self.window = self.window.take().and_then(SavedWindow::normalized);
         self.normalize_market_chart();
     }
 
@@ -282,15 +315,22 @@ impl UiSettings {
         let Some(chart) = self.market_chart.as_mut() else {
             return;
         };
-        if chart.schema_version == 0 {
+        let raw_version = chart.schema_version;
+        if chart.schema_version < MARKET_CHART_SCHEMA_VERSION {
             chart.schema_version = MARKET_CHART_SCHEMA_VERSION;
         }
 
         let mut seen = HashSet::new();
         let mut clean = Vec::new();
+        let mut has_volume = false;
         for mut row in std::mem::take(&mut chart.indicators) {
             row.id = row.id.trim().to_string();
             row.name = row.name.trim().to_string();
+            if is_volume_key(&row.id, &row.name) {
+                row.id = "volume".to_string();
+                row.name = "Vol".to_string();
+                has_volume = true;
+            }
             let key = if row.id.is_empty() {
                 row.name.to_ascii_lowercase()
             } else {
@@ -310,6 +350,14 @@ impl UiSettings {
             // Array order is the single source of truth for display order.
             row.order = clean.len() as i32;
             clean.push(row);
+        }
+        // Migrate every legacy chart (schema_version < 2): Volume was always
+        // implicitly shown there, so a default attached Volume is seeded once
+        // on upgrade. On schema_version >= 2 a missing Volume row means the
+        // user explicitly removed it — never resurrect it on restart.
+        let should_seed_volume = !has_volume && raw_version < MARKET_CHART_SCHEMA_VERSION;
+        if should_seed_volume {
+            clean.push(default_volume_indicator(clean.len() as i32));
         }
         chart.indicators = clean;
 
@@ -457,11 +505,17 @@ pub struct SettingsWriter {
     inner: std::rc::Rc<SettingsWriterInner>,
 }
 
+enum WriterJob {
+    Save(PathBuf, UiSettings),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
 struct SettingsWriterInner {
     path: PathBuf,
     base: std::cell::RefCell<Option<UiSettings>>,
     pending: std::cell::RefCell<Option<UiSettings>>,
     timer: slint::Timer,
+    tx: std::sync::mpsc::Sender<WriterJob>,
 }
 
 impl SettingsWriter {
@@ -470,12 +524,43 @@ impl SettingsWriter {
     }
 
     pub fn with_base(path: PathBuf, base: Option<UiSettings>) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<WriterJob>();
+        let _ = std::thread::Builder::new()
+            .name("vayren-ui-settings".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        WriterJob::Save(mut target, mut settings) => {
+                            let mut flush_acks = Vec::new();
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    WriterJob::Save(p, s) => {
+                                        target = p;
+                                        settings = s;
+                                    }
+                                    WriterJob::Flush(ack) => flush_acks.push(ack),
+                                }
+                            }
+                            if let Err(err) = settings.save_atomic(&target) {
+                                eprintln!("Failed to persist UI settings: {err}");
+                            }
+                            for ack in flush_acks {
+                                let _ = ack.send(());
+                            }
+                        }
+                        WriterJob::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
         Self {
             inner: std::rc::Rc::new(SettingsWriterInner {
                 path,
                 base: std::cell::RefCell::new(base),
                 pending: std::cell::RefCell::new(None),
                 timer: slint::Timer::default(),
+                tx,
             }),
         }
     }
@@ -490,26 +575,36 @@ impl SettingsWriter {
         loaded
     }
 
-    /// Replace the cached base and schedule a trailing save.
+    /// Replace the cached base and schedule a trailing asynchronous save.
     pub fn store(&self, settings: UiSettings) {
         *self.inner.base.borrow_mut() = Some(settings.clone());
         *self.inner.pending.borrow_mut() = Some(settings);
         let pending = self.inner.pending.clone();
         let path = self.inner.path.clone();
+        let tx = self.inner.tx.clone();
         self.inner.timer.start(
             slint::TimerMode::SingleShot,
             Duration::from_millis(300),
             move || {
                 if let Some(settings) = pending.borrow_mut().take() {
-                    if let Err(err) = settings.save_atomic(&path) {
-                        eprintln!("Failed to persist UI settings: {err}");
-                    }
+                    let _ = tx.send(WriterJob::Save(path.clone(), settings));
                 }
             },
         );
     }
 
-    /// Immediate durable save (critical indicator/watchlist mutations).
+    /// Enqueue immediate background write without blocking the Slint UI thread.
+    pub fn store_async(&self, settings: UiSettings) {
+        self.inner.timer.stop();
+        *self.inner.base.borrow_mut() = Some(settings.clone());
+        *self.inner.pending.borrow_mut() = None;
+        let _ = self
+            .inner
+            .tx
+            .send(WriterJob::Save(self.inner.path.clone(), settings));
+    }
+
+    /// Immediate durable synchronous save (tests and critical exit points).
     pub fn store_now(&self, settings: UiSettings) {
         self.inner.timer.stop();
         *self.inner.base.borrow_mut() = Some(settings.clone());
@@ -523,9 +618,14 @@ impl SettingsWriter {
     pub fn flush(&self) {
         self.inner.timer.stop();
         if let Some(settings) = self.inner.pending.borrow_mut().take() {
-            if let Err(err) = settings.save_atomic(&self.inner.path) {
-                eprintln!("Failed to flush UI settings: {err}");
-            }
+            let _ = self
+                .inner
+                .tx
+                .send(WriterJob::Save(self.inner.path.clone(), settings));
+        }
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        if self.inner.tx.send(WriterJob::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
         }
     }
 
@@ -622,6 +722,55 @@ mod tests {
     }
 
     #[test]
+    fn window_bounds_roundtrip_and_legacy_files_mean_first_launch() {
+        let path = test_path("window-bounds");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+        fs::write(&path, r#"{"chart_timeframe":"1D"}"#).unwrap();
+        let legacy = UiSettings::load(&path);
+        assert!(
+            legacy.window.is_none(),
+            "settings written before window persistence start maximized"
+        );
+
+        let mut settings = legacy;
+        let bounds = SavedWindow {
+            x: 100,
+            y: 40,
+            width: 1200,
+            height: 760,
+            maximized: true,
+            scale_factor: 1.25,
+        };
+        settings.window = Some(bounds);
+        settings.save_atomic(&path).unwrap();
+        assert_eq!(UiSettings::load(&path).window, Some(bounds));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+    }
+
+    #[test]
+    fn invalid_saved_window_bounds_are_dropped() {
+        let path = test_path("window-invalid");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+        fs::write(
+            &path,
+            r#"{"window":{"x":10,"y":10,"width":0,"height":700,"maximized":true,"scale_factor":1.0}}"#,
+        )
+        .unwrap();
+        assert!(UiSettings::load(&path).window.is_none());
+        fs::write(
+            &path,
+            r#"{"window":{"x":10,"y":10,"width":1100,"height":700,"scale_factor":0.0}}"#,
+        )
+        .unwrap();
+        assert!(UiSettings::load(&path).window.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+    }
+
+    #[test]
     fn invalid_or_garbage_files_fall_back_to_default() {
         let path = test_path("invalid");
         let _ = fs::remove_file(&path);
@@ -679,6 +828,7 @@ mod tests {
                 first: 42.5,
                 count: 180,
                 follow_latest: false,
+                ..Default::default()
             }),
             last_screen: Some("chart".to_string()),
             extra: BTreeMap::from([("future".to_string(), serde_json::json!({"x": 1}))]),
@@ -727,11 +877,17 @@ mod tests {
         let loaded = UiSettings::load(&path);
         let chart = loaded.market_chart.expect("legacy chart section migrates");
         assert_eq!(chart.schema_version, MARKET_CHART_SCHEMA_VERSION);
-        assert_eq!(chart.indicators.len(), 2, "duplicate canonical id dropped");
+        assert_eq!(
+            chart.indicators.len(),
+            3,
+            "duplicate canonical id dropped; legacy v0 seeds the once-implicit Volume"
+        );
         assert_eq!(chart.indicators[0].id, "OBR_C1C4");
         assert_eq!(chart.indicators[0].order, 0);
         assert_eq!(chart.indicators[1].name, "SMA");
         assert_eq!(chart.indicators[1].order, 1);
+        assert_eq!(chart.indicators[2].id, "volume");
+        assert_eq!(chart.indicators[2].order, 2);
         assert_eq!(chart.scale_mode.as_deref(), Some("log"));
         assert_eq!(chart.viewport.as_ref().map(|v| v.first), Some(0.0));
         assert_eq!(chart.viewport.as_ref().map(|v| v.count), Some(10));
@@ -824,6 +980,7 @@ mod tests {
                 first: f64::NAN,
                 count: 0,
                 follow_latest: true,
+                ..Default::default()
             }),
             last_screen: Some("nope".to_string()),
             extra: BTreeMap::new(),
@@ -961,5 +1118,97 @@ mod tests {
             Some(&serde_json::Value::Bool(true))
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn volume_migration_seeds_v1_once_and_never_resurrects_v2_removal() {
+        let path = test_path("volume-migration");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
+
+        // Legacy schema_version: 1 without Volume migrates to v2 with default Volume attached.
+        fs::write(
+            &path,
+            r#"{
+  "selected_symbol": "IFCI",
+  "market_chart": {
+    "schema_version": 1,
+    "scale_mode": "log"
+  }
+}"#,
+        )
+        .unwrap();
+        let migrated = UiSettings::load(&path);
+        let chart = migrated.market_chart.as_ref().expect("migrated chart");
+        assert_eq!(chart.schema_version, MARKET_CHART_SCHEMA_VERSION);
+        assert_eq!(chart.indicators.len(), 1);
+        assert_eq!(chart.indicators[0].id, "volume");
+        assert_eq!(chart.indicators[0].name, "Vol");
+        assert!(chart.indicators[0].visible);
+        assert_eq!(
+            chart.indicators[0].parameters.get("pane_height"),
+            Some(&92.0)
+        );
+
+        // Deduplicates "Vol" / "volume" aliases during normalization.
+        fs::write(
+            &path,
+            r#"{
+  "market_chart": {
+    "schema_version": 2,
+    "indicators": [
+      { "id": "volume", "name": "Volume", "visible": false, "parameters": { "pane_height": 124 } },
+      { "name": "Vol", "visible": true }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let deduped = UiSettings::load(&path);
+        let dchart = deduped.market_chart.as_ref().expect("deduped chart");
+        assert_eq!(dchart.indicators.len(), 1);
+        assert_eq!(dchart.indicators[0].id, "volume");
+        assert_eq!(dchart.indicators[0].name, "Vol");
+        assert!(!dchart.indicators[0].visible);
+        assert_eq!(
+            dchart.indicators[0].parameters.get("pane_height"),
+            Some(&124.0)
+        );
+
+        // Explicit removal on schema_version: 2 persists as empty and stays removed across reopen.
+        let mut removed = deduped;
+        removed.market_chart.as_mut().unwrap().indicators.clear();
+        removed.save_atomic(&path).unwrap();
+        let reopened = UiSettings::load(&path);
+        let rchart = reopened.market_chart.as_ref().expect("reopened v2 chart");
+        assert_eq!(rchart.schema_version, 2);
+        assert!(
+            rchart.indicators.is_empty(),
+            "removed Volume must never come back on restart"
+        );
+
+        // Legacy pre-version (v0) chart WITH other indicators still seeds the
+        // once-implicit Volume exactly once.
+        fs::write(
+            &path,
+            r#"{
+  "market_chart": {
+    "indicators": [
+      { "name": "SMA", "visible": true, "parameters": { "period": 20 } }
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let v0 = UiSettings::load(&path);
+        let v0chart = v0.market_chart.as_ref().expect("v0 chart migrates");
+        assert_eq!(v0chart.schema_version, MARKET_CHART_SCHEMA_VERSION);
+        assert_eq!(v0chart.indicators.len(), 2);
+        assert_eq!(v0chart.indicators[0].name, "SMA");
+        assert_eq!(v0chart.indicators[1].id, "volume");
+        assert!(v0chart.indicators[1].visible);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(backup_path(&path));
     }
 }

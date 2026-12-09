@@ -380,6 +380,7 @@ class HistoricalDownloadService:
         self._coverage_key: tuple[Any, ...] | None = None
         self._coverage_seq = 0
         self._coverage_timer: threading.Timer | None = None
+        self._coverage_scanning = False
         # Continuity protection: an intervening gap between verified saved data
         # and the requested start must be approved explicitly before download.
         self._continuity: dict[str, Any] | None = None
@@ -655,30 +656,73 @@ class HistoricalDownloadService:
         self._last_activity_mono = time.monotonic()
         self._last_activity_at = datetime.now().strftime("%H:%M:%S IST")
 
-    def _schedule_coverage(self, delay: float = 0.12) -> None:
+    def _schedule_coverage(self, delay: float = 0.12, *, probe: bool = True) -> None:
         """Debounce a background coverage refresh (never blocks the command loop)."""
         with self._lock:
             self._coverage_seq += 1
             seq = self._coverage_seq
+            self._coverage_scanning = True
             if self._coverage_timer is not None:
                 self._coverage_timer.cancel()
-            timer = threading.Timer(delay, self._run_scheduled_coverage, args=(seq,))
+            timer = threading.Timer(delay, self._run_scheduled_coverage, args=(seq, probe))
             timer.daemon = True
             self._coverage_timer = timer
             timer.start()
 
-    def _run_scheduled_coverage(self, seq: int) -> None:
+    def _run_scheduled_coverage(self, seq: int, probe: bool = True) -> None:
         with self._lock:
             if seq != self._coverage_seq or self._busy:
+                if seq == self._coverage_seq:
+                    self._coverage_scanning = False
                 return
             # A late refresh must never repaint a terminal run (failed,
             # partial, completed, cancelled) or a pending continuity proposal.
             if self._run_state != "IDLE":
+                self._coverage_scanning = False
                 return
             if not self._selected:
+                self._coverage_scanning = False
+                return
+            gen = self._selection_generation
+            probe_symbol = self._selected[0]
+        try:
+            # Never hold self._lock across broker status checks or multi-year
+            # SQLite scans — otherwise UI snapshots and clicks freeze.
+            self.refresh_broker_state()
+            cap = self._resolve_capability(allow_network_probe=False, probe_symbol=probe_symbol)
+            cov = self._collect_selection_coverage(cap=cap)
+        except Exception as exc:  # coverage must never kill the worker
+            with self._lock:
+                if seq == self._coverage_seq:
+                    self._coverage_scanning = False
+                self._note(f"Coverage refresh failed: {exc}")
+            return
+        with self._lock:
+            if seq == self._coverage_seq:
+                self._coverage_scanning = False
+            if (
+                seq != self._coverage_seq
+                or gen != self._selection_generation
+                or self._busy
+                or self._run_state != "IDLE"
+                or not self._selected
+            ):
                 return
             try:
-                self._populate_coverage_status()
+                self._project_coverage_locked(cap, probe=probe, cov=cov)
+                if (
+                    probe
+                    and not bool(getattr(cap, "proven", False))
+                    and not self._broker_probe_pending
+                ):
+                    self._broker_probe_pending = True
+                    thread = threading.Thread(
+                        target=self._probe_coverage_capability,
+                        args=(probe_symbol, self._selection_generation),
+                        name="historical-download-coverage-probe",
+                        daemon=True,
+                    )
+                    thread.start()
             except Exception as exc:  # coverage must never kill the worker
                 self._note(f"Coverage refresh failed: {exc}")
 
@@ -748,7 +792,7 @@ class HistoricalDownloadService:
         self._candle_symbols_cache = (now, found)
         return found
 
-    def _connected_broker(self) -> str:
+    def _connected_broker(self, *, allow_remote: bool = True) -> str:
         """Resolve the authoritative SYSTEM broker (local first, then EC2 proxy)."""
         local_err: RuntimeError | None = None
         manager = self._broker_manager
@@ -786,22 +830,30 @@ class HistoricalDownloadService:
             except Exception:
                 local_err = RuntimeError("Connect broker in SYSTEM — broker state unavailable")
 
-        remote_id, remote_err = broker_adapter.remote_broker_status()
+        remote_id, remote_err = broker_adapter.remote_broker_status(allow_network=allow_remote)
         if remote_id:
             self._broker_is_remote = True
             return remote_id
+        if not allow_remote:
+            if self._broker_is_remote and self._broker_id:
+                return self._broker_id
+            if local_err is not None:
+                raise local_err
+            raise RuntimeError("Connect broker in SYSTEM")
         self._broker_is_remote = False
         if remote_err:
             raise RuntimeError(remote_err)
         assert local_err is not None
         raise local_err
 
-    def refresh_broker_state(self) -> str:
+    def refresh_broker_state(self, *, allow_remote: bool = True) -> str:
         """Re-read SYSTEM on every snapshot so a switch/disconnect is visible."""
         try:
-            broker_id = self._connected_broker()
+            broker_id = self._connected_broker(allow_remote=allow_remote)
         except RuntimeError as exc:
             with self._lock:
+                if not allow_remote and self._broker_is_remote and self._broker_id:
+                    return self._broker_id
                 self._broker_id = ""
                 self._broker_block = str(exc)
             return ""
@@ -1145,6 +1197,7 @@ class HistoricalDownloadService:
                 requested_from=req_from,
                 requested_to=req_to,
                 probe_symbol=probe_symbol,
+                allow_network_probe=False,
             )
             self._last_capability = (bid, self._interval, cap)
             if cap.proven:
@@ -2522,12 +2575,11 @@ class HistoricalDownloadService:
             active = payload.get("active_watchlist") if isinstance(payload, dict) else None
             if isinstance(entries, list):
                 self.sync_watchlists(active, entries, preserve_custom=False)
-                self._schedule_coverage()
             return {"ok": True}
         if wire == "dl:refresh":
             self.refresh_universe_from_catalog()
             self.refresh_broker_state()
-            self._schedule_coverage()
+            self._schedule_coverage(delay=0.05, probe=False)
             return {"ok": True}
         if wire == "dl:log-clear":
             with self._lock:
@@ -3200,7 +3252,7 @@ class HistoricalDownloadService:
             "exclusion_notice": "",
         }
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, *, fast: bool = False) -> dict[str, Any]:
         with self._lock:
             status = dict(self._status)
             universe = list(self._universe)
@@ -3227,6 +3279,8 @@ class HistoricalDownloadService:
                     active_job or self._coverage_key == cov_key
                 ):
                     cov = self._last_coverage
+                elif fast:
+                    cov = None
                 else:
                     cov = self._collect_selection_coverage()
                     # First view after a change: paint the local coverage
@@ -3287,7 +3341,16 @@ class HistoricalDownloadService:
                 universe_text += f" — {catalog_error}"
             plan_rows = f"{cov['total_rows']:,} saved" if cov is not None else ""
             saved_rows_total = f"{cov['total_rows']:,}" if cov is not None else "0"
-            if cov is None:
+            if cov is None and fast and selected:
+                db_count = sum(1 for sym in selected if sym in with_candles)
+                req_range = f"{self._from_display} → {self._to_display}"
+                local_cov_str = f"{db_count}/{len(selected)} DBs present (scanning on open)"
+                downloadable_str = "Broker availability unknown (not probed)"
+                unavailable_str = "Pending scan"
+                remaining_rows_str = ""
+                missing_syms_summary = f"{len(selected)} selected"
+                rem_syms_str = "Pending coverage scan"
+            elif cov is None:
                 req_range = "Select stocks to calculate"
                 local_cov_str = "Select stocks"
                 downloadable_str = "Select stocks"
@@ -3477,6 +3540,9 @@ class HistoricalDownloadService:
                 "plan": plan,
                 "status": status,
                 "log": list(self._log),
+                "coverage_loading": bool(
+                    self._coverage_scanning or (fast and bool(selected) and cov is None)
+                ),
             }
 
 

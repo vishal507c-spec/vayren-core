@@ -24,7 +24,9 @@ pub mod remote_live;
 pub mod remote_source;
 pub mod restart_state;
 pub mod shell;
+pub mod startup;
 pub mod ui_settings;
+pub mod window_geometry;
 
 slint::include_modules!();
 

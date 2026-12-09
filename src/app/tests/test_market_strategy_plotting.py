@@ -665,6 +665,11 @@ def test_restore_settings_quarantine_surfaces_restore_error(tmp_path: Path) -> N
     status = snap["strategy_status"]
     assert status["restore_status"] == "RESTORE_ERROR"
     assert "quarantined" in status["last_restore_error"]
+    # Corrupt-settings recovery still seeds the documented default Volume.
+    assert any(
+        row.get("id") == "volume" and row.get("visible") is True
+        for row in snap.get("indicator_rows", [])
+    )
     reset_strategy_registry()
 
 
@@ -854,4 +859,136 @@ def test_restore_matches_manual_add_for_obr(tmp_path: Path) -> None:
     assert (
         right["strategy_status"]["events_generated"] == left["strategy_status"]["events_generated"]
     )
+    reset_strategy_registry()
+
+
+def test_15m_obr_unsupported_isolated_to_indicator_row_and_keeps_bars(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    svc.dispatch("indicator:add:OBR C1C4", strategy_dir=str(strat_dir))
+
+    snap15 = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "15m", "include_strategy": True},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert len(snap15["bars"]) > 0, "15m candles must never be blanked when OBR is unsupported"
+    assert snap15["strategy_status"]["runtime_status"] == TIMEFRAME_UNSUPPORTED
+    obr_row = next(r for r in snap15["indicator_rows"] if "OBR" in r["name"])
+    assert obr_row["error"], "indicator row must carry timeframe-unsupported message"
+    reset_strategy_registry()
+
+
+def test_builtin_volume_indicator_lifecycle_and_no_duplicates(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+
+    ok, msg = svc.dispatch("indicator:add:Volume", strategy_dir=str(strat_dir))
+    assert ok, msg
+    assert svc.active_indicator_ids() == ("volume",)
+    assert svc.active_strategy_ids() == ()
+
+    # Re-adding via alias must never duplicate
+    ok2, _ = svc.dispatch("indicator:add:Vol", strategy_dir=str(strat_dir))
+    assert ok2
+    assert svc.active_indicator_ids() == ("volume",)
+
+    # Lightweight metadata & full snapshot keep strategy banner hidden cleanly
+    meta = svc.lightweight_metadata(symbol="TEXRAIL", timeframe="15m", strategy_dir=str(strat_dir))
+    assert meta["indicators"] == {"Vol": True}
+    assert meta["strategy_status"]["visible"] is False
+    assert meta["strategy_status"]["runtime_status"] == STRATEGY_NOT_SELECTED
+
+    snap = hmod._market_snapshot(
+        repo,
+        {"symbol": "TEXRAIL", "timeframe": "30m", "include_strategy": True},
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    assert snap["indicators"] == {"Vol": True}
+    assert snap["strategy_status"]["visible"] is False
+    param_keys = {r["key"]: r["value"] for r in snap["indicator_params"]["Vol"]}
+    assert param_keys == {"pane_height": 92.0, "ma_length": 0.0, "bar_opacity": 85.0}
+
+    # Hide, show, edit params, and validate range enforcement
+    assert svc.dispatch("indicator:hide:Vol", strategy_dir=str(strat_dir))[0]
+    assert not svc.is_visible("Volume")
+    assert svc.dispatch("indicator:show:Vol", strategy_dir=str(strat_dir))[0]
+    assert svc.is_visible("Vol")
+    ok_p, _ = svc.dispatch(
+        'indicator:params:Vol:{"pane_height": 136, "ma_length": 20, "bar_opacity": 70}',
+        strategy_dir=str(strat_dir),
+    )
+    assert ok_p
+    bad_p, _ = svc.dispatch(
+        'indicator:params:Vol:{"pane_height": 10}',
+        strategy_dir=str(strat_dir),
+    )
+    assert not bad_p
+
+    # Coexist cleanly with OBR C1C4 and restore without UNAVAILABLE
+    restored = MarketStrategyService(strategy_dir=str(strat_dir))
+    summary = restored.restore(
+        _chart_payload(
+            [
+                {
+                    "id": "volume",
+                    "name": "Vol",
+                    "visible": True,
+                    "order": 0,
+                    "parameters": {"pane_height": 136.0, "ma_length": 20.0, "bar_opacity": 70.0},
+                },
+                _strat_row("obr-c1c4", "OBR C1C4", order=1),
+            ]
+        ),
+        strategy_dir=str(strat_dir),
+    )
+    assert summary["unavailable_count"] == 0
+    assert restored.active_indicator_ids() == ("volume", "obr-c1c4")
+    assert restored.active_strategy_ids() == ("obr-c1c4",)
+
+    assert restored.dispatch("indicator:remove:Volume", strategy_dir=str(strat_dir))[0]
+    assert restored.active_indicator_ids() == ("obr-c1c4",)
+    reset_strategy_registry()
+
+
+def test_fast_startup_snapshot_applies_restore_when_include_strategy_false(tmp_path: Path) -> None:
+    reset_strategy_registry()
+    repo, data_dir, strat_dir = _make_repo(tmp_path)
+    svc = MarketStrategyService(strategy_dir=str(strat_dir))
+    snap = hmod._market_snapshot(
+        repo,
+        {
+            "symbol": "TEXRAIL",
+            "timeframe": "30m",
+            "include_strategy": False,
+            "fast_switch": True,
+            "restore": _chart_payload(
+                [
+                    {
+                        "id": "volume",
+                        "name": "Vol",
+                        "visible": True,
+                        "order": 0,
+                        "parameters": {"pane_height": 112.0, "ma_length": 14.0},
+                    },
+                    _strat_row("obr-c1c4", "OBR C1C4", order=1),
+                ]
+            ),
+        },
+        str(strat_dir),
+        data_dir=data_dir,
+        strategy_service=svc,
+    )
+    row_names = [row["name"] for row in snap["indicator_rows"]]
+    assert row_names == ["Vol", "OBR C1C4"]
+    assert snap["indicators"] == {"Vol": True, "OBR C1C4": True}
+    vol_params = {r["key"]: r["value"] for r in snap["indicator_params"]["Vol"]}
+    assert vol_params["pane_height"] == 112.0
+    assert vol_params["ma_length"] == 14.0
     reset_strategy_registry()

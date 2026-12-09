@@ -2486,7 +2486,7 @@ _SHARED_MANAGERS: dict[str, BrokerManager] = {}
 _SHARED_LOCK = threading.Lock()
 
 
-def shared_manager(data_dir: str | Path) -> BrokerManager:
+def shared_manager(data_dir: str | Path, *, auto_check: bool = True) -> BrokerManager:
     """One authoritative BrokerManager per data_dir (fixes dual-manager drift).
 
     Headless IPC and the EC2 remote gateway share this instance so there is a
@@ -2497,8 +2497,9 @@ def shared_manager(data_dir: str | Path) -> BrokerManager:
         manager = _SHARED_MANAGERS.get(key)
         if manager is None:
             manager = BrokerManager(data_dir=data_dir)
-            for broker_id in manager.broker_ids():
-                manager.submit_check(broker_id)
+            if auto_check:
+                for broker_id in manager.broker_ids():
+                    manager.submit_check(broker_id)
             _SHARED_MANAGERS[key] = manager
         return manager
 

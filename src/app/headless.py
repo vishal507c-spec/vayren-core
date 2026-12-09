@@ -19,6 +19,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from logging import getLogger
 from pathlib import Path
@@ -100,9 +101,25 @@ def _logs_to_stderr(level: str) -> None:
 
 
 _IPC_STREAM: Any = sys.stdout
+_IPC_LOCK = threading.Lock()
+_MARKET_CTX_LOCK = threading.RLock()
+_MARKET_SNAP_LOCK = threading.Lock()
+_MARKET_SNAP_GEN = 0
 
 
-def _emit(payload: dict) -> bool:
+def _next_market_snap_gen() -> int:
+    global _MARKET_SNAP_GEN
+    with _MARKET_SNAP_LOCK:
+        _MARKET_SNAP_GEN += 1
+        return _MARKET_SNAP_GEN
+
+
+def _is_market_snap_current(gen: int) -> bool:
+    with _MARKET_SNAP_LOCK:
+        return gen == _MARKET_SNAP_GEN
+
+
+def _emit(payload: dict, req_id: Any = None) -> bool:
     """Write one JSON response line. False when the pipe is gone.
 
     UTF-8 is forced on BOTH ends so the rupee sign, the bullets and the
@@ -114,9 +131,11 @@ def _emit(payload: dict) -> bool:
     payload human-readable on the wire; the Rust bridge decodes UTF-8.
     """
     try:
-        line = json.dumps(payload, ensure_ascii=False)
-        _IPC_STREAM.write(line + "\n")
-        _IPC_STREAM.flush()
+        wire_obj = {**payload, "req_id": req_id} if req_id is not None else payload
+        line = json.dumps(wire_obj, ensure_ascii=False)
+        with _IPC_LOCK:
+            _IPC_STREAM.write(line + "\n")
+            _IPC_STREAM.flush()
     except (OSError, ValueError, TypeError):
         return False
     return True
@@ -174,12 +193,19 @@ _MARKET_BARS_CONTEXT: dict[tuple[str, str, int | None], dict[str, Any]] = {}
 def _store_market_bars_context(
     symbol: str, timeframe: str, limit: int | None, bars: Sequence[Any]
 ) -> None:
-    _MARKET_BARS_CONTEXT[(symbol.upper(), timeframe.lower(), limit)] = {
+    key = (symbol.upper(), timeframe.lower(), limit)
+    entry = {
         "count": len(bars),
         "first": str(bars[0].timestamp) if bars else "",
         "last": str(bars[-1].timestamp) if bars else "",
         "revision": _bars_revision(bars),
+        "bars": tuple(bars),
     }
+    with _MARKET_CTX_LOCK:
+        _MARKET_BARS_CONTEXT.pop(key, None)
+        _MARKET_BARS_CONTEXT[key] = entry
+        while len(_MARKET_BARS_CONTEXT) > 8:
+            _MARKET_BARS_CONTEXT.pop(next(iter(_MARKET_BARS_CONTEXT)))
 
 
 def _market_repository(data_dir: str | Path) -> Any | None:
@@ -393,7 +419,8 @@ def _viewport_update(
         limit = int(limit) if limit is not None else None
     except (TypeError, ValueError):
         limit = None
-    context = _MARKET_BARS_CONTEXT.get((symbol.upper(), timeframe.lower(), limit))
+    with _MARKET_CTX_LOCK:
+        context = _MARKET_BARS_CONTEXT.get((symbol.upper(), timeframe.lower(), limit))
     if context is not None:
         # The authoritative full snapshot already loaded and hashed these bars.
         # A viewport change must NOT re-read or re-sort the whole history.
@@ -401,7 +428,31 @@ def _viewport_update(
         first_ts = str(context["first"])
         last_ts = str(context["last"])
         revision = str(context["revision"])
-        bars: Sequence[Any] = ()
+        cached_bars: Sequence[Any] = tuple(context.get("bars") or ())
+        has_active = bool(
+            strategy_service is not None
+            and getattr(strategy_service, "active_strategy_ids", None)
+            and strategy_service.active_strategy_ids()
+        )
+        import hashlib
+
+        identity = f"{bar_count}|{first_ts}|{last_ts}|{revision}"
+        expected_data_sig = hashlib.sha256(
+            f"{symbol.upper()}|{timeframe.lower()}|{identity}".encode()
+        ).hexdigest()[:12]
+        cached_overlay = (
+            getattr(strategy_service, "_overlay_cache", None)
+            if strategy_service is not None
+            else None
+        )
+        cache_hit = bool(
+            cached_overlay is not None
+            and getattr(cached_overlay, "key", None) is not None
+            and len(cached_overlay.key) >= 4
+            and cached_overlay.key[-4:-2] == (symbol.upper(), timeframe.lower())
+            and cached_overlay.key[-1] == expected_data_sig
+        )
+        bars: Sequence[Any] = cached_bars if (has_active and not cache_hit) else ()
     else:
         bars = ()
         if repository is not None and symbol:
@@ -410,7 +461,8 @@ def _viewport_update(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Viewport bars unavailable for %s %s: %s", symbol, timeframe, exc)
         _store_market_bars_context(symbol, timeframe, limit, bars)
-        context = _MARKET_BARS_CONTEXT[(symbol.upper(), timeframe.lower(), limit)]
+        with _MARKET_CTX_LOCK:
+            context = _MARKET_BARS_CONTEXT[(symbol.upper(), timeframe.lower(), limit)]
         bar_count = int(context["count"])
         first_ts = str(context["first"])
         last_ts = str(context["last"])
@@ -546,17 +598,22 @@ def _market_snapshot(
             command=command,
             strategy_service=strategy_service,
         )
-    quotes = repository.get_quotes(symbols)
+    include_symbols = bool(command.get("include_symbols", True))
+    include_strategy = bool(command.get("include_strategy", True))
+    quotes = repository.get_quotes(symbols) if include_symbols else ()
     try:
         bars = repository.get_bars(symbol, timeframe, limit)
     except Exception as exc:  # noqa: BLE001
         snap = {
             **_empty_market_snapshot(str(exc), strategies, strategy_stocks),
-            "symbols": [_quote_to_dict(q) for q in quotes],
             "selected_symbol": symbol,
             "timeframes": timeframes,
             "timeframe": timeframe,
         }
+        if include_symbols:
+            snap["symbols"] = [_quote_to_dict(q) for q in quotes]
+        else:
+            snap.pop("symbols", None)
         return _merge_strategy_overlay(
             snap,
             symbol=symbol,
@@ -568,22 +625,36 @@ def _market_snapshot(
         )
     snap = {
         **_empty_market_snapshot("", strategies, strategy_stocks),
-        "symbols": [_quote_to_dict(q) for q in quotes],
         "selected_symbol": symbol,
         "timeframes": timeframes,
         "timeframe": timeframe,
         "exchange": "",
         "bars": [_bar_to_dict(bar) for bar in bars],
         "bars_revision": _bars_revision(bars),
+        "has_more_bars": bool(limit is not None and limit > 0 and len(bars) >= limit),
+        "bars_window_limit": limit,
     }
+    if include_symbols:
+        snap["symbols"] = [_quote_to_dict(q) for q in quotes]
+    else:
+        snap.pop("symbols", None)
     _store_market_bars_context(symbol, timeframe, limit, bars)
+    restore_payload = command.get("restore")
+    if strategy_service is not None and isinstance(restore_payload, dict):
+        strategy_service.restore(restore_payload, strategy_dir=strategy_dir)
+    if not include_strategy and strategy_service is not None:
+        meta = strategy_service.lightweight_metadata(
+            symbol=symbol, timeframe=timeframe, strategy_dir=strategy_dir
+        )
+        snap.update(meta)
+        return snap
     return _merge_strategy_overlay(
         snap,
         symbol=symbol,
         timeframe=timeframe,
         bars=bars,
         strategy_dir=strategy_dir,
-        command=command,
+        command={**command, "restore": None} if isinstance(restore_payload, dict) else command,
         strategy_service=strategy_service,
     )
 
@@ -1750,14 +1821,18 @@ _LAB_EOF: Any = object()
 _LAB_MISS: Any = object()
 
 
-def _progress_emitter():
+def _progress_emitter(req_id: Any = None):
     """Write one `lab_progress` line per real event, straight to stdout."""
 
     def emit(event: dict) -> None:
-        payload = {"type": "lab_progress", "data": event}
+        payload: dict[str, Any] = {"type": "lab_progress", "data": event}
+        if req_id is not None:
+            payload["req_id"] = req_id
         try:
-            _IPC_STREAM.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-            _IPC_STREAM.flush()
+            line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            with _IPC_LOCK:
+                _IPC_STREAM.write(line + "\n")
+                _IPC_STREAM.flush()
         except (OSError, ValueError, TypeError):
             pass
 
@@ -1779,25 +1854,33 @@ def _ensure_download_service(data_dir: Any = None, broker_manager: Any = None) -
     return _DOWNLOAD_SERVICE
 
 
-def _download_snapshot() -> dict:
+def _download_snapshot(*, fast: bool = False) -> dict:
     """Exact ``download`` section consumed by Rust apply_download_snapshot.
 
     The selector's universe is the authoritative NSE instrument master; candle
     DBs are reported as a separate coverage fact, never as the stock list.
     """
     service = _ensure_download_service()
-    service.refresh_universe_from_catalog()
-    # SYSTEM is the sole broker authority; re-read it on every snapshot.
-    service.refresh_broker_state()
-    return service.snapshot()
+    if not fast or not getattr(service, "_universe", None):
+        service.refresh_universe_from_catalog()
+    # SYSTEM is the sole broker authority; skip blocking remote handshakes
+    # during fast startup / background poll snapshots.
+    service.refresh_broker_state(allow_remote=not fast)
+    return service.snapshot(fast=fast)
 
 
 def _download_action(command: dict) -> dict:
     svc = _ensure_download_service()
     action = command.get("action")
-    wire = action if isinstance(action, str) else str((action or {}).get("wire", ""))
-    outcome = svc.handle_wire(str(wire).strip())
-    snapshot = svc.snapshot()
+    wire = str(action if isinstance(action, str) else (action or {}).get("wire", "")).strip()
+    outcome = svc.handle_wire(wire)
+    use_fast = wire not in ("dl:coverage", "dl:view-coverage")
+    if use_fast:
+        svc.refresh_broker_state(allow_remote=False)
+        snapshot = svc.snapshot(fast=True)
+    else:
+        svc.refresh_broker_state(allow_remote=True)
+        snapshot = svc.snapshot(fast=False)
     # Rejections (already running, stale coverage, no selection, no
     # downloadable range, broker unavailable) must reach the panel. The old
     # path dropped ``outcome.reason``, so pressing Download could look like a
@@ -1810,6 +1893,99 @@ def _download_action(command: dict) -> dict:
                 status["progress_note"] = reason
                 status["next_action"] = reason
     return {"snapshot": snapshot, "outcome": outcome}
+
+
+def _handle_get_download_snapshot_cmd(command: dict[str, Any]) -> dict[str, Any]:
+    """Handle `get_download_snapshot` outside `run_headless_backend`."""
+    use_fast = bool(command.get("fast", True))
+    return {"type": "download_snapshot", "data": _download_snapshot(fast=use_fast)}
+
+
+def _handle_sync_broker_session_cmd(command: dict[str, Any]) -> dict[str, Any]:
+    """Handle `sync_broker_session` outside `run_headless_backend`."""
+    from broker.common.remote_history import update_authoritative_broker_session
+
+    session_obj = command.get("session")
+    inst_id = str(command.get("gateway_instance_id") or "")
+    if isinstance(session_obj, dict):
+        update_authoritative_broker_session(session_obj, gateway_instance_id=inst_id)
+    return {"type": "download_snapshot", "data": _download_snapshot(fast=True)}
+
+
+def _init_headless_broker_manager(data_dir: str | Path) -> Any:
+    """Initialize shared BrokerManager without local auto-auth loops in remote mode."""
+    try:
+        import broker.providers  # noqa: F401
+        from app.services.broker_manager import shared_manager
+
+        remote_mode = bool(os.environ.get("VAYREN_REMOTE_URL", "").strip())
+        return shared_manager(str(data_dir), auto_check=not remote_mode)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Broker manager startup check failed: %s", exc)
+        return None
+
+
+def _finalize_market_snapshot(
+    snap: dict[str, Any],
+    *,
+    data_dir: str | Path,
+    broker_manager: Any,
+    market_live: Any,
+    fast_switch: bool = False,
+) -> dict[str, Any]:
+    """Attach watchlist-synced fast download projection and cached recovery health."""
+    if not fast_switch:
+        svc = _ensure_download_service(data_dir, broker_manager)
+        market_syms = [
+            item["symbol"] if isinstance(item, dict) else str(item)
+            for item in (snap.get("symbols") or ())
+            if (isinstance(item, dict) and item.get("symbol"))
+            or (isinstance(item, str) and item.strip())
+        ]
+        entries = [
+            {"name": "All Symbols", "kind": "market", "symbols": market_syms},
+            *[
+                {
+                    "name": s["name"],
+                    "kind": "strategy",
+                    "symbols": s.get("symbols") or [],
+                }
+                for s in (snap.get("strategy_stocks") or ())
+                if isinstance(s, dict) and s.get("name")
+            ],
+        ]
+        if hasattr(svc, "sync_watchlists"):
+            svc.sync_watchlists(None, entries, preserve_custom=True)
+        try:
+            snap["download"] = _download_snapshot(fast=True)
+        except TypeError:
+            snap["download"] = _download_snapshot()
+    else:
+        snap.pop("download", None)
+    if isinstance(snap.get("symbols"), list):
+        live_quotes = market_live.service.latest_symbol_quotes()
+        if live_quotes:
+            for row in snap["symbols"]:
+                if isinstance(row, dict):
+                    sym = str(row.get("symbol") or "").upper()
+                    live_q = live_quotes.get(sym)
+                    if live_q is not None:
+                        row["price"] = live_q[0]
+                        if live_q[1] is not None:
+                            row["change_pct"] = live_q[1]
+    selected_sym = str(snap.get("selected_symbol") or "").strip().upper()
+    if selected_sym:
+        snap["live_candle"] = market_live.select_series(
+            selected_sym, str(snap.get("timeframe") or "15m")
+        )
+    if not fast_switch:
+        snap["recovery_health"] = market_live.recovery_health(
+            selected_sym, allow_remote=False, fast=True
+        )
+    else:
+        snap.pop("recovery_health", None)
+        snap["fast_switch"] = True
+    return snap
 
 
 def _watch_for_cancel(_stdin) -> threading.Thread:
@@ -3076,14 +3252,7 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     # Initialize broker manager for system workspace (shared singleton: the
     # EC2 gateway uses the same instance, so there is one authoritative
     # session, one worker and one snapshot source).
-    broker_manager = None
-    try:
-        import broker.providers  # noqa: F401
-        from app.services.broker_manager import shared_manager
-
-        broker_manager = shared_manager(str(data_dir))
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Broker manager startup check failed: %s", exc)
+    broker_manager = _init_headless_broker_manager(data_dir)
 
     # Historical download console: the preserved engine is driven by the
     # broker that is CONNECTED in SYSTEM; no credentials are copied here.
@@ -3102,39 +3271,6 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     candle_health_service = CandleDataHealthService(data_dir)
     candle_backup_service = CandleBackupService(data_dir)
 
-    def _finalize_market_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
-        svc = _ensure_download_service(data_dir, broker_manager)
-        market_syms = [
-            item["symbol"] if isinstance(item, dict) else str(item)
-            for item in (snap.get("symbols") or ())
-            if (isinstance(item, dict) and item.get("symbol"))
-            or (isinstance(item, str) and item.strip())
-        ]
-        entries = [
-            {"name": "All Symbols", "kind": "market", "symbols": market_syms},
-            *[
-                {
-                    "name": s["name"],
-                    "kind": "strategy",
-                    "symbols": s.get("symbols") or [],
-                }
-                for s in (snap.get("strategy_stocks") or ())
-                if isinstance(s, dict) and s.get("name")
-            ],
-        ]
-        if hasattr(svc, "sync_watchlists"):
-            svc.sync_watchlists(None, entries, preserve_custom=True)
-        snap["download"] = _download_snapshot()
-        selected_sym = str(snap.get("selected_symbol") or "").strip().upper()
-        if selected_sym:
-            snap["live_candle"] = market_live.select_series(
-                selected_sym, str(snap.get("timeframe") or "15m")
-            )
-            snap["recovery_health"] = market_live.recovery_health(selected_sym)
-        else:
-            snap["recovery_health"] = market_live.recovery_health("")
-        return snap
-
     # Ready signal
     response = {
         "type": "ready",
@@ -3152,6 +3288,345 @@ def run_headless_backend(args: argparse.Namespace) -> int:
 
     # Command loop — the shared inbox is the only stdin reader.
     _ensure_stdin_reader()
+    delta_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vayren-delta")
+    market_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vayren-market")
+    heavy_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vayren-heavy")
+
+    def _run_heavy_or_sync(command: dict[str, Any], req_id: Any) -> bool:
+        """Execute non-delta/non-snapshot commands; returns False on shutdown."""
+        cmd_type = command.get("type")
+        try:
+            if cmd_type in ("get_recovery_health", "run_recovery"):
+                result = _dispatch_live_candle_command(cmd_type, command, market_live)
+                if result is not None:
+                    _emit(result, req_id)
+            elif cmd_type in (
+                "get_candle_data_health",
+                "run_candle_backup",
+                "preview_candle_restore",
+                "execute_candle_restore",
+            ):
+                result = _dispatch_candle_health_command(
+                    cmd_type,
+                    command,
+                    broker_manager=broker_manager,
+                    market_live=market_live,
+                    health_svc=candle_health_service,
+                    backup_svc=candle_backup_service,
+                )
+                if result is not None:
+                    _emit(result, req_id)
+            elif cmd_type == "get_download_snapshot":
+                _emit(_handle_get_download_snapshot_cmd(command), req_id)
+            elif cmd_type == "sync_broker_session":
+                _emit(_handle_sync_broker_session_cmd(command), req_id)
+            elif cmd_type == "download_action":
+                payload = _download_action(command)
+                _emit({"type": "download_snapshot", "data": payload["snapshot"]}, req_id)
+            elif cmd_type == "get_system_snapshot":
+                selected_broker = command.get("selected_id")
+                snapshot = _system_snapshot(
+                    str(data_dir), selected_broker, broker_manager, str(strategy_dir)
+                )
+                _emit({"type": "system_snapshot", "data": snapshot}, req_id)
+            elif cmd_type == "get_portfolio_snapshot":
+                snapshot = _portfolio_snapshot(str(data_dir), str(strategy_dir))
+                _emit({"type": "portfolio_snapshot", "data": snapshot}, req_id)
+            elif cmd_type == "get_live_snapshot":
+                snapshot = _trading_service_snapshot(
+                    str(data_dir), str(strategy_dir), broker_manager
+                )
+                _emit({"type": "live_snapshot", "data": snapshot}, req_id)
+            elif cmd_type == "live_action":
+                action = command.get("action")
+                snapshot = _live_action(
+                    str(data_dir),
+                    str(strategy_dir),
+                    action if isinstance(action, dict) else {},
+                    broker_manager,
+                )
+                _emit({"type": "live_snapshot", "data": snapshot}, req_id)
+            elif cmd_type == "get_research_snapshot":
+                snapshot = _research_snapshot(str(data_dir), str(strategy_dir))
+                _emit({"type": "research_snapshot", "data": snapshot}, req_id)
+            elif cmd_type in ("get_lab_snapshot", "select_lab_strategy", "save_lab_strategy"):
+                if cmd_type == "save_lab_strategy":
+                    strategy_name = str(command.get("strategy") or "").strip()
+                    code = str(command.get("code") or "")
+                    if strategy_name and code:
+                        target = Path(strategy_dir)
+                        if not target.is_dir():
+                            target = Path(r"D:\VAYREN_STRATEGIES")
+                        file_name = (
+                            strategy_name
+                            if strategy_name.endswith(".py")
+                            else f"{strategy_name}.py"
+                        )
+                        file_path = target / file_name
+                        try:
+                            file_path.write_text(code, encoding="utf-8")
+                            from strategy.registry import get_strategy_registry
+
+                            reg = get_strategy_registry(data_dir=str(strategy_dir))
+                            reg.create_or_update(name=strategy_name, code=code)
+                            logger.info("Saved strategy %s to %s", strategy_name, file_path)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.error("Failed to save strategy %s: %s", strategy_name, exc)
+                        _LAB_ROWS_CACHE.clear()
+                        _DESCRIBE_CACHE.clear()
+                snapshot = _lab_snapshot(
+                    str(strategy_dir), command, repository, data_dir=str(data_dir)
+                )
+                _emit({"type": "lab_snapshot", "data": snapshot}, req_id)
+            elif cmd_type in _LAB_UNIVERSE_COMMANDS:
+                _emit(_lab_universe_result(cmd_type, command, data_dir), req_id)
+            elif cmd_type == "lab_coverage":
+                requested = command.get("symbols") or []
+                if isinstance(requested, str):
+                    requested = [s.strip() for s in requested.split(",") if s.strip()]
+                coverage = _lab_coverage(
+                    repository,
+                    list(requested),
+                    str(command.get("start") or "").strip(),
+                    str(command.get("end") or "").strip(),
+                    str(command.get("timeframe") or "").strip(),
+                    bool(command.get("full")),
+                    data_dir=str(data_dir),
+                )
+                _emit(
+                    {"type": "lab_coverage", "data": coverage if coverage is not None else {}},
+                    req_id,
+                )
+            elif cmd_type == "create_strategy":
+                from strategy.language.storage import DEFAULT_CODE, create_strategy
+                from strategy.registry import get_strategy_registry
+
+                name = str(command.get("name") or "New Strategy").strip()
+                code = str(command.get("code") or DEFAULT_CODE)
+                try:
+                    record = create_strategy(name, code, data_dir=str(strategy_dir))
+                    reg = get_strategy_registry(data_dir=str(strategy_dir))
+                    reg.create_or_update(name=record.name, code=record.code)
+                    _LAB_ROWS_CACHE.clear()
+                    res = {
+                        "type": "strategy_created",
+                        "data": {"status": "ok", "id": record.id, "name": record.name},
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    res = {
+                        "type": "strategy_created",
+                        "data": {"status": "error", "error": str(exc)},
+                    }
+                _emit(res, req_id)
+            elif cmd_type == "duplicate_strategy":
+                from strategy.language.storage import duplicate_strategy
+                from strategy.registry import get_strategy_registry
+
+                source_name = str(command.get("source_name") or "").strip()
+                copy_name = str(command.get("copy_name") or f"{source_name} Copy").strip()
+                try:
+                    path = duplicate_strategy(source_name, copy_name, data_dir=str(strategy_dir))
+                    reg = get_strategy_registry(data_dir=str(strategy_dir))
+                    reg.sync_storage(data_dir=str(strategy_dir))
+                    _LAB_ROWS_CACHE.clear()
+                    res = {
+                        "type": "strategy_duplicated",
+                        "data": {"status": "ok", "name": copy_name, "path": str(path)},
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    res = {
+                        "type": "strategy_duplicated",
+                        "data": {"status": "error", "error": str(exc)},
+                    }
+                _emit(res, req_id)
+            elif cmd_type == "archive_strategy":
+                from strategy.language.storage import archive_strategy
+                from strategy.registry import get_strategy_registry
+
+                strategy_name = str(command.get("strategy") or "").strip()
+                try:
+                    ok = archive_strategy(strategy_name, data_dir=str(strategy_dir))
+                    reg = get_strategy_registry(data_dir=str(strategy_dir))
+                    if reg.contains(strategy_name):
+                        reg.archive(strategy_name)
+                    _LAB_ROWS_CACHE.clear()
+                    res = {
+                        "type": "strategy_archived",
+                        "data": {"status": "ok" if ok else "not_found", "name": strategy_name},
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    res = {
+                        "type": "strategy_archived",
+                        "data": {"status": "error", "error": str(exc)},
+                    }
+                _emit(res, req_id)
+            elif cmd_type == "validate_strategy":
+                from strategy.assistant import analyze_strategy_code
+
+                code = str(command.get("code") or "")
+                diag = analyze_strategy_code(code)
+                _emit(
+                    {
+                        "type": "strategy_validated",
+                        "data": {
+                            "is_valid": diag.is_valid,
+                            "syntax_error": diag.syntax_error,
+                            "security_violations": diag.security_violations,
+                            "indicators": diag.detected_indicators,
+                            "timeframes": diag.detected_timeframes,
+                            "parameters": diag.parameters,
+                            "warnings": diag.warnings,
+                        },
+                    },
+                    req_id,
+                )
+            elif cmd_type == "ai_assist_strategy":
+                from strategy.assistant import analyze_strategy_code, generate_strategy_template
+
+                name = str(command.get("name") or "AI Strategy")
+                code = generate_strategy_template(name=name)
+                diag = analyze_strategy_code(code)
+                _emit(
+                    {
+                        "type": "ai_strategy_assisted",
+                        "data": {
+                            "generated_code": code,
+                            "diagnostics": {
+                                "is_valid": diag.is_valid,
+                                "warnings": diag.warnings,
+                            },
+                        },
+                    },
+                    req_id,
+                )
+            elif cmd_type == "run_backtest":
+                _LAB_CANCEL.clear()
+                try:
+                    snapshot = _lab_run(
+                        str(strategy_dir),
+                        str(data_dir),
+                        command,
+                        repository,
+                        progress=_progress_emitter(req_id),
+                        should_cancel=_LAB_CANCEL.is_set,
+                    )
+                    _emit({"type": "lab_snapshot", "data": snapshot}, req_id)
+                finally:
+                    _LAB_CANCEL.clear()
+            elif cmd_type == "connect_broker":
+                snapshot = _handle_connect_broker(command, str(data_dir), broker_manager)
+                _emit({"type": "system_snapshot", "data": snapshot}, req_id)
+            elif cmd_type == "save_broker_credentials":
+                snapshot = _handle_save_broker_credentials(command, str(data_dir), broker_manager)
+                _emit({"type": "system_snapshot", "data": snapshot}, req_id)
+            elif cmd_type == "disconnect_broker":
+                snapshot = _handle_disconnect_broker(
+                    command, str(data_dir), str(strategy_dir), broker_manager
+                )
+                _emit({"type": "system_snapshot", "data": snapshot}, req_id)
+            elif cmd_type == "safe_disconnect":
+                broker_id = str(command.get("broker_id") or "").strip().lower()
+                coordinator = _safe_disconnect_service(
+                    str(data_dir), str(strategy_dir), broker_manager
+                )
+                outcome = coordinator.run(
+                    str(command.get("request_id", "") or ""),
+                    broker_id,
+                    acknowledge_exposure=bool(command.get("acknowledge_exposure", False)),
+                )
+                snapshot = _trading_service_snapshot(
+                    str(data_dir), str(strategy_dir), broker_manager
+                )
+                snapshot["action_note"] = outcome.get("reason", "")
+                snapshot["action_ok"] = bool(outcome.get("ok", False))
+                snapshot["safe_disconnect"] = outcome
+                _emit({"type": "system_snapshot", "data": snapshot}, req_id)
+            else:
+                _emit(
+                    {"type": "error", "data": {"message": f"Unknown command: {cmd_type}"}}, req_id
+                )
+        except Exception as exc:  # noqa: BLE001
+            _emit({"type": "error", "data": {"message": f"Command failed: {exc}"}}, req_id)
+        return True
+
+    def _run_market_snap(command: dict[str, Any], req_id: Any, my_gen: int) -> None:
+        try:
+            if not _is_market_snap_current(my_gen):
+                _emit(
+                    {
+                        "type": "market_snapshot",
+                        "data": {
+                            "cancelled": True,
+                            "selected_symbol": str(command.get("symbol") or ""),
+                            "timeframe": str(command.get("timeframe") or ""),
+                        },
+                    },
+                    req_id,
+                )
+                return
+            snapshot = _market_snapshot(
+                repository,
+                command,
+                str(strategy_dir),
+                data_dir=str(data_dir),
+                strategy_service=market_strategy_service,
+            )
+            if not _is_market_snap_current(my_gen):
+                _emit(
+                    {
+                        "type": "market_snapshot",
+                        "data": {
+                            "cancelled": True,
+                            "selected_symbol": str(snapshot.get("selected_symbol") or ""),
+                            "timeframe": str(snapshot.get("timeframe") or ""),
+                        },
+                    },
+                    req_id,
+                )
+                return
+            _finalize_market_snapshot(
+                snapshot,
+                data_dir=data_dir,
+                broker_manager=broker_manager,
+                market_live=market_live,
+                fast_switch=bool(command.get("fast_switch", False)),
+            )
+            _emit({"type": "market_snapshot", "data": snapshot}, req_id)
+        except Exception as exc:  # noqa: BLE001
+            _emit({"type": "error", "data": {"message": f"Command failed: {exc}"}}, req_id)
+
+    def _run_market_action(command: dict[str, Any], req_id: Any) -> None:
+        try:
+            action_str = str(command.get("action") or "").strip()
+            if action_str.startswith("indicator:"):
+                market_strategy_service.dispatch(action_str, strategy_dir=str(strategy_dir))
+            if command.get("compact") and action_str.startswith("indicator:"):
+                data = _viewport_update(
+                    repository,
+                    command,
+                    str(strategy_dir),
+                    strategy_service=market_strategy_service,
+                )
+                _emit({"type": "market_snapshot", "data": data}, req_id)
+                return
+            snapshot = _market_snapshot(
+                repository,
+                command,
+                str(strategy_dir),
+                data_dir=str(data_dir),
+                strategy_service=market_strategy_service,
+            )
+            _finalize_market_snapshot(
+                snapshot,
+                data_dir=data_dir,
+                broker_manager=broker_manager,
+                market_live=market_live,
+                fast_switch=bool(command.get("fast_switch", False)),
+            )
+            _emit({"type": "market_snapshot", "data": snapshot}, req_id)
+        except Exception as exc:  # noqa: BLE001
+            _emit({"type": "error", "data": {"message": f"Command failed: {exc}"}}, req_id)
+
     try:
         while True:
             line = _next_line()
@@ -3164,438 +3639,92 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                 if not isinstance(command, dict):
                     _emit({"type": "error", "data": {"error": "Invalid command shape"}})
                     continue
+                req_id = command.get("req_id")
                 cmd_type = command.get("type")
 
-                if cmd_type == "list_symbols":
-                    symbols = repository.list_symbols() if repository is not None else []
-                    result = {
-                        "type": "symbols_listed",
-                        "data": {"symbols": symbols},
-                    }
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "get_market_snapshot":
-                    snapshot = _market_snapshot(
-                        repository,
-                        command,
-                        str(strategy_dir),
-                        data_dir=str(data_dir),
-                        strategy_service=market_strategy_service,
-                    )
-                    _finalize_market_snapshot(snapshot)
-                    result = {"type": "market_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type in ("get_market_delta", "get_recovery_health", "run_recovery"):
-                    result = _dispatch_live_candle_command(cmd_type, command, market_live)
-                    if result is not None and not _emit(result):
-                        break
-
-                elif cmd_type in (
-                    "get_candle_data_health",
-                    "run_candle_backup",
-                    "preview_candle_restore",
-                    "execute_candle_restore",
-                ):
-                    result = _dispatch_candle_health_command(
-                        cmd_type,
-                        command,
-                        broker_manager=broker_manager,
-                        market_live=market_live,
-                        health_svc=candle_health_service,
-                        backup_svc=candle_backup_service,
-                    )
-                    if result is not None and not _emit(result):
-                        break
-
-                elif cmd_type == "viewport_update":
-                    result = {
-                        "type": "viewport_update",
-                        "data": _viewport_update(
-                            repository,
-                            command,
-                            str(strategy_dir),
-                            strategy_service=market_strategy_service,
-                        ),
-                    }
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "market_action":
-                    action_str = str(command.get("action") or "").strip()
-                    if action_str.startswith("indicator:"):
-                        market_strategy_service.dispatch(action_str, strategy_dir=str(strategy_dir))
-                    snapshot = _market_snapshot(
-                        repository,
-                        command,
-                        str(strategy_dir),
-                        data_dir=str(data_dir),
-                        strategy_service=market_strategy_service,
-                    )
-                    _finalize_market_snapshot(snapshot)
-                    result = {"type": "market_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "get_download_snapshot":
-                    result = {"type": "download_snapshot", "data": _download_snapshot()}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "sync_broker_session":
-                    from broker.common.remote_history import update_authoritative_broker_session
-
-                    session_obj = command.get("session")
-                    inst_id = str(command.get("gateway_instance_id") or "")
-                    if isinstance(session_obj, dict):
-                        update_authoritative_broker_session(
-                            session_obj, gateway_instance_id=inst_id
-                        )
-                    result = {"type": "download_snapshot", "data": _download_snapshot()}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "download_action":
-                    payload = _download_action(command)
-                    result = {"type": "download_snapshot", "data": payload["snapshot"]}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "get_system_snapshot":
-                    selected_broker = command.get("selected_id")
-                    # No `_await_broker_settled` sleep-loop here: it blocked
-                    # the SINGLE command thread for up to 3s per snapshot.
-                    # Broker checks already run on the manager's worker; the
-                    # snapshot reports the current (possibly unsettled) state
-                    # honestly, and the next poll reflects the settled one.
-                    snapshot = _system_snapshot(
-                        str(data_dir), selected_broker, broker_manager, str(strategy_dir)
-                    )
-                    result = {"type": "system_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "get_portfolio_snapshot":
-                    snapshot = _portfolio_snapshot(str(data_dir), str(strategy_dir))
-                    result = {"type": "portfolio_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "get_live_snapshot":
-                    snapshot = _trading_service_snapshot(
-                        str(data_dir), str(strategy_dir), broker_manager
-                    )
-                    result = {"type": "live_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "live_action":
-                    action = command.get("action")
-                    snapshot = _live_action(
-                        str(data_dir),
-                        str(strategy_dir),
-                        action if isinstance(action, dict) else {},
-                        broker_manager,
-                    )
-                    result = {"type": "live_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "get_research_snapshot":
-                    snapshot = _research_snapshot(str(data_dir), str(strategy_dir))
-                    result = {"type": "research_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type in ("get_lab_snapshot", "select_lab_strategy", "save_lab_strategy"):
-                    if cmd_type == "save_lab_strategy":
-                        strategy_name = str(command.get("strategy") or "").strip()
-                        code = str(command.get("code") or "")
-                        if strategy_name and code:
-                            target = Path(strategy_dir)
-                            if not target.is_dir():
-                                target = Path(r"D:\VAYREN_STRATEGIES")
-                            file_name = (
-                                strategy_name
-                                if strategy_name.endswith(".py")
-                                else f"{strategy_name}.py"
-                            )
-                            file_path = target / file_name
-                            try:
-                                file_path.write_text(code, encoding="utf-8")
-                                from strategy.registry import get_strategy_registry
-
-                                reg = get_strategy_registry(data_dir=str(strategy_dir))
-                                reg.create_or_update(name=strategy_name, code=code)
-                                logger.info("Saved strategy %s to %s", strategy_name, file_path)
-                            except Exception as exc:  # noqa: BLE001
-                                logger.error("Failed to save strategy %s: %s", strategy_name, exc)
-                            _LAB_ROWS_CACHE.clear()
-                            _DESCRIBE_CACHE.clear()
-                    snapshot = _lab_snapshot(
-                        str(strategy_dir), command, repository, data_dir=str(data_dir)
-                    )
-                    result = {"type": "lab_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type in _LAB_UNIVERSE_COMMANDS:
-                    result = _lab_universe_result(cmd_type, command, data_dir)
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "lab_coverage":
-                    requested = command.get("symbols") or []
-                    if isinstance(requested, str):
-                        requested = [s.strip() for s in requested.split(",") if s.strip()]
-                    coverage = _lab_coverage(
-                        repository,
-                        list(requested),
-                        str(command.get("start") or "").strip(),
-                        str(command.get("end") or "").strip(),
-                        str(command.get("timeframe") or "").strip(),
-                        bool(command.get("full")),
-                        data_dir=str(data_dir),
-                    )
-                    result = {
-                        "type": "lab_coverage",
-                        "data": coverage if coverage is not None else {},
-                    }
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "create_strategy":
-                    from strategy.language.storage import DEFAULT_CODE, create_strategy
-                    from strategy.registry import get_strategy_registry
-
-                    name = str(command.get("name") or "New Strategy").strip()
-                    code = str(command.get("code") or DEFAULT_CODE)
-                    try:
-                        record = create_strategy(name, code, data_dir=str(strategy_dir))
-                        reg = get_strategy_registry(data_dir=str(strategy_dir))
-                        reg.create_or_update(name=record.name, code=record.code)
-                        _LAB_ROWS_CACHE.clear()
-                        result = {
-                            "type": "strategy_created",
-                            "data": {"status": "ok", "id": record.id, "name": record.name},
-                        }
-                    except Exception as exc:  # noqa: BLE001
-                        result = {
-                            "type": "strategy_created",
-                            "data": {"status": "error", "error": str(exc)},
-                        }
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "duplicate_strategy":
-                    from strategy.language.storage import duplicate_strategy
-                    from strategy.registry import get_strategy_registry
-
-                    source_name = str(command.get("source_name") or "").strip()
-                    copy_name = str(command.get("copy_name") or f"{source_name} Copy").strip()
-                    try:
-                        path = duplicate_strategy(
-                            source_name, copy_name, data_dir=str(strategy_dir)
-                        )
-                        reg = get_strategy_registry(data_dir=str(strategy_dir))
-                        reg.sync_storage(data_dir=str(strategy_dir))
-                        _LAB_ROWS_CACHE.clear()
-                        result = {
-                            "type": "strategy_duplicated",
-                            "data": {"status": "ok", "name": copy_name, "path": str(path)},
-                        }
-                    except Exception as exc:  # noqa: BLE001
-                        result = {
-                            "type": "strategy_duplicated",
-                            "data": {"status": "error", "error": str(exc)},
-                        }
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "archive_strategy":
-                    from strategy.language.storage import archive_strategy
-                    from strategy.registry import get_strategy_registry
-
-                    strategy_name = str(command.get("strategy") or "").strip()
-                    try:
-                        ok = archive_strategy(strategy_name, data_dir=str(strategy_dir))
-                        reg = get_strategy_registry(data_dir=str(strategy_dir))
-                        if reg.contains(strategy_name):
-                            reg.archive(strategy_name)
-                        _LAB_ROWS_CACHE.clear()
-                        result = {
-                            "type": "strategy_archived",
-                            "data": {"status": "ok" if ok else "not_found", "name": strategy_name},
-                        }
-                    except Exception as exc:  # noqa: BLE001
-                        result = {
-                            "type": "strategy_archived",
-                            "data": {"status": "error", "error": str(exc)},
-                        }
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "validate_strategy":
-                    from strategy.assistant import analyze_strategy_code
-
-                    code = str(command.get("code") or "")
-                    diag = analyze_strategy_code(code)
-                    result = {
-                        "type": "strategy_validated",
-                        "data": {
-                            "is_valid": diag.is_valid,
-                            "syntax_error": diag.syntax_error,
-                            "security_violations": diag.security_violations,
-                            "indicators": diag.detected_indicators,
-                            "timeframes": diag.detected_timeframes,
-                            "parameters": diag.parameters,
-                            "warnings": diag.warnings,
-                        },
-                    }
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "ai_assist_strategy":
-                    from strategy.assistant import analyze_strategy_code, generate_strategy_template
-
-                    name = str(command.get("name") or "AI Strategy")
-                    code = generate_strategy_template(name=name)
-                    diag = analyze_strategy_code(code)
-                    result = {
-                        "type": "ai_strategy_assisted",
-                        "data": {
-                            "generated_code": code,
-                            "diagnostics": {
-                                "is_valid": diag.is_valid,
-                                "warnings": diag.warnings,
-                            },
-                        },
-                    }
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "run_backtest":
-                    # The run streams real progress while it executes; the
-                    # terminal line is still the snapshot the shell consumes.
-                    # The run owns a worker thread; this loop keeps pumping
-                    # the one inbox so cancel lands and nothing is dropped.
-                    _LAB_CANCEL.clear()
-                    box: dict[str, Any] = {}
-                    finished = threading.Event()
-
-                    def _run(
-                        cmd: dict = command, out: dict = box, done: threading.Event = finished
-                    ) -> None:
-                        try:
-                            out["snapshot"] = _lab_run(
-                                str(strategy_dir),
-                                str(data_dir),
-                                cmd,
-                                repository,
-                                progress=_progress_emitter(),
-                                should_cancel=_LAB_CANCEL.is_set,
-                            )
-                        except Exception as exc:  # noqa: BLE001
-                            out["error"] = exc
-                        finally:
-                            done.set()
-
-                    worker = threading.Thread(target=_run, name="lab-run", daemon=True)
-                    worker.start()
-                    _pump_while_running(finished)
-                    worker.join(timeout=5.0)
-                    if worker.is_alive():
-                        logger.warning("lab run worker hung after 5s; waiting for result")
-                        worker.join()
-                    _requeue_deferred()
-                    if "error" in box:
-                        raise box["error"]
-                    snapshot = box["snapshot"]
-                    result = {"type": "lab_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-                    _LAB_CANCEL.clear()
-
-                elif cmd_type == "cancel_backtest":
-                    # No run owns a worker right now — nothing to stop.
-                    logger.info("cancel_backtest received while idle; ignoring")
-
-                elif cmd_type == "connect_broker":
-                    snapshot = _handle_connect_broker(command, str(data_dir), broker_manager)
-                    result = {"type": "system_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "save_broker_credentials":
-                    snapshot = _handle_save_broker_credentials(
-                        command, str(data_dir), broker_manager
-                    )
-                    result = {"type": "system_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "disconnect_broker":
-                    snapshot = _handle_disconnect_broker(
-                        command, str(data_dir), str(strategy_dir), broker_manager
-                    )
-                    result = {"type": "system_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "safe_disconnect":
-                    broker_id = str(command.get("broker_id") or "").strip().lower()
-                    coordinator = _safe_disconnect_service(
-                        str(data_dir), str(strategy_dir), broker_manager
-                    )
-                    outcome = coordinator.run(
-                        str(command.get("request_id", "") or ""),
-                        broker_id,
-                        acknowledge_exposure=bool(command.get("acknowledge_exposure", False)),
-                    )
-                    snapshot = _trading_service_snapshot(
-                        str(data_dir), str(strategy_dir), broker_manager
-                    )
-                    snapshot["action_note"] = outcome.get("reason", "")
-                    snapshot["action_ok"] = bool(outcome.get("ok", False))
-                    snapshot["safe_disconnect"] = outcome
-                    result = {"type": "system_snapshot", "data": snapshot}
-                    if not _emit(result):
-                        break
-
-                elif cmd_type == "shutdown":
+                if cmd_type == "shutdown":
                     logger.info("Shutdown requested")
                     if broker_manager is not None:
                         broker_manager.stop_worker()
                     break
+                if cmd_type == "cancel_backtest":
+                    _LAB_CANCEL.set()
+                    logger.info("cancel_backtest received")
+                    continue
+                if cmd_type == "get_market_delta":
 
-                else:
-                    error = {
-                        "type": "error",
-                        "data": {"message": f"Unknown command: {cmd_type}"},
-                    }
-                    if not _emit(error):
+                    def _do_delta(c: dict = command, r: Any = req_id) -> None:
+                        _emit(
+                            _dispatch_live_candle_command("get_market_delta", c, market_live)
+                            or {"type": "market_delta", "data": {}},
+                            r,
+                        )
+
+                    if req_id is None:
+                        _do_delta()
+                    else:
+                        delta_pool.submit(_do_delta)
+                    continue
+                if cmd_type == "list_symbols":
+                    symbols = repository.list_symbols() if repository is not None else []
+                    if not _emit({"type": "symbols_listed", "data": {"symbols": symbols}}, req_id):
                         break
+                    continue
+                if cmd_type == "get_market_snapshot":
+                    gen = _next_market_snap_gen()
+                    if req_id is None:
+                        _run_market_snap(command, req_id, gen)
+                    else:
+                        market_pool.submit(_run_market_snap, command, req_id, gen)
+                    continue
+                if cmd_type == "viewport_update":
 
+                    def _do_vp(c: dict = command, r: Any = req_id) -> None:
+                        _emit(
+                            {
+                                "type": "viewport_update",
+                                "data": _viewport_update(
+                                    repository,
+                                    c,
+                                    str(strategy_dir),
+                                    strategy_service=market_strategy_service,
+                                ),
+                            },
+                            r,
+                        )
+
+                    if req_id is None:
+                        _do_vp()
+                    else:
+                        market_pool.submit(_do_vp)
+                    continue
+                if cmd_type == "market_action":
+                    if req_id is None:
+                        _run_market_action(command, req_id)
+                    else:
+                        market_pool.submit(_run_market_action, command, req_id)
+                    continue
+                if req_id is None:
+                    _run_heavy_or_sync(command, req_id)
+                else:
+                    heavy_pool.submit(_run_heavy_or_sync, command, req_id)
             except json.JSONDecodeError as exc:
-                error = {
-                    "type": "error",
-                    "data": {"message": f"Invalid JSON: {exc}"},
-                }
-                print(json.dumps(error), flush=True)
+                _emit({"type": "error", "data": {"message": f"Invalid JSON: {exc}"}})
             except Exception as exc:  # noqa: BLE001
-                error = {
-                    "type": "error",
-                    "data": {"message": f"Command failed: {exc}"},
-                }
-                print(json.dumps(error), flush=True)
-
+                _emit({"type": "error", "data": {"message": f"Command failed: {exc}"}})
     except KeyboardInterrupt:
         logger.info("Interrupted")
+        delta_pool.shutdown(wait=False)
+        market_pool.shutdown(wait=False)
+        heavy_pool.shutdown(wait=False)
         return 130
     finally:
+        delta_pool.shutdown(wait=True)
+        market_pool.shutdown(wait=True)
+        heavy_pool.shutdown(wait=True)
         market_live.close()
+        if broker_manager is not None:
+            broker_manager.stop_worker()
         if broker_manager is not None:
             broker_manager.stop_worker()
 

@@ -19,7 +19,7 @@
 // widget's centered messages. Tokens only.
 
 import { VayrenPalette, VayrenDesign } from "palette.slint";
-import { LineEdit, ScrollView, ComboBox, SpinBox } from "std-widgets.slint";
+import { LineEdit, ListView, ScrollView, ComboBox, SpinBox } from "std-widgets.slint";
 
 // VCell cell tone convention (0 text, 1 pos, 2 warn, 3 neg) -> palette brush.
 // Kept in a global so every region colors identically (top-level fns illegal).
@@ -64,11 +64,15 @@ export struct MarketCandle {
     body: float,
     tone: int,
     provisional: bool,
+    vol-unverified: bool,
 }
 
 export struct MarketTick {
     pos: float,
     label: string,
+    // True when a resolved axis pill covers this label's slot (Rust-owned
+    // collision rule): the axis label hides, the plot gridline still draws.
+    hidden: bool,
 }
 
 // One strategy-owned REF level tag: axis position + value + line color.
@@ -1093,7 +1097,30 @@ component IndicatorBarRow inherits Rectangle {
             font-size: VayrenDesign.fs-label;
             vertical-alignment: center;
         }
-        // The ONLY three actions: eye Â· settings Â· delete. A saved id that
+        if root.available && root.error != "": Rectangle {
+            horizontal-stretch: 0;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: VayrenPalette.flash-warn-bg;
+            border-width: 1px;
+            border-color: VayrenPalette.amber;
+            HorizontalLayout {
+                padding-left: 5px;
+                padding-right: 5px;
+                Text {
+                    text: root.error;
+                    color: VayrenPalette.amber;
+                    font-size: 10px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    max-width: 120px;
+                    overflow: elide;
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        // The ONLY three actions: eye · settings · delete. A saved id that
         // cannot be resolved keeps the row visible but only delete is active.
         if root.available: IndicatorIconBtn {
             kind: root.shown ? "eye" : "eye_off";
@@ -1303,12 +1330,11 @@ component MarkerGlyph inherits Rectangle {
     }
 }
 
-// One candle: wick + body + volume bar, placed by the normalized model point.
+// One candle: wick + body, placed by the normalized model point.
 component CandleGlyph inherits Rectangle {
     in property <MarketCandle> c;
     in property <length> plot-w;
     in property <length> grid-h;
-    in property <length> vol-h;
     in property <length> slot;
 
     property <length> body-w: Math.max(1px, slot * 0.6);
@@ -1319,7 +1345,7 @@ component CandleGlyph inherits Rectangle {
     x: cx - body-w / 2;
     y: 0px;
     width: body-w;
-    height: grid-h + vol-h;
+    height: grid-h;
     // wick
     Rectangle {
         x: Math.round((parent.width - 1px) / 2px) * 1px;
@@ -1342,16 +1368,28 @@ component CandleGlyph inherits Rectangle {
         border-width: parent.c.provisional ? 1.5px : 0px;
         border-color: parent.c.provisional ? MarketTone.brush(parent.c.tone) : transparent;
     }
-    // volume pane removed: bars hidden, zone reclaimed by the price grid.
-    Rectangle {
-        visible: false;
-        x: 0px;
-        y: parent.grid-h + parent.vol-h - parent.c.vol * parent.vol-h;
-        width: parent.width;
-        height: parent.c.vol * parent.vol-h;
-        background: parent.c.tone == 1 ? VayrenPalette.vol-up
-            : parent.c.tone == 3 ? VayrenPalette.vol-down : VayrenPalette.faint;
-    }
+}
+
+// One aligned Volume sub-pane bar sharing the parent candle's exact center & slot width.
+component VolumeBarGlyph inherits Rectangle {
+    in property <MarketCandle> c;
+    in property <length> plot-w;
+    in property <length> pane-h;
+    in property <length> slot;
+    in property <float> bar-opacity: 0.85;
+
+    property <length> bar-w: Math.max(1px, slot * 0.62);
+    property <length> cx: Math.round(c.x * plot-w / 1px) * 1px;
+    property <length> bar-h: c.vol > 0 ? Math.max(1px, c.vol * pane-h) : 0px;
+
+    visible: !c.vol-unverified && c.vol > 0 && pane-h > 0px;
+    x: cx - bar-w / 2;
+    y: pane-h - bar-h;
+    width: bar-w;
+    height: bar-h;
+    background: c.tone == 1 ? VayrenPalette.pos
+        : c.tone == 3 ? VayrenPalette.neg : VayrenPalette.faint;
+    opacity: c.provisional ? Math.min(0.65, bar-opacity) : bar-opacity;
 }
 
 // TradingView-grade price-axis tag: flat left edge flush on the axis border,
@@ -2652,28 +2690,51 @@ export component MarketScreen inherits Rectangle {
     in property <[MarketMarker]> markers;
     in property <float> hover-x: 0.5;
     in property <float> hover-y: 0.5;
+    // Collision-resolved axis tag slot (hover-y stays the true pointer line).
+    in property <float> hover-tag-pos: 0.5;
     in property <string> hover-price;
     in property <string> hover-time;
     in property <string> hover-volume;
+    in property <string> hover-volume-axis: "";
+    in property <string> hover-vol-ma: "";
     in property <float> hover-vol-pos: 0.0;
     in property <bool> hover-bull: true;
+    in property <bool> hover-in-volume: false;
+    in property <bool> hover-volume-unverified: false;
     in property <bool> has-hover: false;
     // TradingView parity: permanent last-price line + badge (Rust-owned).
     in property <string> last-price;
     in property <float> last-price-pos: 0.5;
     in property <bool> last-price-up: true;
     in property <bool> has-last-price: false;
+    // Dedicated Volume sub-pane state + settings (Rust-owned).
+    in property <bool> volume-attached: false;
+    in property <bool> volume-visible: false;
+    in property <float> volume-pane-height: 92.0;
+    in property <float> volume-bar-opacity: 0.85;
+    in property <int> volume-ma-length: 0;
+    in property <string> last-vol-ma: "";
+    in property <[MarketPlotSeg]> volume-segments;
+    // Candle-close countdown pill stacked under the solid LTP badge (Rust-owned).
+    in property <string> countdown-text;
+    in property <bool> countdown-visible: false;
+    in property <bool> countdown-live: false;
+    in property <float> countdown-pos: 0.5;
     // TradingView parity: volume scale (visible-window max + latest bar).
     in property <string> volume-max-label;
     in property <string> last-volume;
     in property <float> last-volume-pos: 0.0;
     in property <bool> last-volume-up: true;
     in property <bool> has-last-volume: false;
+    in property <bool> last-volume-unverified: false;
     // Chart display settings (Rust-owned ChartScaleMode + visibility flags).
     in property <int> scale-mode: 0;
     in property <string> scale-label: "â‚¹";
     in property <bool> cross-visible: true;
+    in property <bool> volume-unverified: false;
+    in property <string> hover-details: "";
     in property <[MarketIndicator]> indicator-rows;
+    in property <[MarketIndicator]> overlay-indicator-rows;
     in property <bool> popup-open: false;
     in property <string> popup-query;
     in property <string> popup-category: "ALL";
@@ -2805,7 +2866,10 @@ export component MarketScreen inherits Rectangle {
     callback commit-add-stocks();
     callback reset-view();
     callback hover-moved(float, float);
+    callback hover-volume-moved(float, float);
     callback hover-left();
+    callback volume-resize(float);
+    callback volume-resize-end();
     callback wheel-zoom(float, float);
     callback wheel-pan(float);
     callback drag-start(float, float);
@@ -2848,6 +2912,7 @@ export component MarketScreen inherits Rectangle {
     // off-screen render tests can open a menu without a synthetic click.
     // Production still only ever sets these from the buttons/TouchArea.
     in-out property <string> open-menu: "none";
+    in-out property <bool> vol-resizing: false;
     in-out property <length> menu-x: 0px;
     in-out property <length> menu-y: 0px;
     property <length> popup-x: 0px;
@@ -3094,47 +3159,43 @@ export component MarketScreen inherits Rectangle {
                     }
                     Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
-                    ScrollView {
+                    if root.watch-rows.length > 0: ListView {
                         horizontal-stretch: 1;
                         vertical-stretch: 1;
-                        viewport-width: self.width;
+                        for row in root.watch-rows: WatchRowItem {
+                            entry: row;
+                            show-trend: root.wide;
+                            picked(sym) => { root.symbol-selected(sym); }
+                            pin-toggled(sym) => { root.toggle-pin-symbol(sym); }
+                            remove-requested(sym) => { root.remove-watchlist-symbol(sym); }
+                        }
+                    }
+                    if root.watch-rows.length == 0: Rectangle {
+                        vertical-stretch: 1;
                         VerticalLayout {
-                            spacing: 0;
-                            for row in root.watch-rows: WatchRowItem {
-                                entry: row;
-                                show-trend: root.wide;
-                                picked(sym) => { root.symbol-selected(sym); }
-                                pin-toggled(sym) => { root.toggle-pin-symbol(sym); }
-                                remove-requested(sym) => { root.remove-watchlist-symbol(sym); }
+                            alignment: center;
+                            spacing: 8px;
+                            padding: 12px;
+                            Text {
+                                text: root.filter != ""
+                                    ? "No symbols match \"" + root.filter + "\"."
+                                    : "No stocks in " + root.watchlist-name + " yet.";
+                                color: VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
                             }
-                            if root.watch-rows.length == 0: Rectangle {
-                                height: 120px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    spacing: 8px;
-                                    padding: 12px;
-                                    Text {
-                                        text: root.filter != ""
-                                            ? "No symbols match \"" + root.filter + "\"."
-                                            : "No stocks in " + root.watchlist-name + " yet.";
-                                        color: VayrenPalette.muted;
-                                        font-size: VayrenDesign.fs-label;
-                                        horizontal-alignment: center;
-                                        wrap: word-wrap;
-                                    }
-                                    HorizontalLayout {
-                                        alignment: center;
-                                        spacing: 6px;
-                                        if root.filter != "": SmallButton {
-                                            label: "Clear search";
-                                            picked => { root.filter-changed(""); }
-                                        }
-                                        if root.filter == "": SmallButton {
-                                            label: "+ Add stocks";
-                                            primary: true;
-                                            picked => { root.open-add-stocks(); }
-                                        }
-                                    }
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                if root.filter != "": SmallButton {
+                                    label: "Clear search";
+                                    picked => { root.filter-changed(""); }
+                                }
+                                if root.filter == "": SmallButton {
+                                    label: "+ Add stocks";
+                                    primary: true;
+                                    picked => { root.open-add-stocks(); }
                                 }
                             }
                         }
@@ -3236,7 +3297,7 @@ export component MarketScreen inherits Rectangle {
                     }
                     Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
-                    if root.strategy-status.visible: Rectangle {
+                    if root.strategy-status.visible && root.strategy-status.runtime-status != "TIMEFRAME_UNSUPPORTED" && root.strategy-status.runtime-status != "DATA_LOADING": Rectangle {
                         height: VayrenDesign.h-context;
                         background: VayrenPalette.surface;
                         HorizontalLayout {
@@ -3321,7 +3382,7 @@ export component MarketScreen inherits Rectangle {
                             }
                         }
                     }
-                    if root.strategy-status.visible: Rectangle { height: 1px; background: VayrenPalette.hairline; }
+                    if root.strategy-status.visible && root.strategy-status.runtime-status != "TIMEFRAME_UNSUPPORTED" && root.strategy-status.runtime-status != "DATA_LOADING": Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
                     if root.trade-context.visible: Rectangle {
                         height: VayrenDesign.h-context;
@@ -3385,16 +3446,34 @@ export component MarketScreen inherits Rectangle {
                     }
 
             // plot column + price strip
-            HorizontalLayout {
+            chart-body := Rectangle {
                 vertical-stretch: 1;
-                spacing: 0;
+                clip: true;
+                background: VayrenPalette.bg2;
+                property <length> splitter-h: root.volume-attached ? 5px : 0px;
+                property <length> max-safe-vol-h: Math.max(56px, Math.round(self.height * 0.45 / 1px) * 1px);
+                property <length> vol-row-h: root.volume-attached
+                    ? (root.volume-visible
+                        ? Math.max(56px, Math.min(root.volume-pane-height * 1px, self.max-safe-vol-h))
+                        : 26px)
+                    : 0px;
+
+                VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    spacing: 0;
+
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        spacing: 0;
 
                         plot := Rectangle {
                             horizontal-stretch: 1;
                             clip: true;
                             background: VayrenPalette.bg2;
-                            property <length> grid-h: self.height;
-                            property <length> vol-h: 0px;
+                            property <length> grid-h: Math.max(1px, self.height);
                             property <int> n: Math.max(
                                 Math.max(root.plot-slots, root.candles.length), 1
                             );
@@ -3432,25 +3511,23 @@ export component MarketScreen inherits Rectangle {
                                 background: VayrenPalette.hairline-soft;
                             }
 
-                            // Current-price line, drawn in the plot's OWN
-                            // coordinate system: one pixel-high, short dotted
-                            // segments at exactly `last-price-pos` — the same
-                            // fraction the right-axis badge uses. Rendered
-                            // beneath candles, so it reads as a price guide
-                            // and never as a decorative overlay or a crosshair.
+                            // Current-price horizontal guide aligned to right-axis badge.
                             if root.has-data && root.has-last-price: Rectangle {
-                                property <int> dash-count: Math.max(0, Math.floor(plot.width / 8px));
+                                // Ceil (not floor): dashes run the full plot width
+                                // right into the badge's left edge; the plot's
+                                // clip trims any overhang at the axis seam.
+                                property <int> dash-count: Math.max(0, Math.ceil(plot.width / 8px));
                                 for i in self.dash-count: Rectangle {
-                                    x: i * 8px;
+                                    x: i * 10px;
                                     y: root.last-price-pos * plot.grid-h;
-                                    width: 4px;
+                                    width: 5px;
                                     height: 1px;
                                     background: root.last-price-up
                                         ? VayrenPalette.pos : VayrenPalette.neg;
                                 }
                             }
 
-                            // candles + volume (absolute, clipped)
+                            // candles (price pane — dedicated full plot height)
                             Rectangle {
                                 x: 0;
                                 y: 0;
@@ -3460,7 +3537,6 @@ export component MarketScreen inherits Rectangle {
                                     c: cd;
                                     plot-w: plot.width;
                                     grid-h: plot.grid-h;
-                                    vol-h: plot.vol-h;
                                     slot: plot.slot;
                                 }
                             }
@@ -3577,15 +3653,21 @@ export component MarketScreen inherits Rectangle {
                                 }
                             }
 
-                            // crosshair + tags
-                            if root.has-hover && root.cross-visible: Rectangle {
-                                x: 0;
-                                y: 0;
+                            // horizontal price crosshair line (shown only when cursor is inside Price plot)
+                            if root.has-hover && root.cross-visible && !root.hover-in-volume: Rectangle {
+                                x: 0px;
+                                y: root.hover-y * plot.grid-h - 0.5px;
                                 width: plot.width;
                                 height: plot.height;
+                                // ONE coordinate authority: the pointer handler maps
+                                // the cursor into these same fractions and this
+                                // overlay maps them back with the same box, so the
+                                // `+` centre can never desync from the cursor tip.
+                                property <length> cross-x: root.hover-x * self.width;
+                                property <length> cross-y: root.hover-y * self.height;
                                 // Subtle vertical crosshair line extending through plot height to time axis
                                 Rectangle {
-                                    x: root.hover-x * plot.width - 0.5px;
+                                    x: parent.cross-x - 0.5px;
                                     y: 0px;
                                     width: 1px;
                                     height: plot.height;
@@ -3594,25 +3676,10 @@ export component MarketScreen inherits Rectangle {
                                 // Subtle horizontal crosshair line extending across plot width to price axis
                                 Rectangle {
                                     x: 0px;
-                                    y: root.hover-y * plot.grid-h - 0.5px;
+                                    y: parent.cross-y - 0.5px;
                                     width: plot.width;
                                     height: 1px;
                                     background: VayrenPalette.crosshair-line;
-                                }
-                                // Volume tag removed with the volume pane.
-                                Text {
-                                    visible: false;
-                                    x: plot.width - 96px;
-                                    y: plot.grid-h + plot.vol-h - root.hover-vol-pos * plot.vol-h - VayrenDesign.sp-md;
-                                    width: 90px;
-                                    height: VayrenDesign.sp-xl;
-                                    text: root.hover-volume;
-                                    color: root.hover-bull ? VayrenPalette.pos : VayrenPalette.neg;
-                                    font-size: VayrenDesign.fs-label;
-                                    font-weight: 700;
-                                    horizontal-alignment: right;
-                                    vertical-alignment: center;
-                                    overflow: elide;
                                 }
                             }
 
@@ -3625,21 +3692,32 @@ export component MarketScreen inherits Rectangle {
                                 mouse-cursor: crosshair;
                                 pointer-event(ev) => {
                                     if ev.kind == PointerEventKind.move {
-                                        let fx = self.mouse-x / plot.width;
-                                        let fy = self.mouse-y / plot.grid-h;
-                                        if root.dragging {
-                                            root.drag-move(fx, fy);
-                                        } else {
-                                            root.hover-moved(fx, fy);
+                                        if self.width > 0px && self.height > 0px {
+                                            // Fractions against the SAME box the
+                                            // crosshair overlay draws in (the
+                                            // TouchArea is the plot surface).
+                                            let fx = self.mouse-x / self.width;
+                                            let fy = self.mouse-y / self.height;
+                                            if root.dragging {
+                                                root.drag-move(fx, fy);
+                                            } else {
+                                                root.hover-moved(fx, fy);
+                                            }
                                         }
+                                    } else if ev.kind == PointerEventKind.cancel {
+                                        // Grab cancelled (pointer left the plot while
+                                        // pressed): drop the crosshair lines and axis
+                                        // tags. Plain leave is the `changed has-hover`
+                                        // handler below - Slint's pointerleave signal.
+                                        root.hover-left();
                                     } else if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right {
                                         root.open-menu = "context";
                                         root.menu-x = plot.absolute-position.x + self.mouse-x;
                                         root.menu-y = plot.absolute-position.y + self.mouse-y;
                                     } else if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
-                                        && plot.width > 0px {
+                                        && self.width > 0px && self.height > 0px {
                                         root.dragging = true;
-                                        root.drag-start(self.mouse-x / plot.width, self.mouse-y / plot.grid-h);
+                                        root.drag-start(self.mouse-x / self.width, self.mouse-y / self.height);
                                     } else if ev.kind == PointerEventKind.up {
                                         if root.dragging { root.drag-end(); root.dragging = false; }
                                     }
@@ -3651,20 +3729,20 @@ export component MarketScreen inherits Rectangle {
                                     root.reset-view();
                                 }
                                 scroll-event(ev) => {
-                                    if plot.width <= 0px || root.candles.length == 0 {
+                                    if self.width <= 0px || root.candles.length == 0 {
                                         return reject;
                                     }
                                     if ev.modifiers.shift && ev.delta-y != 0px {
-                                        root.wheel-pan(-(ev.delta-y / 1px) / (plot.width / 1px));
+                                        root.wheel-pan(-(ev.delta-y / 1px) / (self.width / 1px));
                                         return accept;
                                     }
                                     if ev.delta-y != 0px {
                                         let steps = (ev.delta-y / 1px) / 120.0;
-                                        root.wheel-zoom(self.mouse-x / plot.width, -steps);
+                                        root.wheel-zoom(self.mouse-x / self.width, -steps);
                                         return accept;
                                     }
-                                    if ev.delta-x != 0px && plot.width > 0px {
-                                        root.wheel-pan((ev.delta-x / 1px) / (plot.width / 1px));
+                                    if ev.delta-x != 0px {
+                                        root.wheel-pan((ev.delta-x / 1px) / (self.width / 1px));
                                         return accept;
                                     }
                                     reject
@@ -3677,18 +3755,18 @@ export component MarketScreen inherits Rectangle {
                             // on top for hit-testing, so the bar must come after
                             // the pan/crosshair surface or its icon buttons can
                             // never be clicked (TradingView toolbar parity).
-                            if root.indicator-rows.length > 0: Rectangle {
+                            if root.overlay-indicator-rows.length > 0: Rectangle {
                                 x: 8px;
                                 y: root.header-h + 6px;
-                                width: 260px;
-                                height: root.indicator-rows.length * 30px;
+                                width: 300px;
+                                height: root.overlay-indicator-rows.length * 30px;
                                 border-radius: VayrenDesign.radius-sm;
                                 border-width: 1px;
                                 border-color: VayrenPalette.hairline;
                                 background: VayrenPalette.surface;
                                 VerticalLayout {
                                     spacing: 2px;
-                                    for ir in root.indicator-rows: IndicatorBarRow {
+                                    for ir in root.overlay-indicator-rows: IndicatorBarRow {
                                         name: ir.name;
                                         shown: ir.visible;
                                         available: ir.available;
@@ -3700,75 +3778,30 @@ export component MarketScreen inherits Rectangle {
                                 }
                             }
 
-                            // indicator settings panel (the âš™ action): anchored
-                            // under the indicator bar, above the chart surface.
-                            if root.settings-open: IndicatorSettingsPopup {
+                            if root.has-hover && root.cross-visible && root.hover-details != "": Rectangle {
                                 x: 8px;
-                                y: root.header-h + 6px
-                                    + root.indicator-rows.length * 30px + 2px;
-                                name: root.settings-name;
-                                rows: root.settings-rows;
-                                edit-param(key, value) => { root.settings-edit(key, value); }
-                                save => { root.settings-save(); }
-                                reset => { root.settings-reset(); }
-                                close => { root.settings-popup(false, ""); }
-                            }
-
-                            // honest state message (legacy centered subtle text)
-                            if !root.has-data: VerticalLayout {
-                                alignment: center;
-                                Text {
-                                    text: root.status-message;
-                                    color: VayrenPalette.muted;
-                                    font-size: VayrenDesign.fs-small;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-
-                            // INDICATORS popup (search Â· categories Â· list)
-                            if root.popup-open: Rectangle {
-                                x: Math.max(0px, Math.min(root.popup-x, plot.width - 360px));
-                                y: root.header-h + 40px;
-                                width: 360px;
-                                height: 380px;
+                                y: root.header-h + 8px + root.overlay-indicator-rows.length * 30px;
+                                width: Math.min(360px, plot.width - 24px);
+                                height: 22px;
                                 border-radius: VayrenDesign.radius-sm;
                                 border-width: 1px;
                                 border-color: VayrenPalette.hairline;
                                 background: VayrenPalette.surface;
-                                VerticalLayout {
-                                    spacing: 8px;
-                                    padding: 10px;
-                                    LineEdit {
-                                        height: 28px;
-                                        text: root.popup-query;
-                                        placeholder-text: "Search indicators & strategies…";
-                                        edited(t) => { root.indicator-query(t); }
-                                    }
-                                    ScrollView {
-                                        vertical-stretch: 1;
-                                        viewport-width: self.width;
-                                        VerticalLayout {
-                                            spacing: 0;
-                                            for pr in root.popup-rows: PopupItem {
-                                                pr: pr;
-                                                picked(name) => {
-                                                    if pr.category == "CHART" {
-                                                        root.chart-opt-picked(name);
-                                                    } else {
-                                                        root.add-indicator(name);
-                                                    }
-                                                    root.indicator-popup(false);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    SmallButton {
-                                        label: "CLOSE";
-                                        picked => { root.indicator-popup(false); }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    Text {
+                                        text: root.hover-details;
+                                        color: VayrenPalette.text-bright;
+                                        font-size: VayrenDesign.fs-label;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
                             }
+
+                            // indicator settings & INDICATORS popups live at chart-body scope (unclipped when Volume pane expands).
                         }
 
                         // price scale strip (TradingView-grade compact axis + tags + manual scale target)
@@ -3785,9 +3818,14 @@ export component MarketScreen inherits Rectangle {
                                     self.absolute-position.x, self.absolute-position.y,
                                     self.width, self.height);
                             }
-                            property <length> grid-h: self.height;
+                            property <length> grid-h: Math.max(1px, self.height);
                             property <length> tick-h: 16px;
                             property <length> tag-h: 19px;
+                            property <length> cd-h: 15px;
+                            property <length> ltp-badge-y: root.countdown-visible
+                                ? Math.max(2px, Math.min(root.last-price-pos * self.grid-h - self.tag-h / 2, self.grid-h - self.tag-h - self.cd-h - 3px))
+                                : Math.max(2px, Math.min(root.last-price-pos * self.grid-h - self.tag-h / 2, self.grid-h - self.tag-h - 2px));
+                            property <length> cd-badge-y: self.ltp-badge-y + self.tag-h + 1px;
 
                             // 1px crisp vertical separator line between plot and price axis
                             Rectangle {
@@ -3802,14 +3840,20 @@ export component MarketScreen inherits Rectangle {
                             // under a badge is suppressed — the badge carries
                             // that price already. Two labels fighting for the
                             // same pixels was the "1,160.00" clipping bug.
+                            // Rust marks `hidden` for every resolved pill
+                            // (LTP, countdown, crosshair, REF levels); the
+                            // plot gridline at the same slot still draws.
                             for t in root.price-ticks: Rectangle {
+                                property <length> ty: t.pos * price-axis.grid-h;
                                 property <bool> show-tick: !(root.has-data && root.has-last-price
-                                    && Math.abs(t.pos - root.last-price-pos) * price-axis.grid-h < 25px)
+                                    && Math.abs(ty - (price-axis.ltp-badge-y + price-axis.tag-h / 2)) < 18px)
+                                    && !(root.has-data && root.has-last-price && root.countdown-visible
+                                    && Math.abs(ty - (price-axis.cd-badge-y + price-axis.cd-h / 2)) < 16px)
                                     && !(root.has-hover && root.cross-visible
                                     && Math.abs(t.pos - root.hover-y) * price-axis.grid-h < 25px);
-                                visible: self.show-tick;
+                                visible: self.show-tick && !t.hidden;
                                 x: 0px;
-                                y: Math.max(2px, Math.min(t.pos * price-axis.grid-h - price-axis.tick-h / 2, price-axis.grid-h - price-axis.tick-h - 2px));
+                                y: Math.max(2px, Math.min(ty - price-axis.tick-h / 2, price-axis.grid-h - price-axis.tick-h - 2px));
                                 width: price-axis.width;
                                 height: price-axis.tick-h;
                                 background: transparent;
@@ -3817,7 +3861,7 @@ export component MarketScreen inherits Rectangle {
                                 // 4px TradingView tick notch connecting the plot grid to the label
                                 Rectangle {
                                     x: 1px;
-                                    y: Math.max(0px, Math.min(t.pos * price-axis.grid-h - parent.y, parent.height - 1px));
+                                    y: Math.max(0px, Math.min(ty - parent.y, parent.height - 1px));
                                     width: 4px;
                                     height: 1px;
                                     background: VayrenPalette.hairline;
@@ -3841,8 +3885,12 @@ export component MarketScreen inherits Rectangle {
                             // TradingView flag silhouette; avoids colliding with LTP).
                             if root.has-hover && root.cross-visible: PriceAxisFlag {
                                 property <length> lbl-h: price-axis.tag-h;
-                                property <length> c: root.hover-y * price-axis.grid-h;
-                                property <length> l: root.last-price-pos * price-axis.grid-h;
+                                // Same Y authority as the horizontal crosshair
+                                // line (plot.height) so the tag can never sit a
+                                // pixel off the line; the axis clamp only keeps
+                                // the pill inside the strip at the pane edges.
+                                property <length> c: root.hover-y * plot.height;
+                                property <length> l: root.last-price-pos * plot.height;
                                 property <length> ltp-y: Math.max(2px, Math.min(l - self.lbl-h / 2, price-axis.grid-h - self.lbl-h - 2px));
                                 property <bool> near-ltp: root.has-data && root.has-last-price
                                     && Math.abs(c - l) < self.lbl-h + 2px;
@@ -3912,34 +3960,31 @@ export component MarketScreen inherits Rectangle {
                                 }
                             }
 
-                            // volume-zone separator (removed with the volume pane)
-                            Rectangle {
-                                visible: false;
+                            if root.has-data && root.has-last-price && root.countdown-visible: Rectangle {
                                 x: 0px;
-                                y: parent.grid-h;
-                                width: parent.width;
-                                height: 1px;
-                                background: VayrenPalette.hairline;
-                            }
-
-                            // TradingView parity: volume scale max (faint, top
-                            // of the volume zone) + latest bar volume pinned
-                            // at its own height in the bar's direction color.
-                            if root.has-data && root.has-last-volume: Text {
-                                visible: false;
-                                y: parent.grid-h + (parent.height - parent.grid-h)
-                                    - root.last-volume-pos * (parent.height - parent.grid-h) - 8px;
-                                height: parent.tick-h;
-                                x: 6px;
-                                width: parent.width - 14px;
-                                text: root.last-volume;
-                                color: root.last-volume-up
-                                    ? VayrenPalette.pos : VayrenPalette.neg;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 700;
-                                horizontal-alignment: right;
-                                vertical-alignment: center;
-                                overflow: elide;
+                                y: price-axis.cd-badge-y;
+                                width: price-axis.width - 3px;
+                                height: price-axis.cd-h;
+                                border-radius: VayrenDesign.radius-sm;
+                                background: root.countdown-live
+                                    ? (root.last-price-up ? VayrenPalette.axis-tag-pos : VayrenPalette.axis-tag-neg)
+                                    : VayrenPalette.surface;
+                                opacity: root.countdown-live ? 0.92 : 1.0;
+                                border-width: root.countdown-live ? 0px : 1px;
+                                border-color: VayrenPalette.hairline;
+                                Text {
+                                    x: 4px;
+                                    width: parent.width - 9px;
+                                    height: parent.height;
+                                    text: root.countdown-text;
+                                    color: root.countdown-live ? VayrenPalette.text-bright
+                                        : (root.countdown-text == "CLOSED" ? VayrenPalette.muted : VayrenPalette.amber);
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
                             }
 
                             TouchArea {
@@ -3979,6 +4024,413 @@ export component MarketScreen inherits Rectangle {
                         }
                     }
 
+                    // Draggable Volume sub-pane splitter (visible when Volume indicator attached).
+                    splitter-row := Rectangle {
+                        visible: root.volume-attached;
+                        height: chart-body.splitter-h;
+                        background: VayrenPalette.bg1;
+                        Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: 1px;
+                            background: (splitter-ta.has-hover || root.vol-resizing)
+                                ? VayrenPalette.accent : VayrenPalette.hairline;
+                        }
+                        Rectangle {
+                            x: Math.max(0px, (parent.width - root.price-strip) / 2 - 18px);
+                            y: 2px;
+                            width: 36px;
+                            height: 2px;
+                            border-radius: 1px;
+                            background: (splitter-ta.has-hover || root.vol-resizing)
+                                ? VayrenPalette.accent : VayrenPalette.hairline;
+                        }
+                        Rectangle {
+                            x: parent.width - root.price-strip;
+                            y: 0;
+                            width: 1px;
+                            height: parent.height;
+                            background: VayrenPalette.hairline;
+                        }
+                        splitter-ta := TouchArea {
+                            x: 0;
+                            y: 0;
+                            width: parent.width - root.price-strip;
+                            height: parent.height;
+                            mouse-cursor: root.volume-visible ? ns-resize : default;
+                            pointer-event(ev) => {
+                                if !root.volume-visible { return; }
+                                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                    root.vol-resizing = true;
+                                } else if ev.kind == PointerEventKind.move && root.vol-resizing {
+                                    let target-h = (chart-body.height - (splitter-row.y + self.mouse-y) - 3px) / 1px;
+                                    root.volume-resize(target-h);
+                                } else if ev.kind == PointerEventKind.up {
+                                    if root.vol-resizing {
+                                        root.vol-resizing = false;
+                                        root.volume-resize-end();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Dedicated compact Volume indicator sub-pane (same horizontal X grid + synchronized crosshair).
+                    if root.volume-attached: HorizontalLayout {
+                        height: chart-body.vol-row-h;
+                        spacing: 0;
+
+                        vol-plot := Rectangle {
+                            horizontal-stretch: 1;
+                            clip: true;
+                            background: VayrenPalette.bg2;
+                            property <length> header-row-h: 24px;
+                            property <length> bars-top: root.volume-visible ? self.header-row-h : self.height;
+                            property <length> bars-h: Math.max(1px, self.height - self.bars-top);
+                            property <int> n: Math.max(
+                                Math.max(root.plot-slots, root.candles.length), 1
+                            );
+                            property <length> slot: self.width / n;
+                            property <bool> active-unverified: (root.has-hover && root.cross-visible)
+                                ? root.hover-volume-unverified : root.last-volume-unverified;
+                            property <string> active-vol-text: (root.has-hover && root.cross-visible && root.hover-volume != "")
+                                ? root.hover-volume : root.last-volume;
+                            property <string> active-ma-text: (root.has-hover && root.cross-visible)
+                                ? root.hover-vol-ma : root.last-vol-ma;
+                            property <bool> active-bull: (root.has-hover && root.cross-visible && root.hover-volume != "")
+                                ? root.hover-bull : root.last-volume-up;
+
+                            // Shared vertical grid hairlines aligned with Price plot above.
+                            for t in root.time-ticks: Rectangle {
+                                x: t.pos * vol-plot.width;
+                                y: 0;
+                                width: 1px;
+                                height: vol-plot.height;
+                                background: VayrenPalette.hairline-soft;
+                            }
+
+                            if root.volume-visible && root.has-data: Rectangle {
+                                x: 0;
+                                y: vol-plot.bars-top + vol-plot.bars-h * 0.5;
+                                width: vol-plot.width;
+                                height: 1px;
+                                background: VayrenPalette.hairline-soft;
+                            }
+
+                            // Aligned Volume bars + optional Volume MA inside dedicated bar container.
+                            if root.volume-visible && root.has-data: Rectangle {
+                                x: 0;
+                                y: vol-plot.bars-top;
+                                width: vol-plot.width;
+                                height: vol-plot.bars-h;
+                                clip: true;
+                                for cd in root.candles: VolumeBarGlyph {
+                                    c: cd;
+                                    plot-w: vol-plot.width;
+                                    pane-h: vol-plot.bars-h;
+                                    slot: vol-plot.slot;
+                                    bar-opacity: root.volume-bar-opacity;
+                                }
+                                for vs in root.volume-segments: OverlaySeg {
+                                    x1: vs.x1;
+                                    y1: vs.y1;
+                                    x2: vs.x2;
+                                    y2: vs.y2;
+                                    plot-w: vol-plot.width;
+                                    grid-h: vol-plot.bars-h;
+                                    wide: false;
+                                    stroke: VayrenPalette.amber;
+                                }
+                                if root.has-hover && root.cross-visible && root.hover-in-volume: Rectangle {
+                                    x: 0px;
+                                    y: root.hover-y * vol-plot.bars-h - 0.5px;
+                                    width: vol-plot.width;
+                                    height: 1px;
+                                    background: VayrenPalette.crosshair-line;
+                                }
+                            }
+
+                            // Interactive surface for Volume pane (hover sync + zoom/pan; declared before header buttons).
+                            vol-ta := TouchArea {
+                                x: 0;
+                                y: 0;
+                                width: vol-plot.width;
+                                height: vol-plot.height;
+                                mouse-cursor: crosshair;
+                                pointer-event(ev) => {
+                                    if ev.kind == PointerEventKind.move && vol-plot.width > 0px {
+                                        let fx = self.mouse-x / vol-plot.width;
+                                        let fy = vol-plot.bars-h > 0px
+                                            ? Math.max(0.0, Math.min(1.0, (self.mouse-y - vol-plot.bars-top) / vol-plot.bars-h))
+                                            : 0.0;
+                                        if root.dragging {
+                                            root.drag-move(fx, 1.0);
+                                        } else {
+                                            root.hover-volume-moved(fx, fy);
+                                        }
+                                    } else if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && vol-plot.width > 0px {
+                                        root.dragging = true;
+                                        root.drag-start(self.mouse-x / vol-plot.width, 0.5);
+                                    } else if ev.kind == PointerEventKind.up {
+                                        if root.dragging { root.drag-end(); root.dragging = false; }
+                                    }
+                                }
+                                changed has-hover => {
+                                    if !self.has-hover { root.hover-left(); }
+                                }
+                                double-clicked => {
+                                    root.reset-view();
+                                }
+                                scroll-event(ev) => {
+                                    if vol-plot.width <= 0px || root.candles.length == 0 {
+                                        return reject;
+                                    }
+                                    if ev.modifiers.shift && ev.delta-y != 0px {
+                                        root.wheel-pan(-(ev.delta-y / 1px) / (vol-plot.width / 1px));
+                                        return accept;
+                                    }
+                                    if ev.delta-y != 0px {
+                                        let steps = (ev.delta-y / 1px) / 120.0;
+                                        root.wheel-zoom(self.mouse-x / vol-plot.width, -steps);
+                                        return accept;
+                                    }
+                                    if ev.delta-x != 0px {
+                                        root.wheel-pan((ev.delta-x / 1px) / (vol-plot.width / 1px));
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+
+                            // Volume pane header: clean readout + Eye / Settings / Remove controls (zero clutter over bars).
+                            Rectangle {
+                                x: 8px;
+                                y: 1px;
+                                width: Math.min(vol-plot.width - 16px, root.volume-ma-length > 0 ? 390px : 260px);
+                                height: 22px;
+                                border-radius: VayrenDesign.radius-sm;
+                                background: VayrenPalette.bg1;
+                                border-width: 1px;
+                                border-color: VayrenPalette.hairline;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 4px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: "Volume";
+                                        color: root.volume-visible ? VayrenPalette.text : VayrenPalette.muted;
+                                        font-size: VayrenDesign.fs-label;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.volume-visible && vol-plot.active-vol-text != "": Text {
+                                        text: vol-plot.active-vol-text;
+                                        color: vol-plot.active-unverified
+                                            ? VayrenPalette.amber
+                                            : (vol-plot.active-bull ? VayrenPalette.pos : VayrenPalette.neg);
+                                        font-size: VayrenDesign.fs-label;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    if root.volume-visible && root.volume-ma-length > 0: Text {
+                                        text: "MA(" + root.volume-ma-length + ") "
+                                            + (vol-plot.active-ma-text != "" ? vol-plot.active-ma-text : "—");
+                                        color: VayrenPalette.amber;
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if !root.volume-visible: Text {
+                                        text: "Hidden";
+                                        color: VayrenPalette.faint;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    IndicatorIconBtn {
+                                        kind: root.volume-visible ? "eye" : "eye_off";
+                                        active: root.volume-visible;
+                                        picked => { root.toggle-indicator-visible("Vol"); }
+                                    }
+                                    IndicatorIconBtn {
+                                        kind: "settings";
+                                        picked => { root.settings-popup(true, "Vol"); }
+                                    }
+                                    IndicatorIconBtn {
+                                        kind: "delete";
+                                        picked => { root.remove-indicator("Vol"); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right-side clean Volume scale strip (max tick + uncluttered active value when visible).
+                        vol-axis := Rectangle {
+                            width: root.price-strip;
+                            background: VayrenPalette.bg1;
+                            property <length> bars-top: 24px;
+                            property <length> bars-h: Math.max(1px, self.height - self.bars-top);
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: 1px;
+                                height: parent.height;
+                                background: VayrenPalette.hairline;
+                            }
+                            if root.volume-visible && root.has-data && root.volume-max-label != "": Text {
+                                x: 6px;
+                                y: vol-axis.bars-top;
+                                width: parent.width - 14px;
+                                height: 14px;
+                                text: root.volume-max-label;
+                                color: VayrenPalette.faint;
+                                font-size: 10px;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.volume-visible && root.has-data && !root.hover-in-volume && root.has-last-volume && !root.last-volume-unverified
+                                && (1.0 - root.last-volume-pos) >= 0.25: Text {
+                                x: 6px;
+                                y: Math.max(vol-axis.bars-top + 15px, Math.min(vol-axis.bars-top + vol-axis.bars-h - root.last-volume-pos * vol-axis.bars-h - 7px, parent.height - 15px));
+                                width: parent.width - 14px;
+                                height: 14px;
+                                text: root.last-volume;
+                                color: root.last-volume-up ? VayrenPalette.pos : VayrenPalette.neg;
+                                font-size: 10px;
+                                font-weight: 700;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if root.volume-visible && root.has-data && root.has-hover && root.cross-visible && root.hover-in-volume
+                                && root.hover-volume != "" && !root.hover-volume-unverified: PriceAxisFlag {
+                                property <length> flag-h: 18px;
+                                x: 0px;
+                                y: Math.max(vol-axis.bars-top, Math.min(vol-axis.bars-top + root.hover-y * vol-axis.bars-h - self.flag-h / 2, parent.height - self.flag-h - 1px));
+                                width: vol-axis.width - 3px;
+                                height: self.flag-h;
+                                label: root.hover-volume-axis != "" ? root.hover-volume-axis : root.hover-volume;
+                                tag-bg: VayrenPalette.crosshair-bg;
+                            }
+                        }
+                    }
+                }
+
+                // While a splitter drag is active, a chart-wide capture surface
+                // keeps receiving moves even after the pointer leaves the 5px
+                // splitter strip (TradingView-style drag feel); release ends it.
+                if root.vol-resizing: TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: chart-body.width;
+                    height: chart-body.height;
+                    mouse-cursor: ns-resize;
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.move {
+                            let target-h = (chart-body.height - self.mouse-y - chart-body.splitter-h) / 1px;
+                            root.volume-resize(target-h);
+                        } else if ev.kind == PointerEventKind.up {
+                            root.vol-resizing = false;
+                            root.volume-resize-end();
+                        }
+                    }
+                }
+
+                // Shared unbroken vertical crosshair spanning Price pane + Splitter + Volume pane into time axis.
+                if root.has-hover && root.cross-visible: Rectangle {
+                    x: root.hover-x * (chart-body.width - root.price-strip) - 0.5px;
+                    y: 0px;
+                    width: 1px;
+                    height: chart-body.height;
+                    background: VayrenPalette.crosshair-line;
+                }
+
+                // honest state message kept inside Price area (or full chart when Volume detached)
+                if !root.has-data: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: chart-body.width - root.price-strip;
+                    height: Math.max(1px, chart-body.height - chart-body.splitter-h - chart-body.vol-row-h);
+                    background: transparent;
+                    Text {
+                        text: root.status-message;
+                        color: VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-small;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Indicator settings modal: floats above both Price and Volume panes without clipping.
+                if root.settings-open: IndicatorSettingsPopup {
+                    x: 8px;
+                    y: Math.max(
+                        8px,
+                        Math.min(
+                            root.header-h + 6px + root.overlay-indicator-rows.length * 30px + 2px,
+                            chart-body.height - self.height - 8px
+                        )
+                    );
+                    name: root.settings-name;
+                    rows: root.settings-rows;
+                    edit-param(key, value) => { root.settings-edit(key, value); }
+                    save => { root.settings-save(); }
+                    reset => { root.settings-reset(); }
+                    close => { root.settings-popup(false, ""); }
+                }
+
+                // INDICATORS popup (search · categories · list): floats above both panes without clipping.
+                if root.popup-open: Rectangle {
+                    property <length> plot-w: Math.max(360px, chart-body.width - root.price-strip);
+                    x: Math.max(0px, Math.min(root.popup-x, self.plot-w - 360px));
+                    y: Math.max(
+                        8px,
+                        Math.min(root.header-h + 40px, chart-body.height - self.height - 8px)
+                    );
+                    width: 360px;
+                    height: Math.min(380px, Math.max(220px, chart-body.height - 16px));
+                    border-radius: VayrenDesign.radius-sm;
+                    border-width: 1px;
+                    border-color: VayrenPalette.hairline;
+                    background: VayrenPalette.surface;
+                    VerticalLayout {
+                        spacing: 8px;
+                        padding: 10px;
+                        LineEdit {
+                            height: 28px;
+                            text: root.popup-query;
+                            placeholder-text: "Search indicators & strategies…";
+                            edited(t) => { root.indicator-query(t); }
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            viewport-width: self.width;
+                            VerticalLayout {
+                                spacing: 0;
+                                for pr in root.popup-rows: PopupItem {
+                                    pr: pr;
+                                    picked(name) => {
+                                        if pr.category == "CHART" {
+                                            root.chart-opt-picked(name);
+                                        } else {
+                                            root.add-indicator(name);
+                                        }
+                                        root.indicator-popup(false);
+                                    }
+                                }
+                            }
+                        }
+                        SmallButton {
+                            label: "CLOSE";
+                            picked => { root.indicator-popup(false); }
+                        }
+                    }
+                }
+            }
+
                     // time axis row
                     Rectangle {
                         height: root.time-axis-h;
@@ -4008,19 +4460,21 @@ export component MarketScreen inherits Rectangle {
                         // bar actually under the cursor — including the empty
                         // area to the right of the newest bar.
                         if root.has-hover && root.cross-visible && root.hover-time != "": Rectangle {
-                            property <length> plot-w: parent.width - root.price-strip;
                             property <length> badge-w: 132px;
                             property <length> badge-h: 18px;
                             // Short connector makes the crosshair read as one
-                            // continuous line from the plot into the axis.
+                            // continuous line from the plot into the axis. It
+                            // uses plot.width - the SAME x authority as the
+                            // vertical crosshair line - so the two can never
+                            // drift apart.
                             Rectangle {
-                                x: root.hover-x * parent.plot-w;
+                                x: root.hover-x * plot.width;
                                 y: 0;
                                 width: 1px;
                                 height: 4px;
                                 background: VayrenPalette.crosshair-line;
                             }
-                            x: Math.max(0px, Math.min(root.hover-x * self.plot-w - self.badge-w / 2, self.plot-w - self.badge-w));
+                            x: Math.max(0px, Math.min(root.hover-x * plot.width - self.badge-w / 2, plot.width - self.badge-w));
                             y: (parent.height - self.badge-h) / 2;
                             width: self.badge-w;
                             height: self.badge-h;
@@ -4080,7 +4534,7 @@ export component MarketScreen inherits Rectangle {
                             y: 1px;
                             width: root.price-strip;
                             height: parent.height - 1px;
-                            background: scale-ta.has-hover ? VayrenPalette.hover : VayrenPalette.bg1;
+                            background: transparent;
 
                             Rectangle {
                                 x: 0px;
@@ -4090,6 +4544,17 @@ export component MarketScreen inherits Rectangle {
                                 background: VayrenPalette.hairline;
                             }
 
+                            // Inset cell: padding on every side so the toggle
+                            // never sits flush against the divider or edges.
+                            Rectangle {
+                                x: 5px;
+                                y: 3px;
+                                width: parent.width - 10px;
+                                height: parent.height - 6px;
+                                border-radius: VayrenDesign.radius-sm;
+                                background: scale-ta.has-hover ? VayrenPalette.hover : VayrenPalette.bg1;
+                            }
+
                             scale-ta := TouchArea {
                                 enabled: root.has-data;
                                 mouse-cursor: root.has-data ? pointer : default;
@@ -4097,10 +4562,10 @@ export component MarketScreen inherits Rectangle {
                             }
 
                             if root.has-data: Text {
-                                x: 1px;
-                                y: 0px;
-                                width: parent.width - 1px;
-                                height: parent.height;
+                                x: 5px;
+                                y: 3px;
+                                width: parent.width - 10px;
+                                height: parent.height - 6px;
                                 text: root.scale-label;
                                 color: root.scale-mode != 0 ? VayrenPalette.accent
                                     : scale-ta.has-hover ? VayrenPalette.text

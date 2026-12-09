@@ -30,6 +30,14 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from app.services.candle_reconciliation_service import (
+    ConflictResolutionPolicy,
+    guarded_replace_15m_candle,
+    load_live_tick_written_stamps,
+    ohlcv_equal,
+    record_live_tick_written_stamp,
+    summarize_unresolved_mismatches,
+)
 from data.candle_policy import VENUE_TZ, is_excluded
 from data.candle_store import (
     BASE_STORE_INTERVAL,
@@ -122,6 +130,10 @@ class _SymbolRuntime:
     last_tick_dt: datetime | None = None
     last_tick_mono: float | None = None
     last_tick_iso: str = ""
+    tick_seq: int = 0
+    last_ltp: float | None = None
+    prev_close: float | None = None
+    prev_close_day: str = ""
     connection_state: str = "DISCONNECTED"
     connection_reason: str = ""
     market_open: bool = False
@@ -219,12 +231,14 @@ class LiveMarketCandleService:
         history_fn: Callable[[str, str, datetime, datetime], Sequence[Any]] | None = None,
         security_category: str | None = None,
         revision_policy: str = "accept_broker_on_live_bar",
+        conflict_policy: ConflictResolutionPolicy | None = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._history_fn = history_fn
         self._security_category = security_category
         self._revision_policy = revision_policy
+        self._conflict_policy = conflict_policy or ConflictResolutionPolicy()
         self._lock = threading.RLock()
         self._anchor_s = int(native_aggregate.session_anchor_seconds(_SESSION_ANCHOR))
         self._active_symbol: str = ""
@@ -268,6 +282,7 @@ class LiveMarketCandleService:
             rt = _SymbolRuntime(symbol=symbol, generation=generation)
             self._runtimes[symbol] = rt
             self._refresh_db_watermark_locked(rt)
+            rt.live_written_stamps.update(load_live_tick_written_stamps(self._data_dir, symbol))
         return rt
 
     def _resolve_read_db_locked(self, symbol: str) -> Path | None:
@@ -292,6 +307,18 @@ class LiveMarketCandleService:
                     last = str(row[0])
                     if not rt.last_closed_stamp or last > rt.last_closed_stamp:
                         rt.last_closed_stamp = last
+                today_str = datetime.now(VENUE_TZ).strftime("%Y-%m-%d")
+                if rt.prev_close_day != today_str:
+                    prev_row = con.execute(
+                        "SELECT close FROM ohlcv WHERE candle_time < ? "
+                        "ORDER BY candle_time DESC LIMIT 1",
+                        (f"{today_str} 00:00:00",),
+                    ).fetchone()
+                    if prev_row is not None and prev_row[0] is not None:
+                        p = float(prev_row[0])
+                        if math.isfinite(p) and p > 0.0:
+                            rt.prev_close = p
+                    rt.prev_close_day = today_str
             finally:
                 con.close()
 
@@ -531,6 +558,27 @@ class LiveMarketCandleService:
             rt.last_cum_dayvol = None
             rt.last_cum_day_date = day_iso
 
+        bucket_start_dt = datetime.fromisoformat(bucket_stamp)
+        bucket_end_dt = bucket_start_dt + timedelta(seconds=BASE_STORE_SECONDS)
+        mid_interval_cum_open = False
+        if (
+            rt.open_bucket is None
+            and vol_kind == "cumulative_day"
+            and raw_vol_val is not None
+            and raw_vol_val >= 0.0
+            and rt.last_cum_dayvol is None
+        ):
+            bucket_open_dt = next(
+                (
+                    max(bucket_start_dt, ws)
+                    for ws, we in session_windows_for_day(tick_day)
+                    if bucket_start_dt < we and ws < bucket_end_dt
+                ),
+                bucket_start_dt,
+            )
+            if (tick_dt - bucket_open_dt).total_seconds() > 15.0:
+                mid_interval_cum_open = True
+
         delta_vol = 0
         vol_unverified = False
         if vol_kind == "cumulative_day" and raw_vol_val is not None:
@@ -552,8 +600,6 @@ class LiveMarketCandleService:
         else:
             vol_unverified = True
 
-        bucket_start_dt = datetime.fromisoformat(bucket_stamp)
-        bucket_end_dt = bucket_start_dt + timedelta(seconds=BASE_STORE_SECONDS)
         if rt.open_bucket is None:
             rt.open_bucket = _Live15mBucket(
                 symbol=rt.symbol,
@@ -566,7 +612,7 @@ class LiveMarketCandleService:
                 volume=delta_vol,
                 tick_count=1,
                 volume_unverified=vol_unverified,
-                stream_interrupted=False,
+                stream_interrupted=mid_interval_cum_open,
                 last_tick_dt=tick_dt,
                 last_raw_vol=raw_vol_val,
                 last_raw_vol_kind=vol_kind,
@@ -587,6 +633,8 @@ class LiveMarketCandleService:
         rt.last_tick_dt = tick_dt
         rt.last_tick_mono = mono
         rt.last_tick_iso = stamp
+        rt.tick_seq += 1
+        rt.last_ltp = price
         rt.connection_state = "LIVE"
         return True
 
@@ -669,6 +717,7 @@ class LiveMarketCandleService:
                     verified = self._verify_db_readback(db_path, rows_tuples)
                     for ts, o, h, low, c, v in verified:
                         rt.live_written_stamps.add(ts)
+                        record_live_tick_written_stamp(self._data_dir, rt.symbol, ts)
                         if not rt.last_closed_stamp or ts > rt.last_closed_stamp:
                             rt.last_closed_stamp = ts
                         rt.newly_closed_15m.append(
@@ -756,7 +805,17 @@ class LiveMarketCandleService:
                 now_ist=now_naive,
                 security_category=self._security_category,
             )
-            missing_set = set(cov.missing_slots) | set(rt.pending_reconcile_slots)
+            _, _, unresolved_recs = summarize_unresolved_mismatches(
+                self._data_dir / "live" / "sync_ohlcv_mismatches", bare
+            )
+            unresolved_slots = {
+                str(r.get("candle_time") or "").strip()
+                for r in unresolved_recs
+                if str(r.get("candle_time") or "").strip()
+            }
+            missing_set = (
+                set(cov.missing_slots) | set(rt.pending_reconcile_slots) | unresolved_slots
+            )
             # Filter out current active still-forming open bucket from closed-slot gap set.
             if rt.open_bucket is not None:
                 missing_set.discard(rt.open_bucket.candle_time)
@@ -790,9 +849,27 @@ class LiveMarketCandleService:
                             ):
                                 break
 
+                seen_hist: dict[str, tuple[float, float, float, float, int]] = {}
+                inconsistent_msg = ""
                 for item in raw_hist:
                     if not isinstance(item, Mapping):
                         continue
+                    item_sym = str(item.get("symbol") or "").strip()
+                    if item_sym:
+                        with contextlib.suppress(ValueError):
+                            norm_i = normalize_store_symbol(item_sym)
+                            bare_i = norm_i[:-3] if norm_i.endswith("-EQ") else norm_i
+                            if bare_i != bare:
+                                inconsistent_msg = (
+                                    f"Broker history symbol mismatch: expected {bare}, got {bare_i}"
+                                )
+                                break
+                    item_iv = str(item.get("interval") or item.get("resolution") or "").strip()
+                    if item_iv and item_iv.lower() not in {"15", "15m"}:
+                        inconsistent_msg = (
+                            f"Broker history interval mismatch: expected 15m, got {item_iv!r}"
+                        )
+                        break
                     dt = _parse_naive_ist(item.get("date") or item.get("candle_time"))
                     if dt is None:
                         continue
@@ -819,14 +896,109 @@ class LiveMarketCandleService:
                         )
                     )
                     if stamp in allowed:
-                        fetched_rows.append((stamp, o, h, low, c, v))
+                        bar_t = (o, h, low, c, v)
+                        if stamp in seen_hist and not ohlcv_equal(seen_hist[stamp], bar_t):
+                            inconsistent_msg = f"Conflicting duplicate broker bars at {stamp}"
+                            break
+                        seen_hist[stamp] = bar_t
+
+                if inconsistent_msg:
+                    fetch_err = inconsistent_msg
+                else:
+                    fetched_rows = [(ts, *vals) for ts, vals in sorted(seen_hist.items())]
 
             revisions_added = 0
             written_new = 0
             if fetched_rows:
-                revisions_added, written_new = self._apply_reconciled_rows_locked(
-                    rt, db_path, fetched_rows
-                )
+                existing_rows: dict[str, tuple[float, float, float, float, int]] = {}
+                if db_path.is_file():
+                    with contextlib.suppress(sqlite3.Error, OSError):
+                        con_r = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+                        try:
+                            for ts_e, oe, he, le, ce, ve in con_r.execute(
+                                "SELECT candle_time, open, high, low, close, volume FROM ohlcv"
+                            ).fetchall():
+                                existing_rows[str(ts_e)] = (
+                                    float(oe),
+                                    float(he),
+                                    float(le),
+                                    float(ce),
+                                    int(ve),
+                                )
+                        finally:
+                            con_r.close()
+
+                remaining_rows: list[tuple[str, float, float, float, float, int]] = []
+                for row in fetched_rows:
+                    stamp, o, h, low, c, v = row
+                    cur_e = existing_rows.get(stamp)
+                    if cur_e is not None and (
+                        stamp in rt.live_written_stamps or stamp in unresolved_slots
+                    ):
+                        bar_tuple = (o, h, low, c, v)
+                        if ohlcv_equal(cur_e, bar_tuple):
+                            if stamp in unresolved_slots:
+                                guarded_replace_15m_candle(
+                                    self._data_dir,
+                                    bare,
+                                    stamp,
+                                    bar_tuple,
+                                    source_label="fyers_historical_reconcile",
+                                    now_ist=now_naive,
+                                    security_category=self._security_category,
+                                    policy=self._conflict_policy,
+                                    check_external_blocker=False,
+                                    create_rollback_copy=False,
+                                    live_tick_stamps=rt.live_written_stamps,
+                                )
+                            continue
+                        if self._revision_policy == "accept_broker_on_live_bar":
+                            act_name = (
+                                "REVISED_TO_BROKER_15M"
+                                if stamp in rt.live_written_stamps
+                                else "CONFLICT_RESOLVED_TO_FYERS_15M"
+                            )
+                            rep_res = guarded_replace_15m_candle(
+                                self._data_dir,
+                                bare,
+                                stamp,
+                                bar_tuple,
+                                source_label="fyers_historical_reconcile",
+                                now_ist=now_naive,
+                                security_category=self._security_category,
+                                policy=self._conflict_policy,
+                                check_external_blocker=False,
+                                create_rollback_copy=False,
+                                live_tick_stamps=rt.live_written_stamps,
+                                revision_action_name=act_name,
+                            )
+                            if rep_res.get("ok"):
+                                if rep_res.get("changed"):
+                                    revisions_added += 1
+                                    rt.newly_closed_15m.append(
+                                        Closed15mBar(
+                                            candle_time=stamp,
+                                            open=o,
+                                            high=h,
+                                            low=low,
+                                            close=c,
+                                            volume=v,
+                                            source="BROKER_REVISION",
+                                        )
+                                    )
+                            else:
+                                if rep_res.get("action") == "MANUAL_REVIEW_REQUIRED":
+                                    revisions_added += 1
+                                else:
+                                    fetch_err = str(rep_res.get("error") or fetch_err)
+                            continue
+                    remaining_rows.append(row)
+
+                if remaining_rows:
+                    rem_rev, written_new = self._apply_reconciled_rows_locked(
+                        rt, db_path, remaining_rows
+                    )
+                    revisions_added += rem_rev
                 for row in fetched_rows:
                     rt.pending_reconcile_slots.discard(row[0])
 
@@ -1031,6 +1203,16 @@ class LiveMarketCandleService:
             tick_age_s: float | None = None
             if rt.last_tick_mono is not None:
                 tick_age_s = round(max(0.0, mono - rt.last_tick_mono), 1)
+            conn_state = rt.connection_state
+            conn_reason = rt.connection_reason
+            if (
+                rt.market_open
+                and conn_state == "LIVE"
+                and tick_age_s is not None
+                and tick_age_s > 15.0
+            ):
+                conn_state = "STALE"
+                conn_reason = f"No tick for {int(tick_age_s)}s"
             candle_state = "CLOSED"
             if provisional_dict is not None:
                 candle_state = "PROVISIONAL"
@@ -1040,8 +1222,14 @@ class LiveMarketCandleService:
                 candle_state = "CONFIRMED"
 
             volume_unverified = bool(
-                (rt.open_bucket and rt.open_bucket.volume_unverified) or rt.volume_reset_detected
+                (
+                    rt.open_bucket
+                    and (rt.open_bucket.volume_unverified or rt.open_bucket.stream_interrupted)
+                )
+                or rt.volume_reset_detected
             )
+            if provisional_dict is not None:
+                provisional_dict["volume_unverified"] = volume_unverified
             latest_rev = rt.revisions[-1] if rt.revisions else None
             rev_label = (
                 f"REVISION {str(latest_rev['candle_time'])[11:16]} ({latest_rev['action']})"
@@ -1049,17 +1237,39 @@ class LiveMarketCandleService:
                 else ""
             )
 
+            tf_sec = int(native_timeframe.seconds_of(tf) or BASE_STORE_SECONDS)
+            server_now_ms = int(now_naive.replace(tzinfo=VENUE_TZ).timestamp() * 1000)
+            bucket_end_ms, session_close_ms = self._active_bucket_window_epoch_ms_locked(
+                rt, tf_sec=tf_sec, now_naive=now_naive
+            )
+            active_ltp: float | None = (
+                float(provisional_dict["close"]) if provisional_dict is not None else rt.last_ltp
+            )
+            active_chg: float | None = None
+            if active_ltp is not None and rt.prev_close is not None and rt.prev_close > 0.0:
+                active_chg = round(100.0 * (active_ltp - rt.prev_close) / rt.prev_close, 2)
+
             return {
                 "ok": True,
                 "symbol": bare,
                 "timeframe": tf,
                 "series_generation": rt.generation,
-                "connection_state": rt.connection_state,
-                "connection_reason": rt.connection_reason,
+                "connection_state": conn_state,
+                "connection_reason": conn_reason,
                 "market_open": rt.market_open,
                 "session_label": rt.session_label,
                 "last_tick_at": rt.last_tick_iso,
+                "exchange_timestamp": rt.last_tick_iso,
+                "tick_seq": rt.tick_seq,
                 "last_tick_age_s": tick_age_s,
+                "server_now_epoch_ms": server_now_ms,
+                "bucket_end_epoch_ms": bucket_end_ms,
+                "session_close_epoch_ms": session_close_ms,
+                "timeframe_seconds": tf_sec,
+                "last_ltp": active_ltp,
+                "prev_close": rt.prev_close,
+                "quote_price": active_ltp,
+                "quote_change_pct": active_chg,
                 "candle_state": candle_state,
                 "volume_unverified": volume_unverified,
                 "gap_status": rt.gap_summary,
@@ -1070,6 +1280,65 @@ class LiveMarketCandleService:
                 "last_closed_stamp": rt.last_closed_stamp,
                 "last_error": rt.last_error,
             }
+
+    def latest_symbol_quotes(self) -> dict[str, tuple[float, float | None]]:
+        """Return fresh live ``{symbol: (ltp, change_pct)}`` for active/seen symbols."""
+        with self._lock:
+            out: dict[str, tuple[float, float | None]] = {}
+            for sym, rt in self._runtimes.items():
+                ltp = rt.open_bucket.close if rt.open_bucket is not None else rt.last_ltp
+                if ltp is None or not math.isfinite(ltp) or ltp <= 0.0:
+                    continue
+                chg = (
+                    round(100.0 * (ltp - rt.prev_close) / rt.prev_close, 2)
+                    if rt.prev_close is not None and rt.prev_close > 0.0
+                    else None
+                )
+                out[sym] = (float(ltp), chg)
+            return out
+
+    def _active_bucket_end_epoch_ms_locked(
+        self, rt: _SymbolRuntime, *, tf_sec: int, now_naive: datetime
+    ) -> int | None:
+        return self._active_bucket_window_epoch_ms_locked(rt, tf_sec=tf_sec, now_naive=now_naive)[0]
+
+    def _active_bucket_window_epoch_ms_locked(
+        self, rt: _SymbolRuntime, *, tf_sec: int, now_naive: datetime
+    ) -> tuple[int | None, int | None]:
+        if not rt.market_open or tf_sec <= 0:
+            return None, None
+        windows = session_windows_for_day(
+            now_naive.date(), security_category=self._security_category
+        )
+        active_win = next((w for w in windows if w[0] <= now_naive < w[1]), None)
+        if active_win is None:
+            return None, None
+        win_start, win_end = active_win
+        session_close_ms = int(win_end.replace(tzinfo=VENUE_TZ).timestamp() * 1000)
+        if tf_sec >= 86_400:
+            return session_close_ms, session_close_ms
+        ref_dt = (
+            rt.open_bucket.last_tick_dt
+            if (rt.open_bucket and rt.open_bucket.last_tick_dt)
+            else now_naive
+        )
+        if ref_dt.date() != now_naive.date() or ref_dt < win_start:
+            ref_dt = now_naive
+        b_start_s = native_aggregate.bucket_start(
+            ref_dt.strftime("%Y-%m-%d %H:%M:%S"), tf_sec, self._anchor_s
+        )
+        if not b_start_s:
+            return None, session_close_ms
+        b_start = datetime.fromisoformat(b_start_s)
+        b_end = min(b_start + timedelta(seconds=tf_sec), win_end)
+        if b_end <= now_naive:
+            cur_s = native_aggregate.bucket_start(
+                now_naive.strftime("%Y-%m-%d %H:%M:%S"), tf_sec, self._anchor_s
+            )
+            if cur_s:
+                cur_dt = datetime.fromisoformat(cur_s)
+                b_end = min(cur_dt + timedelta(seconds=tf_sec), win_end)
+        return int(b_end.replace(tzinfo=VENUE_TZ).timestamp() * 1000), session_close_ms
 
     def _read_tail_15m_locked(
         self, symbol: str, count: int = 96
@@ -1273,6 +1542,7 @@ class MarketLiveCoordinator:
         self._remote_client: Any = None
         self._reconcile_due_symbols: set[str] = set()
         self._last_reconcile_mono: dict[str, float] = {}
+        self._prev_broker_ready: dict[str, bool] = {}
 
     def select_series(self, symbol: str, timeframe: str = BASE_STORE_INTERVAL) -> dict[str, Any]:
         info = self.service.select_series(symbol, timeframe)
@@ -1313,7 +1583,9 @@ class MarketLiveCoordinator:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "state": "OFFLINE", "last_error": f"EC2 unreachable: {exc}"}
 
-    def recovery_health(self, symbol: str = "") -> dict[str, Any]:
+    def recovery_health(
+        self, symbol: str = "", *, allow_remote: bool = True, fast: bool = False
+    ) -> dict[str, Any]:
         """Build consolidated read-only Phase 5 recovery & buffer health view."""
         from app.services.candle_sync_client_service import build_recovery_health_snapshot
 
@@ -1327,12 +1599,18 @@ class MarketLiveCoordinator:
             if target
             else {}
         )
-        ec2_st = self._optional_remote_buffer_status()
+        if allow_remote:
+            ec2_st = self._optional_remote_buffer_status()
+        else:
+            with self._lock:
+                cached = getattr(self, "_ec2_status_cache", None)
+                ec2_st = dict(cached) if isinstance(cached, dict) else None
         return build_recovery_health_snapshot(
             self._data_dir,
             symbol=target,
             live_delta=live_d,
             ec2_status=ec2_st,
+            fast=fast,
         )
 
     def recover_symbol(self, symbol: str = "") -> dict[str, Any]:
@@ -1486,7 +1764,10 @@ class MarketLiveCoordinator:
                 md.unregister_consumer(self._consumer_id)
         if self._remote_client is not None:
             with contextlib.suppress(Exception):
-                self._remote_client.unsubscribe()
+                if hasattr(self._remote_client, "unsubscribe_if_connected"):
+                    self._remote_client.unsubscribe_if_connected()
+                else:
+                    self._remote_client.unsubscribe()
             self._remote_client = None
         self._subscribed_local_symbol = ""
         self._subscribed_remote_symbol = ""
@@ -1548,6 +1829,10 @@ class MarketLiveCoordinator:
             return
         now_m = time.monotonic()
         with self._lock:
+            was_ready = self._prev_broker_ready.get(symbol, False)
+            self._prev_broker_ready[symbol] = broker_ready
+            if broker_ready and not was_ready:
+                self._reconcile_due_symbols.add(symbol)
             due_switch = symbol in self._reconcile_due_symbols
             last_m = self._last_reconcile_mono.get(symbol, 0.0)
             periodic_due = (now_m - last_m) >= self._reconcile_interval_s
@@ -1555,7 +1840,7 @@ class MarketLiveCoordinator:
                 return
             self._reconcile_due_symbols.discard(symbol)
             self._last_reconcile_mono[symbol] = now_m
-        if not broker_ready and not due_switch:
+        if not broker_ready:
             return
         with contextlib.suppress(Exception):
             self.service.reconcile_history(symbol, lookback_days=2)

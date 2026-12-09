@@ -399,9 +399,15 @@ pub enum MarketAction {
     ToggleAddStocksSelectAll,
     CommitAddStocks,
     ResetView,
-    /// Pointer moved over the canvas (fractions of the plot rect).
+    /// Hover over the price plot (normalized 0..1).
     HoverMoved(f32, f32),
+    /// Hover over the dedicated Volume sub-pane (normalized 0..1 within sub-pane).
+    HoverVolumeMoved(f32, f32),
     HoverLeft,
+    /// Drag-resize the dedicated Volume sub-pane height in logical pixels.
+    ResizeVolumePane(f32),
+    /// End of drag-resize on the Volume splitter (persists & syncs parameter).
+    ResizeVolumePaneEnd,
     /// Wheel over the canvas: zoom anchored at x fraction (legacy ZOOM_STEP).
     WheelZoom(f32, f32),
     /// Horizontal wheel: pan by a plot-width fraction.
@@ -496,11 +502,28 @@ pub const PRICE_LABEL_SPACING_PX: f32 = 64.0;
 pub const PRICE_AXIS_MIN_W: f32 = 60.0;
 pub const PRICE_AXIS_MAX_W: f32 = 84.0;
 pub const PRICE_AXIS_DEFAULT_W: f32 = 64.0;
+pub const VOLUME_PANE_MIN_H: f32 = 56.0;
+pub const VOLUME_PANE_DEFAULT_H: f32 = 92.0;
+pub const VOLUME_PANE_MAX_H: f32 = 240.0;
 /// Floor/ceiling on the height-aware price label count. Below 4 levels a
 /// tall chart keeps sparser, readable labels; above 16 the levels run out
 /// of space before they outrun readability.
 pub const PRICE_TICKS_MIN: usize = 4;
 pub const PRICE_TICKS_MAX: usize = 16;
+/// Price-axis pill geometry (logical px, mirrors the Slint `PriceAxisFlag`
+/// height): every live tag on the right axis — solid LTP badge, countdown
+/// pill, crosshair tag, hollow REF-level pills — is one pill tall, and
+/// resolved positions keep at least this gap between neighbouring pills.
+pub const AXIS_PILL_H_PX: f32 = 19.0;
+pub const AXIS_PILL_GAP_PX: f32 = 2.0;
+/// Plot height assumed for pill spacing until the shell reports a real one
+/// (`price_axis_h == 0`, e.g. headless callers): keeps fractions stable and
+/// deterministic instead of collapsing every pill onto one slot.
+pub const AXIS_PILL_FALLBACK_H_PX: f32 = 600.0;
+/// A background tick label is suppressed when its slot sits within this many
+/// px (centre-to-centre) of any resolved pill — the pill carries that price
+/// already, so the tick text must never collide behind it.
+pub const AXIS_TICK_SUPPRESS_PX: f32 = 25.0;
 pub const ZOOM_STEP: f64 = 1.25;
 pub const PRICE_ZOOM_STEP: f64 = 1.25;
 /// Backlog cap for queued backend wire strings. Overflow is counted and
@@ -559,6 +582,7 @@ pub struct MarketHover {
     pub x_frac: f32,
     pub y_frac: f32,
     pub price: f64,
+    pub in_volume: bool,
 }
 
 /// Single source of Market presentation state.
@@ -614,9 +638,11 @@ pub struct MarketState {
     pub count: usize,
     pub follow_latest: bool,
     pub price_manual: Option<(f64, f64)>,
-    /// Drag origin (plot fractions + fractional viewport origin) while a
-    /// left-drag pans the viewport.
-    pub drag_origin: Option<(f32, f32, f64, (f64, f64))>,
+    /// Drag origin (plot fractions + fractional viewport origin + whether an
+    /// explicit manual price range already existed) while a left-drag pans
+    /// the viewport. The last flag lets a horizontal-only drag leave the
+    /// Y auto-range alone instead of freezing it into a manual range.
+    pub drag_origin: Option<(f32, f32, f64, (f64, f64), bool)>,
     pub price_drag_active: bool,
     /// Last cumulative price-drag notches seen during the active drag. The UI
     /// re-sends the TOTAL offset from the press point on every move, so only
@@ -628,6 +654,12 @@ pub struct MarketState {
     pub bars_series: String,
     pub hover: Option<MarketHover>,
     pub indicators: Vec<IndicatorEntry>,
+    /// Normalized names/ids the user removed locally this session. A backend
+    /// snapshot that was built BEFORE the remove wire landed must never
+    /// resurrect such a row (wholesale row replacement would otherwise bring
+    /// a just-removed Volume pane back, and the next persist would save the
+    /// resurrection to disk). Cleared per-name by Add/Show.
+    pub locally_removed_indicators: Vec<String>,
     /// Editable parameter specs per indicator, as the backend reports them
     /// (name -> rows). The settings panel renders exactly these rows.
     pub indicator_params: std::collections::HashMap<String, Vec<SettingsRow>>,
@@ -688,6 +720,24 @@ pub struct MarketState {
     pub live_is_active: bool,
     /// Exact timestamp of the currently forming provisional candle (`None` when closed/confirmed).
     pub provisional_bar_time: Option<String>,
+    /// True when backend storage holds older bars prior to `bars[0]`.
+    pub bars_has_older: bool,
+    /// Monotonic tick sequence within `live_series_gen`.
+    pub live_tick_seq: u64,
+    /// Latest exchange timestamp carried by the active tick/candle.
+    pub live_exchange_timestamp: String,
+    /// Server clock minus local wall clock offset in milliseconds.
+    pub live_clock_offset_ms: i64,
+    /// UTC epoch ms at which the active candle bucket closes (`0` if unavailable).
+    pub live_bucket_end_ms: i64,
+    /// UTC epoch ms at which today's session closes (`0` if unavailable).
+    pub live_session_close_ms: i64,
+    /// Active candle duration in seconds (`0` if unavailable).
+    pub live_timeframe_sec: i64,
+    pub live_market_open: bool,
+    pub live_session_label: String,
+    pub live_conn_state: String,
+    pub live_volume_unverified: bool,
     /// Phase 5 recovery, capacity, and gap health state (modal drawer + header pill).
     pub recovery_health: RecoveryHealthState,
 }
@@ -748,6 +798,7 @@ impl Default for MarketState {
             bars_series: String::new(),
             hover: None,
             indicators: Vec::new(),
+            locally_removed_indicators: Vec::new(),
             indicator_params: std::collections::HashMap::new(),
             settings_open: false,
             settings_name: String::new(),
@@ -781,12 +832,103 @@ impl Default for MarketState {
             live_detail_message: String::new(),
             live_is_active: false,
             provisional_bar_time: None,
+            bars_has_older: false,
+            live_tick_seq: 0,
+            live_exchange_timestamp: String::new(),
+            live_clock_offset_ms: 0,
+            live_bucket_end_ms: 0,
+            live_session_close_ms: 0,
+            live_timeframe_sec: 0,
+            live_market_open: false,
+            live_session_label: String::new(),
+            live_conn_state: String::new(),
+            live_volume_unverified: false,
             recovery_health: RecoveryHealthState::default(),
         }
     }
 }
 
 impl MarketState {
+    /// Current wall clock in UTC epoch milliseconds.
+    pub fn local_now_epoch_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    /// True when left-panning has approached the loaded history boundary and older bars exist.
+    pub fn needs_older_bars(&self) -> Option<(String, String, usize)> {
+        if !self.bars_has_older
+            || self.bars.is_empty()
+            || self.bars_stale
+            || self.first > 80.0
+            || self.selected_symbol.is_empty()
+            || self.timeframe.is_empty()
+        {
+            return None;
+        }
+        Some((
+            self.selected_symbol.clone(),
+            self.timeframe.clone(),
+            self.bars.len(),
+        ))
+    }
+
+    /// Compute the right-axis MM:SS candle close countdown at `now_ms`.
+    pub fn countdown_at(&self, now_ms: i64) -> (bool, String, bool) {
+        if self.bars.is_empty() {
+            return (false, String::new(), false);
+        }
+        let has_live_meta = self.live_bucket_end_ms > 0
+            || self.live_timeframe_sec > 0
+            || !self.live_conn_state.is_empty()
+            || !self.live_session_label.is_empty();
+        if !has_live_meta {
+            return (false, String::new(), false);
+        }
+        if self.live_session_label == "UNVERIFIED_SESSION" {
+            return (true, "UNVERIFIED".to_string(), false);
+        }
+        let server_now = now_ms.saturating_add(self.live_clock_offset_ms);
+        if !self.live_market_open
+            || (self.live_session_close_ms > 0 && server_now >= self.live_session_close_ms)
+        {
+            return (true, "CLOSED".to_string(), false);
+        }
+        match self.live_conn_state.as_str() {
+            "OFFLINE" | "DISCONNECTED" => return (true, "OFFLINE".to_string(), false),
+            "STALE" => return (true, "STALE".to_string(), false),
+            "RECONNECTING" => return (true, "RECONN".to_string(), false),
+            _ => {}
+        }
+        if self.live_bucket_end_ms <= 0 {
+            return (false, String::new(), false);
+        }
+        let tf_sec = if self.live_timeframe_sec > 0 {
+            self.live_timeframe_sec
+        } else {
+            timeframe_minutes(&self.timeframe).unwrap_or(15) * 60
+        };
+        let server_sec = server_now.div_euclid(1000);
+        let end_sec = self.live_bucket_end_ms.div_euclid(1000);
+        let rem_sec = if server_sec < end_sec {
+            end_sec - server_sec
+        } else {
+            let past = server_sec - end_sec;
+            let cycle = tf_sec.max(60);
+            let rem_in_cycle = cycle - (past % cycle);
+            if past == 0 || rem_in_cycle == cycle {
+                0
+            } else {
+                rem_in_cycle
+            }
+        };
+        let mins = rem_sec / 60;
+        let secs = rem_sec % 60;
+        (true, format!("{mins:02}:{secs:02}"), true)
+    }
+
     /// Maximum candles readable at the current plot width (legacy
     /// `max_visible_bars`): density cap bounded by the MAX_VISIBLE_BARS limit.
     pub fn max_visible_bars(&self) -> usize {
@@ -928,13 +1070,6 @@ impl MarketState {
         let previous_symbol = std::mem::take(&mut self.selected_symbol);
         let previous_timeframe = std::mem::take(&mut self.timeframe);
         let previous_total = self.bars.len();
-        // `selected_symbol` is updated optimistically by `SelectSymbol` the
-        // moment the user clicks a row, BEFORE these bars arrive. Deriving
-        // "same series" from it made the new symbol adopt the OLD viewport:
-        // `count`/`first` kept the previous symbol's scale, so a large chart
-        // followed by a small one rendered as a tiny cluster in the corner.
-        // The bars' recorded OWNER is the only honest comparison (with a
-        // fallback for states built by direct `set_bars` calls).
         let incoming_series = format!("{symbol}\u{1}{timeframe}");
         let previous_series = std::mem::take(&mut self.bars_series);
         let same_series = !self.bars.is_empty()
@@ -951,22 +1086,7 @@ impl MarketState {
         }
         self.hover = None;
         if !same_series {
-            // A manual price scale belongs to a SERIES, not to one bar batch.
-            // Clearing it on every same-series snapshot (or on a changed
-            // history length) made a released drag/price-zoom snap back to
-            // auto-fit as soon as the next viewport response arrived. Only a
-            // genuine symbol/timeframe switch may drop it; explicit Reset View
-            // and Price Reset clear it through their own actions.
             self.price_manual = None;
-            // Overlays index into a specific series' bars (positions are bar
-            // indices into the OLD window). Carrying them onto a new symbol
-            // or timeframe paints stale levels with no live source — the
-            // classic unexplained horizontal line. Fresh snapshots repopulate
-            // what is still legitimate.
-            // `plot_series` is an overlay too: an extend/horizontal indicator
-            // series emits the SAME persistent horizontal ray as a stored ray.
-            // Leaving it behind re-indexes old points onto the new bars and
-            // paints the unexplained stuck line with no live source or tag.
             self.plot_series.clear();
             self.strategy_rays.clear();
             self.strategy_markers.clear();
@@ -976,7 +1096,17 @@ impl MarketState {
             self.focused = None;
             self.focused_trade = None;
             self.provisional_bar_time = None;
+            self.bars_has_older = false;
             self.live_series_gen = 0;
+            self.live_tick_seq = 0;
+            self.live_exchange_timestamp.clear();
+            self.live_bucket_end_ms = 0;
+            self.live_session_close_ms = 0;
+            self.live_timeframe_sec = 0;
+            self.live_market_open = false;
+            self.live_session_label.clear();
+            self.live_conn_state.clear();
+            self.live_volume_unverified = false;
             self.live_badge_label.clear();
             self.live_badge_tone = 0;
             self.live_detail_message.clear();
@@ -1020,14 +1150,6 @@ impl MarketState {
                 self.follow_latest = true;
             } else {
                 let added = total.saturating_sub(previous_total);
-                // Shrinking dataset (e.g. a shorter history after a symbol or
-                // date-range change): a bare `first + added` keeps the OLD
-                // origin, which on a smaller dataset lands beyond the last
-                // bar. The viewport would then point past the data with no
-                // bar under the left edge at all. Clamp into the reachable pan
-                // range so the view stays honest: the newest bar sits on the
-                // left edge, which is exactly the real empty space the
-                // one-sided free pan already allows.
                 self.first = self.clamp_first(self.first + added as f64);
             }
             self.status = MarketStatus::Ready;
@@ -1453,36 +1575,29 @@ impl MarketState {
                 true
             }
             MarketAction::HoverMoved(x_frac, y_frac) => {
-                if self.bars.is_empty() || !x_frac.is_finite() || !y_frac.is_finite() {
-                    self.hover = None;
-                    return true;
-                }
-                // Inverse of the ONE canonical transform (`index_at`): the
-                // bar under the cursor is the floor of its data coordinate,
-                // clamped into the real data (right-margin empty slots snap
-                // to the newest bar, left edge to the oldest visible). That
-                // clamp is right for BAR FACTS only - the crosshair line
-                // itself follows the unclamped viewport fraction stored below.
-                let idx = self.index_at(f64::from(x_frac));
-                let (low, high) = self.price_range();
-                let span = high - low;
-                let frac = f64::from(y_frac).clamp(0.0, 1.0);
-                let price = if span > 0.0 { high - frac * span } else { high };
-                // ONE canonical clamp: the stored fraction feeds the line,
-                // the badge and the tag, so they can never diverge at the
-                // pane edges (no per-use-site re-clamping).
-                self.hover = Some(MarketHover {
-                    index: idx,
-                    x_frac: x_frac.clamp(0.0, 1.0),
-                    y_frac: y_frac.clamp(0.0, 1.0),
-                    price,
-                });
-                true
+                self.apply_hover_coords(x_frac, y_frac, false)
+            }
+            MarketAction::HoverVolumeMoved(x_frac, y_frac) => {
+                self.apply_hover_coords(x_frac, y_frac, true)
             }
             MarketAction::HoverLeft => {
                 self.hover = None;
                 true
             }
+            MarketAction::ResizeVolumePane(height_px) => {
+                if !height_px.is_finite() {
+                    return false;
+                }
+                let clamped = height_px
+                    .clamp(VOLUME_PANE_MIN_H, VOLUME_PANE_MAX_H)
+                    .round();
+                if (clamped - self.volume_pane_height()).abs() < 0.5 {
+                    return false;
+                }
+                self.set_volume_param("pane_height", f64::from(clamped));
+                true
+            }
+            MarketAction::ResizeVolumePaneEnd => true,
             MarketAction::WheelZoom(x_frac, steps) => {
                 // No-op suppression: clamped zooms (already at min/max width)
                 // report false so the screen skips a full scene rebuild for
@@ -1585,7 +1700,13 @@ impl MarketState {
                 if window.is_empty() || !x.is_finite() || !y.is_finite() {
                     return false;
                 }
-                self.drag_origin = Some((x, y, self.first, self.price_range()));
+                self.drag_origin = Some((
+                    x,
+                    y,
+                    self.first,
+                    self.price_range(),
+                    self.price_manual.is_some(),
+                ));
                 self.hover = None;
                 true
             }
@@ -1596,7 +1717,9 @@ impl MarketState {
                     self.follow_latest,
                     self.price_manual,
                 );
-                let Some((origin_x, origin_y, drag_first, (low, high))) = self.drag_origin else {
+                let Some((origin_x, origin_y, drag_first, (low, high), was_manual)) =
+                    self.drag_origin
+                else {
                     return false;
                 };
                 if self.bars.is_empty() || !x.is_finite() || !y.is_finite() {
@@ -1614,8 +1737,21 @@ impl MarketState {
                 self.follow_latest = self.at_live_edge();
                 let span = high - low;
                 if span > 0.0 {
-                    let shift = span * (f64::from(y) - f64::from(origin_y));
-                    self.price_manual = Some((low + shift, high + shift));
+                    let delta_y = f64::from(y) - f64::from(origin_y);
+                    if delta_y.abs() > 0.001 {
+                        // Explicit vertical plot drag: shift the range (and
+                        // lock it manual, as before).
+                        let shift = span * delta_y;
+                        self.price_manual = Some((low + shift, high + shift));
+                    } else if !was_manual {
+                        // Horizontal-only pan: never freeze the auto Y range
+                        // into a manual one — time pan/zoom must keep
+                        // refitting Y until the user explicitly drags the
+                        // price axis vertically (PriceDrag/PriceZoom).
+                        self.price_manual = None;
+                    }
+                    // was_manual && horizontal-only: leave the explicit
+                    // price-axis range exactly as the user set it.
                 }
                 chart_trace(format!(
                     "DragMove pointer=({x},{y}) origin=({origin_x},{origin_y}) \
@@ -1722,11 +1858,25 @@ impl MarketState {
             }
             MarketAction::AddIndicator(name) => {
                 let key = normalize_indicator_name(&name);
-                if self.indicators.iter().any(|e| e.name == key) {
+                self.clear_indicator_removed(&key);
+                if self
+                    .indicators
+                    .iter()
+                    .any(|e| indicator_alias_matches(e, &key))
+                {
+                    if key == "Vol" {
+                        self.seed_default_volume_params();
+                    }
                     return true;
                 }
+                let id = if key == "Vol" {
+                    self.seed_default_volume_params();
+                    "volume".to_string()
+                } else {
+                    String::new()
+                };
                 self.indicators.push(IndicatorEntry {
-                    id: String::new(),
+                    id,
                     name: key,
                     visible: true,
                     order: self.indicators.len() as i32,
@@ -1737,7 +1887,11 @@ impl MarketState {
             }
             MarketAction::ToggleIndicatorVisible(name) => {
                 let key = normalize_indicator_name(&name);
-                if let Some(entry) = self.indicators.iter_mut().find(|e| e.name == key) {
+                if let Some(entry) = self
+                    .indicators
+                    .iter_mut()
+                    .find(|e| indicator_alias_matches(e, &key))
+                {
                     entry.visible = !entry.visible;
                     true
                 } else {
@@ -1755,7 +1909,11 @@ impl MarketState {
                 // backend's parameter specs for that indicator (defaults
                 // already merged with stored overrides in the snapshot).
                 let key = normalize_indicator_name(&name);
-                if !self.indicators.iter().any(|e| e.name == key) {
+                if !self
+                    .indicators
+                    .iter()
+                    .any(|e| indicator_alias_matches(e, &key))
+                {
                     return false;
                 }
                 self.settings_rows = self.indicator_params.get(&key).cloned().unwrap_or_default();
@@ -1777,7 +1935,10 @@ impl MarketState {
                 // which stores the parameters and re-runs the indicator's
                 // plots (calculation logic untouched — inputs only).
                 let key = normalize_indicator_name(&name);
-                let known = self.indicators.iter().any(|e| e.name == key);
+                let known = self
+                    .indicators
+                    .iter()
+                    .any(|e| indicator_alias_matches(e, &key));
                 if known {
                     // Keep the retained parameter rows in lockstep with the
                     // commit so the persistence snapshot is durable immediately
@@ -1807,8 +1968,18 @@ impl MarketState {
             }
             MarketAction::ResetIndicatorSettings(name) => {
                 let key = normalize_indicator_name(&name);
-                if !self.indicators.iter().any(|e| e.name == key) {
+                if !self
+                    .indicators
+                    .iter()
+                    .any(|e| indicator_alias_matches(e, &key))
+                {
                     return false;
+                }
+                if key == "Vol" {
+                    let defaults = default_volume_settings_rows();
+                    self.settings_rows = defaults.clone();
+                    self.indicator_params.insert("Vol".to_string(), defaults);
+                    return true;
                 }
                 // The backend drops its stored overrides (a fresh snapshot re-seeds these
                 // rows with the strategy defaults). The local SPEC must
@@ -1832,16 +2003,38 @@ impl MarketState {
                     self.settings_rows.clear();
                 }
                 let before = self.indicators.len();
-                self.indicators.retain(|e| e.name != key);
-                self.indicators.len() != before
+                self.indicators
+                    .retain(|e| !indicator_alias_matches(e, &key));
+                let removed_any = self.indicators.len() != before;
+                if removed_any {
+                    self.mark_indicator_removed(&key);
+                }
+                removed_any
             }
             MarketAction::ShowIndicator(name) => {
                 let key = normalize_indicator_name(&name);
-                if let Some(entry) = self.indicators.iter_mut().find(|e| e.name == key) {
+                self.clear_indicator_removed(&key);
+                if let Some(entry) = self
+                    .indicators
+                    .iter_mut()
+                    .find(|e| indicator_alias_matches(e, &key))
+                {
                     entry.visible = true;
+                    if key == "Vol" {
+                        if entry.id.is_empty() {
+                            entry.id = "volume".to_string();
+                        }
+                        self.seed_default_volume_params();
+                    }
                 } else {
+                    let id = if key == "Vol" {
+                        self.seed_default_volume_params();
+                        "volume".to_string()
+                    } else {
+                        String::new()
+                    };
                     self.indicators.push(IndicatorEntry {
-                        id: String::new(),
+                        id,
                         name: key,
                         visible: true,
                         order: self.indicators.len() as i32,
@@ -1853,7 +2046,11 @@ impl MarketState {
             }
             MarketAction::HideIndicator(name) => {
                 let key = normalize_indicator_name(&name);
-                if let Some(entry) = self.indicators.iter_mut().find(|e| e.name == key) {
+                if let Some(entry) = self
+                    .indicators
+                    .iter_mut()
+                    .find(|e| indicator_alias_matches(e, &key))
+                {
                     entry.visible = false;
                     true
                 } else {
@@ -1866,6 +2063,20 @@ impl MarketState {
                     || !self.strategy_rays.is_empty()
                     || !self.strategy_lines.is_empty()
                     || !self.strategy_text.is_empty();
+                let removed_keys: Vec<String> = self
+                    .indicators
+                    .iter()
+                    .map(|entry| {
+                        if is_volume_entry(entry) {
+                            "Vol".to_string()
+                        } else {
+                            normalize_indicator_name(&entry.name)
+                        }
+                    })
+                    .collect();
+                for key in &removed_keys {
+                    self.mark_indicator_removed(key);
+                }
                 self.indicators.clear();
                 self.settings_open = false;
                 self.settings_name.clear();
@@ -1893,6 +2104,156 @@ impl MarketState {
                     self.recovery_health.panel_open = open;
                     true
                 }
+            }
+        }
+    }
+
+    fn apply_hover_coords(&mut self, x_frac: f32, y_frac: f32, in_volume: bool) -> bool {
+        if self.bars.is_empty() || !x_frac.is_finite() || !y_frac.is_finite() {
+            self.hover = None;
+            return true;
+        }
+        let idx = self.index_at(f64::from(x_frac));
+        let (low, high) = self.price_range();
+        let span = high - low;
+        let frac = f64::from(y_frac).clamp(0.0, 1.0);
+        let price = if span > 0.0 { high - frac * span } else { high };
+        self.hover = Some(MarketHover {
+            index: idx,
+            x_frac: x_frac.clamp(0.0, 1.0),
+            y_frac: y_frac.clamp(0.0, 1.0),
+            price,
+            in_volume,
+        });
+        true
+    }
+
+    /// Remember a locally removed indicator (normalized name + any alias id)
+    /// so a stale backend snapshot can never resurrect its row.
+    fn mark_indicator_removed(&mut self, key: &str) {
+        let mut aliases = vec![
+            key.trim().to_ascii_lowercase(),
+            normalize_indicator_name(key).to_ascii_lowercase(),
+        ];
+        if key == "Vol" {
+            aliases.push("volume".to_string());
+        }
+        for alias in aliases {
+            if !alias.is_empty() && !self.locally_removed_indicators.contains(&alias) {
+                self.locally_removed_indicators.push(alias);
+            }
+        }
+    }
+
+    /// Forget a removal once the user explicitly re-adds/shows the indicator.
+    fn clear_indicator_removed(&mut self, key: &str) {
+        let aliases: Vec<String> = {
+            let mut v = vec![
+                key.trim().to_ascii_lowercase(),
+                normalize_indicator_name(key).to_ascii_lowercase(),
+            ];
+            if key == "Vol" {
+                v.push("volume".to_string());
+            }
+            v
+        };
+        self.locally_removed_indicators
+            .retain(|g| !aliases.contains(g));
+    }
+
+    /// True when this entry was removed locally (or reported removed by the
+    /// backend) and no stale snapshot row may bring it back.
+    fn indicator_is_locally_removed(&self, entry: &IndicatorEntry) -> bool {
+        let name_l = entry.name.trim().to_ascii_lowercase();
+        let id_l = entry.id.trim().to_ascii_lowercase();
+        let norm_l = normalize_indicator_name(&entry.name).to_ascii_lowercase();
+        self.locally_removed_indicators
+            .iter()
+            .any(|g| g == &name_l || g == &id_l || g == &norm_l)
+    }
+
+    /// Attach default visible Volume indicator when not already present (fresh install).
+    pub fn ensure_default_volume(&mut self) {
+        self.seed_default_volume_params();
+        if !self.volume_attached() {
+            self.indicators.push(IndicatorEntry {
+                id: "volume".to_string(),
+                name: "Vol".to_string(),
+                visible: true,
+                order: self.indicators.len() as i32,
+                available: true,
+                error: String::new(),
+            });
+        }
+    }
+
+    pub fn volume_attached(&self) -> bool {
+        self.indicators.iter().any(is_volume_entry)
+    }
+
+    pub fn volume_visible(&self) -> bool {
+        self.indicators
+            .iter()
+            .find(|e| is_volume_entry(e))
+            .map(|e| e.visible)
+            .unwrap_or(false)
+    }
+
+    pub fn has_strategy_indicators(&self) -> bool {
+        self.indicators.iter().any(|e| !is_volume_entry(e))
+    }
+
+    fn seed_default_volume_params(&mut self) {
+        self.indicator_params
+            .entry("Vol".to_string())
+            .or_insert_with(default_volume_settings_rows);
+    }
+
+    pub fn volume_param_value(&self, key: &str, default: f64, lo: f64, hi: f64) -> f64 {
+        let rows = self
+            .indicator_params
+            .get("Vol")
+            .or_else(|| self.indicator_params.get("Volume"));
+        rows.and_then(|list| list.iter().find(|r| r.key == key))
+            .map(|r| r.value)
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+            .clamp(lo, hi)
+    }
+
+    pub fn volume_pane_height(&self) -> f32 {
+        self.volume_param_value(
+            "pane_height",
+            f64::from(VOLUME_PANE_DEFAULT_H),
+            f64::from(VOLUME_PANE_MIN_H),
+            f64::from(VOLUME_PANE_MAX_H),
+        ) as f32
+    }
+
+    pub fn volume_ma_length(&self) -> usize {
+        self.volume_param_value("ma_length", 0.0, 0.0, 200.0)
+            .round() as usize
+    }
+
+    pub fn volume_bar_opacity(&self) -> f32 {
+        (self.volume_param_value("bar_opacity", 85.0, 25.0, 100.0) / 100.0) as f32
+    }
+
+    fn set_volume_param(&mut self, key: &str, value: f64) {
+        let rows = self
+            .indicator_params
+            .entry("Vol".to_string())
+            .or_insert_with(default_volume_settings_rows);
+        if let Some(row) = rows.iter_mut().find(|r| r.key == key) {
+            let lo = row.min.min(row.max);
+            let hi = row.min.max(row.max);
+            row.value = value.clamp(lo, hi);
+        }
+        if self.settings_open && self.settings_name.eq_ignore_ascii_case("Vol") {
+            if let Some(row) = self.settings_rows.iter_mut().find(|r| r.key == key) {
+                let lo = row.min.min(row.max);
+                let hi = row.min.max(row.max);
+                row.value = value.clamp(lo, hi);
             }
         }
     }
@@ -1953,6 +2314,7 @@ impl MarketState {
                 | MarketAction::ShowIndicator(_)
                 | MarketAction::HideIndicator(_)
                 | MarketAction::ClearIndicators
+                | MarketAction::ResizeVolumePaneEnd
                 | MarketAction::TradePrev
                 | MarketAction::TradeNext
                 | MarketAction::TradeOpen
@@ -2457,6 +2819,70 @@ pub fn normalize_indicator_name(name: &str) -> String {
     }
 }
 
+pub fn is_volume_entry(entry: &IndicatorEntry) -> bool {
+    entry.id.eq_ignore_ascii_case("volume")
+        || entry.name.eq_ignore_ascii_case("vol")
+        || entry.name.eq_ignore_ascii_case("volume")
+}
+
+/// True when `entry` is the indicator a (normalized) action key names.
+/// Volume additionally matches by its `volume` id / `Volume` alias so a row
+/// restored under any legacy spelling still hides/removes/settings correctly.
+fn indicator_alias_matches(entry: &IndicatorEntry, key: &str) -> bool {
+    entry.name.eq_ignore_ascii_case(key) || (key == "Vol" && is_volume_entry(entry))
+}
+
+pub fn default_volume_settings_rows() -> Vec<SettingsRow> {
+    vec![
+        SettingsRow {
+            key: "pane_height".to_string(),
+            label: "Pane Height (px)".to_string(),
+            value: f64::from(VOLUME_PANE_DEFAULT_H),
+            min: f64::from(VOLUME_PANE_MIN_H),
+            max: f64::from(VOLUME_PANE_MAX_H),
+            step: 4.0,
+            decimals: 0,
+        },
+        SettingsRow {
+            key: "ma_length".to_string(),
+            label: "Volume MA Length".to_string(),
+            value: 0.0,
+            min: 0.0,
+            max: 200.0,
+            step: 1.0,
+            decimals: 0,
+        },
+        SettingsRow {
+            key: "bar_opacity".to_string(),
+            label: "Bar Opacity (%)".to_string(),
+            value: 85.0,
+            min: 25.0,
+            max: 100.0,
+            step: 5.0,
+            decimals: 0,
+        },
+    ]
+}
+
+fn bar_is_vol_unverified(state: &MarketState, bar: &MarketBar) -> bool {
+    state.live_volume_unverified && state.provisional_bar_time.as_deref() == Some(bar.time.as_str())
+}
+
+fn volume_sma_at(state: &MarketState, idx: usize, length: usize) -> Option<f64> {
+    if length == 0 || idx >= state.bars.len() || idx + 1 < length {
+        return None;
+    }
+    let start = idx + 1 - length;
+    let mut sum = 0.0f64;
+    for bar in &state.bars[start..=idx] {
+        if bar_is_vol_unverified(state, bar) || !bar.volume.is_finite() {
+            return None;
+        }
+        sum += bar.volume.max(0.0);
+    }
+    Some(sum / length as f64)
+}
+
 /// Grouped 2dp price (`2,451.10`); non-finite renders `N/A`, never invents.
 pub fn fmt_price(value: f64) -> String {
     fmt_price_prec(value, 2)
@@ -2944,6 +3370,7 @@ pub struct CandlePoint {
     pub low: f32,
     pub close: f32,
     pub volume: f32,
+    pub vol_unverified: bool,
     pub tone: Tone,
     pub top: f32,
     pub body: f32,
@@ -2960,11 +3387,15 @@ pub struct RayLevel {
     pub color: i32,
 }
 
-/// One axis tick: fractional position plus preformatted label.
+/// One axis tick: fractional position plus preformatted label. `hidden`
+/// marks a price-tick label whose slot is covered by a resolved axis pill
+/// (see `place_axis_pill`): the screen suppresses the label text only —
+/// the plot gridline at the same position still draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AxisTick {
     pub pos: f32,
     pub label: String,
+    pub hidden: bool,
 }
 
 /// One floating indicator-bar row.
@@ -3090,13 +3521,27 @@ pub struct MarketView {
     pub last_price_pos: f32,
     pub last_price_up: bool,
     pub has_last_price: bool,
+    /// Candle-close countdown pill stacked directly under the solid LTP
+    /// badge (empty/hidden unless a live session is forming a candle).
+    pub countdown_text: String,
+    pub countdown_visible: bool,
+    pub countdown_live: bool,
+    pub countdown_pos: f32,
     /// TradingView parity: volume scale over the VISIBLE window (max label)
     /// plus the latest bar's volume pinned at its own height.
+    pub volume_attached: bool,
+    pub volume_visible: bool,
+    pub volume_pane_height: f32,
+    pub volume_bar_opacity: f32,
+    pub volume_ma_length: i32,
+    pub last_vol_ma: String,
+    pub volume_segments: Vec<PlotSegment>,
     pub volume_max_label: String,
     pub last_volume: String,
     pub last_volume_pos: f32,
     pub last_volume_up: bool,
     pub has_last_volume: bool,
+    pub last_volume_unverified: bool,
     /// Axis tags for strategy-owned REF levels (same count/order as the
     /// rays they label; empty when no levels are live).
     pub ray_levels: Vec<RayLevel>,
@@ -3104,11 +3549,19 @@ pub struct MarketView {
     pub markers: Vec<MarkerGlyph>,
     pub hover_x: f32,
     pub hover_y: f32,
+    /// Collision-resolved crosshair tag position (the `hover_y` crosshair
+    /// line itself never moves; only the axis pill stacks around neighbours).
+    pub hover_tag_pos: f32,
     pub hover_price: String,
     pub hover_time: String,
     pub hover_volume: String,
+    /// Compact axis rendering of `hover_volume` for the right-axis flag.
+    pub hover_volume_axis: String,
+    pub hover_vol_ma: String,
     pub hover_vol_pos: f32,
     pub hover_bull: bool,
+    pub hover_in_volume: bool,
+    pub hover_volume_unverified: bool,
     pub has_hover: bool,
     pub indicator_rows: Vec<IndicatorRow>,
     pub popup_open: bool,
@@ -3125,6 +3578,8 @@ pub struct MarketView {
     pub scale_mode: i32,
     pub scale_label: String,
     pub cross_visible: bool,
+    pub volume_unverified: bool,
+    pub hover_details: String,
     pub download: DownloadView,
     pub recovery_health: RecoveryHealthState,
 }
@@ -3187,15 +3642,25 @@ fn western2(value: f64) -> String {
 pub struct HoverView {
     pub hover_x: f32,
     pub hover_y: f32,
+    /// Collision-resolved crosshair tag slot (vs LTP + countdown here; the
+    /// full projection additionally stacks around REF-level pills).
+    pub hover_tag_pos: f32,
     pub hover_price: String,
     pub hover_time: String,
     pub hover_volume: String,
+    /// Compact axis rendering of the same value (`1.02 M`) for the narrow
+    /// right-axis flag; the pane header shows the exact grouped `hover_volume`.
+    pub hover_volume_axis: String,
+    pub hover_vol_ma: String,
     /// Hovered bar's volume as a fraction of the VISIBLE max (positions the
     /// volume tag at the bar's own height — never a fixed middle slot).
     pub hover_vol_pos: f32,
     pub hover_bull: bool,
+    pub hover_in_volume: bool,
+    pub hover_volume_unverified: bool,
     pub has_hover: bool,
     pub header_ohlc: String,
+    pub hover_details: String,
 }
 
 pub fn project_hover(state: &MarketState) -> HoverView {
@@ -3203,13 +3668,19 @@ pub fn project_hover(state: &MarketState) -> HoverView {
     let mut out = HoverView {
         hover_x: 0.5,
         hover_y: 0.5,
+        hover_tag_pos: 0.5,
         hover_price: String::new(),
         hover_time: String::new(),
         hover_volume: String::new(),
+        hover_volume_axis: String::new(),
+        hover_vol_ma: String::new(),
         hover_vol_pos: 0.0,
         hover_bull: true,
+        hover_in_volume: false,
+        hover_volume_unverified: false,
         has_hover: false,
         header_ohlc: "—".to_string(),
+        hover_details: String::new(),
     };
     if state.has_data() {
         if let Some(last) = state.bars.last() {
@@ -3236,15 +3707,20 @@ pub fn project_hover(state: &MarketState) -> HoverView {
         out.has_hover = true;
         out.hover_x = hover.x_frac;
         out.hover_y = hover.y_frac;
+        out.hover_in_volume = hover.in_volume;
         // Regular keeps the state-computed price verbatim (golden
         // parity) at axis precision; Percent/Log read the cursor
         // position off the same transformed frame the axis labels use.
         let dec = axis_decimals(frame.xform, frame.low, frame.high);
-        out.hover_price = match frame.xform {
-            ScaleXform::Identity => fmt_price_prec(hover.price, dec),
-            xform => {
-                let frac = f64::from(hover.y_frac).clamp(0.0, 1.0);
-                fmt_scale_dec(xform, frame.high - frac * (frame.high - frame.low), dec)
+        out.hover_price = if hover.in_volume {
+            String::new()
+        } else {
+            match frame.xform {
+                ScaleXform::Identity => fmt_price_prec(hover.price, dec),
+                xform => {
+                    let frac = f64::from(hover.y_frac).clamp(0.0, 1.0);
+                    fmt_scale_dec(xform, frame.high - frac * (frame.high - frame.low), dec)
+                }
             }
         };
         // Data coordinate of the pointer: bar i owns [i, i+1) and is drawn
@@ -3273,19 +3749,41 @@ pub fn project_hover(state: &MarketState) -> HoverView {
             }
         } else if let Some(bar) = state.bars.get(hover.index) {
             out.hover_time = format_crosshair_time(&bar.time, &state.timeframe);
-            out.hover_volume = fmt_volume(bar.volume);
+            let vol_unverified = bar_is_vol_unverified(state, bar);
             let vol_max = state
                 .visible_window()
                 .iter()
-                .map(|b| if b.volume.is_finite() { b.volume } else { 0.0 })
+                .filter(|b| !bar_is_vol_unverified(state, b))
+                .map(|b| {
+                    if b.volume.is_finite() {
+                        b.volume.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
                 .fold(0.0f64, f64::max)
                 .max(1.0);
-            let bv = if bar.volume.is_finite() {
-                bar.volume.max(0.0)
+            if vol_unverified {
+                out.hover_volume = "UNVERIFIED".to_string();
+                out.hover_vol_pos = 0.0;
+                out.hover_volume_unverified = true;
+                out.hover_vol_ma.clear();
             } else {
-                0.0
-            };
-            out.hover_vol_pos = (bv / vol_max).clamp(0.0, 1.0) as f32;
+                out.hover_volume = fmt_int(bar.volume.max(0.0));
+                out.hover_volume_axis = fmt_volume(bar.volume.max(0.0));
+                let bv = if bar.volume.is_finite() {
+                    bar.volume.max(0.0)
+                } else {
+                    0.0
+                };
+                out.hover_vol_pos = (bv / vol_max).clamp(0.0, 1.0) as f32;
+                let ma_len = state.volume_ma_length();
+                if ma_len > 0 {
+                    if let Some(sma) = volume_sma_at(state, hover.index, ma_len) {
+                        out.hover_vol_ma = fmt_int(sma);
+                    }
+                }
+            }
             out.hover_bull = bar.close >= bar.open;
             let tag = if state.provisional_bar_time.as_deref() == Some(bar.time.as_str()) {
                 "  [PROVISIONAL]"
@@ -3300,7 +3798,89 @@ pub fn project_hover(state: &MarketState) -> HoverView {
                 fmt_price(bar.close),
                 tag
             );
+            let hbar = hover.index as i32;
+            let mut details: Vec<String> = Vec::new();
+            for sm in &state.strategy_markers {
+                if (sm.bar - hbar).abs() <= 1 && !sm.text.is_empty() && !details.contains(&sm.text)
+                {
+                    details.push(sm.text.clone());
+                    if details.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            if details.len() < 3 {
+                for st_txt in &state.strategy_text {
+                    if (st_txt.bar - hbar).abs() <= 1
+                        && !st_txt.text.is_empty()
+                        && !details.contains(&st_txt.text)
+                    {
+                        details.push(st_txt.text.clone());
+                        if details.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if details.len() < 3 {
+                for tm in &state.trade_markers {
+                    if (tm.entry_pos - hbar).abs() <= 1 || (tm.exit_pos - hbar).abs() <= 1 {
+                        let summary = format!(
+                            "{} {:.2}->{:.2}{}",
+                            tm.side,
+                            tm.entry_price,
+                            tm.exit_price,
+                            if tm.exit_reason.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", tm.exit_reason)
+                            }
+                        );
+                        if !details.contains(&summary) {
+                            details.push(summary);
+                            if details.len() >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            out.hover_details = details.join("  ·  ");
         }
+    }
+    // Collision-resolved crosshair tag slot: the pointer line (`hover_y`)
+    // never moves, but the axis pill stacks clear of the solid LTP badge
+    // (and the countdown slot reserved beneath it) on this cheap tier.
+    if out.has_hover {
+        let (spacing, half, _) = axis_pill_metrics(state);
+        let mut placed: Vec<f32> = Vec::new();
+        if state.has_data() {
+            if let Some(last) = state.bars.last() {
+                if let Some(t) = transform_price(frame.xform, last.close) {
+                    let span = frame.high - frame.low;
+                    if span > 0.0 {
+                        let lp = ((frame.high - t) / span) as f32;
+                        placed.push(place_axis_pill(lp, &[], spacing, half));
+                    }
+                }
+            }
+        }
+        let (_, cd_visible, _) = countdown_at(state, now_epoch_ms());
+        if cd_visible {
+            if let Some(&lp) = placed.first() {
+                let below = lp + spacing;
+                let desired = if below <= 1.0 - half {
+                    below
+                } else {
+                    lp - spacing
+                };
+                let cp = place_axis_pill(desired, &placed, spacing, half);
+                placed.push(cp);
+            }
+        }
+        out.hover_tag_pos = place_axis_pill(out.hover_y, &placed, spacing, half);
+    } else {
+        out.hover_tag_pos = out.hover_y;
     }
     out
 }
@@ -3347,6 +3927,24 @@ fn transform_price(xform: ScaleXform, value: f64) -> Option<f64> {
 /// mirrors the `ray_levels` gate exactly: a flat or untransformable price
 /// range must never leave a horizontal line painted behind the candles with
 /// no value label (the unexplained "stuck line" class of bug).
+fn ray_intersects_viewport(
+    ray: &StrategyRay,
+    origin: f64,
+    count: usize,
+    total_bars: usize,
+) -> bool {
+    if ray.start < 0 || total_bars == 0 || count == 0 {
+        return false;
+    }
+    let start = ray.start as usize;
+    let first = origin.floor().max(0.0) as usize;
+    let mut end = total_bars.saturating_sub(1);
+    if ray.cap > 0 {
+        end = end.min(start.saturating_add(ray.cap as usize).saturating_sub(1));
+    }
+    end >= first && start < first + count
+}
+
 fn ray_has_tag(ray: &StrategyRay, frame: ScaleFrame, span: f64) -> bool {
     if ray.start < 0 || !span.is_finite() || span <= 0.0 {
         return false;
@@ -3507,6 +4105,7 @@ fn nice_price_ticks_at_height(
         return vec![AxisTick {
             pos: 0.5,
             label: fmt_scale_dec(xform, 0.5 * (low + high), dec),
+            hidden: false,
         }];
     }
     let span = high - low;
@@ -3519,6 +4118,7 @@ fn nice_price_ticks_at_height(
         return vec![AxisTick {
             pos: 0.5,
             label: fmt_scale_dec(xform, 0.5 * (low + high), dec),
+            hidden: false,
         }];
     }
     let step = nice_step(hi - lo, max_ticks);
@@ -3546,6 +4146,7 @@ fn nice_price_ticks_at_height(
             ticks.push(AxisTick {
                 pos: pos.clamp(0.0, 1.0),
                 label,
+                hidden: false,
             });
         }
         k += 1;
@@ -3554,6 +4155,7 @@ fn nice_price_ticks_at_height(
         return vec![AxisTick {
             pos: 0.5,
             label: fmt_scale_dec(xform, 0.5 * (low + high), dec),
+            hidden: false,
         }];
     }
     ticks
@@ -3596,6 +4198,166 @@ pub fn compute_price_axis_width(
     (max_text_px + 17.0)
         .ceil()
         .clamp(PRICE_AXIS_MIN_W, PRICE_AXIS_MAX_W)
+}
+
+/// Pill spacing in plot fractions for the live plot height: one pill height
+/// plus the inter-pill gap. Returns `(spacing, half_height, tick_suppress)`
+/// — the minimum centre-to-centre distance between axis pills, each pill's
+/// half-height (edge clamp), and the tick-label suppression radius.
+fn axis_pill_metrics(state: &MarketState) -> (f32, f32, f32) {
+    let h = if state.price_axis_h.is_finite() && state.price_axis_h > 0.0 {
+        state.price_axis_h
+    } else {
+        AXIS_PILL_FALLBACK_H_PX
+    };
+    (
+        (AXIS_PILL_H_PX + AXIS_PILL_GAP_PX) / h,
+        AXIS_PILL_H_PX / 2.0 / h,
+        AXIS_TICK_SUPPRESS_PX / h,
+    )
+}
+
+/// Priority placement for one axis pill: keep `desired` unless it sits within
+/// `spacing` of an already-placed pill, then take the nearest conflict-free
+/// slot — the boundaries of the forbidden bands around placed pills (and the
+/// axis edges) are the only candidates that can ever be nearest, so checking
+/// exactly those is both exact and deterministic. The first pill placed (the
+/// solid LTP badge) therefore never moves — every later tag stacks around it.
+/// When the axis is genuinely overfull (no free slot exists) the clamped
+/// desired position is kept rather than inventing space.
+fn place_axis_pill(desired: f32, placed: &[f32], spacing: f32, half: f32) -> f32 {
+    let lo = half;
+    let hi = (1.0 - half).max(lo);
+    if !desired.is_finite() {
+        return 0.5_f32.clamp(lo, hi);
+    }
+    let free = |p: f32| placed.iter().all(|c| (p - c).abs() >= spacing);
+    let clamped = desired.clamp(lo, hi);
+    if free(clamped) {
+        return clamped;
+    }
+    let mut best: Option<f32> = None;
+    let mut consider = |cand: f32| {
+        if cand < lo || cand > hi || !free(cand) {
+            return;
+        }
+        let better = match best {
+            None => true,
+            Some(b) => {
+                let (d_new, d_best) = ((cand - desired).abs(), (b - desired).abs());
+                d_new < d_best || (d_new == d_best && cand > b)
+            }
+        };
+        if better {
+            best = Some(cand);
+        }
+    };
+    consider(lo);
+    consider(hi);
+    for &c in placed {
+        consider(c - spacing);
+        consider(c + spacing);
+    }
+    best.unwrap_or(clamped)
+}
+
+/// Epoch milliseconds for an ISO-ish bar stamp (`YYYY-MM-DD[ T]HH:MM:SS`).
+/// `None` for anything unparseable — callers hide the countdown rather than
+/// invent a close time.
+fn stamp_to_epoch_ms(stamp: &str) -> Option<i64> {
+    let cleaned = stamp.replace('T', " ");
+    let (date_part, time_part) = cleaned.trim().split_once(' ')?;
+    let mut dp = date_part.split('-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let m: i64 = dp.next()?.parse().ok()?;
+    let d: i64 = dp.next()?.parse().ok()?;
+    let mut tp = time_part.split(':');
+    let hh: i64 = tp.next()?.parse().ok()?;
+    let mm: i64 = tp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let ss: i64 = tp.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh >= 24 || mm >= 60 || ss >= 60 {
+        return None;
+    }
+    let secs = days_from_civil(y, m, d) * 86_400 + hh * 3_600 + mm * 60 + ss;
+    Some(secs * 1_000)
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// `(text, visible, live)` for the candle-close countdown pill: remaining
+/// time until the newest bar's bucket closes, formatted `MM:SS`. Shown only
+/// while a live session is forming candles (`live_is_active`) and the close
+/// is still ahead — stale or unparseable stamps hide the pill honestly.
+fn countdown_at(state: &MarketState, now_ms: i64) -> (String, bool, bool) {
+    let live = state.live_is_active;
+    let Some(last) = state.bars.last() else {
+        return (String::new(), false, live);
+    };
+    let Some(step_min) = timeframe_minutes(&state.timeframe) else {
+        return (String::new(), false, live);
+    };
+    let Some(open_ms) = stamp_to_epoch_ms(&last.time) else {
+        return (String::new(), false, live);
+    };
+    let remaining_ms = open_ms + step_min * 60_000 - now_ms;
+    if !live || remaining_ms <= 0 || remaining_ms > step_min * 60_000 {
+        return (String::new(), false, live);
+    }
+    let total_secs = (remaining_ms / 1_000).max(0) as i64;
+    (
+        format!("{:02}:{:02}", total_secs / 60, total_secs % 60),
+        true,
+        live,
+    )
+}
+
+/// Countdown pill facts for cheap update tiers (live deltas, hover moves):
+/// the same stacked slot the full projection resolves — directly under the
+/// solid LTP badge, flipping above it only at the axis bottom edge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CountdownView {
+    pub text: String,
+    pub visible: bool,
+    pub live: bool,
+    pub pos: f32,
+}
+
+pub fn project_countdown(state: &MarketState) -> CountdownView {
+    let frame = scale_frame(state);
+    let (spacing, half, _) = axis_pill_metrics(state);
+    let mut ltp_pos = 0.5_f32;
+    if let Some(last) = state.bars.last() {
+        if let Some(t) = transform_price(frame.xform, last.close) {
+            let span = frame.high - frame.low;
+            if span > 0.0 {
+                ltp_pos = ((frame.high - t) / span) as f32;
+            }
+        }
+    }
+    let ltp_pos = place_axis_pill(ltp_pos, &[], spacing, half);
+    let (text, visible, live) = countdown_at(state, now_epoch_ms());
+    let pos = if visible {
+        let below = ltp_pos + spacing;
+        let desired = if below <= 1.0 - half {
+            below
+        } else {
+            ltp_pos - spacing
+        };
+        place_axis_pill(desired, &[ltp_pos], spacing, half)
+    } else {
+        ltp_pos
+    };
+    CountdownView {
+        text,
+        visible,
+        live,
+        pos,
+    }
 }
 
 /// Axis/crosshair label with adaptive decimals (Identity/Log honor `dec`;
@@ -3816,35 +4578,98 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
     let mut last_volume_pos = 0.0f32;
     let mut last_volume_up = true;
     let mut has_last_volume = false;
+    let mut last_volume_unverified = false;
+    let mut last_vol_ma = String::new();
+    let mut volume_segments: Vec<PlotSegment> = Vec::new();
+    let volume_attached = state.volume_attached();
+    let volume_visible = state.volume_visible();
+    let volume_pane_height = state.volume_pane_height();
+    let volume_bar_opacity = state.volume_bar_opacity();
+    let volume_ma_length = state.volume_ma_length() as i32;
     let dec = axis_decimals(frame.xform, frame.low, frame.high);
     if has_data {
         // Bars the data actually holds: the tick labels are sampled from
         // these, while their positions come from the slot grid above.
         let visible = window.len().max(1);
         let window_first = state.first_floor();
+        let ma_len = state.volume_ma_length();
+        let mut ma_values: Vec<(usize, f64)> = Vec::new();
+        let mut ma_peak = 0.0f64;
+        if ma_len > 0 && volume_attached && volume_visible {
+            for i in 0..window.len() {
+                let abs_idx = window_first + i;
+                if let Some(sma) = volume_sma_at(state, abs_idx, ma_len) {
+                    if sma.is_finite() {
+                        ma_peak = ma_peak.max(sma);
+                        ma_values.push((abs_idx, sma));
+                    }
+                }
+            }
+        }
         let vol_max = window
             .iter()
-            .map(|b| if b.volume.is_finite() { b.volume } else { 0.0 })
+            .filter(|b| !bar_is_vol_unverified(state, b))
+            .map(|b| {
+                if b.volume.is_finite() {
+                    b.volume.max(0.0)
+                } else {
+                    0.0
+                }
+            })
             .fold(0.0f64, f64::max)
+            .max(ma_peak)
             .max(1.0);
         for (i, bar) in window.iter().enumerate() {
             let (open, close) = (norm(bar.open), norm(bar.close));
+            let is_prov = state.provisional_bar_time.as_deref() == Some(bar.time.as_str());
+            let vol_unverified = bar_is_vol_unverified(state, bar);
+            let norm_vol = if vol_unverified {
+                0.0
+            } else {
+                ((if bar.volume.is_finite() {
+                    bar.volume.max(0.0)
+                } else {
+                    0.0
+                }) / vol_max) as f32
+            };
             candles.push(CandlePoint {
                 x: state.x_of(window_first + i),
                 open,
                 high: norm(bar.high),
                 low: norm(bar.low),
                 close,
-                volume: (if bar.volume.is_finite() {
-                    bar.volume
-                } else {
-                    0.0
-                } / vol_max) as f32,
+                volume: norm_vol,
+                vol_unverified,
                 tone: tone_of_bar(bar),
                 top: open.min(close),
                 body: (open - close).abs().max(0.004),
-                provisional: state.provisional_bar_time.as_deref() == Some(bar.time.as_str()),
+                provisional: is_prov,
             });
+        }
+        if ma_values.len() >= 2 {
+            for pair in ma_values.windows(2) {
+                let (idx0, v0) = pair[0];
+                let (idx1, v1) = pair[1];
+                if idx1 != idx0 + 1 {
+                    continue;
+                }
+                let y1 = (1.0 - (v0 / vol_max).clamp(0.0, 1.0)) as f32;
+                let y2 = (1.0 - (v1 / vol_max).clamp(0.0, 1.0)) as f32;
+                volume_segments.push(PlotSegment {
+                    x1: state.x_of(idx0),
+                    y1,
+                    x2: state.x_of(idx1),
+                    y2,
+                    color: 1,
+                    series: 0,
+                    wide: false,
+                });
+            }
+        }
+        if ma_len > 0 && !state.bars.is_empty() {
+            if let Some(sma) = volume_sma_at(state, state.bars.len() - 1, ma_len) {
+                last_vol_ma = fmt_int(sma);
+            }
         }
         // TradingView parity: round levels across the visible frame, never
         // span fractions (grid lines follow these ticks one-for-one).
@@ -3866,25 +4691,93 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         let max_possible_ticks = ((visible_frac / min_spacing_pos).floor() as usize)
             .clamp(1, 8)
             .min(visible);
-        let mut last_pos = -1.0f32;
-        for k in 0..max_possible_ticks {
-            let idx =
-                ((k as f64 + 0.5) * visible as f64 / max_possible_ticks as f64).floor() as usize;
-            let idx = idx.min(visible - 1);
-            let pos = state.x_of(window_first + idx);
-            if last_pos >= 0.0 && (pos - last_pos) < min_spacing_pos {
-                continue; // Skip rather than compress to collide
+        // Multi-month windows tick on MONTH boundaries: the first bar of
+        // every calendar month present in the window is a candidate, thinned
+        // by a uniform stride (first + last always kept) so spacing stays
+        // even after deduplication and the axis always reaches the latest
+        // loaded month. Single-month windows keep the sampled ticks below.
+        let month_starts: Vec<usize> = {
+            let mut starts: Vec<usize> = Vec::new();
+            let mut prev_key: Option<&str> = None;
+            let mut usable = true;
+            for (i, bar) in window.iter().enumerate() {
+                let key = bar.time.get(..7);
+                match key {
+                    Some(k) => {
+                        if prev_key != Some(k) {
+                            starts.push(i);
+                            prev_key = Some(k);
+                        }
+                    }
+                    None => {
+                        usable = false;
+                        break;
+                    }
+                }
             }
-            let time_label = format_axis_time(&window[idx].time, &state.timeframe, window);
-            if time_label == last_time_label {
-                continue; // Same stamp twice in a row explains nothing
+            if usable && starts.len() >= 2 {
+                starts
+            } else {
+                Vec::new()
             }
-            time_ticks.push(AxisTick {
-                pos,
-                label: time_label.clone(),
-            });
-            last_time_label = time_label;
-            last_pos = pos;
+        };
+        if !month_starts.is_empty() {
+            let budget = max_possible_ticks.max(1);
+            let picked: Vec<usize> = if budget == 1 {
+                vec![*month_starts.last().unwrap_or(&0)]
+            } else if month_starts.len() <= budget {
+                month_starts.clone()
+            } else {
+                let mut v: Vec<usize> = Vec::with_capacity(budget);
+                for i in 0..budget {
+                    let src = (i as f64 * (month_starts.len() - 1) as f64 / (budget - 1) as f64)
+                        .round() as usize;
+                    v.push(month_starts[src.min(month_starts.len() - 1)]);
+                }
+                v.dedup();
+                v
+            };
+            let mut last_pos = -1.0f32;
+            for (ord, &idx) in picked.iter().enumerate() {
+                let pos = state.x_of(window_first + idx);
+                let is_edge = ord == 0 || ord + 1 == picked.len();
+                if !is_edge && last_pos >= 0.0 && (pos - last_pos) < min_spacing_pos {
+                    continue; // Skip rather than compress to collide
+                }
+                let time_label = format_axis_time(&window[idx].time, &state.timeframe, window);
+                if time_label == last_time_label {
+                    continue; // Same stamp twice in a row explains nothing
+                }
+                time_ticks.push(AxisTick {
+                    pos,
+                    label: time_label.clone(),
+                    hidden: false,
+                });
+                last_time_label = time_label;
+                last_pos = pos;
+            }
+        } else {
+            let mut last_pos = -1.0f32;
+            for k in 0..max_possible_ticks {
+                let idx = ((k as f64 + 0.5) * visible as f64 / max_possible_ticks as f64).floor()
+                    as usize;
+                let idx = idx.min(visible - 1);
+                let pos = state.x_of(window_first + idx);
+                if last_pos >= 0.0 && (pos - last_pos) < min_spacing_pos {
+                    continue; // Skip rather than compress to collide
+                }
+                let time_label = format_axis_time(&window[idx].time, &state.timeframe, window);
+                if time_label == last_time_label {
+                    continue; // Same stamp twice in a row explains nothing
+                }
+                time_ticks.push(AxisTick {
+                    pos,
+                    label: time_label.clone(),
+                    hidden: false,
+                });
+                last_time_label = time_label;
+                last_pos = pos;
+            }
         }
     }
 
@@ -3905,47 +4798,142 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             };
             let vol_max = window
                 .iter()
-                .map(|b| if b.volume.is_finite() { b.volume } else { 0.0 })
+                .filter(|b| !bar_is_vol_unverified(state, b))
+                .map(|b| {
+                    if b.volume.is_finite() {
+                        b.volume.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
                 .fold(0.0f64, f64::max)
                 .max(1.0);
             volume_max_label = fmt_volume(vol_max);
-            let lv = if last.volume.is_finite() {
-                last.volume.max(0.0)
+            last_volume_unverified = bar_is_vol_unverified(state, last);
+            if last_volume_unverified {
+                last_volume = "UNVERIFIED".to_string();
+                last_volume_pos = 0.0;
+                has_last_volume = false;
             } else {
-                0.0
-            };
-            last_volume = fmt_volume(lv);
-            last_volume_pos = (lv / vol_max).clamp(0.0, 1.0) as f32;
-            last_volume_up = last.close >= last.open;
-            // The max label already says the value when the latest bar IS
-            // the max — a second identical tag at the same spot is noise.
-            has_last_volume = (1.0 - last_volume_pos) >= 0.12;
+                let lv = if last.volume.is_finite() {
+                    last.volume.max(0.0)
+                } else {
+                    0.0
+                };
+                last_volume = fmt_int(lv);
+                last_volume_pos = (lv / vol_max).clamp(0.0, 1.0) as f32;
+                last_volume_up = last.close >= last.open;
+                // The max label already says the value when the latest bar IS
+                // the max — a second identical tag at the same spot is noise.
+                has_last_volume = (1.0 - last_volume_pos) >= 0.12;
+            }
         }
         // Strategy-owned REF levels get honest axis tags (same transform as
-        // their lines): no persistent line without a labeled value, ever.
-        if span > 0.0 {
-            for ray in &state.strategy_rays {
-                if ray.start < 0 {
-                    continue;
-                }
-                let Some(t) = transform_price(frame.xform, ray.price) else {
-                    continue;
-                };
-                let pos = ((frame.high - t) / span) as f32;
-                if !pos.is_finite() {
-                    continue;
-                }
-                let label = match frame.xform {
-                    ScaleXform::Identity => fmt_price_prec(ray.price, dec),
-                    ScaleXform::Percent { .. } => format!("{t:+.2}%"),
-                    ScaleXform::Log => fmt_price_prec(ray.price, dec),
-                };
-                ray_levels.push(RayLevel {
-                    pos: pos.clamp(0.0, 1.0),
-                    label,
-                    color: store_color_code(ray.layer, ray.order),
+        // their lines): viewport-filtered, clustered within 20px, capped cleanly.
+    }
+
+    let (countdown_visible, countdown_text, countdown_live) =
+        state.countdown_at(MarketState::local_now_epoch_ms());
+    let mut visible_ray_indices: Vec<usize> = Vec::new();
+    if has_data && span > 0.0 {
+        let total_bars = state.bars.len();
+        struct RayCandidate {
+            idx: usize,
+            start: i32,
+            pos: f32,
+            in_band: bool,
+            label: String,
+            color: i32,
+        }
+        let mut raw: Vec<RayCandidate> = Vec::new();
+        for (ri, ray) in state.strategy_rays.iter().enumerate() {
+            if !ray_intersects_viewport(ray, state.first, plot_slots, total_bars) {
+                continue;
+            }
+            let Some(t) = transform_price(frame.xform, ray.price) else {
+                continue;
+            };
+            let pos = ((frame.high - t) / span) as f32;
+            if !pos.is_finite() {
+                continue;
+            }
+            let in_band = (-0.02..=1.02).contains(&pos);
+            let label = match frame.xform {
+                ScaleXform::Identity => fmt_price_prec(ray.price, dec),
+                ScaleXform::Percent { .. } => format!("{t:+.2}%"),
+                ScaleXform::Log => fmt_price_prec(ray.price, dec),
+            };
+            raw.push(RayCandidate {
+                idx: ri,
+                start: ray.start,
+                pos,
+                in_band,
+                label,
+                color: store_color_code(ray.layer, ray.order),
+            });
+        }
+        let any_in_band = raw.iter().any(|c| c.in_band);
+        if any_in_band {
+            raw.retain(|c| c.in_band);
+        }
+        visible_ray_indices = raw.iter().map(|c| c.idx).collect();
+
+        // Cluster right-axis tags newest-first with >= 20px vertical clearance
+        // and protect the active LTP + countdown zone when > 1 candidate exists.
+        raw.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| a.idx.cmp(&b.idx)));
+        let total_candidates = raw.len();
+        let min_gap = if state.price_axis_h > 40.0 {
+            (20.0 / state.price_axis_h).clamp(0.032, 0.12)
+        } else {
+            0.035
+        };
+        let ltp_pad_down = if countdown_visible { 0.085 } else { 0.032 };
+        struct ClusteredRay {
+            pos: f32,
+            base_label: String,
+            color: i32,
+            count: usize,
+        }
+        let mut clusters: Vec<ClusteredRay> = Vec::new();
+        for c in raw {
+            let clamped_pos = c.pos.clamp(0.0, 1.0);
+            if total_candidates > 1
+                && has_last_price
+                && clamped_pos >= last_price_pos - 0.032
+                && clamped_pos <= last_price_pos + ltp_pad_down
+            {
+                continue;
+            }
+            if let Some(existing) = clusters
+                .iter_mut()
+                .find(|cl| (cl.pos - clamped_pos).abs() < min_gap)
+            {
+                existing.count += 1;
+            } else if clusters.len() < 6 {
+                clusters.push(ClusteredRay {
+                    pos: clamped_pos,
+                    base_label: c.label,
+                    color: c.color,
+                    count: 1,
                 });
             }
+        }
+        clusters.sort_by(|a, b| {
+            a.pos
+                .partial_cmp(&b.pos)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for cl in clusters {
+            let label = if cl.count > 1 {
+                format!("{} (+{})", cl.base_label, cl.count - 1)
+            } else {
+                cl.base_label
+            };
+            ray_levels.push(RayLevel {
+                pos: cl.pos,
+                label,
+                color: cl.color,
+            });
         }
     }
 
@@ -3960,10 +4948,15 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         hover_price,
         hover_time,
         hover_volume,
+        hover_volume_axis,
+        hover_vol_ma,
         hover_vol_pos,
         hover_bull,
+        hover_in_volume,
+        hover_volume_unverified,
         has_hover,
         header_ohlc,
+        hover_details,
     ) = if viewport_only {
         (
             0.5f32,
@@ -3971,10 +4964,15 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             String::new(),
             String::new(),
             String::new(),
+            String::new(),
+            String::new(),
             0.0f32,
             true,
             false,
+            false,
+            false,
             "—".to_string(),
+            String::new(),
         )
     } else {
         let hover = project_hover(state);
@@ -3984,12 +4982,67 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             hover.hover_price,
             hover.hover_time,
             hover.hover_volume,
+            hover.hover_volume_axis,
+            hover.hover_vol_ma,
             hover.hover_vol_pos,
             hover.hover_bull,
+            hover.hover_in_volume,
+            hover.hover_volume_unverified,
             hover.has_hover,
             hover.header_ohlc,
+            hover.hover_details,
         )
     };
+
+    // ── Right-axis pill collision resolution ──────────────────────────────
+    // Priority order: solid LTP badge first (never moves from its clamped
+    // true slot — the dashed LTP line and badge share `last_price_pos`, so
+    // they stay connected), then the countdown pill stacked directly under
+    // it, then the crosshair tag, then hollow REF-level pills. Every later
+    // pill steps clear of the ones already placed. Background tick labels
+    // whose slot falls under any resolved pill are marked `hidden` (label
+    // only — the plot gridline at that position still draws).
+    let (pill_spacing, pill_half, tick_suppress) = axis_pill_metrics(state);
+    let mut placed_pills: Vec<f32> = Vec::new();
+    if has_last_price {
+        last_price_pos = place_axis_pill(last_price_pos, &placed_pills, pill_spacing, pill_half);
+        placed_pills.push(last_price_pos);
+    }
+    let (countdown_text, countdown_visible, countdown_live) = countdown_at(state, now_epoch_ms());
+    let mut countdown_pos = last_price_pos;
+    if countdown_visible && has_last_price {
+        let below = last_price_pos + pill_spacing;
+        let desired = if below <= 1.0 - pill_half {
+            below
+        } else {
+            last_price_pos - pill_spacing
+        };
+        countdown_pos = place_axis_pill(desired, &placed_pills, pill_spacing, pill_half);
+        placed_pills.push(countdown_pos);
+    }
+    let hover_tag_pos = if has_hover {
+        let p = place_axis_pill(hover_y, &placed_pills, pill_spacing, pill_half);
+        placed_pills.push(p);
+        p
+    } else {
+        hover_y
+    };
+    {
+        let mut order: Vec<usize> = (0..ray_levels.len()).collect();
+        order.sort_by(|&a, &b| ray_levels[a].pos.total_cmp(&ray_levels[b].pos));
+        for i in order {
+            let p = place_axis_pill(ray_levels[i].pos, &placed_pills, pill_spacing, pill_half);
+            ray_levels[i].pos = p;
+            placed_pills.push(p);
+        }
+    }
+    if has_data && !placed_pills.is_empty() {
+        for tick in price_ticks.iter_mut() {
+            tick.hidden = placed_pills
+                .iter()
+                .any(|p| (tick.pos - p).abs() < tick_suppress);
+        }
+    }
 
     /// Horizontal ray emitter shared by extend series and store RAY records
     /// (legacy paint_overlay ray algorithm, same inputs): each origin extends to
@@ -4290,10 +5343,9 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 }
             }
         }
-        // Strategy-owned rays (REF HIGH/LOW horizontals): same emitter,
-        // horizon is the tail end (clipped to the viewport either way).
-        for ray in &state.strategy_rays {
-            // Same gate as the axis-tag emitter: no labelled value, no line.
+        // Strategy-owned rays (REF HIGH/LOW horizontals): emit only viewport-selected rays.
+        for ri in visible_ray_indices {
+            let ray = &state.strategy_rays[ri];
             if !ray_has_tag(ray, frame, span) {
                 continue;
             }
@@ -4429,6 +5481,57 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 label: st.text.clone(),
             });
         }
+        // De-overlap marker pills in 2D plot coordinates, newest & focused first.
+        // Colliding older pills fall back to glyph-only (pill=0) while hover reveals detail.
+        if markers.len() > 1 {
+            let pw_plot = (state.width_cap as f32 * 6.0).clamp(640.0, 1400.0);
+            let ph_plot = if state.price_axis_h > 100.0 {
+                state.price_axis_h
+            } else {
+                520.0
+            };
+            let ph_norm = 18.0 / ph_plot;
+            let mut order: Vec<(usize, bool, f32)> = markers
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.pill > 0 && !m.label.is_empty())
+                .map(|(i, m)| {
+                    let is_focused = !m.pill_solid
+                        && (m.label.starts_with("ENTRY ") || m.label.starts_with("EXIT "));
+                    (i, is_focused, m.x)
+                })
+                .collect();
+            order.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                    .then_with(|| b.0.cmp(&a.0))
+            });
+            let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for (idx, _, _) in order {
+                let m = &mut markers[idx];
+                let pw_norm = (m.pill_w + 6.0) / pw_plot;
+                let x0 = (m.x - pw_norm * 0.5).clamp(0.0, (1.0 - pw_norm).max(0.0));
+                let x1 = x0 + pw_norm;
+                let y_off = 16.5 / ph_plot;
+                let cy = if m.pill == 1 {
+                    m.y - y_off
+                } else {
+                    m.y + y_off
+                };
+                let y0 = cy - ph_norm * 0.5;
+                let y1 = cy + ph_norm * 0.5;
+                let collides = placed
+                    .iter()
+                    .any(|&(bx0, by0, bx1, by1)| x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0);
+                if collides {
+                    m.pill = 0;
+                    m.pill_w = 0.0;
+                    m.label.clear();
+                } else {
+                    placed.push((x0, y0, x1, y1));
+                }
+            }
+        }
     }
 
     let indicator_rows: Vec<IndicatorRow> = if viewport_only {
@@ -4502,6 +5605,22 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         // indicator toolbar + the backend's AddIndicator path still work;
         // only the discovery list is gone.
         let _ = &push_section;
+        if (cat == "ALL" || cat == "VOLUME" || cat == "INDICATORS")
+            && (query.is_empty() || "volume".contains(&query) || "indicators".contains(&query))
+        {
+            popup_rows.push(PopupRow {
+                kind: "section".to_string(),
+                label: "— INDICATORS —".to_string(),
+                name: String::new(),
+                category: String::new(),
+            });
+            popup_rows.push(PopupRow {
+                kind: "item".to_string(),
+                label: "Volume".to_string(),
+                name: "Volume".to_string(),
+                category: "VOLUME".to_string(),
+            });
+        }
         if cat == "ALL" || cat == "STRATEGIES" {
             let strategies: Vec<&String> = state
                 .strategies
@@ -4652,21 +5771,38 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         last_price_pos,
         last_price_up,
         has_last_price,
+        volume_attached,
+        volume_visible,
+        volume_pane_height,
+        volume_bar_opacity,
+        volume_ma_length,
+        last_vol_ma,
+        volume_segments,
+        countdown_text,
+        countdown_visible,
+        countdown_live,
+        countdown_pos,
         volume_max_label,
         last_volume,
         last_volume_pos,
         last_volume_up,
         has_last_volume,
+        last_volume_unverified,
         ray_levels,
         plot_segments,
         markers,
         hover_x,
         hover_y,
+        hover_tag_pos,
         hover_price,
         hover_time,
         hover_volume,
+        hover_volume_axis,
+        hover_vol_ma,
         hover_vol_pos,
         hover_bull,
+        hover_in_volume,
+        hover_volume_unverified,
         has_hover,
         indicator_rows,
         popup_open: state.popup_open,
@@ -4682,6 +5818,8 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         scale_mode: state.scale_mode.kind(),
         scale_label: state.scale_mode.label().to_string(),
         cross_visible: state.cross_visible,
+        volume_unverified: state.live_volume_unverified,
+        hover_details,
         download,
         recovery_health,
     }
@@ -4747,6 +5885,23 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
             })
             .filter(|s| !s.symbol.is_empty())
             .collect();
+    }
+    if let Some(qmap) = value.get("symbol_quotes").and_then(|v| v.as_object()) {
+        for (raw_sym, qval) in qmap {
+            let norm_q = normalize_watch_symbol(raw_sym);
+            if let Some(entry) = state
+                .symbols
+                .iter_mut()
+                .find(|s| normalize_watch_symbol(&s.symbol) == norm_q)
+            {
+                if let Some(px) = snap_f64(qval, "price").filter(|p| p.is_finite()) {
+                    entry.price = Some(px);
+                }
+                if let Some(chg) = snap_f64(qval, "change_pct").filter(|c| c.is_finite()) {
+                    entry.change_pct = Some(chg);
+                }
+            }
+        }
     }
     let selected = snap_str(value, "selected_symbol");
     if !selected.is_empty() {
@@ -4839,6 +5994,7 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
         // Bars for the series the header now names: the mismatch is resolved.
         state.bars_stale = false;
         state.bars_series = format!("{}\u{1}{}", symbol, timeframe);
+        state.bars_has_older = snap_bool(value, "has_more_bars").unwrap_or(false);
     } else {
         // No `bars` key in the payload. If the header just changed series, the
         // candles on screen still belong to the PREVIOUS symbol/timeframe —
@@ -4885,8 +6041,11 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
     if let Some(removed) = snap_str_list(value, "removed_indicators") {
         for raw in removed {
             let key = normalize_indicator_name(&raw);
+            state.mark_indicator_removed(&key);
             state.indicators.retain(|e| {
-                !e.name.eq_ignore_ascii_case(&key) && !e.name.eq_ignore_ascii_case(&raw)
+                !indicator_alias_matches(e, &key)
+                    && !e.name.eq_ignore_ascii_case(&raw)
+                    && !e.id.eq_ignore_ascii_case(&raw)
             });
         }
     }
@@ -4914,7 +6073,24 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
             })
             .collect();
         entries.sort_by_key(|entry| entry.order);
-        state.indicators = entries;
+        // A snapshot built before a local Remove landed still carries the
+        // old row; the locally-removed guard must win over that stale row,
+        // and duplicate spellings (Vol/volume) must collapse to one entry.
+        let mut deduped: Vec<IndicatorEntry> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if state.indicator_is_locally_removed(&entry) {
+                continue;
+            }
+            let duplicate = deduped.iter().any(|kept: &IndicatorEntry| {
+                (!entry.name.is_empty() && kept.name.eq_ignore_ascii_case(&entry.name))
+                    || (!entry.id.is_empty() && kept.id.eq_ignore_ascii_case(&entry.id))
+                    || (is_volume_entry(&entry) && is_volume_entry(kept))
+            });
+            if !duplicate {
+                deduped.push(entry);
+            }
+        }
+        state.indicators = deduped;
     } else if let Some(map) = value.get("indicators").and_then(|v| v.as_object()) {
         if authoritative_indicators {
             state.indicators.clear();
@@ -4922,7 +6098,26 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
         for (name, visible) in map {
             let name = normalize_indicator_name(name);
             let visible = visible.as_bool().unwrap_or(true);
-            match state.indicators.iter_mut().find(|e| e.name == name) {
+            let candidate = IndicatorEntry {
+                id: if name == "Vol" {
+                    "volume".to_string()
+                } else {
+                    String::new()
+                },
+                name: name.clone(),
+                visible,
+                order: 0,
+                available: true,
+                error: String::new(),
+            };
+            if state.indicator_is_locally_removed(&candidate) {
+                continue;
+            }
+            match state
+                .indicators
+                .iter_mut()
+                .find(|e| indicator_alias_matches(e, &name))
+            {
                 Some(entry) => entry.visible = visible,
                 None => state.indicators.push(IndicatorEntry {
                     id: String::new(),
@@ -4968,6 +6163,9 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
     // Editable parameter specs per indicator: {name: [{key,label,value,
     // min,max,step,decimals}]}. Feeds the native settings panel; the values
     // already merge the indicator's stored overrides.
+    if let Some(vu) = snap_bool(value, "volume_unverified") {
+        state.live_volume_unverified = vu;
+    }
     if let Some(map) = value.get("indicator_params").and_then(|v| v.as_object()) {
         let mut params = std::collections::HashMap::new();
         for (name, rows) in map {
@@ -4993,7 +6191,36 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                 }
             }
         }
+        {
+            if let Some(prev_vol) = state.indicator_params.get("Vol").cloned() {
+                // Local Volume values are the freshest copy: every local edit
+                // (splitter drag, settings save/reset) updates these rows
+                // immediately, while a snapshot built before that wire landed
+                // still carries the old value. Backend rows keep the spec
+                // shape (label/min/max/step); local values win per key so a
+                // stale snapshot can never snap the pane back to an old height.
+                match params.get_mut("Vol") {
+                    Some(rows) => {
+                        for row in rows.iter_mut() {
+                            if let Some(local) = prev_vol.iter().find(|r| r.key == row.key) {
+                                if local.value.is_finite() {
+                                    let lo = row.min.min(row.max);
+                                    let hi = row.min.max(row.max);
+                                    row.value = local.value.clamp(lo, hi);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        params.insert("Vol".to_string(), prev_vol);
+                    }
+                }
+            }
+        }
         state.indicator_params = params;
+    }
+    if state.volume_attached() {
+        state.seed_default_volume_params();
     }
     // Strategy plot series: [{owner,title,points,extend,cap}]
     if let Some(rows) = value
@@ -5406,17 +6633,18 @@ fn upsert_bar_ordered(bars: &mut Vec<MarketBar>, bar: MarketBar) -> (bool, usize
 }
 
 /// Outcome of applying one live-candle delta (drives zero-waste coalesced UI redraws).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveDeltaOutcome {
     pub any_changed: bool,
     pub bars_changed: bool,
     pub closed_arrived: bool,
+    pub watchlist_changed: Option<String>,
 }
 
 impl MarketState {
     /// Apply one incremental live-candle delta without reloading full DB history.
     ///
-    /// Guards against stale symbol/timeframe/generation replies and never jumps `first`
+    /// Guards against stale symbol/timeframe/generation/sequence replies and never jumps `first`
     /// while the user is panned away from the live edge (`follow_latest == false`).
     pub fn apply_live_delta(&mut self, delta: &serde_json::Value) -> LiveDeltaOutcome {
         if !delta.is_object() || snap_bool(delta, "ok") == Some(false) {
@@ -5441,8 +6669,24 @@ impl MarketState {
         if self.live_series_gen > 0 && gen > 0 && gen < self.live_series_gen {
             return LiveDeltaOutcome::default();
         }
+        let tick_seq = delta.get("tick_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        let has_closed = delta
+            .get("closed_bars")
+            .and_then(|v| v.as_array())
+            .map_or(false, |a| !a.is_empty());
+        if gen == self.live_series_gen
+            && !has_closed
+            && tick_seq > 0
+            && self.live_tick_seq > 0
+            && tick_seq < self.live_tick_seq
+        {
+            return LiveDeltaOutcome::default();
+        }
         if gen > self.live_series_gen {
             self.live_series_gen = gen;
+            self.live_tick_seq = tick_seq;
+        } else if tick_seq > self.live_tick_seq {
+            self.live_tick_seq = tick_seq;
         }
 
         let mut bars_changed = false;
@@ -5508,12 +6752,57 @@ impl MarketState {
             }
         }
 
+        let mut watchlist_changed = None;
+        let quote_sym = if !d_sym.is_empty() { d_sym } else { s_sym };
+        let ltp_opt = snap_f64(delta, "last_ltp")
+            .or_else(|| snap_f64(delta, "quote_price"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                self.bars
+                    .last()
+                    .map(|b| b.close)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+            });
+        let quote_chg_opt = snap_f64(delta, "quote_change_pct").filter(|v| v.is_finite());
+        let prev_close_opt = snap_f64(delta, "prev_close").filter(|v| v.is_finite() && *v > 0.0);
+        if !quote_sym.is_empty() {
+            if let Some(new_px) = ltp_opt {
+                if let Some(entry) = self
+                    .symbols
+                    .iter_mut()
+                    .find(|s| normalize_watch_symbol(&s.symbol) == quote_sym)
+                {
+                    let new_chg = quote_chg_opt
+                        .or_else(|| prev_close_opt.map(|pc| ((new_px - pc) / pc) * 100.0));
+                    let px_diff = entry.price.map_or(true, |p| (p - new_px).abs() > 1e-6);
+                    let chg_diff = match (entry.change_pct, new_chg) {
+                        (Some(a), Some(b)) => (a - b).abs() > 1e-4,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                    if px_diff || chg_diff {
+                        entry.price = Some(new_px);
+                        if let Some(chg) = new_chg {
+                            entry.change_pct = Some(chg);
+                        }
+                        watchlist_changed = Some(entry.symbol.clone());
+                    }
+                }
+            }
+        }
+
         let conn_state = snap_str(delta, "connection_state");
         let conn_reason = snap_str(delta, "connection_reason");
         let market_open = snap_bool(delta, "market_open").unwrap_or(false);
         let session_label = snap_str(delta, "session_label");
         let candle_state = snap_str(delta, "candle_state");
-        let volume_unverified = snap_bool(delta, "volume_unverified").unwrap_or(false);
+        let volume_unverified = snap_bool(delta, "volume_unverified")
+            .or_else(|| {
+                delta
+                    .get("provisional_bar")
+                    .and_then(|p| snap_bool(p, "volume_unverified"))
+            })
+            .unwrap_or(false);
         let gap_status = snap_str(delta, "gap_status");
         let missing_count = delta
             .get("missing_count")
@@ -5521,6 +6810,26 @@ impl MarketState {
             .unwrap_or(0);
         let revision_status = snap_str(delta, "revision_status");
         let last_error = snap_str(delta, "last_error");
+        let exchange_ts = snap_str(delta, "exchange_timestamp");
+        if !exchange_ts.is_empty() {
+            self.live_exchange_timestamp = exchange_ts;
+        }
+        if let Some(server_now) = delta.get("server_now_epoch_ms").and_then(|v| v.as_i64()) {
+            if server_now > 0 {
+                self.live_clock_offset_ms = server_now.saturating_sub(Self::local_now_epoch_ms());
+            }
+        }
+        if let Some(bend) = delta.get("bucket_end_epoch_ms").and_then(|v| v.as_i64()) {
+            self.live_bucket_end_ms = bend;
+        }
+        if let Some(send) = delta.get("session_close_epoch_ms").and_then(|v| v.as_i64()) {
+            self.live_session_close_ms = send;
+        }
+        if let Some(tf_sec) = delta.get("timeframe_seconds").and_then(|v| v.as_i64()) {
+            if tf_sec > 0 {
+                self.live_timeframe_sec = tf_sec;
+            }
+        }
 
         let (badge_label, badge_tone) = if session_label == "UNVERIFIED_SESSION" {
             ("UNVERIFIED".to_string(), 2)
@@ -5576,16 +6885,25 @@ impl MarketState {
         let status_changed = self.live_badge_label != badge_label
             || self.live_badge_tone != badge_tone
             || self.live_detail_message != detail_message
-            || self.live_is_active != (market_open && conn_state == "LIVE");
+            || self.live_is_active != (market_open && conn_state == "LIVE")
+            || self.live_market_open != market_open
+            || self.live_session_label != session_label
+            || self.live_conn_state != conn_state
+            || self.live_volume_unverified != volume_unverified;
 
         self.live_badge_label = badge_label;
         self.live_badge_tone = badge_tone;
         self.live_detail_message = detail_message;
         self.live_is_active = market_open && conn_state == "LIVE";
+        self.live_market_open = market_open;
+        self.live_session_label = session_label;
+        self.live_conn_state = conn_state;
+        self.live_volume_unverified = volume_unverified;
         LiveDeltaOutcome {
-            any_changed: bars_changed || status_changed,
+            any_changed: bars_changed || status_changed || watchlist_changed.is_some(),
             bars_changed,
             closed_arrived,
+            watchlist_changed,
         }
     }
 
@@ -6341,6 +7659,91 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_only_drag_never_locks_manual_price_range() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(3000));
+        assert!(st.price_manual.is_none());
+        // Pure horizontal plot drag (y never moves): pans time only and must
+        // NOT freeze the current Y auto-range into a manual range.
+        assert!(st.apply(MarketAction::DragStart(0.3, 0.5)));
+        assert!(st.apply(MarketAction::DragMove(0.45, 0.5)));
+        assert!(st.apply(MarketAction::DragMove(0.6, 0.5)));
+        assert!(
+            st.price_manual.is_none(),
+            "horizontal-only drag must not lock price_manual"
+        );
+        assert!(st.apply(MarketAction::DragEnd));
+        // Time pan/zoom afterwards still refit the Y auto-range.
+        assert!(st.apply(MarketAction::WheelPanX(0.3)));
+        assert!(st.price_manual.is_none());
+        assert!(st.apply(MarketAction::WheelZoom(0.5, 1.0)));
+        assert!(
+            st.price_manual.is_none(),
+            "time zoom must keep the Y auto-range"
+        );
+        // An explicit vertical plot drag still shifts + locks the range.
+        assert!(st.apply(MarketAction::DragStart(0.5, 0.5)));
+        assert!(st.apply(MarketAction::DragMove(0.5, 0.65)));
+        assert!(st.price_manual.is_some());
+        assert!(st.apply(MarketAction::DragEnd));
+        // A later horizontal-only drag preserves that explicit range exactly.
+        let manual = st.price_manual.unwrap();
+        assert!(st.apply(MarketAction::DragStart(0.3, 0.4)));
+        assert!(st.apply(MarketAction::DragMove(0.55, 0.4)));
+        assert_eq!(st.price_manual, Some(manual));
+        assert!(st.apply(MarketAction::DragEnd));
+    }
+
+    #[test]
+    fn time_ticks_land_on_month_boundaries_and_reach_latest_month() {
+        // Two 15m bars per calendar day, 2026-10-20 .. 2027-02-15.
+        let month_days = [31u32, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let mut series: Vec<MarketBar> = Vec::new();
+        let (mut y, mut m, mut d) = (2026u32, 10u32, 20u32);
+        let mut price = 100.0f64;
+        while (y, m, d) <= (2027, 2, 15) {
+            for time in ["09:15", "09:30"] {
+                series.push(MarketBar {
+                    time: format!("{y:04}-{m:02}-{d:02}T{time}:00"),
+                    open: price,
+                    high: price + 1.0,
+                    low: price - 1.0,
+                    close: price + 0.5,
+                    volume: 1000.0,
+                });
+                price += 0.25;
+            }
+            d += 1;
+            if d > month_days[(m - 1) as usize] {
+                d = 1;
+                m += 1;
+                if m > 12 {
+                    m = 1;
+                    y += 1;
+                }
+            }
+        }
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", series);
+        st.count = st.bars.len();
+        st.first = 0.0;
+        st.follow_latest = false;
+        let view = project(&st);
+        let labels: Vec<&str> = view.time_ticks.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Oct 2026", "Nov 2026", "Dec 2026", "Jan 2027", "Feb 2027"],
+            "ticks sit on month boundaries and reach the latest loaded month"
+        );
+        for i in 1..view.time_ticks.len() {
+            assert!(
+                view.time_ticks[i].pos - view.time_ticks[i - 1].pos >= 0.084,
+                "month ticks keep readable spacing"
+            );
+        }
+    }
+
+    #[test]
     fn hover_snaps_to_candle_and_clears() {
         let mut st = MarketState::default();
         st.set_bars("TEST", "15m", "NSE", bars(100));
@@ -6968,7 +8371,7 @@ mod tests {
         );
         let v = project(&st);
         let bar = &st.bars[hover.index];
-        assert_eq!(v.hover_volume, fmt_volume(bar.volume));
+        assert_eq!(v.hover_volume, fmt_int(bar.volume));
         assert_eq!(
             v.hover_time,
             format_crosshair_time(&bar.time, &st.timeframe)
@@ -7115,7 +8518,7 @@ mod tests {
                     v.hover_time,
                     format_crosshair_time(&bar.time, &st.timeframe)
                 );
-                assert_eq!(v.hover_volume, fmt_volume(bar.volume));
+                assert_eq!(v.hover_volume, fmt_int(bar.volume));
                 assert!(v.header_ohlc.contains(&fmt_price(bar.open)));
                 assert!(v.header_ohlc.contains(&fmt_price(bar.high)));
                 assert!(v.header_ohlc.contains(&fmt_price(bar.low)));
@@ -7128,7 +8531,7 @@ mod tests {
             let hover_zoom = st.hover.expect("hover active after zoom");
             let v_zoom = project(&st);
             let bar_zoom = &st.bars[hover_zoom.index];
-            assert_eq!(v_zoom.hover_volume, fmt_volume(bar_zoom.volume));
+            assert_eq!(v_zoom.hover_volume, fmt_int(bar_zoom.volume));
             assert_eq!(
                 v_zoom.hover_time,
                 format_crosshair_time(&bar_zoom.time, &st.timeframe)
@@ -7141,7 +8544,7 @@ mod tests {
             let hover_pan = st.hover.expect("hover active after pan");
             let v_pan = project(&st);
             let bar_pan = &st.bars[hover_pan.index];
-            assert_eq!(v_pan.hover_volume, fmt_volume(bar_pan.volume));
+            assert_eq!(v_pan.hover_volume, fmt_int(bar_pan.volume));
             assert_eq!(
                 v_pan.hover_time,
                 format_crosshair_time(&bar_pan.time, &st.timeframe)
@@ -7381,7 +8784,7 @@ mod tests {
         // the latest bar (also the max) hides its duplicate tag.
         assert!(!view.has_last_volume);
         assert_eq!(view.volume_max_label, fmt_volume(1000.0));
-        assert_eq!(view.last_volume, fmt_volume(1000.0));
+        assert_eq!(view.last_volume, fmt_int(1000.0));
         assert!((PRICE_AXIS_MIN_W..=PRICE_AXIS_MAX_W).contains(&view.price_axis_w));
     }
 
@@ -7394,6 +8797,7 @@ mod tests {
         let typical = vec![AxisTick {
             pos: 0.5,
             label: "1,350.00".to_string(),
+            hidden: false,
         }];
         let typical_w = compute_price_axis_width(&typical, "1,207.42", true, &[]);
         assert!(
@@ -7403,6 +8807,7 @@ mod tests {
         let wide = vec![AxisTick {
             pos: 0.5,
             label: "135,000.00".to_string(),
+            hidden: false,
         }];
         let wide_w = compute_price_axis_width(&wide, "135,000.00", true, &[]);
         assert!(
@@ -7541,6 +8946,110 @@ mod tests {
         assert!((0.0..=1.0).contains(&tag.pos));
         assert_eq!(tag.label, fmt_price_prec(150.0, 2));
         assert_eq!(tag.color, store_color_code(60, 0));
+    }
+
+    #[test]
+    fn axis_pills_stack_clear_and_suppress_covered_ticks() {
+        let mut st = MarketState::default();
+        st.width_cap = 200;
+        st.set_plot_metrics(600.0);
+        st.set_bars("S", "15m", "", bars(50));
+        // Two REF levels crowding the last price (149.5 close).
+        for price in [149.0, 148.0] {
+            st.strategy_rays.push(StrategyRay {
+                start: 5,
+                price,
+                cap: -1,
+                layer: 60,
+                order: 0,
+            });
+        }
+        // Crosshair tag also crowding the same slot.
+        assert!(st.apply(MarketAction::HoverMoved(0.5, 0.06)));
+        let view = project(&st);
+        let spacing = (AXIS_PILL_H_PX + AXIS_PILL_GAP_PX) / 600.0;
+        assert_eq!(view.ray_levels.len(), 2);
+        let mut slots: Vec<f32> = vec![view.last_price_pos, view.hover_tag_pos];
+        slots.extend(view.ray_levels.iter().map(|r| r.pos));
+        let mut sorted = slots.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        for w in sorted.windows(2) {
+            assert!(
+                w[1] - w[0] >= spacing - 1e-6,
+                "resolved pills must not collide: {sorted:?} (spacing {spacing})"
+            );
+        }
+        // The crosshair line itself never moves — only its tag stacks clear
+        // of the LTP badge slot.
+        assert!((view.hover_y - 0.06).abs() < 1e-6);
+        assert!(view.hover_tag_pos - view.last_price_pos >= spacing - 1e-6);
+        // The solid LTP badge keeps its true (clamped) slot: the dashed line
+        // and the badge share this position, so they stay connected.
+        let (low, high) = (103.8, 152.2);
+        let true_ltp = ((high - 149.5) / (high - low)) as f32;
+        assert!((view.last_price_pos - true_ltp).abs() < 1e-4);
+        // Tick labels under a pill are suppressed; neighbours keep theirs.
+        let at = |label: &str| {
+            view.price_ticks
+                .iter()
+                .find(|t| t.label == label)
+                .unwrap_or_else(|| panic!("tick {label} present"))
+        };
+        assert!(at("150.00").hidden, "tick under the LTP pill hides");
+        assert!(at("145.00").hidden, "tick under a stacked REF pill hides");
+        assert!(!at("140.00").hidden, "clear tick keeps its label");
+        assert!(view.time_ticks.iter().all(|t| !t.hidden));
+    }
+
+    #[test]
+    fn countdown_pill_stacks_under_live_ltp() {
+        let secs = (now_epoch_ms() - 5 * 60_000) / 1_000;
+        let days = secs.div_euclid(86_400);
+        let tod = secs.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        let stamp = format!(
+            "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+            tod / 3_600,
+            (tod % 3_600) / 60,
+            tod % 60
+        );
+        let mut st = MarketState::default();
+        st.set_plot_metrics(600.0);
+        st.set_bars(
+            "S",
+            "15m",
+            "",
+            vec![MarketBar {
+                time: stamp,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 10.0,
+            }],
+        );
+        // Not live: no countdown pill is invented.
+        let cold = project(&st);
+        assert!(!cold.countdown_visible);
+        st.live_is_active = true;
+        let view = project(&st);
+        assert!(view.countdown_visible);
+        assert_eq!(
+            view.countdown_text.len(),
+            5,
+            "MM:SS, got {:?}",
+            view.countdown_text
+        );
+        assert!(view.countdown_text.contains(':'));
+        assert!(view.countdown_live);
+        let spacing = (AXIS_PILL_H_PX + AXIS_PILL_GAP_PX) / 600.0;
+        assert!(
+            view.countdown_pos > view.last_price_pos,
+            "countdown stacks under the LTP badge"
+        );
+        assert!((view.countdown_pos - view.last_price_pos - spacing).abs() < 1e-4);
+        // The cheap live-delta tier resolves the identical slot.
+        assert_eq!(project_countdown(&st).pos, view.countdown_pos);
     }
 
     #[test]
@@ -8396,7 +9905,7 @@ mod tests {
             v.hover_time,
             format_crosshair_time(&bar.time, &st.timeframe)
         );
-        assert_eq!(v.hover_volume, fmt_volume(bar.volume));
+        assert_eq!(v.hover_volume, fmt_int(bar.volume));
 
         // B. Between candles: continuous, never snapped back to a bar centre.
         let mut prev = v.hover_x;
@@ -8497,7 +10006,7 @@ mod tests {
             v.hover_time,
             format_crosshair_time(&zoom_bar.time, &st.timeframe)
         );
-        assert_eq!(v.hover_volume, fmt_volume(zoom_bar.volume));
+        assert_eq!(v.hover_volume, fmt_int(zoom_bar.volume));
         // Pan (free until the newest bar hits the left edge): the viewport
         // change honestly drops the crosshair, and the next pointer report
         // behaves exactly like the first one - including in the empty right
@@ -9087,5 +10596,380 @@ mod tests {
         assert_eq!(view.recovery_health.overall_state, "STORAGE_BLOCKED");
         assert!(st.apply(MarketAction::ToggleRecoveryHealth(false)));
         assert!(!st.recovery_health.panel_open);
+    }
+
+    #[test]
+    fn ray_levels_viewport_filtered_clustered_and_capped() {
+        let mut st = MarketState::default();
+        st.width_cap = 200;
+        st.price_axis_h = 500.0;
+        st.set_bars("S", "30m", "NSE", scale_bars());
+        // Ended historical rays (bars 0..5, cap 5) do NOT intersect zoomed viewport [40..100).
+        assert!(st.apply(MarketAction::WheelPanX(-0.2)));
+        st.first = 40.0;
+        st.count = 60;
+        for i in 0..80 {
+            st.strategy_rays.push(StrategyRay {
+                start: 0,
+                price: 155.0 + (i as f64) * 0.05,
+                cap: 5,
+                layer: 60,
+                order: 0,
+            });
+        }
+        // In-viewport cluster of 4 rays within 1px of 160.0 + 10 distinct levels.
+        for j in 0..4 {
+            st.strategy_rays.push(StrategyRay {
+                start: 50 + j,
+                price: 160.0 + (j as f64) * 0.1,
+                cap: -1,
+                layer: 60,
+                order: j,
+            });
+        }
+        for k in 0..10 {
+            st.strategy_rays.push(StrategyRay {
+                start: 60 + k,
+                price: 145.0 + (k as f64) * 4.5,
+                cap: -1,
+                layer: 60,
+                order: k % 4,
+            });
+        }
+        let view = project(&st);
+        assert!(
+            view.ray_levels.len() <= 6,
+            "ray_levels must be capped at 6, got {}",
+            view.ray_levels.len()
+        );
+        assert!(
+            view.ray_levels.iter().any(|r| r.label.contains("(+")),
+            "nearby colliding rays must cluster with (+N) label: {:?}",
+            view.ray_levels
+        );
+    }
+
+    #[test]
+    fn marker_pills_deoverlap_newest_first_and_hover_reveals_details() {
+        let mut st = MarketState::default();
+        st.width_cap = 160;
+        st.price_axis_h = 520.0;
+        st.set_bars("TEST", "30m", "NSE", scale_bars());
+        let b = (st.first as i32) + 10;
+        st.strategy_markers = vec![
+            StrategyMarker {
+                bar: b,
+                price: 170.0,
+                kind: "UP_ARROW".to_string(),
+                text: "OLD_OBR_ENTRY".to_string(),
+                layer: 60,
+                order: 0,
+            },
+            StrategyMarker {
+                bar: b,
+                price: 170.0,
+                kind: "TRIANGLE_BLUE".to_string(),
+                text: "NEW_OBR_EOD".to_string(),
+                layer: 60,
+                order: 1,
+            },
+        ];
+        let view = project(&st);
+        assert_eq!(view.markers.len(), 2, "both marker glyphs survive");
+        let with_pills: Vec<&MarkerGlyph> = view.markers.iter().filter(|m| m.pill > 0).collect();
+        assert_eq!(
+            with_pills.len(),
+            1,
+            "only newest pill renders at collision point"
+        );
+        assert_eq!(with_pills[0].label, "NEW_OBR_EOD");
+
+        // Hover at colliding candle reveals stacked details.
+        let x_center = st.x_of(b as usize);
+        assert!(st.apply(MarketAction::HoverMoved(x_center, 0.5)));
+        let hv = project_hover(&st);
+        assert!(hv.hover_details.contains("OLD_OBR_ENTRY"));
+        assert!(hv.hover_details.contains("NEW_OBR_EOD"));
+    }
+
+    #[test]
+    fn live_delta_syncs_candle_watchlist_and_drops_stale_seq() {
+        let mut st = MarketState::default();
+        st.symbols = vec![WatchEntry {
+            symbol: "AVANTIFEED".to_string(),
+            price: Some(600.0),
+            change_pct: Some(0.0),
+            trend: vec![595.0, 600.0],
+        }];
+        st.set_bars("AVANTIFEED", "15m", "NSE", scale_bars());
+        let last_t = st.bars.last().unwrap().time.clone();
+
+        let delta = serde_json::json!({
+            "ok": true,
+            "symbol": "AVANTIFEED",
+            "timeframe": "15m",
+            "series_generation": 2,
+            "tick_seq": 10,
+            "connection_state": "LIVE",
+            "market_open": true,
+            "candle_state": "PROVISIONAL",
+            "last_ltp": 615.5,
+            "prev_close": 600.0,
+            "quote_change_pct": 2.58,
+            "provisional_bar": {
+                "time": last_t,
+                "open": 600.0,
+                "high": 616.0,
+                "low": 599.5,
+                "close": 615.5,
+                "volume": 25000.0
+            }
+        });
+        let out = st.apply_live_delta(&delta);
+        assert!(out.any_changed);
+        assert!(out.bars_changed);
+        assert_eq!(out.watchlist_changed.as_deref(), Some("AVANTIFEED"));
+        assert_eq!(st.bars.last().unwrap().close, 615.5);
+        assert_eq!(st.symbols[0].price, Some(615.5));
+        assert_eq!(st.symbols[0].change_pct, Some(2.58));
+
+        // Out-of-order stale tick_seq must be dropped.
+        let stale = serde_json::json!({
+            "ok": true,
+            "symbol": "AVANTIFEED",
+            "timeframe": "15m",
+            "series_generation": 2,
+            "tick_seq": 9,
+            "connection_state": "LIVE",
+            "market_open": true,
+            "last_ltp": 500.0,
+            "provisional_bar": {
+                "time": st.bars.last().unwrap().time,
+                "open": 600.0,
+                "high": 616.0,
+                "low": 500.0,
+                "close": 500.0,
+                "volume": 25000.0
+            }
+        });
+        let stale_out = st.apply_live_delta(&stale);
+        assert!(!stale_out.any_changed);
+        assert_eq!(st.bars.last().unwrap().close, 615.5);
+    }
+
+    #[test]
+    fn countdown_boundary_wraps_and_handles_closed_stale_unverified() {
+        let mut st = MarketState::default();
+        st.set_bars("S", "15m", "NSE", scale_bars());
+        let end_ms = 1_765_080_000_000i64; // aligned boundary
+        st.live_clock_offset_ms = 0;
+        st.live_bucket_end_ms = end_ms;
+        st.live_session_close_ms = end_ms + 3_600_000;
+        st.live_timeframe_sec = 900;
+        st.live_market_open = true;
+        st.live_conn_state = "LIVE".to_string();
+
+        assert_eq!(
+            st.countdown_at(end_ms - 1_000),
+            (true, "00:01".to_string(), true)
+        );
+        assert_eq!(st.countdown_at(end_ms), (true, "00:00".to_string(), true));
+        assert_eq!(
+            st.countdown_at(end_ms + 1_000),
+            (true, "14:59".to_string(), true)
+        );
+        assert_eq!(
+            st.countdown_at(end_ms + 3_600_000),
+            (true, "CLOSED".to_string(), false)
+        );
+
+        st.live_conn_state = "STALE".to_string();
+        assert_eq!(
+            st.countdown_at(end_ms - 5_000),
+            (true, "STALE".to_string(), false)
+        );
+        st.live_conn_state = "OFFLINE".to_string();
+        assert_eq!(
+            st.countdown_at(end_ms - 5_000),
+            (true, "OFFLINE".to_string(), false)
+        );
+        st.live_session_label = "UNVERIFIED_SESSION".to_string();
+        assert_eq!(
+            st.countdown_at(end_ms - 5_000),
+            (true, "UNVERIFIED".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn needs_older_bars_tracks_left_pan_and_live_edge_reset() {
+        let mut st = MarketState::default();
+        st.set_bars("S", "15m", "NSE", bars(1500));
+        st.bars_has_older = true;
+        assert!(st.follow_latest);
+        assert!(st.needs_older_bars().is_none());
+
+        st.first = 20.0;
+        st.follow_latest = false;
+        assert_eq!(
+            st.needs_older_bars(),
+            Some(("S".to_string(), "15m".to_string(), 1500))
+        );
+
+        assert!(st.apply(MarketAction::ResetView));
+        assert!(st.follow_latest);
+        assert!(st.needs_older_bars().is_none());
+        assert_eq!(st.first, st.anchor_first(1500, st.count) as f64);
+    }
+
+    #[test]
+    fn volume_indicator_lifecycle_dedupe_resize_ma_and_unverified() {
+        let mut st = MarketState::default();
+        st.set_bars("SAGILITY", "15m", "BSE", scale_bars());
+
+        // Popup offers Volume without breaking strategy-only exclusion invariants.
+        assert!(st.apply(MarketAction::IndicatorPopup(true)));
+        let v_popup = project(&st);
+        assert!(v_popup
+            .popup_rows
+            .iter()
+            .any(|r| r.kind == "item" && r.name == "Volume"));
+        assert!(st.apply(MarketAction::IndicatorPopup(false)));
+
+        // Adding Volume twice / by alias never duplicates and populates default settings.
+        assert!(st.apply(MarketAction::AddIndicator("Volume".to_string())));
+        assert!(st.apply(MarketAction::AddIndicator("Vol".to_string())));
+        assert_eq!(st.indicators.len(), 1);
+        assert_eq!(st.indicators[0].id, "volume");
+        assert_eq!(st.indicators[0].name, "Vol");
+        assert!(st.volume_attached());
+        assert!(st.volume_visible());
+        assert!(!st.has_strategy_indicators());
+
+        // Resize clamps to [VOLUME_PANE_MIN_H, VOLUME_PANE_MAX_H] and updates settings row.
+        assert!(st.apply(MarketAction::ResizeVolumePane(12.0)));
+        assert_eq!(st.volume_pane_height(), VOLUME_PANE_MIN_H);
+        assert!(st.apply(MarketAction::ResizeVolumePane(400.0)));
+        assert_eq!(st.volume_pane_height(), VOLUME_PANE_MAX_H);
+        assert!(st.apply(MarketAction::ResizeVolumePane(138.0)));
+        assert_eq!(st.volume_pane_height(), 138.0);
+
+        // Enable Volume MA(3) and verify continuous normalized MA segments + hover readout.
+        assert!(st.apply(MarketAction::SettingsPopup(true, "Vol".to_string())));
+        assert!(st.apply(MarketAction::SettingsEdit("ma_length".to_string(), 3.0)));
+        assert!(st.apply(MarketAction::ApplyIndicatorSettings(
+            "Vol".to_string(),
+            r#"{"ma_length":3}"#.to_string()
+        )));
+        let v_ma = project(&st);
+        assert!(v_ma.volume_attached);
+        assert!(v_ma.volume_visible);
+        assert_eq!(v_ma.volume_pane_height, 138.0);
+        assert_eq!(v_ma.volume_ma_length, 3);
+        assert!(!v_ma.volume_segments.is_empty());
+        assert_eq!(v_ma.last_vol_ma, fmt_int(1000.0));
+
+        // Hover inside Volume pane reports synced candle volume + hover_in_volume without fake price.
+        assert!(st.apply(MarketAction::HoverVolumeMoved(0.5, 0.4)));
+        let hv = project_hover(&st);
+        assert!(hv.has_hover);
+        assert!(hv.hover_in_volume);
+        assert!(hv.hover_price.is_empty());
+        assert_eq!(hv.hover_volume, fmt_int(1000.0));
+        assert_eq!(hv.hover_volume_axis, fmt_volume(1000.0));
+        assert_eq!(hv.hover_vol_ma, fmt_int(1000.0));
+
+        // Unverified live provisional candle suppresses bar drawing and surfaces UNVERIFIED.
+        let last_time = st.bars.last().unwrap().time.clone();
+        st.provisional_bar_time = Some(last_time);
+        st.live_volume_unverified = true;
+        let v_unv = project(&st);
+        let last_pt = v_unv.candles.last().unwrap();
+        assert!(last_pt.vol_unverified);
+        assert_eq!(last_pt.volume, 0.0);
+        assert!(v_unv.last_volume_unverified);
+        assert_eq!(v_unv.last_volume, "UNVERIFIED");
+
+        // Hide -> keeps attached, visible=false; Remove -> clears completely.
+        assert!(st.apply(MarketAction::HideIndicator("Vol".to_string())));
+        let v_hidden = project(&st);
+        assert!(v_hidden.volume_attached);
+        assert!(!v_hidden.volume_visible);
+        assert!(st.apply(MarketAction::RemoveIndicator("Vol".to_string())));
+        let v_removed = project(&st);
+        assert!(!v_removed.volume_attached);
+        assert!(!v_removed.volume_visible);
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_resurrect_removed_volume_or_revert_pane_height() {
+        let mut st = MarketState::default();
+        st.set_bars("SAGILITY", "15m", "BSE", scale_bars());
+        assert!(st.apply(MarketAction::AddIndicator("Volume".to_string())));
+        assert!(st.apply(MarketAction::ResizeVolumePane(150.0)));
+        assert_eq!(st.volume_pane_height(), 150.0);
+
+        // User removes Volume; a snapshot built BEFORE the remove wire landed
+        // still carries the Volume row and the old pane height.
+        assert!(st.apply(MarketAction::RemoveIndicator("Vol".to_string())));
+        assert!(!st.volume_attached());
+        let stale: serde_json::Value = serde_json::from_str(
+            r#"{"indicator_rows":[
+                  {"id":"volume","name":"Vol","visible":true,"order":0,"available":true,"error":""}],
+                "indicator_params":{"Vol":[
+                  {"key":"pane_height","label":"Pane Height (px)","value":92.0,"min":56.0,"max":240.0,"step":4.0,"decimals":0},
+                  {"key":"ma_length","label":"Volume MA Length","value":0.0,"min":0.0,"max":200.0,"step":1.0,"decimals":0},
+                  {"key":"bar_opacity","label":"Bar Opacity (%)","value":85.0,"min":25.0,"max":100.0,"step":5.0,"decimals":0}]}}"#,
+        )
+        .unwrap();
+        apply_snapshot_json(&mut st, &stale);
+        assert!(
+            !st.volume_attached(),
+            "stale snapshot must not resurrect a locally removed Volume"
+        );
+
+        // Re-add: pane returns with the user's local height; a stale-params
+        // snapshot afterwards still cannot snap it back to 92.
+        assert!(st.apply(MarketAction::AddIndicator("Volume".to_string())));
+        assert!(st.volume_attached());
+        apply_snapshot_json(&mut st, &stale);
+        assert_eq!(st.volume_pane_height(), 150.0);
+
+        // Duplicate spellings in one snapshot collapse to a single entry.
+        let dupes: serde_json::Value = serde_json::from_str(
+            r#"{"indicator_rows":[
+                  {"id":"volume","name":"Volume","visible":true,"order":0,"available":true,"error":""},
+                  {"id":"","name":"Vol","visible":true,"order":1,"available":true,"error":""}]}"#,
+        )
+        .unwrap();
+        apply_snapshot_json(&mut st, &dupes);
+        assert_eq!(
+            st.indicators.iter().filter(|e| is_volume_entry(e)).count(),
+            1,
+            "duplicate Volume rows must collapse to one"
+        );
+    }
+
+    #[test]
+    fn volume_alias_entry_hides_settings_and_removes_by_any_spelling() {
+        let mut st = MarketState::default();
+        st.set_bars("SAGILITY", "15m", "BSE", scale_bars());
+        // A row restored under the legacy long spelling.
+        st.indicators.push(IndicatorEntry {
+            id: "volume".to_string(),
+            name: "Volume".to_string(),
+            visible: true,
+            order: 0,
+            available: true,
+            error: String::new(),
+        });
+        assert!(st.apply(MarketAction::HideIndicator("Vol".to_string())));
+        assert!(!st.volume_visible());
+        assert!(st.apply(MarketAction::SettingsPopup(true, "Vol".to_string())));
+        assert!(st.settings_open);
+        assert!(st.apply(MarketAction::SettingsPopup(false, "Vol".to_string())));
+        assert!(st.apply(MarketAction::ToggleIndicatorVisible("Volume".to_string())));
+        assert!(st.volume_visible());
+        assert!(st.apply(MarketAction::RemoveIndicator("Volume".to_string())));
+        assert!(!st.volume_attached());
     }
 }

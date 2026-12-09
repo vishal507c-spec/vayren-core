@@ -47,6 +47,7 @@ use vayren_shell::market_download;
 use vayren_shell::portfolio;
 use vayren_shell::python_bridge::{BackendCommand, BackendResponse, PythonBackend};
 use vayren_shell::research_state;
+use vayren_shell::startup::{self, SharedBackend, SingleInstanceOutcome, StartupBannerState};
 use vayren_shell::{shell, ShellScreen};
 
 /// Paint the SYSTEM broker panel from the authoritative EC2 session — the
@@ -851,6 +852,11 @@ fn market_reply_context_matches(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Monitor queries must run in physical pixels: set DPI awareness before
+    // any window exists so startup placement is not planned in a virtualized
+    // 96-DPI coordinate space on scaled displays.
+    vayren_shell::window_geometry::ensure_dpi_awareness();
+
     // Explicit flags win; otherwise env vars; otherwise per-user defaults
     // (same precedence family as the Python CLI).
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -866,6 +872,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(message.into());
         }
     };
+    const DEFAULT_INTERACTIVE_BARS: i64 = 1500;
+    let interactive_limit: Option<i64> = snapshot_limit.or(Some(DEFAULT_INTERACTIVE_BARS));
 
     println!("VAYREN starting...");
     println!("Data dir: {}", data_dir);
@@ -892,6 +900,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             vayren_remote_client::launch::LaunchMode::Local => None,
         };
+
+    // Enforce single desktop instance per data directory so rapid repeated
+    // shortcut clicks focus the existing window instead of spawning colliding
+    // Python backends. CLI probe and visual-check invocations bypass this guard.
+    let _single_instance_guard = match startup::acquire_single_instance(&data_dir, &argv) {
+        SingleInstanceOutcome::DuplicateFocused => {
+            println!("VAYREN is already running for {data_dir} — focused existing window.");
+            return Ok(());
+        }
+        SingleInstanceOutcome::Primary(guard) => Some(guard),
+        SingleInstanceOutcome::Bypassed => None,
+    };
 
     // Production Startup Assertion: In a packaged remote build, if --local was NOT
     // explicitly provided, remote_gateway_url MUST be Some(url). Silent fallback
@@ -926,47 +946,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[DEV MODE NOTICE] Operating in local mode. Official production desktop runs remote by default.");
     }
 
-    // Spawn Python backend. One mutex-guarded handle serves the UI thread
-    // (startup/shutdown snapshots) and worker threads (interaction fetches).
-    // The mutex serializes whole command round-trips: the bridge locks
-    // stdin/stdout separately, so concurrent `&PythonBackend` users without
-    // it could read each other's responses.
-    let (backend, ready_data) = PythonBackend::spawn(&data_dir, &strategy_dir)?;
-    let backend: Arc<Mutex<PythonBackend>> = Arc::new(Mutex::new(backend));
-    println!(
-        "Backend ready: {} v{}",
-        ready_data.backend, ready_data.version
-    );
-
-    // Verify the backend round-trips before opening the UI.
-    println!("Requesting symbol list...");
-    match PythonBackend::lock_send(&backend, BackendCommand::ListSymbols)? {
-        BackendResponse::SymbolsListed { data } => {
-            println!("Backend returned {} symbols", data.symbols.len());
-            if !data.symbols.is_empty() {
-                println!(
-                    "First 5 symbols: {:?}",
-                    &data.symbols[..data.symbols.len().min(5)]
-                );
-            }
-        }
-        BackendResponse::Error { data } => {
-            eprintln!("Backend error: {}", data.message);
-        }
-        _ => {
-            eprintln!("Unexpected response");
-        }
-    }
-
-    // Market production wiring (SLICE 3): the real backend snapshot feeds
-    // the native MarketState. The chart/UI mount arrives in SLICE 5 — here
-    // the state must be real, complete and render-ready.
+    // Non-blocking backend slot: window opens immediately before Python spawn
+    // finishes; Retry swaps in a fresh child cleanly if startup times out or
+    // fails without silently exiting under `windows_subsystem = "windows"`.
+    let backend: Arc<SharedBackend> = Arc::new(SharedBackend::empty());
+    let startup_gen = Arc::new(AtomicU64::new(1));
+    let window_closed = Arc::new(AtomicBool::new(false));
     let explicit_symbol = arg_value(&argv, "--symbol");
-    // Restore the user's last selected MARKET chart timeframe, symbol, watchlists,
-    // and pins from desktop settings BEFORE requesting chart data. A corrupt
-    // main file that cannot recover from `.bak` is quarantined and its reason
-    // rides the one-shot restore payload so the chart shows RESTORE_ERROR
-    // instead of silently pretending settings were never saved.
     let (saved_ui, settings_restore_report) =
         vayren_shell::ui_settings::UiSettings::load_with_report(
             &vayren_shell::ui_settings::default_settings_path(),
@@ -974,8 +960,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(report) = settings_restore_report.as_deref() {
         eprintln!("UI settings restore error: {report}");
     }
-    // One debounced writer owns every settings mutation for this process;
-    // critical indicator edits call `store_now`, layout/viewport writes trail.
     let settings_writer = vayren_shell::ui_settings::SettingsWriter::with_base(
         vayren_shell::ui_settings::default_settings_path(),
         Some(saved_ui.clone()),
@@ -985,45 +969,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| saved_ui.selected_symbol.clone());
     let snapshot_timeframe =
         arg_value(&argv, "--timeframe").or_else(|| saved_ui.chart_timeframe.clone());
-    println!("Requesting market snapshot...");
-    // One-shot authoritative restore: the saved versioned chart section rides
-    // on the very first snapshot only. Later fetches omit it, so a reopen can
-    // never append duplicate indicators/strategies.
-    let restore_payload = if let Some(report) = settings_restore_report {
+    let restore_payload = if let Some(report) = settings_restore_report.as_ref() {
         Some(serde_json::json!({
-            "schema_version": 1,
-            "indicators": [],
+            "schema_version": vayren_shell::ui_settings::MARKET_CHART_SCHEMA_VERSION,
+            "indicators": [vayren_shell::ui_settings::default_volume_indicator(0)],
             "restore_error": report,
         }))
+    } else if let Some(chart) = saved_ui.market_chart.as_ref() {
+        serde_json::to_value(chart).ok()
     } else {
-        saved_ui
-            .market_chart
-            .as_ref()
-            .and_then(|chart| serde_json::to_value(chart).ok())
+        Some(serde_json::json!({
+            "schema_version": vayren_shell::ui_settings::MARKET_CHART_SCHEMA_VERSION,
+            "indicators": [vayren_shell::ui_settings::default_volume_indicator(0)],
+        }))
     };
-    let mut market_state = match PythonBackend::lock_send(
-        &backend,
-        BackendCommand::GetMarketSnapshot {
-            symbol: snapshot_symbol,
-            timeframe: snapshot_timeframe.clone(),
-            limit: snapshot_limit,
-            restore: restore_payload,
-        },
-    )? {
-        BackendResponse::MarketSnapshot { data } => {
-            let mut state = market::MarketState::default();
-            market::apply_snapshot_json(&mut state, &data);
-            state
-        }
-        BackendResponse::Error { data } => {
-            eprintln!("Market snapshot failed: {}", data.message);
-            market::MarketState::default()
-        }
-        _ => {
-            eprintln!("Unexpected response");
-            market::MarketState::default()
-        }
-    };
+    let mut market_state = market::MarketState::default();
     market_state.restore_watchlist_settings(
         saved_ui
             .watchlists
@@ -1031,39 +991,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|w| (w.name.clone(), w.symbols.clone()))
             .collect(),
         saved_ui.active_watchlist.clone(),
-        if market_state.selected_symbol.is_empty() {
-            saved_ui.selected_symbol.clone()
-        } else {
-            Some(market_state.selected_symbol.clone())
-        },
+        saved_ui.selected_symbol.clone(),
         saved_ui.pinned_symbols.clone(),
     );
-    // If a stale saved selected_symbol had no local DB bars, recover cleanly to
-    // the first available symbol in the active list (or universe).
-    if explicit_symbol.is_none() && market_state.bars.is_empty() && !market_state.symbols.is_empty()
-    {
-        let fallback = market_state
-            .listed_symbols()
-            .into_iter()
-            .find(|row| market_state.symbols.iter().any(|u| u.symbol == row.symbol))
-            .map(|row| row.symbol)
-            .unwrap_or_else(|| market_state.symbols[0].symbol.clone());
-        if !fallback.is_empty() && fallback != market_state.selected_symbol {
-            if let Ok(BackendResponse::MarketSnapshot { data }) = PythonBackend::lock_send(
-                &backend,
-                BackendCommand::GetMarketSnapshot {
-                    symbol: Some(fallback),
-                    timeframe: snapshot_timeframe,
-                    limit: snapshot_limit,
-                    restore: None,
-                },
-            ) {
-                market::apply_snapshot_json(&mut market_state, &data);
-            }
-        }
-    }
-    // Restore the saved chart layout after bars are final: scale, panel and
-    // viewport are preferences (clamped into the real bar range), never data.
     if let Some(chart) = saved_ui.market_chart.as_ref() {
         if let Some(mode) = chart.scale_mode.as_deref() {
             market_state.scale_mode = match mode {
@@ -1078,30 +1008,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(viewport) = chart.viewport.as_ref() {
             market_state.restore_viewport(viewport.first, viewport.count, viewport.follow_latest);
         }
+        for row in &chart.indicators {
+            let raw_name = if row.name.is_empty() {
+                row.id.as_str()
+            } else {
+                row.name.as_str()
+            };
+            let norm = market::normalize_indicator_name(raw_name);
+            if row.id.eq_ignore_ascii_case("volume") || norm == "Vol" {
+                market_state.indicators.push(market::IndicatorEntry {
+                    id: "volume".to_string(),
+                    name: "Vol".to_string(),
+                    visible: row.visible,
+                    order: row.order,
+                    available: true,
+                    error: String::new(),
+                });
+                let mut rows = market::default_volume_settings_rows();
+                for spec in &mut rows {
+                    if let Some(&val) = row.parameters.get(&spec.key) {
+                        if val.is_finite() {
+                            spec.value = val.clamp(spec.min, spec.max);
+                        }
+                    }
+                }
+                market_state
+                    .indicator_params
+                    .insert("Vol".to_string(), rows);
+            }
+        }
+    } else {
+        // No saved chart section at all (fresh install, or settings were
+        // unreadable and quarantined): Volume is the documented default.
+        // A saved v2 chart WITHOUT Volume never reaches this branch, so an
+        // explicitly removed pane stays removed across restarts.
+        market_state.ensure_default_volume();
     }
     market_state.sync_download_from_market(true);
-    if let Ok(BackendResponse::DownloadSnapshot { data }) = PythonBackend::lock_send(
-        &backend,
-        BackendCommand::DownloadAction {
-            action: serde_json::Value::String(market_state.download_watchlist_sync_wire()),
-        },
-    ) {
-        market_download::apply_download_snapshot(&mut market_state.download, &data);
-        market_state.sync_download_from_market(false);
-    }
     let market_view = market::project(&market_state);
     println!(
-        "Market ready: {} {} ({} bars, {} watchlist rows, list '{}') — {}",
+        "Initializing Slint UI immediately (saved hint: '{}' '{}', watchlists={})...",
         market_state.selected_symbol,
         market_state.timeframe,
-        market_state.bars.len(),
-        market_state.symbols.len(),
-        market_state.active_watchlist,
-        market_view.status_message
+        market_view.watchlists.len(),
     );
-    // Initialize Slint UI
-    println!("Initializing Slint UI...");
     let ui = vayren_shell::AppWindow::new()?;
+    // Restore the saved window bounds (clamped into the visible work
+    // area by window_geometry) before forcing the maximized launch
+    // state below; the plan's size is the restore size, so no fixed
+    // logical size is forced here.
+    let initial_window_plan = vayren_shell::window_geometry::plan_restore(saved_ui.window.as_ref());
+    vayren_shell::window_geometry::apply_window_plan(&ui.window(), &initial_window_plan);
     // Launch cleanly maximized within the visible work area. The shell's
     // preferred size (1280x800 logical px in app.slint) is only a restore
     // size: at 150% DPI it is 1920x1200 physical px, larger than a
@@ -1111,12 +1068,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // window from its own attributes, ignoring the shortcut's show state).
     // Requesting the maximized state before `run()` lets the OS size the
     // window to the monitor work area (taskbar excluded) in physical
-    // pixels, so DPI scaling needs no logical-size math here. The
-    // explicit logical size marks the size as explicit, which stops
-    // Slint's first-show preferred-size resize from clearing the
+    // pixels, so DPI scaling needs no logical-size math here. Applying
+    // the geometry plan above first also marks the size explicit, which
+    // stops Slint's first-show preferred-size resize from clearing the
     // maximized state (winit un-maximizes on an inner-size request).
     ui.window().set_maximized(true);
-    ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
+    let startup_banner_state = Rc::new(RefCell::new(StartupBannerState::loading(
+        1,
+        "Starting VAYREN backend and loading workspace…",
+    )));
+    startup::apply_startup_banner(&ui, &startup_banner_state.borrow());
     let zoom = Rc::new(RefCell::new(
         vayren_shell::viewport::ChartViewportZoom::default(),
     ));
@@ -1126,7 +1087,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let visual_kind = argv
         .iter()
         .find_map(|a| a.strip_prefix("--visual-check=").map(str::to_owned));
-    let mut lab_state = match visual_kind.as_deref() {
+    let lab_state = match visual_kind.as_deref() {
         Some(kind) => {
             let fixture = shell::visual_fixture(kind);
             ui.set_visual_check_label(
@@ -1136,32 +1097,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => shell::demo_lab_state(),
     };
-    // Lab production wiring (SLICE 4e): the strategy library snapshot feeds
-    // the native lab state (real rows, no runs yet).
-    if visual_kind.is_none() {
-        println!("Requesting lab snapshot...");
-        match PythonBackend::lock_send(&backend, BackendCommand::GetLabSnapshot)? {
-            BackendResponse::LabSnapshot { data } => {
-                lab::apply_snapshot_json(&mut lab_state, &data);
-                let selected = lab_state
-                    .selected
-                    .and_then(|i| lab_state.strategies.get(i))
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                println!(
-                    "Lab ready: {} strategies, selected '{}'",
-                    lab_state.strategies.len(),
-                    selected
-                );
-            }
-            BackendResponse::Error { data } => {
-                eprintln!("Lab snapshot failed: {}", data.message);
-            }
-            _ => {
-                eprintln!("Unexpected response");
-            }
-        }
-    }
     let lab_state = Rc::new(RefCell::new(lab_state));
     // Async fetch bus: interaction fetches run on worker threads (the UI
     // thread never blocks on the backend), results return through the
@@ -1170,6 +1105,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // requests — latest state wins, obsolete renders never happen.
     #[derive(Debug)]
     enum FetchResult {
+        StartupBanner(u64, Result<Option<String>, String>),
+        StartupMarket(u64, serde_json::Value),
+        StartupLab(u64, serde_json::Value),
+        StartupPortfolio(u64, serde_json::Value),
+        StartupResearch(u64, serde_json::Value),
+        StartupLive(u64, serde_json::Value),
         Market(MarketFetchMeta, Option<serde_json::Value>),
         MarketDelta(u64, Option<serde_json::Value>),
         RecoveryHealth(u64, bool, Option<serde_json::Value>),
@@ -1216,7 +1157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lab_select_seq = Arc::new(AtomicU64::new(0));
     let lab_run_seq = Arc::new(AtomicU64::new(0));
     fn spawn_fetch(
-        backend: &Arc<Mutex<PythonBackend>>,
+        backend: &Arc<SharedBackend>,
         tx: &mpsc::Sender<FetchResult>,
         command: BackendCommand,
         wrap: impl FnOnce(Option<serde_json::Value>) -> FetchResult + Send + 'static,
@@ -1224,7 +1165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let backend = Arc::clone(backend);
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let data = match PythonBackend::lock_send(&backend, command) {
+            let data = match SharedBackend::lock_send(&backend, command) {
                 Ok(response) => match response {
                     BackendResponse::MarketSnapshot { data }
                     | BackendResponse::MarketDelta { data }
@@ -1300,7 +1241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::spawn(move || {
                 let progress_tx = tx.clone();
                 let error_tx = tx.clone();
-                let data = PythonBackend::lock_send_streaming(
+                let data = SharedBackend::lock_send_streaming(
                     &backend,
                     command,
                     move |event| {
@@ -1373,7 +1314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fetch_lab_cancel: Rc<dyn Fn()> = Rc::new({
         let backend = Arc::clone(&backend);
         move || {
-            if let Err(err) = PythonBackend::lock_send(&backend, BackendCommand::CancelBacktest) {
+            if let Err(err) = SharedBackend::lock_send(&backend, BackendCommand::CancelBacktest) {
                 eprintln!("Cancel request failed: {err}");
             }
         }
@@ -1392,97 +1333,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     });
-    // Portfolio production wiring (SLICE 4b): the idle trading service
-    // snapshot feeds the native portfolio state (honest not-running book).
-    println!("Requesting portfolio snapshot...");
-    let portfolio_state = Rc::new(RefCell::new(
-        match PythonBackend::lock_send(&backend, BackendCommand::GetPortfolioSnapshot)? {
-            BackendResponse::PortfolioSnapshot { data } => {
-                let snapshot = portfolio::PortfolioSnapshot::from_json(&data);
-                println!(
-                    "Portfolio ready: mode {} lifecycle {} ({} positions, {} orders) — configured: {}",
-                    snapshot.mode,
-                    snapshot.lifecycle,
-                    snapshot.positions.len(),
-                    snapshot.orders.len(),
-                    portfolio::is_configured(&snapshot)
-                );
-                portfolio::PortfolioState {
-                    snapshot,
-                    ..Default::default()
-                }
-            }
-            BackendResponse::Error { data } => {
-                eprintln!("Portfolio snapshot failed: {}", data.message);
-                portfolio::PortfolioState::default()
-            }
-            _ => {
-                eprintln!("Unexpected response");
-                portfolio::PortfolioState::default()
-            }
-        },
-    ));
-    // Research starts from the honest empty state; when VAYREN_RESEARCH_SNAPSHOT
-    // points at engine output, the executed bundle presents instead — still
-    // read-only engine facts, never UI inference.
-    // Research production wiring (SLICE 4d): the research service snapshot
-    // feeds the native research state (strategies + experiments).
-    println!("Requesting research snapshot...");
+    // Portfolio, Research, Live, and System start non-blocking with honest
+    // empty/initial state; background startup populates each slice as soon as
+    // the local backend responds.
+    let portfolio_state = Rc::new(RefCell::new(portfolio::PortfolioState::default()));
     let mut research_state = research_state::demo_research_state();
-    match PythonBackend::lock_send(&backend, BackendCommand::GetResearchSnapshot)? {
-        BackendResponse::ResearchSnapshot { data } => {
-            research_state.apply_host_snapshot(&data);
-            println!(
-                "Research ready: {} strategies, {} experiments",
-                research_state.strategies.len(),
-                research_state.experiments.len()
-            );
-        }
-        BackendResponse::Error { data } => {
-            eprintln!("Research snapshot failed: {}", data.message);
-        }
-        _ => {
-            eprintln!("Unexpected response");
-        }
-    }
-    if let Some(bundle) = research_state::load_snapshot_from_env() {
+    let has_env_research_bundle = if let Some(bundle) = research_state::load_snapshot_from_env() {
         research_state::apply_snapshot(&mut research_state, bundle);
-    }
+        true
+    } else {
+        false
+    };
     let research_state = Rc::new(RefCell::new(research_state));
-    // LIVE starts from the honest static readiness facts of this workstation:
-    // no venue adapter, PAPER default, empty execution tables.
-    // Live production wiring (SLICE 4c): the idle trading service snapshot
-    // feeds the native live state (same dict the legacy workspace consumed).
     let is_remote = remote_gateway_url.is_some();
-    let mut live_state = if is_remote {
+    let live_state = if is_remote {
         vayren_shell::remote_live::init_remote_state()
     } else {
         shell::demo_live_state()
     };
-    if !is_remote {
-        println!("Requesting live snapshot...");
-        match PythonBackend::lock_send(&backend, BackendCommand::GetLiveSnapshot)? {
-            BackendResponse::LiveSnapshot { data } => {
-                live_state.apply_snapshot(&data);
-                println!(
-                    "Live ready: {} {} ({} bars, last {})",
-                    live_state.market_symbol,
-                    live_state.market_timeframe,
-                    live_state.market_bar_count,
-                    live_state
-                        .market_last_price
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "N/A".to_string())
-                );
-            }
-            BackendResponse::Error { data } => {
-                eprintln!("Live snapshot failed: {}", data.message);
-            }
-            _ => {
-                eprintln!("Unexpected response");
-            }
-        }
-    }
     let live_state = Rc::new(RefCell::new(live_state));
     let remote_rx = if let Some(url) = remote_gateway_url {
         live_state.borrow_mut().gateway.url = url.clone();
@@ -1547,54 +1415,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     shell::apply(&ui, &shell::demo_snapshot());
-    // System production wiring (SLICE 4a): the real broker snapshot feeds
-    // the native connection workspace (selection, states, field shapes).
-    println!("Requesting system snapshot...");
-    let connection_workspace = match PythonBackend::lock_send(
-        &backend,
-        BackendCommand::GetSystemSnapshot { selected_id: None },
-    )? {
-        BackendResponse::SystemSnapshot { data } => {
-            let workspace = BrokerWorkspace::from_json(&data);
-            let (pill, _) = workspace.pill();
-            println!(
-                "System ready: {} broker(s), selected '{}' — {}",
-                workspace.brokers.len(),
-                workspace.selected_id,
-                pill
-            );
-            workspace
-        }
-        BackendResponse::Error { data } => {
-            eprintln!("System snapshot failed: {}", data.message);
-            BrokerWorkspace::empty()
-        }
-        _ => {
-            eprintln!("Unexpected response");
-            BrokerWorkspace::empty()
-        }
-    };
+    let connection_workspace = BrokerWorkspace::empty();
     let candle_health_state = Rc::new(RefCell::new(
         vayren_shell::broker_connection::CandleDataHealthState::default(),
     ));
     shell::apply_candle_data_health(&ui, &candle_health_state.borrow());
-    {
-        let id = candle_health_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        spawn_fetch(
-            &backend,
-            &fetch_tx,
-            BackendCommand::GetCandleDataHealth { fast: true },
-            move |data| FetchResult::CandleDataHealth(id, false, data),
-        );
-    }
-    // Symbol/timeframe refetch for the chart interactions (same snapshot
-    // shape the startup path loads; the startup limit is preserved). The
-    // old bars stay visible until the worker's snapshot swaps in atomically.
+    // Viewport-only overlay recompiles: declare generation/pending state before `fetch_market`
+    // so switching symbols/timeframes immediately invalidates older async overlay work.
+    let viewport_in_flight = Arc::new(AtomicBool::new(false));
+    let viewport_generation = Arc::new(AtomicU64::new(0));
+    let viewport_pending = Arc::new(std::sync::Mutex::new(None::<(usize, usize, u64)>));
+    let backfill_key = Rc::new(RefCell::new(String::new()));
+
+    // Phase-1 fast symbol/timeframe snapshot: bounded recent bars first (`include_strategy=false`),
+    // followed asynchronously by Phase-2 `ViewportUpdate` overlays if indicators are active.
     let fetch_market: Rc<dyn Fn(Option<String>, Option<String>)> = Rc::new({
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&market_seq);
+        let vp_gen = Arc::clone(&viewport_generation);
+        let vp_pending = Arc::clone(&viewport_pending);
+        let bf_key = backfill_key.clone();
         move |symbol: Option<String>, timeframe: Option<String>| {
+            vp_gen.fetch_add(1, Ordering::SeqCst);
+            *vp_pending.lock().unwrap() = None;
+            bf_key.borrow_mut().clear();
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
             let meta = MarketFetchMeta {
                 id,
@@ -1608,8 +1453,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 BackendCommand::GetMarketSnapshot {
                     symbol,
                     timeframe,
-                    limit: snapshot_limit,
+                    limit: interactive_limit,
                     restore: None,
+                    include_symbols: Some(false),
+                    include_strategy: Some(false),
+                    fast_switch: Some(true),
                 },
                 move |data| FetchResult::Market(meta, data),
             );
@@ -1636,7 +1484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let p_tx = result_tx.clone();
                 let e_tx = result_tx.clone();
-                let data = PythonBackend::lock_send_streaming(
+                let data = SharedBackend::lock_send_streaming(
                     &backend,
                     command,
                     move |event| {
@@ -1685,7 +1533,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let poll_id = poll_seq.fetch_add(1, Ordering::SeqCst) + 1;
                             let p_tx = poll_tx.clone();
                             let e_tx = poll_tx.clone();
-                            let poll_res = PythonBackend::lock_send_streaming(
+                            let poll_res = SharedBackend::lock_send_streaming(
                                 &backend,
                                 BackendCommand::GetDownloadSnapshot,
                                 move |event| {
@@ -1718,6 +1566,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fetch_download: Rc<dyn Fn(String)> = Rc::new({
         let seq = Arc::clone(&download_seq);
         let barrier = Arc::clone(&dl_barrier_seq);
+        let dl_wire_tx = dl_wire_tx.clone();
         move |wire: String| {
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
             if wire == "dl:download" || wire == "dl:retry" || wire == "dl:retry-failed" {
@@ -1754,21 +1603,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     action: wire,
                     symbol,
                     timeframe,
-                    limit: snapshot_limit,
+                    limit: snapshot_limit.or_else(|| {
+                        let cur = state.borrow().bars.len() as i64;
+                        Some(cur.max(DEFAULT_INTERACTIVE_BARS))
+                    }),
                     restore: None,
                     visible_start: None,
                     visible_end: None,
+                    compact: Some(true),
+                    fast_switch: Some(false),
                 },
                 move |data| FetchResult::Market(meta, data),
             );
         }
     });
-    // Viewport-only overlay recompiles: debounced in the shell, gated here so
-    // exactly one request is in flight. Every dispatch advances a generation;
-    // a reply whose generation is older than the latest gesture is dropped.
-    let viewport_in_flight = Arc::new(AtomicBool::new(false));
-    let viewport_generation = Arc::new(AtomicU64::new(0));
-    let viewport_pending = Arc::new(std::sync::Mutex::new(None::<(usize, usize, u64)>));
     let spawn_viewport: Rc<dyn Fn(usize, usize, u64)> = {
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
@@ -1794,7 +1642,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 BackendCommand::ViewportUpdate {
                     symbol,
                     timeframe,
-                    limit: snapshot_limit,
+                    limit: snapshot_limit.or_else(|| {
+                        let cur = state.borrow().bars.len() as i64;
+                        Some(cur.max(DEFAULT_INTERACTIVE_BARS))
+                    }),
                     visible_start: first as i64,
                     visible_end: first.saturating_add(count.max(1)) as i64,
                     generation,
@@ -1808,7 +1659,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pending = viewport_pending.clone();
         let generation = viewport_generation.clone();
         let spawn = spawn_viewport.clone();
+        let state = market_state.clone();
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&market_seq);
+        let bf_key = backfill_key.clone();
         Rc::new(move |first: usize, count: usize| {
+            if let Some((sym, tf, cur_len)) = state.borrow().needs_older_bars() {
+                let key = format!("{sym}\u{1}{tf}\u{1}{cur_len}");
+                if *bf_key.borrow() != key {
+                    *bf_key.borrow_mut() = key;
+                    let next_limit = if cur_len >= 9000 {
+                        snapshot_limit
+                    } else {
+                        snapshot_limit.or(Some((cur_len as i64).saturating_add(6000)))
+                    };
+                    let has_ind = state.borrow().has_strategy_indicators();
+                    let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let meta = MarketFetchMeta {
+                        id,
+                        generation: 0,
+                        symbol: Some(sym.clone()),
+                        timeframe: Some(tf.clone()),
+                    };
+                    spawn_fetch(
+                        &backend,
+                        &tx,
+                        BackendCommand::GetMarketSnapshot {
+                            symbol: Some(sym),
+                            timeframe: Some(tf),
+                            limit: next_limit,
+                            restore: None,
+                            include_symbols: Some(false),
+                            include_strategy: Some(has_ind),
+                            fast_switch: Some(!has_ind),
+                        },
+                        move |data| FetchResult::Market(meta, data),
+                    );
+                }
+            }
             let gen = generation.fetch_add(1, Ordering::SeqCst) + 1;
             *pending.lock().unwrap() = Some((first, count, gen));
             if !in_flight.swap(true, Ordering::SeqCst) {
@@ -1886,9 +1775,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak = ui.as_weak();
         let market_state = market_state.clone();
         let lab_state = lab_state.clone();
+        let portfolio_state = portfolio_state.clone();
+        let research_state = research_state.clone();
         let live_state = live_state.clone();
         let current_workspace = current_workspace.clone();
         let candle_health_state = candle_health_state.clone();
+        let startup_banner_timer = startup_banner_state.clone();
+        let startup_gen_timer = Arc::clone(&startup_gen);
+        let saved_ui_timer = saved_ui.clone();
+        let explicit_symbol_empty = explicit_symbol.is_none();
+        let snapshot_tf_timer = snapshot_timeframe.clone();
+        let dl_wire_timer = dl_wire_tx.clone();
+        let dl_poll_active_timer = Arc::clone(&dl_poll_active);
+        let mut next_dl_cov_poll =
+            std::time::Instant::now() + std::time::Duration::from_millis(500);
         let backend = backend.clone();
         let tx = fetch_tx.clone();
         let live_seq = Arc::clone(&live_seq);
@@ -2000,7 +1900,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     expected_revision,
                                 };
                                 let (saved, error, revision, acknowledged) =
-                                    match PythonBackend::lock_send(&backend, command) {
+                                    match SharedBackend::lock_send(&backend, command) {
                                         Ok(BackendResponse::LabUniverse { data }) => {
                                             let ok = data
                                                 .get("state")
@@ -2570,7 +2470,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 // the pump's latest-wins guard can no longer
                                 // drop the genuinely newest snapshot.
                                 let id = base + offset as u64 + 1;
-                                let data = match PythonBackend::lock_send(
+                                let data = match SharedBackend::lock_send(
                                     &backend,
                                     BackendCommand::LiveAction { action },
                                 ) {
@@ -2596,13 +2496,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // LOCAL only: in remote mode the gateway owns LIVE truth, and
                 // polling the local idle service would overwrite the screen
                 // with a second, contradictory backend.
-                if !is_remote && live_busy == 0 && std::time::Instant::now() >= next_live_poll {
+                if !is_remote
+                    && backend.is_ready()
+                    && live_busy == 0
+                    && std::time::Instant::now() >= next_live_poll
+                {
                     let id = live_seq.fetch_add(1, Ordering::SeqCst) + 1;
                     live_busy += 1;
                     let backend = Arc::clone(&backend);
                     let tx = tx.clone();
                     std::thread::spawn(move || {
-                        let data = match PythonBackend::lock_send(
+                        let data = match SharedBackend::lock_send(
                             &backend,
                             BackendCommand::GetLiveSnapshot,
                         ) {
@@ -2621,6 +2525,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     next_live_poll = std::time::Instant::now() + std::time::Duration::from_secs(1);
                 }
                 if ui.get_active_screen() == ShellScreen::Chart
+                    && backend.is_ready()
                     && market_delta_busy == 0
                     && std::time::Instant::now() >= next_market_delta_poll
                 {
@@ -2655,6 +2560,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     next_market_delta_poll =
                         std::time::Instant::now() + std::time::Duration::from_millis(cadence_ms);
                 }
+                // Refresh Download UI once background coverage scan completes.
+                if backend.is_ready()
+                    && !dl_poll_active_timer.load(Ordering::SeqCst)
+                    && std::time::Instant::now() >= next_dl_cov_poll
+                {
+                    let dl_needs_cov = {
+                        let st = market_state.borrow();
+                        st.download.open && st.download.coverage_loading
+                    };
+                    if dl_needs_cov {
+                        let poll_id = dl_seq_timer.fetch_add(1, Ordering::SeqCst) + 1;
+                        spawn_fetch(
+                            &backend,
+                            &tx,
+                            BackendCommand::GetDownloadSnapshot,
+                            move |data| FetchResult::Download(poll_id, data),
+                        );
+                    }
+                    next_dl_cov_poll =
+                        std::time::Instant::now() + std::time::Duration::from_millis(500);
+                }
                 let mut latest_market: Option<(MarketFetchMeta, Option<serde_json::Value>)> = None;
                 let mut latest_market_delta: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_recovery_health: Option<(u64, bool, Option<serde_json::Value>)> = None;
@@ -2683,7 +2609,140 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 for result in fetch_rx.try_iter() {
                     match result {
+                        FetchResult::StartupBanner(gen, update) => {
+                            if gen == startup_gen_timer.load(Ordering::SeqCst) {
+                                let mut banner = startup_banner_timer.borrow_mut();
+                                let changed = match update {
+                                    Ok(Some(msg)) => banner.apply_step(gen, msg),
+                                    Ok(None) => banner.apply_ready(gen),
+                                    Err(err) => banner.apply_error(gen, err),
+                                };
+                                if changed {
+                                    startup::apply_startup_banner(&ui, &banner);
+                                }
+                            }
+                        }
+                        FetchResult::StartupMarket(gen, data) => {
+                            if gen == startup_gen_timer.load(Ordering::SeqCst) {
+                                if let Some(rev) =
+                                    data.get("bars_revision").and_then(|v| v.as_str())
+                                {
+                                    current_bars_revision = rev.to_string();
+                                }
+                                let (needs_fallback, sync_wire) = {
+                                    let mut ms = market_state.borrow_mut();
+                                    market::apply_snapshot_json(&mut ms, &data);
+                                    let selected_hint = if ms.selected_symbol.is_empty() {
+                                        saved_ui_timer.selected_symbol.clone()
+                                    } else {
+                                        Some(ms.selected_symbol.clone())
+                                    };
+                                    ms.restore_watchlist_settings(
+                                        saved_ui_timer
+                                            .watchlists
+                                            .iter()
+                                            .map(|w| (w.name.clone(), w.symbols.clone()))
+                                            .collect(),
+                                        saved_ui_timer.active_watchlist.clone(),
+                                        selected_hint,
+                                        saved_ui_timer.pinned_symbols.clone(),
+                                    );
+                                    if let Some(chart) = saved_ui_timer.market_chart.as_ref() {
+                                        if let Some(mode) = chart.scale_mode.as_deref() {
+                                            ms.scale_mode = match mode {
+                                                "percent" => market::ChartScaleMode::Percent,
+                                                "log" => market::ChartScaleMode::Logarithmic,
+                                                _ => market::ChartScaleMode::Regular,
+                                            };
+                                        }
+                                        if let Some(panel) = chart.panel_visible {
+                                            ms.panel_visible = panel;
+                                        }
+                                        if let Some(viewport) = chart.viewport.as_ref() {
+                                            // Keep saved zoom width (`count`), always open on live edge (`follow_latest = true`)
+                                            // so stale historical pan offsets never hide today's live candle on launch.
+                                            let initial_first = ms.first;
+                                            ms.restore_viewport(
+                                                initial_first,
+                                                viewport.count,
+                                                true,
+                                            );
+                                        }
+                                    }
+                                    ms.sync_download_from_market(true);
+                                    let fallback = if explicit_symbol_empty
+                                        && ms.bars.is_empty()
+                                        && !ms.symbols.is_empty()
+                                    {
+                                        let cand = ms
+                                            .listed_symbols()
+                                            .into_iter()
+                                            .find(|row| {
+                                                ms.symbols.iter().any(|u| u.symbol == row.symbol)
+                                            })
+                                            .map(|row| row.symbol)
+                                            .unwrap_or_else(|| ms.symbols[0].symbol.clone());
+                                        (!cand.is_empty() && cand != ms.selected_symbol)
+                                            .then_some(cand)
+                                    } else {
+                                        None
+                                    };
+                                    let wire = ms.download_watchlist_sync_wire();
+                                    (fallback, wire)
+                                };
+                                shell::apply_market(&ui, &market_state.borrow());
+                                {
+                                    let st = market_state.borrow();
+                                    if st.has_strategy_indicators() && !st.bars.is_empty() {
+                                        let first = st.first_floor();
+                                        let count = st.window_size().max(1);
+                                        drop(st);
+                                        dispatch_viewport_timer(first, count);
+                                    }
+                                }
+                                let dl_id = dl_seq_timer.fetch_add(1, Ordering::SeqCst) + 1;
+                                let _ = dl_wire_timer.send((dl_id, sync_wire));
+                                if let Some(fallback) = needs_fallback {
+                                    reload_market(Some(fallback), snapshot_tf_timer.clone());
+                                }
+                            }
+                        }
+                        FetchResult::StartupLab(gen, data) => {
+                            if gen == startup_gen_timer.load(Ordering::SeqCst) {
+                                lab::apply_snapshot_json(&mut lab_state.borrow_mut(), &data);
+                                shell::apply_lab(&ui, &lab_state.borrow());
+                            }
+                        }
+                        FetchResult::StartupPortfolio(gen, data) => {
+                            if gen == startup_gen_timer.load(Ordering::SeqCst) {
+                                let snapshot = portfolio::PortfolioSnapshot::from_json(&data);
+                                portfolio_state.borrow_mut().snapshot = snapshot;
+                                shell::apply_portfolio(&ui, &portfolio_state.borrow());
+                            }
+                        }
+                        FetchResult::StartupResearch(gen, data) => {
+                            if gen == startup_gen_timer.load(Ordering::SeqCst)
+                                && !has_env_research_bundle
+                            {
+                                research_state.borrow_mut().apply_host_snapshot(&data);
+                                shell::apply_research(&ui, &research_state.borrow());
+                            }
+                        }
+                        FetchResult::StartupLive(gen, data) => {
+                            if gen == startup_gen_timer.load(Ordering::SeqCst) && !is_remote {
+                                live_state.borrow_mut().apply_snapshot(&data);
+                                shell::apply_live(&ui, &live_state.borrow());
+                            }
+                        }
                         FetchResult::Market(meta, data) => {
+                            if data
+                                .as_ref()
+                                .and_then(|v| v.get("cancelled"))
+                                .and_then(|v| v.as_bool())
+                                == Some(true)
+                            {
+                                continue;
+                            }
                             let (current_symbol, current_timeframe) = {
                                 let st = market_state.borrow();
                                 (st.selected_symbol.clone(), st.timeframe.clone())
@@ -2811,7 +2870,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         state.download.log.remove(0);
                                     }
                                     drop(state);
-                                    shell::apply_market(&ui, &market_state.borrow());
+                                    shell::apply_market_download(&ui, &market_state.borrow());
                                 }
                             }
                         }
@@ -2970,10 +3029,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let t1 = std::time::Instant::now();
                         shell::apply_market(&ui, &market_state.borrow());
                         let t2 = std::time::Instant::now();
-                        let after = {
+                        let (after, needs_overlay, first, count) = {
                             let st = market_state.borrow();
-                            (st.first, st.count, st.price_manual)
+                            let fast_sw = data
+                                .get("fast_switch")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            (
+                                (st.first, st.count, st.price_manual),
+                                fast_sw && st.has_strategy_indicators() && !st.bars.is_empty(),
+                                st.first_floor(),
+                                st.window_size().max(1),
+                            )
                         };
+                        if needs_overlay {
+                            dispatch_viewport_timer(first, count);
+                        }
                         market::chart_trace(format!(
                             "apply market id={} before={before:?} after={after:?} \
                              apply_ms={:.3} repaint_ms={:.3}",
@@ -3075,15 +3146,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(delta) = pending_live_delta.borrow_mut().take() {
                         let outcome = market_state.borrow_mut().apply_live_delta(&delta);
                         if outcome.any_changed {
+                            let st = market_state.borrow();
                             shell::apply_market_live_delta(
                                 &ui,
-                                &market_state.borrow(),
+                                &st,
                                 outcome.bars_changed,
                             );
+                            if let Some(ref sym) = outcome.watchlist_changed {
+                                shell::apply_market_watchlist_tick(&ui, &st, sym);
+                            }
                         }
                         if outcome.closed_arrived {
                             let st = market_state.borrow();
-                            if !st.indicators.is_empty() {
+                            if st.has_strategy_indicators() {
                                 let first = st.first_floor();
                                 let count = st.window_size().max(1);
                                 drop(st);
@@ -3227,7 +3302,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let backend = Arc::clone(&backend);
                         let tx = tx.clone();
                         std::thread::spawn(move || {
-                            let data = match PythonBackend::lock_send(
+                            let data = match SharedBackend::lock_send(
                                 &backend,
                                 BackendCommand::GetLiveSnapshot,
                             ) {
@@ -3263,6 +3338,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // When RUNNING with a valid start epoch, re-render live UI every 1s.
                 if std::time::Instant::now() >= next_live_timer_tick {
                     next_live_timer_tick = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    if ui.get_active_screen() == ShellScreen::Chart {
+                        shell::apply_market_countdown(&ui, &market_state.borrow());
+                    }
                     let st = live_state.borrow();
                     if ui.get_active_screen() == ShellScreen::Live
                         || (st.session == live::SessionStatus::Running
@@ -3379,7 +3457,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "broker": b_id,
                     }),
                 };
-                let _ = PythonBackend::lock_send(&b_clone, act_cmd);
+                let _ = SharedBackend::lock_send(&b_clone, act_cmd);
                 spawn_fetch(
                     &b_clone,
                     &tx_clone,
@@ -3657,7 +3735,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let backend_bg = Arc::clone(&backend);
             let tx_bg = fetch_tx.clone();
             std::thread::spawn(move || {
-                match PythonBackend::lock_send(
+                match SharedBackend::lock_send(
                     &backend_bg,
                     BackendCommand::ConnectBroker {
                         broker_id,
@@ -3778,7 +3856,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let backend_bg = Arc::clone(&backend);
             let tx_bg = fetch_tx.clone();
             std::thread::spawn(move || {
-                match PythonBackend::lock_send(
+                match SharedBackend::lock_send(
                     &backend_bg,
                     BackendCommand::ConnectBroker {
                         broker_id,
@@ -3879,7 +3957,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let backend_bg = Arc::clone(&backend);
             let tx_bg = fetch_tx.clone();
             std::thread::spawn(move || {
-                match PythonBackend::lock_send(
+                match SharedBackend::lock_send(
                     &backend_bg,
                     BackendCommand::DisconnectBroker { broker_id },
                 ) {
@@ -4009,7 +4087,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let backend_bg = Arc::clone(&backend);
                 let tx_bg = fetch_tx.clone();
                 std::thread::spawn(move || {
-                    match PythonBackend::lock_send(
+                    match SharedBackend::lock_send(
                         &backend_bg,
                         BackendCommand::SaveBrokerCredentials {
                             broker_id,
@@ -4114,6 +4192,276 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    // Launch initial backend & workspace hydration asynchronously so `ui.run()`
+    // presents the native window immediately without waiting for Python spawn or
+    // snapshots; Retry re-invokes this same pipeline with a new generation.
+    let launch_startup_sequence: Rc<dyn Fn(u64)> = Rc::new({
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let startup_gen = Arc::clone(&startup_gen);
+        let window_closed = Arc::clone(&window_closed);
+        let candle_health_seq = Arc::clone(&candle_health_seq);
+        let data_dir = data_dir.clone();
+        let strategy_dir = strategy_dir.clone();
+        let snapshot_symbol = snapshot_symbol.clone();
+        let snapshot_timeframe = snapshot_timeframe.clone();
+        let restore_payload = restore_payload.clone();
+        let skip_lab = visual_kind.is_some();
+        move |gen: u64| {
+            let backend = Arc::clone(&backend);
+            let tx = tx.clone();
+            let startup_gen = Arc::clone(&startup_gen);
+            let window_closed = Arc::clone(&window_closed);
+            let candle_health_seq = Arc::clone(&candle_health_seq);
+            let data_dir = data_dir.clone();
+            let strategy_dir = strategy_dir.clone();
+            let snapshot_symbol = snapshot_symbol.clone();
+            let snapshot_timeframe = snapshot_timeframe.clone();
+            let restore_payload = restore_payload.clone();
+            std::thread::spawn(move || {
+                let stale = || {
+                    window_closed.load(Ordering::SeqCst)
+                        || startup_gen.load(Ordering::SeqCst) != gen
+                };
+                let _ = tx.send(FetchResult::StartupBanner(
+                    gen,
+                    Ok(Some("Starting VAYREN engine & symbol discovery…".into())),
+                ));
+                let (spawned, ready_data) = match PythonBackend::spawn(&data_dir, &strategy_dir) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Backend failed to start: {err}")),
+                        ));
+                        return;
+                    }
+                };
+                if stale() {
+                    let _ = spawned.shutdown();
+                    return;
+                }
+                println!(
+                    "Backend ready: {} v{}",
+                    ready_data.backend, ready_data.version
+                );
+                backend.set(spawned);
+
+                if stale() {
+                    return;
+                }
+                match SharedBackend::lock_send(&backend, BackendCommand::ListSymbols) {
+                    Ok(BackendResponse::SymbolsListed { data }) => {
+                        println!("Backend returned {} symbols", data.symbols.len());
+                    }
+                    Ok(BackendResponse::Error { data }) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Symbol discovery failed: {}", data.message)),
+                        ));
+                        return;
+                    }
+                    Ok(other) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Symbol discovery unexpected response ({other:?})")),
+                        ));
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Symbol discovery failed: {err}")),
+                        ));
+                        return;
+                    }
+                }
+
+                if stale() {
+                    return;
+                }
+                let _ = tx.send(FetchResult::StartupBanner(
+                    gen,
+                    Ok(Some("Loading market chart & workspaces…".into())),
+                ));
+                match SharedBackend::lock_send(
+                    &backend,
+                    BackendCommand::GetMarketSnapshot {
+                        symbol: snapshot_symbol,
+                        timeframe: snapshot_timeframe,
+                        limit: interactive_limit,
+                        restore: restore_payload,
+                        include_symbols: Some(true),
+                        include_strategy: Some(false),
+                        fast_switch: Some(true),
+                    },
+                ) {
+                    Ok(BackendResponse::MarketSnapshot { data }) => {
+                        let _ = tx.send(FetchResult::StartupMarket(gen, data));
+                    }
+                    Ok(BackendResponse::Error { data }) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Market snapshot failed: {}", data.message)),
+                        ));
+                        return;
+                    }
+                    Ok(other) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Market snapshot unexpected response ({other:?})")),
+                        ));
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Market snapshot failed: {err}")),
+                        ));
+                        return;
+                    }
+                }
+
+                if !skip_lab && !stale() {
+                    match SharedBackend::lock_send(&backend, BackendCommand::GetLabSnapshot) {
+                        Ok(BackendResponse::LabSnapshot { data }) => {
+                            let _ = tx.send(FetchResult::StartupLab(gen, data));
+                        }
+                        Ok(BackendResponse::Error { data }) => {
+                            eprintln!("Lab snapshot failed: {}", data.message);
+                        }
+                        Ok(other) => eprintln!("Lab unexpected response ({other:?})"),
+                        Err(err) => {
+                            let _ = tx.send(FetchResult::StartupBanner(
+                                gen,
+                                Err(format!("Lab snapshot failed: {err}")),
+                            ));
+                            return;
+                        }
+                    }
+                }
+                if stale() {
+                    return;
+                }
+                match SharedBackend::lock_send(&backend, BackendCommand::GetPortfolioSnapshot) {
+                    Ok(BackendResponse::PortfolioSnapshot { data }) => {
+                        let _ = tx.send(FetchResult::StartupPortfolio(gen, data));
+                    }
+                    Ok(BackendResponse::Error { data }) => {
+                        eprintln!("Portfolio snapshot failed: {}", data.message);
+                    }
+                    Ok(other) => eprintln!("Portfolio unexpected response ({other:?})"),
+                    Err(err) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Portfolio snapshot failed: {err}")),
+                        ));
+                        return;
+                    }
+                }
+                if stale() {
+                    return;
+                }
+                match SharedBackend::lock_send(&backend, BackendCommand::GetResearchSnapshot) {
+                    Ok(BackendResponse::ResearchSnapshot { data }) => {
+                        let _ = tx.send(FetchResult::StartupResearch(gen, data));
+                    }
+                    Ok(BackendResponse::Error { data }) => {
+                        eprintln!("Research snapshot failed: {}", data.message);
+                    }
+                    Ok(other) => eprintln!("Research unexpected response ({other:?})"),
+                    Err(err) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("Research snapshot failed: {err}")),
+                        ));
+                        return;
+                    }
+                }
+                if !is_remote && !stale() {
+                    match SharedBackend::lock_send(&backend, BackendCommand::GetLiveSnapshot) {
+                        Ok(BackendResponse::LiveSnapshot { data }) => {
+                            let _ = tx.send(FetchResult::StartupLive(gen, data));
+                        }
+                        Ok(BackendResponse::Error { data }) => {
+                            eprintln!("Live snapshot failed: {}", data.message);
+                        }
+                        Ok(other) => eprintln!("Live unexpected response ({other:?})"),
+                        Err(err) => {
+                            let _ = tx.send(FetchResult::StartupBanner(
+                                gen,
+                                Err(format!("Live snapshot failed: {err}")),
+                            ));
+                            return;
+                        }
+                    }
+                }
+                if stale() {
+                    return;
+                }
+                match SharedBackend::lock_send(
+                    &backend,
+                    BackendCommand::GetSystemSnapshot { selected_id: None },
+                ) {
+                    Ok(BackendResponse::SystemSnapshot { data }) => {
+                        let _ = tx.send(FetchResult::System(Some(data)));
+                    }
+                    Ok(BackendResponse::Error { data }) => {
+                        eprintln!("System snapshot failed: {}", data.message);
+                    }
+                    Ok(other) => eprintln!("System unexpected response ({other:?})"),
+                    Err(err) => {
+                        let _ = tx.send(FetchResult::StartupBanner(
+                            gen,
+                            Err(format!("System snapshot failed: {err}")),
+                        ));
+                        return;
+                    }
+                }
+                if !stale() {
+                    let ch_id = candle_health_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    match SharedBackend::lock_send(
+                        &backend,
+                        BackendCommand::GetCandleDataHealth { fast: true },
+                    ) {
+                        Ok(BackendResponse::CandleDataHealth { data }) => {
+                            let _ =
+                                tx.send(FetchResult::CandleDataHealth(ch_id, false, Some(data)));
+                        }
+                        Ok(BackendResponse::Error { data }) => {
+                            eprintln!("Candle health startup failed: {}", data.message);
+                        }
+                        Ok(_) => {}
+                        Err(err) => eprintln!("Candle health startup error: {err}"),
+                    }
+                }
+                if !stale() {
+                    let _ = tx.send(FetchResult::StartupBanner(gen, Ok(None)));
+                }
+            });
+        }
+    });
+    {
+        let backend_retry = Arc::clone(&backend);
+        let gen_retry = Arc::clone(&startup_gen);
+        let banner_retry = startup_banner_state.clone();
+        let launch_retry = launch_startup_sequence.clone();
+        let weak_retry = ui.as_weak();
+        ui.on_startup_retry_requested(move || {
+            let next_gen = gen_retry.fetch_add(1, Ordering::SeqCst) + 1;
+            backend_retry.clear();
+            {
+                let mut st = banner_retry.borrow_mut();
+                *st = StartupBannerState::loading(next_gen, "Retrying VAYREN backend startup…");
+                if let Some(ui) = weak_retry.upgrade() {
+                    startup::apply_startup_banner(&ui, &st);
+                }
+            }
+            launch_retry(next_gen);
+        });
+    }
+    launch_startup_sequence(startup_gen.load(Ordering::SeqCst));
+
     shell::apply_zoom(&ui, &zoom.borrow());
     shell::apply_lab(&ui, &lab_state.borrow());
     shell::apply_portfolio(&ui, &portfolio_state.borrow());
@@ -4139,7 +4487,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let weak_close = ui.as_weak();
         let market_close = market_state.clone();
         let settings_close = settings_writer.clone();
+        let closed_flag = Arc::clone(&window_closed);
         ui.window().on_close_requested(move || {
+            // Persist the normal restore rectangle before the window goes
+            // away; the OS query returns the un-maximized bounds even when
+            // the user closes a maximized window.
+            if let Some(ui) = weak_close.upgrade() {
+                if let Some(saved_window) =
+                    vayren_shell::window_geometry::capture_window_state(&ui.window())
+                {
+                    let mut settings = settings_close.settings();
+                    settings.window = Some(saved_window);
+                    settings_close.store_now(settings);
+                }
+            }
             // Trailing layout writes must land even if the window closes inside
             // the debounce window.
             settings_close.flush();
@@ -4154,19 +4515,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return slint::CloseRequestResponse::KeepWindowShown;
             }
+            closed_flag.store(true, Ordering::SeqCst);
             slint::CloseRequestResponse::HideWindow
         });
     }
     println!("VAYREN UI ready - entering event loop");
     ui.run()?;
+    window_closed.store(true, Ordering::SeqCst);
+    // Fallback capture for shutdown paths that bypass the close callback.
+    if let Some(saved_window) = vayren_shell::window_geometry::capture_window_state(&ui.window()) {
+        let mut settings = settings_writer.settings();
+        settings.window = Some(saved_window);
+        settings_writer.store_now(settings);
+    }
     settings_writer.flush();
 
     // Shutdown backend
     println!("Shutting down Python backend...");
-    backend
-        .lock()
-        .map_err(|e| format!("backend lock: {e}"))?
-        .shutdown()?;
+    backend.shutdown_if_present()?;
     println!("VAYREN shutdown complete");
 
     Ok(())

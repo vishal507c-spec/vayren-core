@@ -78,10 +78,69 @@ fn model<T: Clone + 'static>(rows: Vec<T>) -> slint::ModelRc<T> {
     Rc::new(VecModel::from(rows)).into()
 }
 
+fn to_market_candle(c: market::CandlePoint) -> MarketCandle {
+    MarketCandle {
+        x: c.x,
+        o: c.open,
+        h: c.high,
+        l: c.low,
+        c: c.close,
+        vol: c.volume,
+        top: c.top,
+        body: c.body,
+        tone: c.tone.cell(),
+        provisional: c.provisional,
+        vol_unverified: c.vol_unverified,
+    }
+}
+
+fn segments_model(rows: Vec<market::PlotSegment>) -> slint::ModelRc<MarketPlotSeg> {
+    model(
+        rows.into_iter()
+            .map(|s| MarketPlotSeg {
+                x1: s.x1,
+                y1: s.y1,
+                x2: s.x2,
+                y2: s.y2,
+                color: s.color,
+                wide: s.wide,
+            })
+            .collect(),
+    )
+}
+
+fn to_indicator_row(i: &market::IndicatorRow) -> MarketIndicator {
+    MarketIndicator {
+        id: i.id.clone().into(),
+        name: i.name.clone().into(),
+        visible: i.visible,
+        order: i.order,
+        available: i.available,
+        error: i.error.clone().into(),
+    }
+}
+
+fn apply_volume_view_props(ui: &MarketHostWindow, view: &market::MarketView) {
+    ui.set_volume_attached(view.volume_attached);
+    ui.set_volume_visible(view.volume_visible);
+    ui.set_volume_pane_height(view.volume_pane_height);
+    ui.set_volume_bar_opacity(view.volume_bar_opacity);
+    ui.set_volume_ma_length(view.volume_ma_length);
+    ui.set_last_vol_ma(view.last_vol_ma.clone().into());
+    ui.set_volume_segments(segments_model(view.volume_segments.clone()));
+    ui.set_volume_max_label(view.volume_max_label.clone().into());
+    ui.set_last_volume(view.last_volume.clone().into());
+    ui.set_last_volume_pos(view.last_volume_pos);
+    ui.set_last_volume_up(view.last_volume_up);
+    ui.set_has_last_volume(view.has_last_volume);
+    ui.set_last_volume_unverified(view.last_volume_unverified);
+}
+
 /// Mirror of the render-test `apply_view` — same view-model, different bind
 /// target. If one changes shape, so must the other.
 fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
     let view = market::project(state);
+    apply_volume_view_props(ui, &view);
     ui.set_panel_visible(view.panel_visible);
     ui.set_symbol_title(view.symbol_title.into());
     ui.set_timeframe_label(view.timeframe_label.into());
@@ -172,21 +231,7 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
     ui.set_timeframes_overflow(tf(view.timeframes_overflow));
     ui.set_plot_slots(view.plot_slots);
     ui.set_candles(model(
-        view.candles
-            .into_iter()
-            .map(|c| MarketCandle {
-                x: c.x,
-                o: c.open,
-                h: c.high,
-                l: c.low,
-                c: c.close,
-                vol: c.volume,
-                top: c.top,
-                body: c.body,
-                tone: c.tone.cell(),
-                provisional: c.provisional,
-            })
-            .collect(),
+        view.candles.iter().cloned().map(to_market_candle).collect(),
     ));
     let ticks = |rows: Vec<market::AxisTick>| {
         model(
@@ -194,6 +239,7 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
                 .map(|t| MarketTick {
                     pos: t.pos,
                     label: t.label.into(),
+                    hidden: t.hidden,
                 })
                 .collect(),
         )
@@ -201,19 +247,17 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
     ui.set_price_ticks(ticks(view.price_ticks));
     ui.set_price_axis_w(view.price_axis_w);
     ui.set_time_ticks(ticks(view.time_ticks));
-    ui.set_plot_segments(model(
-        view.plot_segments
+    ui.set_ray_levels(model(
+        view.ray_levels
             .into_iter()
-            .map(|s| MarketPlotSeg {
-                x1: s.x1,
-                y1: s.y1,
-                x2: s.x2,
-                y2: s.y2,
-                color: s.color,
-                wide: s.wide,
+            .map(|r| MarketRayLevel {
+                pos: r.pos,
+                label: r.label.into(),
+                color: r.color,
             })
             .collect(),
     ));
+    ui.set_plot_segments(segments_model(view.plot_segments.clone()));
     ui.set_markers(model(
         view.markers
             .into_iter()
@@ -232,23 +276,46 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
     ));
     ui.set_hover_x(view.hover_x);
     ui.set_hover_y(view.hover_y);
-    ui.set_hover_price(view.hover_price.into());
-    ui.set_hover_time(view.hover_time.into());
-    ui.set_hover_volume(view.hover_volume.into());
+    ui.set_hover_tag_pos(view.hover_tag_pos);
+    ui.set_countdown_text(view.countdown_text.clone().into());
+    ui.set_countdown_visible(view.countdown_visible);
+    ui.set_countdown_live(view.countdown_live);
+    ui.set_countdown_pos(view.countdown_pos);
+    ui.set_hover_price(view.hover_price.clone().into());
+    ui.set_hover_time(view.hover_time.clone().into());
+    ui.set_hover_volume(view.hover_volume.clone().into());
+    ui.set_hover_volume_axis(view.hover_volume_axis.clone().into());
+    ui.set_hover_vol_ma(view.hover_vol_ma.clone().into());
+    ui.set_hover_vol_pos(view.hover_vol_pos);
     ui.set_hover_bull(view.hover_bull);
+    ui.set_hover_in_volume(view.hover_in_volume);
+    ui.set_hover_volume_unverified(view.hover_volume_unverified);
     ui.set_has_hover(view.has_hover);
-    ui.set_indicator_rows(model(
+    ui.set_last_price(view.last_price.clone().into());
+    ui.set_last_price_pos(view.last_price_pos);
+    ui.set_last_price_up(view.last_price_up);
+    ui.set_has_last_price(view.has_last_price);
+    ui.set_scale_mode(view.scale_mode);
+    ui.set_scale_label(view.scale_label.into());
+    ui.set_cross_visible(view.cross_visible);
+    ui.set_countdown_text(view.countdown_text.clone().into());
+    ui.set_countdown_visible(view.countdown_visible);
+    ui.set_countdown_live(view.countdown_live);
+    ui.set_volume_unverified(view.volume_unverified);
+    ui.set_hover_details(view.hover_details.into());
+    ui.set_overlay_indicator_rows(model(
         view.indicator_rows
-            .into_iter()
-            .map(|i| MarketIndicator {
-                id: i.id.into(),
-                name: i.name.into(),
-                visible: i.visible,
-                order: i.order,
-                available: i.available,
-                error: i.error.into(),
+            .iter()
+            .filter(|i| {
+                !i.id.eq_ignore_ascii_case("volume")
+                    && !i.name.eq_ignore_ascii_case("vol")
+                    && !i.name.eq_ignore_ascii_case("volume")
             })
+            .map(to_indicator_row)
             .collect(),
+    ));
+    ui.set_indicator_rows(model(
+        view.indicator_rows.iter().map(to_indicator_row).collect(),
     ));
     ui.set_popup_open(view.popup_open);
     ui.set_popup_query(view.popup_query.into());
@@ -557,6 +624,109 @@ fn report(
     }
 }
 
+fn apply_hover_state(ui: &MarketHostWindow, state: &MarketState) {
+    let hover = market::project_hover(state);
+    ui.set_hover_x(hover.hover_x);
+    ui.set_hover_y(hover.hover_y);
+    ui.set_hover_price(hover.hover_price.into());
+    ui.set_hover_time(hover.hover_time.into());
+    ui.set_hover_volume(hover.hover_volume.into());
+    ui.set_hover_volume_axis(hover.hover_volume_axis.into());
+    ui.set_hover_vol_ma(hover.hover_vol_ma.into());
+    ui.set_hover_vol_pos(hover.hover_vol_pos);
+    ui.set_hover_bull(hover.hover_bull);
+    ui.set_hover_in_volume(hover.hover_in_volume);
+    ui.set_hover_volume_unverified(hover.hover_volume_unverified);
+    ui.set_has_hover(hover.has_hover);
+    ui.set_header_ohlc(hover.header_ohlc.into());
+    ui.set_hover_details(hover.hover_details.into());
+}
+
+fn apply_viewport_state(ui: &MarketHostWindow, state: &MarketState) {
+    let view = market::project_viewport(state);
+    apply_volume_view_props(ui, &view);
+    ui.set_plot_slots(view.plot_slots);
+    ui.set_candles(model(
+        view.candles.iter().cloned().map(to_market_candle).collect(),
+    ));
+    let ticks = |rows: Vec<market::AxisTick>| {
+        model(
+            rows.into_iter()
+                .map(|t| MarketTick {
+                    pos: t.pos,
+                    label: t.label.into(),
+                    hidden: t.hidden,
+                })
+                .collect(),
+        )
+    };
+    ui.set_price_ticks(ticks(view.price_ticks));
+    ui.set_price_axis_w(view.price_axis_w);
+    ui.set_time_ticks(ticks(view.time_ticks));
+    ui.set_ray_levels(model(
+        view.ray_levels
+            .into_iter()
+            .map(|r| MarketRayLevel {
+                pos: r.pos,
+                label: r.label.into(),
+                color: r.color,
+            })
+            .collect(),
+    ));
+    ui.set_plot_segments(segments_model(view.plot_segments.clone()));
+    ui.set_markers(model(
+        view.markers
+            .into_iter()
+            .map(|m| MarketMarker {
+                x: m.x,
+                y: m.y,
+                kind: m.kind,
+                color: m.color,
+                label: m.label.into(),
+                pill: m.pill,
+                pill_solid: m.pill_solid,
+                tip: m.tip,
+                pill_w: m.pill_w,
+            })
+            .collect(),
+    ));
+    ui.set_status_message(view.status_message.clone().into());
+    ui.set_has_data(view.has_data);
+    ui.set_last_price(view.last_price.clone().into());
+    ui.set_last_price_pos(view.last_price_pos);
+    ui.set_last_price_up(view.last_price_up);
+    ui.set_has_last_price(view.has_last_price);
+    ui.set_scale_mode(view.scale_mode);
+    ui.set_scale_label(view.scale_label.into());
+    ui.set_cross_visible(view.cross_visible);
+    ui.set_countdown_text(view.countdown_text.clone().into());
+    ui.set_countdown_visible(view.countdown_visible);
+    ui.set_countdown_live(view.countdown_live);
+    ui.set_volume_unverified(view.volume_unverified);
+    apply_hover_state(ui, state);
+}
+
+fn report_hover(ui: &MarketHostWindow, state: &Rc<RefCell<MarketState>>, action: MarketAction) {
+    if state.borrow_mut().interact("", action) {
+        if let Some(ui) = ui.as_weak().upgrade() {
+            apply_hover_state(&ui, &state.borrow());
+        }
+    }
+}
+
+fn report_viewport(
+    ui: &MarketHostWindow,
+    state: &Rc<RefCell<MarketState>>,
+    wire: &str,
+    action: MarketAction,
+) {
+    if state.borrow_mut().interact(wire, action) {
+        if let Some(ui) = ui.as_weak().upgrade() {
+            apply_viewport_state(&ui, &state.borrow());
+        }
+    }
+}
+
 /// Report a download-console interaction and re-bind the view.
 fn dl_refresh(ui: &MarketHostWindow, state: &Rc<RefCell<MarketState>>, action: DownloadAction) {
     state.borrow_mut().interact_download(action);
@@ -656,7 +826,14 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         MarketAction::RemoveWatchlist
     );
     bind!(on_reset_view, "reset", MarketAction::ResetView);
-    bind!(on_hover_left, "", MarketAction::HoverLeft);
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_hover_left(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            report_hover(&ui, &strong, MarketAction::HoverLeft);
+        });
+    }
     bind!(on_drag_end, "", MarketAction::DragEnd);
     bind!(on_price_drag_end, "", MarketAction::PriceDragEnd);
     bind!(on_price_reset, "", MarketAction::PriceReset);
@@ -862,7 +1039,38 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         let weak = ui.as_weak();
         ui.on_hover_moved(move |x: f32, y: f32| {
             let Some(ui) = weak.upgrade() else { return };
-            report(&ui, &strong, "", MarketAction::HoverMoved(x, y));
+            report_hover(&ui, &strong, MarketAction::HoverMoved(x, y));
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_hover_volume_moved(move |x: f32, y: f32| {
+            let Some(ui) = weak.upgrade() else { return };
+            report_hover(&ui, &strong, MarketAction::HoverVolumeMoved(x, y));
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_volume_resize(move |h: f32| {
+            let Some(ui) = weak.upgrade() else { return };
+            if strong
+                .borrow_mut()
+                .interact("", MarketAction::ResizeVolumePane(h))
+            {
+                ui.set_volume_pane_height(strong.borrow().volume_pane_height());
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_volume_resize_end(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let h = strong.borrow().volume_pane_height();
+            let wire = format!("indicator:params:Vol:{{\"pane_height\":{h}}}");
+            report(&ui, &strong, &wire, MarketAction::ResizeVolumePaneEnd);
         });
     }
     {
@@ -870,7 +1078,7 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         let weak = ui.as_weak();
         ui.on_wheel_zoom(move |x: f32, steps: f32| {
             let Some(ui) = weak.upgrade() else { return };
-            report(&ui, &strong, "", MarketAction::WheelZoom(x, steps));
+            report_viewport(&ui, &strong, "", MarketAction::WheelZoom(x, steps));
         });
     }
     {
@@ -878,7 +1086,7 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         let weak = ui.as_weak();
         ui.on_wheel_pan(move |frac: f32| {
             let Some(ui) = weak.upgrade() else { return };
-            report(&ui, &strong, "", MarketAction::WheelPanX(frac));
+            report_viewport(&ui, &strong, "", MarketAction::WheelPanX(frac));
         });
     }
     {
@@ -886,7 +1094,7 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         let weak = ui.as_weak();
         ui.on_drag_start(move |x: f32, y: f32| {
             let Some(ui) = weak.upgrade() else { return };
-            report(&ui, &strong, "", MarketAction::DragStart(x, y));
+            report_viewport(&ui, &strong, "", MarketAction::DragStart(x, y));
         });
     }
     {
@@ -894,7 +1102,7 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         let weak = ui.as_weak();
         ui.on_drag_move(move |x: f32, y: f32| {
             let Some(ui) = weak.upgrade() else { return };
-            report(&ui, &strong, "", MarketAction::DragMove(x, y));
+            report_viewport(&ui, &strong, "", MarketAction::DragMove(x, y));
         });
     }
     {
@@ -902,7 +1110,7 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         let weak = ui.as_weak();
         ui.on_price_zoom(move |steps: f32, y: f32| {
             let Some(ui) = weak.upgrade() else { return };
-            report(&ui, &strong, "", MarketAction::PriceZoom(steps, y));
+            report_viewport(&ui, &strong, "", MarketAction::PriceZoom(steps, y));
         });
     }
     {
@@ -910,7 +1118,7 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
         let weak = ui.as_weak();
         ui.on_price_drag(move |notches: f32, anchor: f32| {
             let Some(ui) = weak.upgrade() else { return };
-            report(&ui, &strong, "", MarketAction::PriceDrag(notches, anchor));
+            report_viewport(&ui, &strong, "", MarketAction::PriceDrag(notches, anchor));
         });
     }
     {
@@ -1572,5 +1780,118 @@ mod tests {
         view._ui.invoke_dl_toggle();
         assert!(!view._ui.get_dl_open());
         let _ = view.render_into(&mut buf);
+    }
+
+    #[test]
+    fn chart_opens_on_latest_preserves_scroll_and_has_no_live_button_hitbox() {
+        let view = MarketView::create(1280, 720, 1.0).unwrap();
+        let bars_json: Vec<serde_json::Value> = (0..400)
+            .map(|i| {
+                let day = 1 + (i / 25);
+                let slot = i % 25;
+                let total_mins = 9 * 60 + 15 + slot * 15;
+                let close = 100.0 + (i as f64) * 0.25;
+                serde_json::json!({
+                    "time": format!("2026-11-{day:02} {:02}:{:02}:00", total_mins / 60, total_mins % 60),
+                    "open": close - 0.5,
+                    "high": close + 1.0,
+                    "low": close - 1.0,
+                    "close": close,
+                    "volume": 10000 + i * 50,
+                })
+            })
+            .collect();
+        let snap = serde_json::json!({
+            "symbols": [{"symbol": "INFY", "price": 200.0, "change_pct": 1.0}],
+            "selected_symbol": "INFY",
+            "watchlists": ["All Symbols"],
+            "active_watchlist": "All Symbols",
+            "timeframes": ["15m"],
+            "timeframe": "15m",
+            "exchange": "NSE",
+            "status": "ready",
+            "bars": bars_json,
+        });
+        {
+            let mut st = view.state.borrow_mut();
+            market::apply_snapshot_json(&mut st, &snap);
+            st.live_market_open = false;
+            st.live_conn_state = "CLOSED".to_string();
+            st.live_timeframe_sec = 900;
+            assert!(
+                st.follow_latest,
+                "chart must open following the latest candle"
+            );
+            assert!(
+                st.visible_window()
+                    .iter()
+                    .any(|b| b.time == st.bars.last().unwrap().time),
+                "opening viewport must include the latest candle"
+            );
+        }
+        apply_state(&view._ui, &view.state.borrow());
+        assert!(view._ui.get_countdown_visible());
+        assert_eq!(view._ui.get_countdown_text().as_str(), "CLOSED");
+        view.window.request_redraw();
+        let mut buf = vec![0u8; 1280 * 720 * 3];
+        let _ = view.render_into(&mut buf);
+
+        // Scroll back: user's chosen position is preserved, even across a live candle delta.
+        {
+            let mut st = view.state.borrow_mut();
+            assert!(st.apply(MarketAction::WheelPanX(0.35)));
+            assert!(!st.follow_latest);
+        }
+        let scrolled_first = view.state.borrow().first;
+        {
+            let mut st = view.state.borrow_mut();
+            let outcome = st.apply_live_delta(&serde_json::json!({
+                "ok": true,
+                "symbol": "INFY",
+                "timeframe": "15m",
+                "series_generation": 1,
+                "connection_state": "LIVE",
+                "market_open": true,
+                "session_label": "OPEN",
+                "candle_state": "PROVISIONAL",
+                "closed_bars": [],
+                "provisional_bar": {
+                    "time": "2026-11-17 09:15:00",
+                    "open": 199.75,
+                    "high": 202.0,
+                    "low": 199.5,
+                    "close": 201.25,
+                    "volume": 2500.0
+                }
+            }));
+            assert!(outcome.bars_changed);
+            assert_eq!(st.first, scrolled_first);
+            assert!(!st.follow_latest);
+        }
+        apply_state(&view._ui, &view.state.borrow());
+        view.window.request_redraw();
+        let _ = view.render_into(&mut buf);
+
+        // Click where the floating "Live" pill used to sit (bottom-right of plot):
+        // no floating button or invisible TouchArea remains, so viewport stays scrolled.
+        let price_axis_w = view._ui.get_price_axis_w();
+        let old_live_btn = LogicalPosition::new(1280.0 - price_axis_w - 60.0, 720.0 - 24.0 - 20.0);
+        view.window.dispatch_event(WindowEvent::PointerMoved {
+            position: old_live_btn,
+        });
+        view.window.dispatch_event(WindowEvent::PointerPressed {
+            position: old_live_btn,
+            button: PointerEventButton::Left,
+        });
+        slint::platform::update_timers_and_animations();
+        view.window.dispatch_event(WindowEvent::PointerReleased {
+            position: old_live_btn,
+            button: PointerEventButton::Left,
+        });
+        slint::platform::update_timers_and_animations();
+
+        assert_eq!(view.state.borrow().first, scrolled_first);
+        assert!(!view.state.borrow().follow_latest);
+        assert!(view.state.borrow().pending_actions.is_empty());
     }
 }

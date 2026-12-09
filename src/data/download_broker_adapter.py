@@ -235,6 +235,7 @@ def resolve_broker_history_capability(
     requested_from: datetime | None = None,
     requested_to: datetime | None = None,
     probe_symbol: str = "RELIANCE",
+    allow_network_probe: bool = True,
 ) -> BrokerHistoryCapability:
     """Resolve dynamic historical-date capability per interval without guessing."""
     canon = _KITE_TO_CANONICAL.get(str(interval or "15m"), str(interval or "15m").lower())
@@ -243,6 +244,14 @@ def resolve_broker_history_capability(
         try:
             bid = _selected_broker(broker_manager)
         except Exception:
+            if not allow_network_probe:
+                return BrokerHistoryCapability(
+                    broker_id="broker",
+                    interval=canon,
+                    proven=False,
+                    reason="Broker availability unknown",
+                    source="unprobed",
+                )
             remote_bid, remote_err = remote_broker_status(max_age_s=0.0)
             if not remote_bid:
                 return BrokerHistoryCapability(
@@ -279,6 +288,15 @@ def resolve_broker_history_capability(
     from_session = _capability_from_session(bid, canon, session)
     if from_session is not None:
         return from_session
+
+    if not allow_network_probe:
+        return BrokerHistoryCapability(
+            broker_id=bid,
+            interval=canon,
+            proven=False,
+            reason="Broker availability unknown",
+            source="capability_unprobed",
+        )
 
     resolved_adapter = adapter
     if resolved_adapter is None and broker_manager is not None:

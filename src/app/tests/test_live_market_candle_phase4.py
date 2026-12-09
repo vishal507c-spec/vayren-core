@@ -691,3 +691,135 @@ def test_headless_backend_get_market_snapshot_and_delta_ipc(tmp_path: Path) -> N
     assert delta["ok"] is True
     assert delta["symbol"] == "ZEEL"
     assert delta["timeframe"] == "15m"
+
+
+def test_mid_interval_cumulative_subscribe_does_not_persist_partial_bar(tmp_path: Path) -> None:
+    _seed_closed_15m(
+        tmp_path,
+        "KEC",
+        [("2026-12-04 15:15:00", 283.55, 284.2, 283.0, 283.6, 154575)],
+    )
+    svc = LiveMarketCandleService(tmp_path)
+    svc.select_series("KEC", "15m", now_ist=datetime(2026, 12, 7, 9, 16, 3))
+
+    # Subscribing at 09:16:03 with cumulative volume 29370 misses opening interval ticks:
+    # must display live provisional bar on MARKET, never persist partial OHLCV on close.
+    svc.ingest_ticks(
+        [
+            {
+                "symbol": "NSE:KEC-EQ",
+                "price": 285.9,
+                "timestamp": "2026-12-07T09:16:03+05:30",
+                "volume": 29370.0,
+                "volume_kind": "cumulative_day",
+                "raw_ltp_present": True,
+            },
+            {
+                "symbol": "NSE:KEC-EQ",
+                "price": 286.4,
+                "timestamp": "2026-12-07T09:29:50+05:30",
+                "volume": 206986.0,
+                "volume_kind": "cumulative_day",
+                "raw_ltp_present": True,
+            },
+        ],
+        now_ist=datetime(2026, 12, 7, 9, 29, 50),
+    )
+    mid_delta = svc.build_market_delta("KEC", "15m", now_ist=datetime(2026, 12, 7, 9, 29, 50))
+    assert mid_delta["provisional_bar"] is not None
+    assert mid_delta["provisional_bar"]["time"] == "2026-12-07 09:15:00"
+
+    # Roll into 09:30:00: 09:15:00 partial bucket must NOT be persisted; waits for reconcile.
+    svc.ingest_ticks(
+        [
+            {
+                "symbol": "NSE:KEC-EQ",
+                "price": 286.5,
+                "timestamp": "2026-12-07T09:30:02+05:30",
+                "volume": 207500.0,
+                "volume_kind": "cumulative_day",
+                "raw_ltp_present": True,
+            }
+        ],
+        now_ist=datetime(2026, 12, 7, 9, 30, 2),
+    )
+    assert [r[0] for r in _read_db_rows(tmp_path, "KEC")] == ["2026-12-04 15:15:00"]
+    after_delta = svc.build_market_delta("KEC", "15m", now_ist=datetime(2026, 12, 7, 9, 30, 2))
+    assert "2026-12-07 09:15:00" in after_delta.get("missing_slots", []) or (
+        svc._runtimes["KEC"].pending_reconcile_slots
+    )
+
+
+def test_muhurat_2026_11_08_and_countdown_epoch_fields(tmp_path: Path) -> None:
+    from datetime import date
+
+    from app.services.live_market_candle_service import session_windows_for_day
+
+    windows = session_windows_for_day(date(2026, 11, 8))
+    assert len(windows) >= 1, "Muhurat trading date must yield an open session window"
+
+    _seed_closed_15m(
+        tmp_path,
+        "ZEEL",
+        [("2026-12-04 15:15:00", 120.0, 121.0, 119.0, 120.5, 900)],
+    )
+    svc = LiveMarketCandleService(tmp_path)
+    svc.select_series("ZEEL", "15m", now_ist=datetime(2026, 12, 7, 9, 20, 0))
+    svc.ingest_ticks(
+        [
+            {
+                "symbol": "NSE:ZEEL-EQ",
+                "price": 122.75,
+                "prev_close": 120.5,
+                "timestamp": "2026-12-07T09:20:05+05:30",
+                "volume": 100.0,
+                "volume_kind": "trade_delta",
+                "raw_ltp_present": True,
+            }
+        ],
+        now_ist=datetime(2026, 12, 7, 9, 20, 5),
+    )
+    delta = svc.build_market_delta("ZEEL", "15m", now_ist=datetime(2026, 12, 7, 9, 20, 6))
+    assert delta["last_ltp"] == 122.75
+    assert delta["quote_price"] == 122.75
+    assert delta["tick_seq"] >= 1
+    assert delta["timeframe_seconds"] == 900
+    assert delta["bucket_end_epoch_ms"] > delta["server_now_epoch_ms"]
+    assert delta["session_close_epoch_ms"] >= delta["bucket_end_epoch_ms"]
+
+
+def test_stream_interrupted_and_volume_reset_propagate_volume_unverified(tmp_path: Path) -> None:
+    _seed_closed_15m(
+        tmp_path,
+        "SBIN",
+        [("2026-12-07 09:15:00", 800.0, 805.0, 798.0, 802.0, 10000)],
+    )
+    svc = LiveMarketCandleService(tmp_path)
+    svc.select_series("SBIN", "15m", now_ist=datetime(2026, 12, 7, 9, 32, 0))
+    svc.ingest_ticks(
+        [
+            {
+                "symbol": "NSE:SBIN-EQ",
+                "price": 803.0,
+                "prev_close": 802.0,
+                "timestamp": "2026-12-07T09:32:05+05:30",
+                "volume": 50000.0,
+                "volume_kind": "cumulative",
+                "raw_ltp_present": True,
+            },
+            {
+                "symbol": "NSE:SBIN-EQ",
+                "price": 804.0,
+                "prev_close": 802.0,
+                "timestamp": "2026-12-07T09:33:05+05:30",
+                "volume": 10000.0,  # cumulative volume dropped -> volume_reset_detected
+                "volume_kind": "cumulative",
+                "raw_ltp_present": True,
+            },
+        ],
+        now_ist=datetime(2026, 12, 7, 9, 33, 6),
+    )
+    delta = svc.build_market_delta("SBIN", "15m", now_ist=datetime(2026, 12, 7, 9, 33, 10))
+    assert delta["volume_unverified"] is True
+    assert delta["provisional_bar"] is not None
+    assert delta["provisional_bar"]["volume_unverified"] is True

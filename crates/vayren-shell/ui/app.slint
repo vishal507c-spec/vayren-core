@@ -73,6 +73,7 @@ export component AppWindow inherits Window {
 
     callback nav-selected(ShellScreen);
     callback reset-zoom();
+    callback startup-retry-requested();
 
     // Broker parity actions (Slint reports intent only; the embed host
     // dispatches to BrokerManager. The standalone shell leaves these
@@ -236,7 +237,10 @@ export component AppWindow inherits Window {
     callback market-commit-add-stocks();
     callback market-reset-view();
     callback market-hover-moved(float, float);
+    callback market-hover-volume-moved(float, float);
     callback market-hover-left();
+    callback market-volume-resize(float);
+    callback market-volume-resize-end();
     callback market-wheel-zoom(float, float);
     callback market-wheel-pan(float);
     callback market-drag-start(float, float);
@@ -296,6 +300,10 @@ export component AppWindow inherits Window {
     in-out property <ShellScreen> active-screen: ShellScreen.broker;
     in-out property <string> screen-title: "BROKER";
     in-out property <bool> screen-pending: false;
+    in-out property <bool> startup-banner-visible: false;
+    in-out property <bool> startup-banner-error: false;
+    in-out property <string> startup-banner-message: "";
+    in-out property <bool> startup-retry-enabled: false;
 
     in-out property <string> broker-name: "";
     in-out property <string> broker-id: "";
@@ -481,25 +489,45 @@ export component AppWindow inherits Window {
     in-out property <[MarketMarker]> market-markers;
     in-out property <float> market-hover-x: 0.5;
     in-out property <float> market-hover-y: 0.5;
+    in-out property <float> market-hover-tag-pos: 0.5;
     in-out property <string> market-hover-price: "";
     in-out property <string> market-hover-time: "";
     in-out property <string> market-hover-volume: "";
+    in-out property <string> market-hover-volume-axis: "";
+    in-out property <string> market-hover-vol-ma: "";
     in-out property <float> market-hover-vol-pos: 0.0;
     in-out property <bool> market-hover-bull: true;
+    in-out property <bool> market-hover-in-volume: false;
+    in-out property <bool> market-hover-volume-unverified: false;
     in-out property <bool> market-has-hover: false;
     in-out property <string> market-last-price: "";
     in-out property <float> market-last-price-pos: 0.5;
     in-out property <bool> market-last-price-up: true;
     in-out property <bool> market-has-last-price: false;
+    in-out property <bool> market-volume-attached: false;
+    in-out property <bool> market-volume-visible: false;
+    in-out property <float> market-volume-pane-height: 92.0;
+    in-out property <float> market-volume-bar-opacity: 0.85;
+    in-out property <int> market-volume-ma-length: 0;
+    in-out property <string> market-last-vol-ma: "";
+    in-out property <[MarketPlotSeg]> market-volume-segments;
+    in-out property <string> market-countdown-text: "";
+    in-out property <bool> market-countdown-visible: false;
+    in-out property <bool> market-countdown-live: false;
+    in-out property <float> market-countdown-pos: 0.5;
     in-out property <string> market-volume-max-label: "";
     in-out property <string> market-last-volume: "";
     in-out property <float> market-last-volume-pos: 0.0;
     in-out property <bool> market-last-volume-up: true;
     in-out property <bool> market-has-last-volume: false;
+    in-out property <bool> market-last-volume-unverified: false;
     in-out property <int> market-scale-mode: 0;
     in-out property <string> market-scale-label: "â‚¹";
     in-out property <bool> market-cross-visible: true;
+    in-out property <bool> market-volume-unverified: false;
+    in-out property <string> market-hover-details: "";
     in-out property <[MarketIndicator]> market-indicator-rows;
+    in-out property <[MarketIndicator]> market-overlay-indicator-rows;
     in-out property <bool> market-popup-open: false;
     in-out property <string> market-popup-query: "";
     in-out property <string> market-popup-category: "ALL";
@@ -826,6 +854,53 @@ export component AppWindow inherits Window {
             }
         }
 
+        if root.startup-banner-visible: Rectangle {
+            height: VayrenDesign.h-strip;
+            background: root.startup-banner-error ? VayrenPalette.neg-dim : VayrenPalette.surface;
+            border-width: 1px;
+            border-color: root.startup-banner-error ? VayrenPalette.neg : VayrenPalette.hairline;
+
+            HorizontalLayout {
+                padding-left: VayrenDesign.sp-lg;
+                padding-right: VayrenDesign.sp-lg;
+                spacing: VayrenDesign.sp-md;
+                alignment: space-between;
+
+                Text {
+                    text: root.startup-banner-message;
+                    color: root.startup-banner-error ? VayrenPalette.text-bright : VayrenPalette.muted;
+                    font-size: VayrenDesign.fs-small;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                if root.startup-retry-enabled: Rectangle {
+                    width: 84px;
+                    height: 24px;
+                    y: 6px;
+                    border-radius: VayrenDesign.radius;
+                    background: retry-touch.has-hover ? VayrenPalette.accent-hover : VayrenPalette.accent;
+
+                    Text {
+                        text: "RETRY";
+                        color: VayrenPalette.accent-text;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    retry-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.startup-retry-requested();
+                        }
+                    }
+                }
+            }
+        }
+
 
             Rectangle {
                 background: VayrenPalette.bg;
@@ -882,25 +957,45 @@ export component AppWindow inherits Window {
                     markers: root.market-markers;
                     hover-x: root.market-hover-x;
                     hover-y: root.market-hover-y;
+                    hover-tag-pos: root.market-hover-tag-pos;
                     hover-price: root.market-hover-price;
                     hover-time: root.market-hover-time;
                     hover-volume: root.market-hover-volume;
+                    hover-volume-axis: root.market-hover-volume-axis;
+                    hover-vol-ma: root.market-hover-vol-ma;
                     hover-vol-pos: root.market-hover-vol-pos;
                     hover-bull: root.market-hover-bull;
+                    hover-in-volume: root.market-hover-in-volume;
+                    hover-volume-unverified: root.market-hover-volume-unverified;
                     has-hover: root.market-has-hover;
                     last-price: root.market-last-price;
                     last-price-pos: root.market-last-price-pos;
                     last-price-up: root.market-last-price-up;
                     has-last-price: root.market-has-last-price;
+                    volume-attached: root.market-volume-attached;
+                    volume-visible: root.market-volume-visible;
+                    volume-pane-height: root.market-volume-pane-height;
+                    volume-bar-opacity: root.market-volume-bar-opacity;
+                    volume-ma-length: root.market-volume-ma-length;
+                    last-vol-ma: root.market-last-vol-ma;
+                    volume-segments: root.market-volume-segments;
+                    countdown-text: root.market-countdown-text;
+                    countdown-visible: root.market-countdown-visible;
+                    countdown-live: root.market-countdown-live;
+                    countdown-pos: root.market-countdown-pos;
                     volume-max-label: root.market-volume-max-label;
                     last-volume: root.market-last-volume;
                     last-volume-pos: root.market-last-volume-pos;
                     last-volume-up: root.market-last-volume-up;
                     has-last-volume: root.market-has-last-volume;
+                    last-volume-unverified: root.market-last-volume-unverified;
                     scale-mode: root.market-scale-mode;
                     scale-label: root.market-scale-label;
                     cross-visible: root.market-cross-visible;
+                    volume-unverified: root.market-volume-unverified;
+                    hover-details: root.market-hover-details;
                     indicator-rows: root.market-indicator-rows;
+                    overlay-indicator-rows: root.market-overlay-indicator-rows;
                     popup-open: root.market-popup-open;
                     popup-query: root.market-popup-query;
                     popup-category: root.market-popup-category;
@@ -996,7 +1091,10 @@ export component AppWindow inherits Window {
                     commit-add-stocks() => { root.market-commit-add-stocks(); }
                     reset-view() => { root.market-reset-view(); }
                     hover-moved(x, y) => { root.market-hover-moved(x, y); }
+                    hover-volume-moved(x, y) => { root.market-hover-volume-moved(x, y); }
                     hover-left() => { root.market-hover-left(); }
+                    volume-resize(h) => { root.market-volume-resize(h); }
+                    volume-resize-end() => { root.market-volume-resize-end(); }
                     wheel-zoom(x, steps) => { root.market-wheel-zoom(x, steps); }
                     wheel-pan(f) => { root.market-wheel-pan(f); }
                     drag-start(x, y) => { root.market-drag-start(x, y); }

@@ -167,3 +167,106 @@ def test_viewport_update_is_light_but_carries_matching_context(store: Path, libr
     assert light["visible_end"] == 2
     assert light["bars_revision"] == full["bars_revision"]
     assert full["bars_revision"]
+
+
+def test_headless_concurrent_req_id_and_a_b_a_cancellation(tmp_path: Path) -> None:
+    import json
+    import os
+    import sqlite3
+    import subprocess
+    import sys
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    for sym, px in (("AAA", 100.0), ("BBB", 200.0)):
+        con = sqlite3.connect(data_dir / f"{sym}.db")
+        con.execute(
+            "CREATE TABLE ohlcv "
+            "(candle_time TEXT PRIMARY KEY, open REAL, high REAL, low REAL, "
+            "close REAL, volume INTEGER)"
+        )
+        rows = [
+            ("2026-12-04 09:15:00", px, px + 1.0, px - 1.0, px + 0.5, 1000),
+            ("2026-12-04 09:30:00", px, px + 1.0, px - 1.0, px + 0.5, 1000),
+            ("2026-12-04 09:45:00", px, px + 1.0, px - 1.0, px + 0.5, 1000),
+            ("2026-12-04 10:00:00", px, px + 1.0, px - 1.0, px + 0.5, 1000),
+        ]
+        con.executemany("INSERT INTO ohlcv VALUES (?, ?, ?, ?, ?, ?)", rows)
+        con.commit()
+        con.close()
+    strat_dir = tmp_path / "strats"
+    strat_dir.mkdir()
+
+    cmds = (
+        json.dumps(
+            {
+                "type": "get_market_snapshot",
+                "req_id": 1,
+                "symbol": "AAA",
+                "timeframe": "15m",
+                "limit": 2,
+                "include_symbols": True,
+                "include_strategy": False,
+                "fast_switch": True,
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "get_market_snapshot",
+                "req_id": 2,
+                "symbol": "BBB",
+                "timeframe": "15m",
+                "limit": 2,
+                "include_symbols": False,
+                "include_strategy": False,
+                "fast_switch": True,
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "get_market_snapshot",
+                "req_id": 3,
+                "symbol": "AAA",
+                "timeframe": "15m",
+                "limit": 2,
+                "include_symbols": False,
+                "include_strategy": False,
+                "fast_switch": True,
+            }
+        )
+        + "\n"
+        + json.dumps({"type": "shutdown", "req_id": 4})
+        + "\n"
+    )
+    root = Path(__file__).resolve().parents[3]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "app.headless",
+            "--data-dir",
+            str(data_dir),
+            "--strategy-dir",
+            str(strat_dir),
+        ],
+        input=cmds,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        cwd=str(root),
+        env={**dict(os.environ), "PYTHONPATH": str(root / "src")},
+    )
+    assert proc.returncode == 0, proc.stderr
+    by_req = {
+        msg["req_id"]: msg
+        for msg in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())
+        if "req_id" in msg
+    }
+    assert 3 in by_req
+    snap3 = by_req[3]["data"]
+    assert snap3["selected_symbol"] == "AAA"
+    assert snap3["fast_switch"] is True
+    assert snap3["has_more_bars"] is True
+    assert len(snap3["bars"]) == 2

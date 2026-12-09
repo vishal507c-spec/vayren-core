@@ -473,7 +473,7 @@ def _session_verdict(bs: dict[str, Any]) -> tuple[str, str]:
     return "", (f"Connect broker in SYSTEM — EC2 {bid or 'broker'} is {state or 'disconnected'}")
 
 
-def remote_broker_status(*, max_age_s: float = 2.0) -> tuple[str, str]:
+def remote_broker_status(*, max_age_s: float = 2.0, allow_network: bool = True) -> tuple[str, str]:
     """Return ``(broker_id, error)`` from EC2's connected broker."""
     global _REMOTE_STATUS_CACHE
     if _SUSPEND_REMOTE_PROXY.get():
@@ -487,6 +487,10 @@ def remote_broker_status(*, max_age_s: float = 2.0) -> tuple[str, str]:
     now = time.monotonic()
     if _REMOTE_STATUS_CACHE is not None and (now - _REMOTE_STATUS_CACHE[0]) < max_age_s:
         return _REMOTE_STATUS_CACHE[1], _REMOTE_STATUS_CACHE[2]
+    if not allow_network:
+        if _REMOTE_STATUS_CACHE is not None:
+            return _REMOTE_STATUS_CACHE[1], _REMOTE_STATUS_CACHE[2]
+        return "", ""
     try:
         bid, err = _remote_snapshot_broker()
         _REMOTE_STATUS_CACHE = (now, bid, err)
@@ -748,10 +752,23 @@ class RemoteMarketStreamClient:
         return self._rpc("poll_ticks", symbol=str(symbol).strip().upper())
 
     def unsubscribe(self) -> dict[str, Any]:
+        with self._lock:
+            if self._ws is None:
+                return {"ok": True}
         try:
             return self._rpc("unsubscribe")
         finally:
             self.close()
+
+    def unsubscribe_if_connected(self) -> None:
+        """Close active stream without blocking app shutdown on offline handshakes."""
+        if not self._lock.acquire(blocking=False):
+            return
+        has_ws = self._ws is not None
+        self._lock.release()
+        if has_ws:
+            with contextlib.suppress(Exception):
+                self.unsubscribe()
 
 
 __all__ = [
