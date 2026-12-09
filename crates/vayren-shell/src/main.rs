@@ -1102,6 +1102,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize Slint UI
     println!("Initializing Slint UI...");
     let ui = vayren_shell::AppWindow::new()?;
+    // Launch cleanly maximized within the visible work area. The shell's
+    // preferred size (1280x800 logical px in app.slint) is only a restore
+    // size: at 150% DPI it is 1920x1200 physical px, larger than a
+    // 1920x1080 screen, so a plain preferred-size window opens clipped
+    // off the right/bottom edges with its title-bar buttons unreachable
+    // (and a shortcut's "Run: Maximized" cannot help — winit creates the
+    // window from its own attributes, ignoring the shortcut's show state).
+    // Requesting the maximized state before `run()` lets the OS size the
+    // window to the monitor work area (taskbar excluded) in physical
+    // pixels, so DPI scaling needs no logical-size math here. The
+    // explicit logical size marks the size as explicit, which stops
+    // Slint's first-show preferred-size resize from clearing the
+    // maximized state (winit un-maximizes on an inner-size request).
+    ui.window().set_maximized(true);
+    ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
     let zoom = Rc::new(RefCell::new(
         vayren_shell::viewport::ChartViewportZoom::default(),
     ));
