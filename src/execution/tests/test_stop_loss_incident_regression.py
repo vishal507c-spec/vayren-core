@@ -358,6 +358,27 @@ def _nov26_ifci_candles() -> tuple[CandleEvent, ...]:
     )
 
 
+def _nov26_ifci_fill_candle() -> CandleEvent:
+    """11:15 bar reaching the 57.80 SLM trigger (low 57.70 < ref high 58.40).
+
+    The 10:45 break candle only arms the pending SLM; this subsequent bar
+    is what fills it (vayren v5.3.0 deferred fill, no same-bar entry).
+    """
+    return CandleEvent(
+        symbol="NSE:IFCI",
+        timestamp="2026-11-26T11:15:00+05:30",
+        seq=6,
+        source="test-fyers",
+        open=57.90,
+        high=58.00,
+        low=57.70,
+        close=57.85,
+        volume=100_000,
+        timeframe="30m",
+        is_closed=True,
+    )
+
+
 class _OneShotSignalLogic:
     SUPPORTS_LIVE = True
 
@@ -399,7 +420,7 @@ def test_nov26_ifci_incident_reproduction_places_and_protects_sl_end_to_end(
         shared_symbols=("NSE:IFCI", "NSE:VIKRAN"),
     )
 
-    for candle in _nov26_ifci_candles():
+    for candle in (*_nov26_ifci_candles(), _nov26_ifci_fill_candle()):
         feed.feed(candle)
         session.step(time.time())
 
@@ -486,7 +507,7 @@ def test_nov26_ifci_eod_sweep_cancels_working_sl_and_exits(monkeypatch: Any) -> 
     feed = _CandleFeed()
     session = _build_session(monkeypatch, adapter, feed, "NSE:IFCI", ObrC1C4Strategy())
 
-    for candle in _nov26_ifci_candles():
+    for candle in (*_nov26_ifci_candles(), _nov26_ifci_fill_candle()):
         feed.feed(candle)
         session.step(time.time())
 
@@ -714,7 +735,7 @@ def test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl(
     adapter1 = _build_fyers_adapter(transport)
     feed1 = _CandleFeed()
     s1 = _build_session(monkeypatch, adapter1, feed1, "NSE:IFCI", ObrC1C4Strategy())
-    for candle in _nov26_ifci_candles():
+    for candle in (*_nov26_ifci_candles(), _nov26_ifci_fill_candle()):
         feed1.feed(candle)
         s1.step(time.time())
     entry_id = str(transport.order_book[0]["id"])

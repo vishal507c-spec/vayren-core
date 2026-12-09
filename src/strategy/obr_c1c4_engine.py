@@ -180,7 +180,8 @@ class OBREngine:
         self.c1Low: float | None = None
         self.c4High: float | None = None
         self.c4Low: float | None = None
-        self.metaLabelPass: bool = True
+        # Failsafe: never approve until C1+C4 pass is computed for the day.
+        self.metaLabelPass: bool = False
 
         # -- LAYER 3 - reference candle --
         self.refHigh: float | None = None
@@ -403,9 +404,10 @@ class OBREngine:
     # MAIN PER-BAR ENTRY POINT - mirrors the Pine Script's execution
     # order layer by layer. Do not reorder blocks.
     #
-    # Pine executes entry, time-exit, and SL on the SAME bar where the
-    # condition becomes true - no next-bar deferral.  This matches the
-    # Pine indicator (not strategy()) which uses hand-rolled logic.
+    # SL/time exits act on the SAME bar where their condition becomes true.
+    # Entry is different (vayren v5.3.0): the break candle only ARMS a
+    # pending SLM SELL; the fill is deferred to a subsequent bar reaching
+    # the break-candle low (no same-bar fill on the break candle).
     # ------------------------------------------------------------------
     def process_bar(self, bar: Bar) -> None:
         cfg = self.cfg
@@ -436,7 +438,7 @@ class OBREngine:
             self.c1Low = None
             self.c4High = None
             self.c4Low = None
-            self.metaLabelPass = True
+            self.metaLabelPass = False
         else:
             self.candleCount += 1
 
@@ -446,20 +448,24 @@ class OBREngine:
         elif self.candleCount == 3:
             self.c4High = bar.high
             self.c4Low = bar.low
-            if self.prevDayClose is not None and self.prevDayClose > 0:
-                c1_rng = (
-                    (self.c1High - self.c1Low)
-                    if self.c1High is not None and self.c1Low is not None
-                    else 0.0
-                )
-                c4_rng = self.c4High - self.c4Low
-                c1_p = (c1_rng / self.prevDayClose) * 100.0
-                c4_p = (c4_rng / self.prevDayClose) * 100.0
-                c1_ok = c1_p >= cfg.c1ThresholdPct
-                c4_ok = c4_p >= cfg.c4ThresholdPct
-                self.metaLabelPass = c1_ok and c4_ok
+            # MetaLabel failsafe (vayren MetaLabelPrecomputeEngine): PASS only
+            # with a valid prevDayClose AND both C1 and C4 present meeting
+            # thresholds. Missing prevDayClose/C1/C4 stays False (FAILSAFE).
+            c1_high, c1_low = self.c1High, self.c1Low
+            c4_high, c4_low = self.c4High, self.c4Low
+            if (
+                self.prevDayClose is not None
+                and self.prevDayClose > 0
+                and c1_high is not None
+                and c1_low is not None
+                and c4_high is not None
+                and c4_low is not None
+            ):
+                c1_p = ((c1_high - c1_low) / self.prevDayClose) * 100.0
+                c4_p = ((c4_high - c4_low) / self.prevDayClose) * 100.0
+                self.metaLabelPass = c1_p >= cfg.c1ThresholdPct and c4_p >= cfg.c4ThresholdPct
             else:
-                self.metaLabelPass = True
+                self.metaLabelPass = False
 
         in_date_range = True
         if cfg.useCalendar:
@@ -494,24 +500,28 @@ class OBREngine:
                 self.firstBreakDone = True
                 self.dayDone = True
             elif low_broke:
-                # Break candle CLOSE arms a SELL at THIS candle's low
-                # (SLM trigger), not at ref_low and not one candle later.
+                # Break candle CLOSE arms a pending SLM SELL at THIS candle's
+                # low (not at ref_low). NO entry on this candle - the SLM
+                # fills only on a later bar reaching ccSellLow.
                 self.ccSellLow = bar.low
                 self.ccSellBreakHigh = bar.high
                 self.ccSellBar = bar.bar_index
                 self.ccSellSet = True
                 self.firstBreakDone = True
 
-        # Original post-break invalidation: while the SELL is still
-        # pending (not filled), ANY re-touch of ref_high cancels it and
-        # blocks the day. Once a position is open, the SL owns the exit.
+        # Post-break invalidation (vayren LiveTickFirstTouchEngine): while
+        # the SLM SELL is still pending (not filled), ANY re-touch of
+        # ref_high cancels it and blocks the day. This runs BEFORE the
+        # fill check below, so refHigh touched first always wins. Once a
+        # position is open, the SL owns the exit instead.
         if (
             past_ref
             and not is_new_day
             and self.firstBreakDone
             and not self.ccInvalidated
             and self.ccSellSet
-            and self.ccSellBar != bar.bar_index
+            and self.ccSellBar is not None
+            and bar.bar_index > self.ccSellBar
             and self.isIdle()
             and bar.high >= cast(float, self.refHigh)
         ):
@@ -519,17 +529,19 @@ class OBREngine:
             self.ccInvalidated = True
             self.dayDone = True
 
-        # Original v5.3.0 arms the SELL on the break candle itself - there
-        # is NO extra confirmation candle. The SLM trigger is the break
-        # candle low; MetaLabel is computed before this evaluation on the
-        # same closed bar, so the deferred-release race cannot occur.
+        # Pending SLM SELL fill (vayren LiveCandleBreakEngine + OrderEngine):
+        # the break candle only ARMS the trigger at ccSellLow; SHORT fills
+        # on a SUBSEQUENT bar (bar_index > ccSellBar) whose low reaches
+        # ccSellLow - never on the break candle itself. MetaLabel/exit-time/
+        # idle gating happens at the entry block below.
         sell_confirmed = (
             past_ref
             and not is_new_day
             and self.ccSellSet
             and self.ccSellLow is not None
             and self.ccSellBar is not None
-            and bar.bar_index == self.ccSellBar
+            and bar.bar_index > self.ccSellBar
+            and bar.low <= cast(float, self.ccSellLow)
             and not self.ccInvalidated
         )
         buy_confirmed = False  # SELL-only strategy
@@ -567,7 +579,7 @@ class OBREngine:
             self.sessionState = SESSION_STATE_FILTER_VALIDATION
 
         # -- LAYER 6 - APPROVAL ENGINE (MetaLabel C1/C4 Gate) --
-        meta_ok = getattr(self, "metaLabelPass", True)
+        meta_ok = getattr(self, "metaLabelPass", False)
         # SELL-only approval (original v5.3.0). MetaLabel FAIL or missing
         # data never approves a trade.
         allow_sell_approval = (
@@ -579,7 +591,7 @@ class OBREngine:
         final_approved_signal = SIGNAL_SELL if allow_sell_approval else SIGNAL_NONE
 
         # -- LAYER 7 - STATE MACHINE / EXECUTION ENGINE (ENTRY) --
-        # Pine executes entry on the SAME bar at the breakout level.
+        # SLM fill on a subsequent bar reaching ccSellLow (see sell_confirmed).
         if (
             in_date_range
             and not self.dayDone
@@ -903,7 +915,7 @@ class OBREngine:
         self.c1Low = None
         self.c4High = None
         self.c4Low = None
-        self.metaLabelPass = True
+        self.metaLabelPass = False
         self.candleCount = 0
         if current_date is not None:
             self.prev_date_key = current_date

@@ -547,7 +547,19 @@ def test_10_no_future_data_leakage_and_timeframe_enforcement() -> None:
 def test_11_obr_produces_plotevents_preserving_trading_signals() -> None:
     reset_strategy_registry()
     reg = get_strategy_registry()
-    bars = _make_30m_bars(days=2, timeframe="30m")
+    # Prev-day bar supplies prevDayClose (MetaLabel failsafe needs it).
+    prev_bar = Bar(
+        symbol="TEXRAIL",
+        open=100.0,
+        high=100.5,
+        low=99.5,
+        close=100.0,
+        volume=10_000,
+        timestamp="2026-01-02 15:15:00",
+        bar_size="30m",
+        source="sqlite",
+    )
+    bars = (prev_bar, *_make_30m_bars(days=2, timeframe="30m"))
 
     # Compare standard StrategyRuntime signals against MarketStrategyRuntime plots
     defn = reg.get("obr-c1c4")

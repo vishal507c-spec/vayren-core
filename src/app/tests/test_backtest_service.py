@@ -24,8 +24,9 @@ def _write_trend_db(path: Path, days: int = 60) -> None:
 
     C1 (09:15) and C4 (10:45) ranges exceed 0.35%/0.45% of the previous
     close; the 10:15 candle is the reference; 10:45 breaks ref_low without
-    breaking ref_high (DOWN break -> SLM SELL @ break low); 11:15 re-touches
-    ref_high (SL exit). This matches VAYREN OS v5.3.0 SELL-only OBR.
+    breaking ref_high (DOWN break -> pending SLM SELL @ break low, fills on
+    a LATER bar); 11:15 reaches the trigger below ref_high (fill); 11:45
+    re-touches ref_high (SL exit). This matches VAYREN OS v5.3.0 SELL-only OBR.
     """
     con = sqlite3.connect(str(path))
     con.execute(
@@ -64,7 +65,11 @@ def _write_trend_db(path: Path, days: int = 60) -> None:
             elif hm == "10:45":
                 o, h, lo, c = base, base + 0.6, base - 1.5, base - 1.0
             elif hm == "11:15":
-                o, h, lo, c = base - 1.0, base + 0.9, base - 1.6, base + 0.85
+                # Fills pending SLM (low <= trigger base-1.5), high stays below refHigh.
+                o, h, lo, c = base - 1.0, base + 0.7, base - 1.6, base - 1.55
+            elif hm == "11:45":
+                # SL exit: high re-touches refHigh (base+0.8) after the fill.
+                o, h, lo, c = base - 1.55, base + 0.9, base - 1.4, base + 0.85
             else:
                 o, h, lo, c = base, base + 0.2, base - 0.2, base
             rows.append((f"{day_label} {hm}:00", o, h, lo, c, 5000))

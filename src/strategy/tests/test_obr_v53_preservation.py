@@ -2,8 +2,9 @@
 
 Reference: attached ``vayren (2).py`` (VAYREN OS v5.3.0).
 Covers the snapshot/day-reset bug (C1 capture), SELL-only execution,
-break-candle-low immediate entry (no extra confirmation candle),
-MetaLabel PASS/FAIL gating, ref_high invalidation, and original constants.
+break-candle-armed pending SLM fill on a subsequent bar (no same-bar fill),
+MetaLabel PASS/FAIL gating (failsafe on missing data), ref_high
+invalidation, and original constants.
 """
 
 from __future__ import annotations
@@ -17,7 +18,10 @@ from market import Bar
 from strategy.language.compiler import compile_strategy
 from strategy.models.parameters import StrategyParameters
 from strategy.models.state import StrategyState
+from strategy.obr_c1c4_engine import Bar as EngineBar
+from strategy.obr_c1c4_engine import OBREngine
 from strategy.obr_c1c4_engine import Strategy as ObrC1C4Strategy
+from strategy.obr_c1c4_engine import StrategyConfig as EngineConfig
 from strategy.obr_source import OBR_C1C4_SOURCE
 from strategy.registry import OBR_C1C4_SPECS, OBR_C1C4_SYMBOLS
 from strategy.runtime import BarView
@@ -103,19 +107,56 @@ def test_c1_captured_even_when_day_preseeded_by_snapshot():
     assert eng.c1High == pytest.approx(101.0)
     assert eng.c1Low == pytest.approx(99.0)
     assert eng.metaLabelPass is True
-    assert any(ts.startswith("2026-11-23 10:45") for ts, _ in signals)
+    # Pending SLM armed on the 10:45 break candle fills on the NEXT bar.
+    assert any(ts.startswith("2026-11-23 11:15") for ts, _ in signals)
 
 
-def test_sell_only_break_candle_low_entry_no_confirmation_candle():
+def test_break_candle_arms_pending_sell_without_same_bar_entry():
+    """(1) Break candle only arms the pending SLM SELL - no fill on itself."""
+    logic = _logic()
+    eng = cast(ObrC1C4Strategy, logic).engine
+    signals = _feed(logic, _day_bars()[:-1])  # through the 10:45 break candle
+    assert eng.ccSellSet is True
+    assert eng.ccSellLow == pytest.approx(98.5)  # break candle low = SLM trigger
+    assert eng.ccSellBar == 4
+    assert eng.firstBreakDone is True
+    assert eng.ccInvalidated is False
+    assert eng.isIdle()
+    assert eng.entryEventNow is False
+    assert not any(ts.startswith("2026-11-23") for ts, _ in signals)
+
+
+def test_subsequent_bar_hitting_cc_sell_low_fills_short_at_trigger():
+    """(2) A later bar with low <= ccSellLow fills SHORT at the trigger."""
     logic = _logic()
     signals = _feed(logic, _day_bars())
+    eng = cast(ObrC1C4Strategy, logic).engine
     today = [(ts, s) for ts, s in signals if ts.startswith("2026-11-23")]
     assert len(today) == 1
     ts, sig = today[0]
-    assert ts == "2026-11-23 10:45:00"  # break candle itself, not 11:15
+    assert ts == "2026-11-23 11:15:00"  # subsequent bar, NOT the break candle
     assert str(sig.kind).endswith("SELL")
-    assert sig.price == pytest.approx(98.5)  # break candle low = SLM trigger
+    assert sig.price == pytest.approx(98.5)  # ccSellLow via _sell_entry_price
     assert sig.stop_loss == pytest.approx(100.8)  # reference high
+    assert eng.isShort()
+    assert eng.entryPrice == pytest.approx(98.5)
+    assert eng.slPrice == pytest.approx(100.8)
+
+
+def test_post_break_ref_high_touch_before_fill_cancels_pending_sell():
+    """(3) high >= refHigh is checked BEFORE the fill: a bar hitting BOTH
+    refHigh (exactly) and ccSellLow cancels the pending SELL, no entry."""
+    logic = _logic()
+    eng = cast(ObrC1C4Strategy, logic).engine
+    bars = _day_bars()
+    bars[-1] = _bar("2026-11-23 11:15:00", 99.0, 100.8, 98.0, 99.5)  # both touches
+    signals = _feed(logic, bars)
+    assert not any(ts.startswith("2026-11-23") for ts, _ in signals)
+    assert eng.ccSellSet is False
+    assert eng.ccInvalidated is True
+    assert eng.dayDone is True
+    assert eng.isIdle()
+    assert eng.entryEventNow is False
 
 
 def test_metalabel_fail_blocks_signal():
@@ -123,6 +164,47 @@ def test_metalabel_fail_blocks_signal():
     signals = _feed(logic, _day_bars(c1_high=100.1, c1_low=99.9))
     assert cast(ObrC1C4Strategy, logic).engine.metaLabelPass is False
     assert not any(ts.startswith("2026-11-23") for ts, _ in signals)
+
+
+def test_missing_prev_day_close_fails_metalabel_and_blocks_entry():
+    """(4a) No previous-day bar -> prevDayClose missing -> FAILSAFE False."""
+    logic = _logic()
+    eng = cast(ObrC1C4Strategy, logic).engine
+    signals = _feed(logic, _day_bars()[1:])  # drop the prev-day bar
+    assert eng.prevDayClose is None
+    assert eng.metaLabelPass is False
+    assert eng.isIdle()
+    assert not any(ts.startswith("2026-11-23") for ts, _ in signals)
+
+
+def test_missing_c1_or_c4_fails_metalabel_and_blocks_entry():
+    """(4b) C4 not yet computed stays False; missing C1 at C4 -> FAILSAFE."""
+    eng = OBREngine(EngineConfig())
+    day = date(2026, 11, 23)
+    bars = [
+        EngineBar(0, "2026-11-20 15:15:00", 100.0, 100.5, 99.5, 100.0, 1000.0, date(2026, 11, 20)),
+        EngineBar(1, "2026-11-23 09:15:00", 100.0, 101.0, 99.0, 100.0, 1000.0, day),  # C1
+        EngineBar(2, "2026-11-23 09:45:00", 100.0, 100.5, 99.5, 100.0, 1000.0, day),
+        EngineBar(3, "2026-11-23 10:15:00", 100.0, 100.8, 99.2, 100.0, 1000.0, day),  # REF
+    ]
+    for b in bars:
+        eng.process_bar(b)
+    # C4 (candleCount==3) not computed yet -> must NOT approve.
+    assert eng.metaLabelPass is False
+    # Simulate C1 data lost before the C4 bar (incomplete feed).
+    eng.c1High = None
+    eng.c1Low = None
+    eng.process_bar(
+        EngineBar(4, "2026-11-23 10:45:00", 100.0, 100.6, 98.5, 99.0, 1000.0, day)
+    )  # C4 + break candle (arms pending)
+    assert eng.metaLabelPass is False
+    assert eng.ccSellSet is True
+    eng.process_bar(
+        EngineBar(5, "2026-11-23 11:15:00", 99.0, 100.0, 98.0, 99.5, 1000.0, day)
+    )  # low <= ccSellLow, but MetaLabel FAIL blocks the fill
+    assert eng.metaLabelPass is False
+    assert eng.isIdle()
+    assert eng.entryEventNow is False
 
 
 def test_up_touch_blocks_day_no_long_entry():
@@ -143,7 +225,7 @@ def test_ref_high_after_entry_triggers_sl_exit_not_new_entry():
     eng = cast(ObrC1C4Strategy, logic).engine
     assert eng.dayDone is True
     assert len(eng.trades) >= 1  # SL exit recorded by the engine
-    # exactly one SELL entry candidate (the break candle); no re-entry
+    # exactly one SELL entry (the pending fill bar); no re-entry
     assert (
         sum(1 for ts, s in signals if ts.startswith("2026-11-23") and str(s.kind).endswith("SELL"))
         == 1

@@ -8,7 +8,9 @@ configured OBR C1C4 symbols through real ``ObrC1C4Strategy`` + ``LiveSession`` +
   OBR C1C4 v5.3 rules (SELL-only, MetaLabel, Ref High SL), and uncapped risk policy.
 - Verifies NSE:IFCI (qty=1), NSE:SAGILITY (qty=2), and NSE:VIKRAN (qty=2) SELL entries ->
   canonical BUY SL-M -> WS ack -> EOD 15:15 sweep -> SL cancelled & reconciliation CLEAN.
-- Verifies NSE:ZEEL same-bar suppression, 6 budget-blocked signals (incl. NSE:NOCIL),
+- Verifies NSE:ZEEL deferred SLM fill (arms 10:45, fills 11:45; no same-bar
+  round trip), 5 budget-blocked signals (incl. NSE:NOCIL; AVANTIFEED's pending
+  SLM is invalidated by a ref-high touch before it ever fills),
   12 no-signal symbols, and non-regression against max_order_qty=1.0 coupling.
 - Verifies mid-day restart recovery & explicit operator consent gate (never auto-arms).
 """
@@ -680,6 +682,7 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
         "NSE:IFCI-EQ": "NSE:IFCI",
         "NSE:SAGILITY-EQ": "NSE:SAGILITY",
         "NSE:VIKRAN-EQ": "NSE:VIKRAN",
+        "NSE:ZEEL-EQ": "NSE:ZEEL",
     }
     for bar_idx in range(13):
         now = time.time()
@@ -720,8 +723,18 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
         r["symbol"]: r for r in transport.placed_payloads if int(r.get("side", 0)) == -1
     }
     sls_by_sym = {r["symbol"]: r for r in transport.placed_payloads if int(r.get("type", 0)) == 3}
-    assert set(entries_by_sym.keys()) == {"NSE:IFCI-EQ", "NSE:SAGILITY-EQ", "NSE:VIKRAN-EQ"}
-    assert set(sls_by_sym.keys()) == {"NSE:IFCI-EQ", "NSE:SAGILITY-EQ", "NSE:VIKRAN-EQ"}
+    assert set(entries_by_sym.keys()) == {
+        "NSE:IFCI-EQ",
+        "NSE:SAGILITY-EQ",
+        "NSE:VIKRAN-EQ",
+        "NSE:ZEEL-EQ",
+    }
+    assert set(sls_by_sym.keys()) == {
+        "NSE:IFCI-EQ",
+        "NSE:SAGILITY-EQ",
+        "NSE:VIKRAN-EQ",
+        "NSE:ZEEL-EQ",
+    }
 
     assert entries_by_sym["NSE:IFCI-EQ"]["qty"] == 1
     assert entries_by_sym["NSE:IFCI-EQ"]["limitPrice"] == 57.8
@@ -736,7 +749,13 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
     assert sls_by_sym["NSE:VIKRAN-EQ"]["qty"] == 2
     assert sls_by_sym["NSE:VIKRAN-EQ"]["stopPrice"] == 49.77
 
-    for csym in ("NSE:IFCI", "NSE:SAGILITY", "NSE:VIKRAN"):
+    # ZEEL: budget 1.0296 / (66.17 - 65.75) = 2.45 -> qty 2, trigger = break low.
+    assert entries_by_sym["NSE:ZEEL-EQ"]["qty"] == 2
+    assert entries_by_sym["NSE:ZEEL-EQ"]["limitPrice"] == 65.75
+    assert sls_by_sym["NSE:ZEEL-EQ"]["qty"] == 2
+    assert sls_by_sym["NSE:ZEEL-EQ"]["stopPrice"] == 66.17
+
+    for csym in ("NSE:IFCI", "NSE:SAGILITY", "NSE:VIKRAN", "NSE:ZEEL"):
         kinds = _journal_kinds(sessions[csym])
         assert "SIGNAL_GENERATED" in kinds, csym
         assert "RISK_VALIDATED" in kinds, csym
@@ -751,11 +770,12 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
         recon = sess.reconcile_now()
         assert not recon.blocks_live, f"{sym} blocked reconciliation: {recon.verdict().reasons}"
 
-    # 3. Six signals blocked by ₹1.0296 per-trade budget at ₹171.60 available funds
+    # 3. Five signals blocked by ₹1.0296 per-trade budget at ₹171.60 available funds
+    # (AVANTIFEED is NOT one of them any more: its pending SLM never fills -
+    # a later bar touches ref_high first and invalidates it, see section 4.)
     for sym in (
         "NSE:RAILTEL",
         "NSE:CRAMC",
-        "NSE:AVANTIFEED",
         "NSE:DREDGECORP",
         "NSE:KAYNES",
         "NSE:NOCIL",
@@ -767,8 +787,14 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
         ]
         assert denied and ["RISK_BUDGET_TOO_SMALL_FOR_ONE_SHARE"] in denied, sym
 
-    # 4. ZEEL suppressed by original strategy both_same_bar=True (H=66.17 == SL, L=65.75 < RefL)
-    assert "SIGNAL_GENERATED" not in _journal_kinds(sessions["NSE:ZEEL"])
+    # 4. ZEEL deferred fill: 10:45 break arms SLM @ 65.75 (H=66.17 == RefH does
+    # NOT break it: break needs H > RefH); 11:15 low 65.77 misses the trigger;
+    # 11:45 low 65.65 fills - no same-bar entry+SL round trip is suppressed
+    # because the entry itself is deferred to a subsequent bar.
+    assert "SIGNAL_GENERATED" in _journal_kinds(sessions["NSE:ZEEL"])
+    # AVANTIFEED: pending SLM armed on the break candle, then a subsequent bar
+    # touches ref_high before any bar reaches the trigger -> cancelled, no signal.
+    assert "SIGNAL_GENERATED" not in _journal_kinds(sessions["NSE:AVANTIFEED"])
 
     # 5. Remaining 12 symbols produce zero signals and zero orders
     for sym in (
@@ -787,7 +813,7 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
     ):
         assert "SIGNAL_GENERATED" not in _journal_kinds(sessions[sym]), sym
 
-    # 6. 15:15 IST candle triggers OBR time-exit for all 3 open shorts -> flatten & cancel SL
+    # 6. 15:15 IST candle triggers OBR time-exit for all 4 open shorts -> flatten & cancel SL
     now = time.time()
     for sym in _SYMBOLS:
         feeds[sym].feed(bars[sym][13])
@@ -797,10 +823,16 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
         for r in transport.placed_payloads
         if int(r.get("type", 0)) in (1, 2) and int(r.get("side", 0)) == 1
     }
-    assert set(exit_reqs.keys()) == {"NSE:IFCI-EQ", "NSE:SAGILITY-EQ", "NSE:VIKRAN-EQ"}
+    assert set(exit_reqs.keys()) == {
+        "NSE:IFCI-EQ",
+        "NSE:SAGILITY-EQ",
+        "NSE:VIKRAN-EQ",
+        "NSE:ZEEL-EQ",
+    }
     assert exit_reqs["NSE:IFCI-EQ"]["qty"] == 1
     assert exit_reqs["NSE:SAGILITY-EQ"]["qty"] == 2
     assert exit_reqs["NSE:VIKRAN-EQ"]["qty"] == 2
+    assert exit_reqs["NSE:ZEEL-EQ"]["qty"] == 2
 
     sl_oids = {str(r["id"]) for r in transport.order_book if int(r.get("type", 0)) == 3}
     for row in list(transport.order_book):
@@ -814,7 +846,7 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
             )
             sessions[csym].step(time.time())
     assert sl_oids.issubset(set(transport.cancelled_ids))
-    for csym in ("NSE:IFCI", "NSE:SAGILITY", "NSE:VIKRAN"):
+    for csym in ("NSE:IFCI", "NSE:SAGILITY", "NSE:VIKRAN", "NSE:ZEEL"):
         assert sessions[csym].ledger.position(csym).flat
         assert sessions[csym]._stop_protection == {}
         assert "SL_CLEARED" in _journal_kinds(sessions[csym])

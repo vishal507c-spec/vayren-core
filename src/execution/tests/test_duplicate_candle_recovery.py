@@ -520,10 +520,10 @@ def test_recovery_idempotence_multiple_runs() -> None:
 
 
 def test_obrengine_c1c4_breakout_and_confirmation_signal() -> None:
-    """Original v5.3.0: SELL-only, armed on the break candle itself.
+    """Original v5.3.0: SELL-only, pending SLM armed on the break candle.
 
-    The SLM trigger is the break candle LOW (not ref_low, not a later
-    confirmation candle). Stop is the reference high.
+    The break candle only arms the trigger (its LOW); the fill happens on
+    a subsequent bar reaching that low. Stop is the reference high.
     """
     driver = _create_obr_driver("NSE:DAMCAPITAL")
     ctx = driver.context
@@ -545,20 +545,21 @@ def test_obrengine_c1c4_breakout_and_confirmation_signal() -> None:
     # C4: DOWN break candle (Low 101 < refLow 103, High 107 <= refHigh 108)
     c4 = _make_bar("NSE:DAMCAPITAL", "2026-11-05 10:45:00", 107, 107, 101, 102)
     sig4 = driver.on_candle(_make_candle_event(c4, seq=4))
-    assert sig4 is not None  # armed immediately on the break candle
-    assert sig4.symbol == "NSE:DAMCAPITAL"
-    assert sig4.side == "SELL"
-    assert sig4.price == 101.0  # break candle low = SLM trigger
-    assert sig4.stop_loss == 108.0  # reference high
+    assert sig4 is None  # break candle only ARMS the pending SLM - no same-bar fill
     assert eng.firstBreakDone is True
     assert eng.ccSellSet is True
     assert eng.ccSellLow == 101.0
     assert eng.ccInvalidated is False
+    assert eng.entryEventNow is False
 
-    # C5: no new entry signal (one trade per day; SL owns any exit)
+    # C5: low 100 <= ccSellLow 101 (high 107 < refHigh 108) -> SLM fills here
     c5 = _make_bar("NSE:DAMCAPITAL", "2026-11-05 11:15:00", 102, 107, 100, 103)
     sig5 = driver.on_candle(_make_candle_event(c5, seq=5))
-    assert sig5 is None or sig5.side != "SELL"
+    assert sig5 is not None
+    assert sig5.symbol == "NSE:DAMCAPITAL"
+    assert sig5.side == "SELL"
+    assert sig5.price == 101.0  # break candle low = SLM trigger
+    assert sig5.stop_loss == 108.0  # reference high
     assert eng.ccInvalidated is False
 
 
