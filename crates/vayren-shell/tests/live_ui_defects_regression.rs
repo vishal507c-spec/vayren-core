@@ -224,7 +224,7 @@ fn test_broker_status_consistent_in_top_card_and_duplicate_card_removed() {
 fn test_defect_1_watchlist_header_and_data_row_alignment() {
     let src = include_str!("../ui/live.slint");
     assert!(
-        src.contains("Text { width: 12px; text: \"\"; color: VayrenPalette.muted; font-size: 10px; font-weight: 700; }"),
+        src.contains("Text { width: 12px; text: \"\"; color: VayrenPalette.live-ink-soft; font-size: 10px; font-weight: 700; }"),
         "Watchlist header column 1 must be exactly 12px wide"
     );
     assert!(

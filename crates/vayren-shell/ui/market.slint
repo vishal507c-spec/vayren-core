@@ -3656,7 +3656,7 @@ export component MarketScreen inherits Rectangle {
                             // horizontal price crosshair line (shown only when cursor is inside Price plot)
                             if root.has-hover && root.cross-visible && !root.hover-in-volume: Rectangle {
                                 x: 0px;
-                                y: root.hover-y * plot.grid-h - 0.5px;
+                                y: 0px;
                                 width: plot.width;
                                 height: plot.height;
                                 // ONE coordinate authority: the pointer handler maps

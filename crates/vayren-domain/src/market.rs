@@ -4294,6 +4294,14 @@ fn now_epoch_ms() -> i64 {
 /// while a live session is forming candles (`live_is_active`) and the close
 /// is still ahead — stale or unparseable stamps hide the pill honestly.
 fn countdown_at(state: &MarketState, now_ms: i64) -> (String, bool, bool) {
+    // Session-aware authority first (live MM:SS plus CLOSED/OFFLINE/STALE/
+    // UNVERIFIED states). The cheap tiers call this free wrapper; when the
+    // session metadata is absent but a live forming bar exists, fall back
+    // to the bar-clock computation so the pill still stacks under the LTP.
+    let (visible, text, live) = state.countdown_at(now_ms);
+    if visible {
+        return (text, visible, live);
+    }
     let live = state.live_is_active;
     let Some(last) = state.bars.last() else {
         return (String::new(), false, live);
@@ -4887,7 +4895,8 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         } else {
             0.035
         };
-        let ltp_pad_down = if countdown_visible { 0.085 } else { 0.032 };
+        let _ltp_pad_down = if countdown_visible { 0.085 } else { 0.032 };
+        #[derive(Clone)]
         struct ClusteredRay {
             pos: f32,
             base_label: String,
@@ -4897,19 +4906,18 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         let mut clusters: Vec<ClusteredRay> = Vec::new();
         for c in raw {
             let clamped_pos = c.pos.clamp(0.0, 1.0);
-            if total_candidates > 1
-                && has_last_price
-                && clamped_pos >= last_price_pos - 0.032
-                && clamped_pos <= last_price_pos + ltp_pad_down
-            {
-                continue;
-            }
+            // Near-LTP rays are no longer dropped here: the pill placement
+            // below stacks them clear of the LTP badge (spacing-resolved),
+            // keeping every REF level visible instead of silently losing it.
+            // Cluster only near-identical slots (sub-pill duplicates); rays
+            // merely close to each other stay separate entries and are
+            // spacing-resolved by the pill placement below.
             if let Some(existing) = clusters
                 .iter_mut()
-                .find(|cl| (cl.pos - clamped_pos).abs() < min_gap)
+                .find(|cl| (cl.pos - clamped_pos).abs() < min_gap * 0.1)
             {
                 existing.count += 1;
-            } else if clusters.len() < 6 {
+            } else {
                 clusters.push(ClusteredRay {
                     pos: clamped_pos,
                     base_label: c.label,
@@ -4917,6 +4925,23 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                     count: 1,
                 });
             }
+        }
+        // Cap at 6 tags, but clustered entries (summarising several rays)
+        // keep priority over singletons so a (+N) summary is never the
+        // entry silently dropped by the cap.
+        if clusters.len() > 6 {
+            let mut selected: Vec<ClusteredRay> = Vec::new();
+            for cl in clusters.iter().filter(|c| c.count > 1) {
+                if selected.len() < 6 {
+                    selected.push(cl.clone());
+                }
+            }
+            for cl in clusters.iter().filter(|c| c.count == 1) {
+                if selected.len() < 6 {
+                    selected.push(cl.clone());
+                }
+            }
+            clusters = selected;
         }
         clusters.sort_by(|a, b| {
             a.pos
