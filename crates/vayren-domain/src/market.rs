@@ -372,6 +372,12 @@ pub enum MarketStatus {
 pub enum MarketAction {
     PanelToggle,
     SelectSymbol(String),
+    /// Keyboard navigation: previous symbol in the visible
+    /// (filtered + sorted) watchlist, clamped at the first row.
+    SelectPrevSymbol,
+    /// Keyboard navigation: next symbol in the visible
+    /// (filtered + sorted) watchlist, clamped at the last row.
+    SelectNextSymbol,
     SelectTimeframe(String),
     SetFilter(String),
     SortAsc,
@@ -1226,6 +1232,48 @@ impl MarketState {
         result
     }
 
+    /// Shared selection mutation for mouse clicks and keyboard stepping:
+    /// header changes now, previous bars stay marked stale until the
+    /// snapshot lands, transient chart state is dropped immediately.
+    fn apply_select_symbol(&mut self, symbol: String) -> bool {
+        if self.selected_symbol != symbol {
+            self.bars_stale = !self.bars.is_empty();
+            self.hover = None;
+            self.price_manual = None;
+            self.drag_origin = None;
+            self.price_drag_active = false;
+            self.cached_price_range.set(None);
+        }
+        self.selected_symbol = symbol;
+        true
+    }
+
+    /// Neighbor of the current symbol in the visible (filtered + sorted)
+    /// watchlist, clamped at both ends. When the current symbol is not in
+    /// the visible list (filtered out), Down lands on the first row and
+    /// Up on the last. `None` means no movement (empty list or clamped).
+    fn step_symbol(&self, delta: i32) -> Option<String> {
+        let rows = self.listed_symbols();
+        if rows.is_empty() {
+            return None;
+        }
+        let current = normalize_watch_symbol(&self.selected_symbol);
+        match rows
+            .iter()
+            .position(|s| normalize_watch_symbol(&s.symbol) == current)
+        {
+            Some(idx) => {
+                let next = (idx as i32 + delta).clamp(0, rows.len() as i32 - 1) as usize;
+                (next != idx).then(|| rows[next].symbol.clone())
+            }
+            None => Some(
+                if delta > 0 { rows.first() } else { rows.last() }?
+                    .symbol
+                    .clone(),
+            ),
+        }
+    }
+
     /// Apply one explicit UI action. Returns false when the action names
     /// something unknown (never invents state for it).
     pub fn apply(&mut self, action: MarketAction) -> bool {
@@ -1234,23 +1282,15 @@ impl MarketState {
                 self.panel_visible = !self.panel_visible;
                 true
             }
-            MarketAction::SelectSymbol(symbol) => {
-                if self.selected_symbol != symbol {
-                    // The header changes now; the bars still belong to the
-                    // previous series until the snapshot lands. Mark them
-                    // stale and drop transient chart state immediately so no
-                    // old crosshair / manual price scale leaks into the new
-                    // symbol's layout.
-                    self.bars_stale = !self.bars.is_empty();
-                    self.hover = None;
-                    self.price_manual = None;
-                    self.drag_origin = None;
-                    self.price_drag_active = false;
-                    self.cached_price_range.set(None);
-                }
-                self.selected_symbol = symbol;
-                true
-            }
+            MarketAction::SelectSymbol(symbol) => self.apply_select_symbol(symbol),
+            MarketAction::SelectPrevSymbol => match self.step_symbol(-1) {
+                Some(symbol) => self.apply_select_symbol(symbol),
+                None => false,
+            },
+            MarketAction::SelectNextSymbol => match self.step_symbol(1) {
+                Some(symbol) => self.apply_select_symbol(symbol),
+                None => false,
+            },
             MarketAction::SelectTimeframe(timeframe) => {
                 if self.timeframes.iter().any(|t| t == &timeframe) {
                     if self.timeframe != timeframe {
@@ -2301,6 +2341,8 @@ impl MarketState {
         let backend_owned = matches!(
             action,
             MarketAction::SelectSymbol(_)
+                | MarketAction::SelectPrevSymbol
+                | MarketAction::SelectNextSymbol
                 | MarketAction::SelectTimeframe(_)
                 | MarketAction::AddWatchlist
                 | MarketAction::RemoveWatchlist
@@ -3486,6 +3528,9 @@ pub struct MarketView {
     pub live_badge_tone: i32,
     pub live_detail_message: String,
     pub watch_rows: Vec<WatchRow>,
+    /// Index of the selected row inside `watch_rows` (-1 when the current
+    /// selection is filtered out / no rows): drives watchlist auto-scroll.
+    pub watch_selected_index: i32,
     pub watchlists: Vec<String>,
     pub custom_watchlists: Vec<String>,
     pub watchlist_name: String,
@@ -4487,6 +4532,11 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             })
             .collect()
     };
+    let watch_selected_index = watch_rows
+        .iter()
+        .position(|r| r.selected)
+        .map(|i| i as i32)
+        .unwrap_or(-1);
     let custom_watchlists = if viewport_only {
         Vec::new()
     } else {
@@ -5795,6 +5845,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         live_badge_tone: state.live_badge_tone,
         live_detail_message: state.live_detail_message.clone(),
         watch_rows,
+        watch_selected_index,
         watchlists: state.watchlists.clone(),
         custom_watchlists,
         watchlist_name: state.active_watchlist.clone(),
@@ -8192,6 +8243,109 @@ mod tests {
         assert!(!st.panel_visible);
         let v = project(&st);
         assert!(!v.panel_visible);
+    }
+
+    fn watch_entries(names: &[&str]) -> Vec<WatchEntry> {
+        names
+            .iter()
+            .map(|s| WatchEntry {
+                symbol: (*s).to_string(),
+                price: Some(1.0),
+                change_pct: Some(0.0),
+                trend: vec![1.0],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arrow_selection_steps_listed_order_and_clamps_at_ends() {
+        let mut st = MarketState::default();
+        st.symbols = watch_entries(&["AAA", "ABC", "BBB", "CCC"]);
+        st.selected_symbol = "BBB".to_string();
+        assert!(st.apply(MarketAction::SelectNextSymbol));
+        assert_eq!(st.selected_symbol, "CCC");
+        assert!(
+            !st.apply(MarketAction::SelectNextSymbol),
+            "clamped at last row"
+        );
+        assert_eq!(st.selected_symbol, "CCC");
+        assert!(st.apply(MarketAction::SelectPrevSymbol));
+        assert_eq!(st.selected_symbol, "BBB");
+        assert!(st.apply(MarketAction::SelectPrevSymbol));
+        assert_eq!(st.selected_symbol, "ABC");
+        assert!(st.apply(MarketAction::SelectPrevSymbol));
+        assert_eq!(st.selected_symbol, "AAA");
+        assert!(
+            !st.apply(MarketAction::SelectPrevSymbol),
+            "clamped at first row"
+        );
+        assert_eq!(st.selected_symbol, "AAA");
+    }
+
+    #[test]
+    fn arrow_selection_respects_filter_and_sort() {
+        let mut st = MarketState::default();
+        st.symbols = watch_entries(&["AAA", "ABC", "BBB", "CCC"]);
+        // Filter "B" leaves [ABC, BBB] visible; stepping stays inside it.
+        assert!(st.apply(MarketAction::SetFilter("B".to_string())));
+        st.selected_symbol = "ABC".to_string();
+        assert!(st.apply(MarketAction::SelectNextSymbol));
+        assert_eq!(st.selected_symbol, "BBB");
+        assert!(!st.apply(MarketAction::SelectNextSymbol));
+        // Descending sort reverses the walk direction.
+        assert!(st.apply(MarketAction::SetFilter(String::new())));
+        assert!(st.apply(MarketAction::SortDesc));
+        st.selected_symbol = "BBB".to_string();
+        assert!(st.apply(MarketAction::SelectNextSymbol));
+        assert_eq!(st.selected_symbol, "ABC");
+        assert!(st.apply(MarketAction::SelectPrevSymbol));
+        assert_eq!(st.selected_symbol, "BBB");
+    }
+
+    #[test]
+    fn arrow_selection_when_current_filtered_out_and_empty_list() {
+        let mut st = MarketState::default();
+        st.symbols = watch_entries(&["AAA", "ABC", "BBB", "CCC"]);
+        assert!(st.apply(MarketAction::SetFilter("A".to_string())));
+        st.selected_symbol = "CCC".to_string(); // filtered out of [AAA, ABC]
+        assert!(st.apply(MarketAction::SelectNextSymbol));
+        assert_eq!(
+            st.selected_symbol, "AAA",
+            "Down lands on the first visible row"
+        );
+        st.selected_symbol = "CCC".to_string();
+        assert!(st.apply(MarketAction::SelectPrevSymbol));
+        assert_eq!(
+            st.selected_symbol, "ABC",
+            "Up lands on the last visible row"
+        );
+
+        let mut empty = MarketState::default();
+        empty.selected_symbol = "AAA".to_string();
+        assert!(!empty.apply(MarketAction::SelectNextSymbol));
+        assert!(!empty.apply(MarketAction::SelectPrevSymbol));
+        assert_eq!(empty.selected_symbol, "AAA");
+    }
+
+    #[test]
+    fn arrow_selection_rapid_taps_land_on_latest() {
+        let mut st = MarketState::default();
+        st.symbols = watch_entries(&["AAA", "ABC", "BBB", "CCC"]);
+        st.set_bars("AAA", "15m", "NSE", bars(10));
+        st.selected_symbol = "AAA".to_string();
+        // Rapid taps apply sequentially; the final tap wins, exactly like
+        // rapid mouse clicks through the same selection mutation.
+        for action in [
+            MarketAction::SelectNextSymbol,
+            MarketAction::SelectNextSymbol,
+            MarketAction::SelectNextSymbol,
+            MarketAction::SelectPrevSymbol,
+            MarketAction::SelectNextSymbol,
+        ] {
+            assert!(st.apply(action));
+        }
+        assert_eq!(st.selected_symbol, "CCC");
+        assert!(st.bars_stale, "selection mutation marks prior bars stale");
     }
 
     #[test]
