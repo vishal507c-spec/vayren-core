@@ -1,0 +1,33 @@
+# VAYREN daily startup — systemd timer (EC2, Asia/Kolkata).
+#
+# Install: copy to /etc/systemd/system/vayren-daily-startup.timer, then
+#   systemctl daemon-reload && systemctl enable --now vayren-daily-startup.timer
+#   systemctl list-timers vayren-daily-startup.timer
+#
+# Fires every day (the worker calendar-gates trading days):
+#   08:45 IST  infrastructure health check
+#   08:50 IST  FYERS authentication verification / renewal
+#   08:55 IST  broker + engine readiness verification
+#   09:00 IST  scheduled LIVE engine startup (only with the persistent
+#              auto-start preference enabled; manual STOP/DISARM wins)
+#   09:15 IST  verify market-open feed + engine readiness
+#
+# Persistent=true: a fire missed while EC2 was down (e.g. reboot) runs on
+# boot; the worker resumes the phase appropriate to the IST clock and the
+# per-session dedupe guarantees each phase executes at most once.
+
+[Unit]
+Description=VAYREN daily startup phases (08:45-09:15 Asia/Kolkata)
+
+[Timer]
+OnCalendar=*-*-* 08:45:00 Asia/Kolkata
+OnCalendar=*-*-* 08:50:00 Asia/Kolkata
+OnCalendar=*-*-* 08:55:00 Asia/Kolkata
+OnCalendar=*-*-* 09:00:00 Asia/Kolkata
+OnCalendar=*-*-* 09:15:00 Asia/Kolkata
+Persistent=true
+AccuracySec=30s
+Unit=vayren-daily-startup.service
+
+[Install]
+WantedBy=timers.target

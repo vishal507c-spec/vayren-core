@@ -10,9 +10,13 @@ Credential values are never logged and never included in exception messages.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
+import os
+import stat
 import sys
+import tempfile
 from ctypes import wintypes
 from pathlib import Path
 from typing import Protocol
@@ -51,8 +55,33 @@ class FileCredentialStore:
         return self._dir / f"{safe}.json"
 
     def save(self, service: str, values: dict[str, str]) -> None:
+        """Atomically replace the credential file (tempfile + fsync + os.replace).
+
+        A crash mid-write must never corrupt the stored token/config: the
+        previous file survives until the fully-written replacement is in
+        place. The replaced file is tightened to owner-only (0600) on POSIX
+        so secrets never depend on the process umask.
+        """
         self._dir.mkdir(parents=True, exist_ok=True)
-        self._path(service).write_text(json.dumps(values), encoding="utf-8")
+        path = self._path(service)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(self._dir))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(values))
+                handle.flush()
+                os.fsync(handle.fileno())
+            if sys.platform != "win32":
+                with contextlib.suppress(OSError):
+                    tmp_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            os.replace(tmp_path, path)
+            if sys.platform != "win32":
+                with contextlib.suppress(OSError):
+                    path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        finally:
+            if tmp_path.exists():
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
 
     def load(self, service: str) -> dict[str, str] | None:
         path = self._path(service)

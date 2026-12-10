@@ -1,0 +1,35 @@
+# VAYREN daily startup — systemd oneshot worker (EC2).
+#
+# Install: copy to /etc/systemd/system/vayren-daily-startup.service, then
+#   systemctl daemon-reload
+# The companion timer (vayren-daily-startup.timer) fires this at
+# 08:45 / 08:50 / 08:55 / 09:00 / 09:15 Asia/Kolkata on EVERY day; the
+# worker itself skips weekends, exchange holidays and excluded sessions
+# using the existing exchange calendar, so no trading-day logic lives in
+# systemd.
+#
+# This unit NEVER restarts vayren-remote and never talks to the broker
+# directly. It publishes one request file under the data dir; the running
+# gateway (sole owner of BrokerManager + LiveTradingService) executes the
+# phase and writes the result the worker waits for (bounded).
+
+[Unit]
+Description=VAYREN daily startup phases (EC2 timer worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/vayren-core
+ExecStart=/home/ubuntu/vayren-core/.venv/bin/python -m app.lifecycle.daily_startup --data-dir /home/ubuntu/.vayren/data --strategy-dir /home/ubuntu/.vayren/strategies
+TimeoutStartSec=900
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=false
+ReadWritePaths=/home/ubuntu/.vayren
+
+[Install]
+WantedBy=multi-user.target

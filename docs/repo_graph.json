@@ -221,7 +221,8 @@
       "from": "src/app/lifecycle",
       "kind": "actual",
       "sources": [
-        "src/app/lifecycle/candle_collector.py"
+        "src/app/lifecycle/candle_collector.py",
+        "src/app/lifecycle/daily_startup.py"
       ],
       "to": "src/app/services"
     },
@@ -335,6 +336,7 @@
       "sources": [
         "src/app/services/broker_manager.py",
         "src/app/services/broker_selection_service.py",
+        "src/app/services/daily_startup_service.py",
         "src/app/services/live_market_candle_service.py"
       ],
       "to": "src/broker/common"
@@ -345,6 +347,7 @@
       "sources": [
         "src/app/services/broker_manager.py",
         "src/app/services/broker_selection_service.py",
+        "src/app/services/daily_startup_service.py",
         "src/app/services/eligibility.py",
         "src/app/services/live_trading_service.py",
         "src/app/services/market_data_service.py"
@@ -369,6 +372,7 @@
         "src/app/services/candle_reconciliation_service.py",
         "src/app/services/candle_sync_client_service.py",
         "src/app/services/candle_sync_service.py",
+        "src/app/services/daily_startup_service.py",
         "src/app/services/ec2_candle_buffer_service.py",
         "src/app/services/historical_download_service.py",
         "src/app/services/live_market_candle_service.py",
@@ -1499,7 +1503,7 @@
       "to": "src/core/native"
     }
   ],
-  "entity_count": 8149,
+  "entity_count": 8214,
   "files": [
     {
       "domain": "CORE",
@@ -2825,6 +2829,16 @@
       "domain": "APP_COMPOSITION",
       "is_test": false,
       "language": "PYTHON",
+      "module": "src/app/lifecycle",
+      "owner": "PYTHON_APP",
+      "owner_source": "policy",
+      "path": "src/app/lifecycle/daily_startup.py",
+      "retention_state": null
+    },
+    {
+      "domain": "APP_COMPOSITION",
+      "is_test": false,
+      "language": "PYTHON",
       "module": "src/app",
       "owner": "route:app-composition",
       "owner_source": "route",
@@ -2939,6 +2953,16 @@
       "owner": "PYTHON_APP",
       "owner_source": "policy",
       "path": "src/app/services/control_plane_bridge.py",
+      "retention_state": null
+    },
+    {
+      "domain": "APP_COMPOSITION",
+      "is_test": false,
+      "language": "PYTHON",
+      "module": "src/app/services",
+      "owner": "PYTHON_APP",
+      "owner_source": "policy",
+      "path": "src/app/services/daily_startup_service.py",
       "retention_state": null
     },
     {
@@ -3219,6 +3243,16 @@
       "owner": "route:app-composition",
       "owner_source": "route",
       "path": "src/app/tests/test_candle_sync_service.py",
+      "retention_state": null
+    },
+    {
+      "domain": "APP_COMPOSITION",
+      "is_test": true,
+      "language": "PYTHON",
+      "module": "src/app",
+      "owner": "route:app-composition",
+      "owner_source": "route",
+      "path": "src/app/tests/test_daily_startup_service.py",
       "retention_state": null
     },
     {
@@ -8228,6 +8262,7 @@
         "src/app/tests/test_candle_data_contract_phase1.py",
         "src/app/tests/test_candle_monitoring_backup_restore_phase6.py",
         "src/app/tests/test_candle_sync_service.py",
+        "src/app/tests/test_daily_startup_service.py",
         "src/app/tests/test_download_universe_service.py",
         "src/app/tests/test_eligibility_lifecycle_phase7.py",
         "src/app/tests/test_headless_lab_coverage.py",
@@ -8308,7 +8343,8 @@
       "domain": "APP_COMPOSITION",
       "files": [
         "src/app/lifecycle/__init__.py",
-        "src/app/lifecycle/candle_collector.py"
+        "src/app/lifecycle/candle_collector.py",
+        "src/app/lifecycle/daily_startup.py"
       ],
       "id": "src/app/lifecycle",
       "language": "PYTHON",
@@ -8355,6 +8391,7 @@
         "src/app/services/candle_sync_client_service.py",
         "src/app/services/candle_sync_service.py",
         "src/app/services/control_plane_bridge.py",
+        "src/app/services/daily_startup_service.py",
         "src/app/services/download_universe_service.py",
         "src/app/services/ec2_candle_buffer_service.py",
         "src/app/services/eligibility.py",
@@ -9409,13 +9446,57 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 21328,
+  "relationship_count": 21542,
   "repository": {
     "name": "vayren-core",
     "root": "."
   },
   "schema_version": 1,
   "symbols": [
+    {
+      "called_by": [
+        "app.headless:_daily_startup_service_for"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.headless:_daily_active_broker_row",
+        "app.headless:_daily_login_url",
+        "app.headless:_daily_resolve_manager"
+      ],
+      "dotted": "app.headless._DailyAuthPort",
+      "file": "src/app/headless.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 1582,
+      "module": "src/app",
+      "name": "_DailyAuthPort",
+      "public": false,
+      "qualified": "app.headless:_DailyAuthPort",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_daily_startup_service_for",
+        "app.headless:_daily_startup_tick"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.headless:_daily_active_account_id",
+        "app.headless:_daily_active_broker_row",
+        "app.headless:_daily_resolve_manager",
+        "app.headless:_live_service"
+      ],
+      "dotted": "app.headless._DailyLivePort",
+      "file": "src/app/headless.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 1674,
+      "module": "src/app",
+      "name": "_DailyLivePort",
+      "public": false,
+      "qualified": "app.headless:_DailyLivePort",
+      "tests": []
+    },
     {
       "called_by": [
         "app.headless:_live_action"
@@ -9428,7 +9509,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 3059,
+      "line": 3391,
       "module": "src/app",
       "name": "_await_broker_settled",
       "public": false,
@@ -9500,7 +9581,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1680,
+      "line": 2012,
       "module": "src/app",
       "name": "_build_lab_library_rows",
       "public": false,
@@ -9526,6 +9607,170 @@
     },
     {
       "called_by": [
+        "app.headless:_DailyLivePort",
+        "app.headless:_live_action"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.headless:_daily_active_broker_row"
+      ],
+      "dotted": "app.headless._daily_active_account_id",
+      "file": "src/app/headless.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1559,
+      "module": "src/app",
+      "name": "_daily_active_account_id",
+      "public": false,
+      "qualified": "app.headless:_daily_active_account_id",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_DailyAuthPort",
+        "app.headless:_DailyLivePort",
+        "app.headless:_daily_active_account_id",
+        "app.headless:_daily_startup_tick"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.headless._daily_active_broker_row",
+      "file": "src/app/headless.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1538,
+      "module": "src/app",
+      "name": "_daily_active_broker_row",
+      "public": false,
+      "qualified": "app.headless:_daily_active_broker_row",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_DailyAuthPort"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.common.credentials_store:default_store",
+        "broker.providers.fyers.live_auth:login_url"
+      ],
+      "dotted": "app.headless._daily_login_url",
+      "file": "src/app/headless.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1566,
+      "module": "src/app",
+      "name": "_daily_login_url",
+      "public": false,
+      "qualified": "app.headless:_daily_login_url",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_live_action"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.headless:_daily_startup_service_for"
+      ],
+      "dotted": "app.headless._daily_preference_clear",
+      "file": "src/app/headless.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1751,
+      "module": "src/app",
+      "name": "_daily_preference_clear",
+      "public": false,
+      "qualified": "app.headless:_daily_preference_clear",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_DailyAuthPort",
+        "app.headless:_DailyLivePort",
+        "app.headless:_daily_startup_tick"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.broker_manager:shared_manager"
+      ],
+      "dotted": "app.headless._daily_resolve_manager",
+      "file": "src/app/headless.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1526,
+      "module": "src/app",
+      "name": "_daily_resolve_manager",
+      "public": false,
+      "qualified": "app.headless:_daily_resolve_manager",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_daily_startup_tick"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.headless._daily_run_request",
+      "file": "src/app/headless.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1761,
+      "module": "src/app",
+      "name": "_daily_run_request",
+      "public": false,
+      "qualified": "app.headless:_daily_run_request",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_daily_preference_clear",
+        "app.headless:_daily_startup_tick",
+        "app.headless:_live_action"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.headless:_DailyAuthPort",
+        "app.headless:_DailyLivePort",
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.services.daily_startup_service:telegram_notifier"
+      ],
+      "dotted": "app.headless._daily_startup_service_for",
+      "file": "src/app/headless.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1729,
+      "module": "src/app",
+      "name": "_daily_startup_service_for",
+      "public": false,
+      "qualified": "app.headless:_daily_startup_service_for",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "remote.gateway:HeadlessGateway"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.headless:_DailyLivePort",
+        "app.headless:_daily_active_broker_row",
+        "app.headless:_daily_resolve_manager",
+        "app.headless:_daily_run_request",
+        "app.headless:_daily_startup_service_for"
+      ],
+      "dotted": "app.headless._daily_startup_tick",
+      "file": "src/app/headless.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1770,
+      "module": "src/app",
+      "name": "_daily_startup_tick",
+      "public": false,
+      "qualified": "app.headless:_daily_startup_tick",
+      "tests": []
+    },
+    {
+      "called_by": [
         "app.headless:run_headless_backend",
         "app.tests.test_candle_monitoring_backup_restore_phase6:test_headless_phase6_ipc_and_22_stock_530db_latency"
       ],
@@ -9535,7 +9780,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 3107,
+      "line": 3439,
       "module": "src/app",
       "name": "_dispatch_candle_health_command",
       "public": false,
@@ -9553,7 +9798,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 3092,
+      "line": 3424,
       "module": "src/app",
       "name": "_dispatch_live_candle_command",
       "public": false,
@@ -9573,7 +9818,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1872,
+      "line": 2204,
       "module": "src/app",
       "name": "_download_action",
       "public": false,
@@ -9595,7 +9840,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1857,
+      "line": 2189,
       "module": "src/app",
       "name": "_download_snapshot",
       "public": false,
@@ -9655,7 +9900,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1847,
+      "line": 2179,
       "module": "src/app",
       "name": "_ensure_download_service",
       "public": false,
@@ -9672,7 +9917,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 3009,
+      "line": 3341,
       "module": "src/app",
       "name": "_ensure_fyers_redirect",
       "public": false,
@@ -9691,7 +9936,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2082,
+      "line": 2414,
       "module": "src/app",
       "name": "_ensure_lab_registry",
       "public": false,
@@ -9708,7 +9953,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2000,
+      "line": 2332,
       "module": "src/app",
       "name": "_ensure_stdin_reader",
       "public": false,
@@ -9728,7 +9973,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1928,
+      "line": 2260,
       "module": "src/app",
       "name": "_finalize_market_snapshot",
       "public": false,
@@ -9750,7 +9995,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2923,
+      "line": 3255,
       "module": "src/app",
       "name": "_handle_connect_broker",
       "public": false,
@@ -9771,7 +10016,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 3063,
+      "line": 3395,
       "module": "src/app",
       "name": "_handle_disconnect_broker",
       "public": false,
@@ -9790,7 +10035,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1898,
+      "line": 2230,
       "module": "src/app",
       "name": "_handle_get_download_snapshot_cmd",
       "public": false,
@@ -9810,7 +10055,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2956,
+      "line": 3288,
       "module": "src/app",
       "name": "_handle_save_broker_credentials",
       "public": false,
@@ -9830,7 +10075,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1904,
+      "line": 2236,
       "module": "src/app",
       "name": "_handle_sync_broker_session_cmd",
       "public": false,
@@ -9849,7 +10094,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1915,
+      "line": 2247,
       "module": "src/app",
       "name": "_init_headless_broker_manager",
       "public": false,
@@ -9895,7 +10140,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2138,
+      "line": 2470,
       "module": "src/app",
       "name": "_lab_coverage",
       "public": false,
@@ -9919,7 +10164,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1667,
+      "line": 1999,
       "module": "src/app",
       "name": "_lab_library_rows",
       "public": false,
@@ -9947,7 +10192,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2507,
+      "line": 2839,
       "module": "src/app",
       "name": "_lab_run",
       "public": false,
@@ -9964,7 +10209,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2443,
+      "line": 2775,
       "module": "src/app",
       "name": "_lab_saved_universe",
       "public": false,
@@ -9984,7 +10229,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2471,
+      "line": 2803,
       "module": "src/app",
       "name": "_lab_snapshot",
       "public": false,
@@ -10012,7 +10257,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2092,
+      "line": 2424,
       "module": "src/app",
       "name": "_lab_store_symbol",
       "public": false,
@@ -10027,7 +10272,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1795,
+      "line": 2127,
       "module": "src/app",
       "name": "_lab_universe",
       "public": false,
@@ -10046,7 +10291,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2861,
+      "line": 3193,
       "module": "src/app",
       "name": "_lab_universe_result",
       "public": false,
@@ -10071,7 +10316,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2225,
+      "line": 2557,
       "module": "src/app",
       "name": "_lab_workspace",
       "public": false,
@@ -10089,7 +10334,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1634,
+      "line": 1966,
       "module": "src/app",
       "name": "_library_signature",
       "public": false,
@@ -10104,6 +10349,9 @@
       "callers_complete": true,
       "calls": [
         "app.headless:_await_broker_settled",
+        "app.headless:_daily_active_account_id",
+        "app.headless:_daily_preference_clear",
+        "app.headless:_daily_startup_service_for",
         "app.headless:_live_service",
         "app.headless:_live_unavailable",
         "app.headless:_opt_bool",
@@ -10143,7 +10391,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1518,
+      "line": 1850,
       "module": "src/app",
       "name": "_live_selection",
       "public": false,
@@ -10152,6 +10400,7 @@
     },
     {
       "called_by": [
+        "app.headless:_DailyLivePort",
         "app.headless:_handle_disconnect_broker",
         "app.headless:_live_action",
         "app.headless:_live_session_running",
@@ -10167,7 +10416,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1488,
+      "line": 1820,
       "module": "src/app",
       "name": "_live_service",
       "public": false,
@@ -10184,7 +10433,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1468,
+      "line": 1495,
       "module": "src/app",
       "name": "_live_session_running",
       "public": false,
@@ -10202,7 +10451,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1576,
+      "line": 1908,
       "module": "src/app",
       "name": "_live_unavailable",
       "public": false,
@@ -10288,7 +10537,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 3032,
+      "line": 3364,
       "module": "src/app",
       "name": "_maybe_start_interactive_login",
       "public": false,
@@ -10326,7 +10575,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2020,
+      "line": 2352,
       "module": "src/app",
       "name": "_next_line",
       "public": false,
@@ -10377,7 +10626,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1460,
+      "line": 1487,
       "module": "src/app",
       "name": "_opt_bool",
       "public": false,
@@ -10394,7 +10643,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1451,
+      "line": 1478,
       "module": "src/app",
       "name": "_opt_float",
       "public": false,
@@ -10411,7 +10660,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1444,
+      "line": 1471,
       "module": "src/app",
       "name": "_opt_str",
       "public": false,
@@ -10430,7 +10679,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1624,
+      "line": 1956,
       "module": "src/app",
       "name": "_portfolio_snapshot",
       "public": false,
@@ -10448,7 +10697,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1824,
+      "line": 2156,
       "module": "src/app",
       "name": "_progress_emitter",
       "public": false,
@@ -10465,7 +10714,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2029,
+      "line": 2361,
       "module": "src/app",
       "name": "_pump_while_running",
       "public": false,
@@ -10497,7 +10746,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2061,
+      "line": 2393,
       "module": "src/app",
       "name": "_requeue_deferred",
       "public": false,
@@ -10518,7 +10767,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2775,
+      "line": 3107,
       "module": "src/app",
       "name": "_research_snapshot",
       "public": false,
@@ -10540,7 +10789,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1606,
+      "line": 1938,
       "module": "src/app",
       "name": "_safe_disconnect_service",
       "public": false,
@@ -10581,7 +10830,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1776,
+      "line": 2108,
       "module": "src/app",
       "name": "_strategy_names",
       "public": false,
@@ -10691,7 +10940,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1531,
+      "line": 1863,
       "module": "src/app",
       "name": "_trading_service_snapshot",
       "public": false,
@@ -10728,7 +10977,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 1991,
+      "line": 2323,
       "module": "src/app",
       "name": "_watch_for_cancel",
       "public": false,
@@ -10747,7 +10996,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2910,
+      "line": 3242,
       "module": "src/app",
       "name": "_with_session_state",
       "public": false,
@@ -10765,7 +11014,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 3748,
+      "line": 4080,
       "module": "src/app",
       "name": "main_headless",
       "public": true,
@@ -10782,7 +11031,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2837,
+      "line": 3169,
       "module": "src/app",
       "name": "parse_headless_args",
       "public": true,
@@ -10841,7 +11090,7 @@
       "file": "src/app/headless.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 3223,
+      "line": 3555,
       "module": "src/app",
       "name": "run_headless_backend",
       "public": true,
@@ -11114,6 +11363,139 @@
       "name": "unregister_windows_task",
       "public": true,
       "qualified": "app.lifecycle.candle_collector:unregister_windows_task",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:TimerPidLock",
+        "app.lifecycle.daily_startup:main",
+        "app.tests.test_daily_startup_service:test_timer_pidlock_rejects_live_holder"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.lifecycle.daily_startup.TimerAlreadyRunningError",
+      "file": "src/app/lifecycle/daily_startup.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 54,
+      "module": "src/app/lifecycle",
+      "name": "TimerAlreadyRunningError",
+      "public": true,
+      "qualified": "app.lifecycle.daily_startup:TimerAlreadyRunningError",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:main",
+        "app.tests.test_daily_startup_service:test_timer_pidlock_rejects_live_holder"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.lifecycle.daily_startup:TimerAlreadyRunningError",
+        "app.lifecycle.daily_startup:_pid_alive"
+      ],
+      "dotted": "app.lifecycle.daily_startup.TimerPidLock",
+      "file": "src/app/lifecycle/daily_startup.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 58,
+      "module": "src/app/lifecycle",
+      "name": "TimerPidLock",
+      "public": true,
+      "qualified": "app.lifecycle.daily_startup:TimerPidLock",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.lifecycle.daily_startup._bootstrap_src_path",
+      "file": "src/app/lifecycle/daily_startup.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 32,
+      "module": "src/app/lifecycle",
+      "name": "_bootstrap_src_path",
+      "public": false,
+      "qualified": "app.lifecycle.daily_startup:_bootstrap_src_path",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:main"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.services.daily_startup_service:telegram_notifier"
+      ],
+      "dotted": "app.lifecycle.daily_startup._build_service",
+      "file": "src/app/lifecycle/daily_startup.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 140,
+      "module": "src/app/lifecycle",
+      "name": "_build_service",
+      "public": false,
+      "qualified": "app.lifecycle.daily_startup:_build_service",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:main"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.lifecycle.daily_startup._host_checks",
+      "file": "src/app/lifecycle/daily_startup.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 108,
+      "module": "src/app/lifecycle",
+      "name": "_host_checks",
+      "public": false,
+      "qualified": "app.lifecycle.daily_startup:_host_checks",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:TimerPidLock"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.lifecycle.daily_startup._pid_alive",
+      "file": "src/app/lifecycle/daily_startup.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 98,
+      "module": "src/app/lifecycle",
+      "name": "_pid_alive",
+      "public": false,
+      "qualified": "app.lifecycle.daily_startup:_pid_alive",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.lifecycle.daily_startup:TimerAlreadyRunningError",
+        "app.lifecycle.daily_startup:TimerPidLock",
+        "app.lifecycle.daily_startup:_build_service",
+        "app.lifecycle.daily_startup:_host_checks",
+        "app.services.daily_startup_service:classify_day",
+        "app.services.daily_startup_service:phase_for_time",
+        "app.services.daily_startup_service:read_result",
+        "app.services.daily_startup_service:write_request"
+      ],
+      "dotted": "app.lifecycle.daily_startup.main",
+      "file": "src/app/lifecycle/daily_startup.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 163,
+      "module": "src/app/lifecycle",
+      "name": "main",
+      "public": true,
+      "qualified": "app.lifecycle.daily_startup:main",
       "tests": []
     },
     {
@@ -11811,6 +12193,7 @@
     },
     {
       "called_by": [
+        "app.headless:_daily_resolve_manager",
         "app.headless:_init_headless_broker_manager",
         "remote.gateway:HeadlessGateway"
       ],
@@ -13494,6 +13877,277 @@
       "name": "_now_iso",
       "public": false,
       "qualified": "app.services.control_plane_bridge:_now_iso",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.daily_startup_service:DailyStartupService"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service.AuthPort",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 231,
+      "module": "src/app/services",
+      "name": "AuthPort",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:AuthPort",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_daily_startup_service_for",
+        "app.lifecycle.daily_startup:_build_service",
+        "app.tests.test_daily_startup_service:_alert_codes",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:AuthPort",
+        "app.services.daily_startup_service:DayClassification",
+        "app.services.daily_startup_service:LivePort",
+        "app.services.daily_startup_service:_atomic_write_json",
+        "app.services.daily_startup_service:_now_ist",
+        "app.services.daily_startup_service:account_fingerprint",
+        "app.services.daily_startup_service:classify_day",
+        "app.services.daily_startup_service:next_scheduled_iso",
+        "app.services.daily_startup_service:phase_for_time"
+      ],
+      "dotted": "app.services.daily_startup_service.DailyStartupService",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 309,
+      "module": "src/app/services",
+      "name": "DailyStartupService",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:DailyStartupService",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.services.daily_startup_service:classify_day"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service.DayClassification",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 126,
+      "module": "src/app/services",
+      "name": "DayClassification",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:DayClassification",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.daily_startup_service:DailyStartupService"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service.LivePort",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 237,
+      "module": "src/app/services",
+      "name": "LivePort",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:LivePort",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.services.daily_startup_service:write_request"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service._atomic_write_json",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 245,
+      "module": "src/app/services",
+      "name": "_atomic_write_json",
+      "public": false,
+      "qualified": "app.services.daily_startup_service:_atomic_write_json",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.daily_startup_service:DailyStartupService"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service._now_ist",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 94,
+      "module": "src/app/services",
+      "name": "_now_ist",
+      "public": false,
+      "qualified": "app.services.daily_startup_service:_now_ist",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.daily_startup_service:classify_day"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service._parse_hhmm_minute",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 137,
+      "module": "src/app/services",
+      "name": "_parse_hhmm_minute",
+      "public": false,
+      "qualified": "app.services.daily_startup_service:_parse_hhmm_minute",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.tests.test_daily_startup_service:test_preference_pinning_and_revoke"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service.account_fingerprint",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 120,
+      "module": "src/app/services",
+      "name": "account_fingerprint",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:account_fingerprint",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:main",
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.tests.test_daily_startup_service:test_classify_weekend_holiday_special"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:DayClassification",
+        "app.services.daily_startup_service:_parse_hhmm_minute",
+        "broker.providers.fyers.live_market_data:get_nse_market_session"
+      ],
+      "dotted": "app.services.daily_startup_service.classify_day",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 147,
+      "module": "src/app/services",
+      "name": "classify_day",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:classify_day",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.tests.test_daily_startup_service:test_phase_for_time_and_next_scheduled"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service.next_scheduled_iso",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 107,
+      "module": "src/app/services",
+      "name": "next_scheduled_iso",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:next_scheduled_iso",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:main",
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.tests.test_daily_startup_service:test_phase_for_time_and_next_scheduled"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service.phase_for_time",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 98,
+      "module": "src/app/services",
+      "name": "phase_for_time",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:phase_for_time",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:main",
+        "app.tests.test_daily_startup_service:test_request_result_roundtrip"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.services.daily_startup_service.read_result",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1138,
+      "module": "src/app/services",
+      "name": "read_result",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:read_result",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.headless:_daily_startup_service_for",
+        "app.lifecycle.daily_startup:_build_service"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.common.credentials_store:default_store",
+        "broker.common.credentials_store:provider_service"
+      ],
+      "dotted": "app.services.daily_startup_service.telegram_notifier",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 261,
+      "module": "src/app/services",
+      "name": "telegram_notifier",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:telegram_notifier",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.lifecycle.daily_startup:main",
+        "app.tests.test_daily_startup_service:test_request_result_roundtrip"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:_atomic_write_json"
+      ],
+      "dotted": "app.services.daily_startup_service.write_request",
+      "file": "src/app/services/daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 1131,
+      "module": "src/app/services",
+      "name": "write_request",
+      "public": true,
+      "qualified": "app.services.daily_startup_service:write_request",
       "tests": []
     },
     {
@@ -20085,6 +20739,586 @@
       "name": "test_without_a_session_nothing_is_stored",
       "public": true,
       "qualified": "app.tests.test_candle_sync_service:test_without_a_session_nothing_is_stored",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_daily_startup_service._Clock",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 40,
+      "module": "src/app",
+      "name": "_Clock",
+      "public": false,
+      "qualified": "app.tests.test_daily_startup_service:_Clock",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_daily_startup_service._FakeAuth",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 48,
+      "module": "src/app",
+      "name": "_FakeAuth",
+      "public": false,
+      "qualified": "app.tests.test_daily_startup_service:_FakeAuth",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_daily_startup_service._FakeLive",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 61,
+      "module": "src/app",
+      "name": "_FakeLive",
+      "public": false,
+      "qualified": "app.tests.test_daily_startup_service:_FakeLive",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_daily_startup_service:test_duplicate_phase_ignored_and_recovery_single_start",
+        "app.tests.test_daily_startup_service:test_manual_stop_is_never_overridden",
+        "app.tests.test_daily_startup_service:test_runtime_auth_expiry_alerts_once_per_episode"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:DailyStartupService"
+      ],
+      "dotted": "app.tests.test_daily_startup_service._alert_codes",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 119,
+      "module": "src/app",
+      "name": "_alert_codes",
+      "public": false,
+      "qualified": "app.tests.test_daily_startup_service:_alert_codes",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_daily_startup_service:_service",
+        "app.tests.test_daily_startup_service:test_account_mismatch_blocks_start",
+        "app.tests.test_daily_startup_service:test_expired_token_renews_then_starts_when_enabled"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_daily_startup_service._auth_ok",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 90,
+      "module": "src/app",
+      "name": "_auth_ok",
+      "public": false,
+      "qualified": "app.tests.test_daily_startup_service:_auth_ok",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_daily_startup_service:_service",
+        "app.tests.test_daily_startup_service:test_account_mismatch_blocks_start",
+        "app.tests.test_daily_startup_service:test_already_running_is_verified_not_restarted",
+        "app.tests.test_daily_startup_service:test_classify_weekend_holiday_special",
+        "app.tests.test_daily_startup_service:test_duplicate_phase_ignored_and_recovery_single_start",
+        "app.tests.test_daily_startup_service:test_expired_token_renews_then_starts_when_enabled",
+        "app.tests.test_daily_startup_service:test_late_auth_late_start_at_verify",
+        "app.tests.test_daily_startup_service:test_manual_stop_is_never_overridden",
+        "app.tests.test_daily_startup_service:test_order_stream_deferred_pre_open",
+        "app.tests.test_daily_startup_service:test_phase_for_time_and_next_scheduled",
+        "app.tests.test_daily_startup_service:test_preopen_start_then_verify_at_open",
+        "app.tests.test_daily_startup_service:test_reconciliation_blocker_surfaces_at_start",
+        "app.tests.test_daily_startup_service:test_request_result_roundtrip",
+        "app.tests.test_daily_startup_service:test_unverified_special_session_fails_closed",
+        "app.tests.test_daily_startup_service:test_verified_evening_special_session_not_started_in_morning",
+        "app.tests.test_daily_startup_service:test_weekend_and_holiday_skip_without_auth"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_daily_startup_service._ist",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 36,
+      "module": "src/app",
+      "name": "_ist",
+      "public": false,
+      "qualified": "app.tests.test_daily_startup_service:_ist",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_daily_startup_service:test_account_mismatch_blocks_start",
+        "app.tests.test_daily_startup_service:test_already_running_is_verified_not_restarted",
+        "app.tests.test_daily_startup_service:test_duplicate_phase_ignored_and_recovery_single_start",
+        "app.tests.test_daily_startup_service:test_expired_token_renews_then_starts_when_enabled",
+        "app.tests.test_daily_startup_service:test_late_auth_late_start_at_verify",
+        "app.tests.test_daily_startup_service:test_manual_auth_required_stops_retries_and_alerts_link",
+        "app.tests.test_daily_startup_service:test_manual_stop_is_never_overridden",
+        "app.tests.test_daily_startup_service:test_order_stream_deferred_pre_open",
+        "app.tests.test_daily_startup_service:test_preference_pinning_and_revoke",
+        "app.tests.test_daily_startup_service:test_preopen_start_then_verify_at_open",
+        "app.tests.test_daily_startup_service:test_reconciliation_blocker_surfaces_at_start",
+        "app.tests.test_daily_startup_service:test_request_result_roundtrip",
+        "app.tests.test_daily_startup_service:test_runtime_auth_expiry_alerts_once_per_episode",
+        "app.tests.test_daily_startup_service:test_transient_auth_failures_are_bounded_per_day",
+        "app.tests.test_daily_startup_service:test_unverified_special_session_fails_closed",
+        "app.tests.test_daily_startup_service:test_valid_token_reused_start_needs_preference",
+        "app.tests.test_daily_startup_service:test_verified_evening_special_session_not_started_in_morning",
+        "app.tests.test_daily_startup_service:test_weekend_and_holiday_skip_without_auth"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:DailyStartupService",
+        "app.tests.test_daily_startup_service:_Clock",
+        "app.tests.test_daily_startup_service:_FakeAuth",
+        "app.tests.test_daily_startup_service:_FakeLive",
+        "app.tests.test_daily_startup_service:_auth_ok",
+        "app.tests.test_daily_startup_service:_ist"
+      ],
+      "dotted": "app.tests.test_daily_startup_service._service",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 104,
+      "module": "src/app",
+      "name": "_service",
+      "public": false,
+      "qualified": "app.tests.test_daily_startup_service:_service",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_auth_ok",
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_account_mismatch_blocks_start",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 265,
+      "module": "src/app",
+      "name": "test_account_mismatch_blocks_start",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_account_mismatch_blocks_start",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_already_running_is_verified_not_restarted",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 317,
+      "module": "src/app",
+      "name": "test_already_running_is_verified_not_restarted",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_already_running_is_verified_not_restarted",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:classify_day",
+        "app.tests.test_daily_startup_service:_ist"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_classify_weekend_holiday_special",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 127,
+      "module": "src/app",
+      "name": "test_classify_weekend_holiday_special",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_classify_weekend_holiday_special",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_alert_codes",
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_duplicate_phase_ignored_and_recovery_single_start",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 302,
+      "module": "src/app",
+      "name": "test_duplicate_phase_ignored_and_recovery_single_start",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_duplicate_phase_ignored_and_recovery_single_start",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_auth_ok",
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_expired_token_renews_then_starts_when_enabled",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 164,
+      "module": "src/app",
+      "name": "test_expired_token_renews_then_starts_when_enabled",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_expired_token_renews_then_starts_when_enabled",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.common.credentials_store:FileCredentialStore"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_file_credential_store_atomic_and_private",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 420,
+      "module": "src/app",
+      "name": "test_file_credential_store_atomic_and_private",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_file_credential_store_atomic_and_private",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_late_auth_late_start_at_verify",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 349,
+      "module": "src/app",
+      "name": "test_late_auth_late_start_at_verify",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_late_auth_late_start_at_verify",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_manual_auth_required_stops_retries_and_alerts_link",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 178,
+      "module": "src/app",
+      "name": "test_manual_auth_required_stops_retries_and_alerts_link",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_manual_auth_required_stops_retries_and_alerts_link",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_alert_codes",
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_manual_stop_is_never_overridden",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 250,
+      "module": "src/app",
+      "name": "test_manual_stop_is_never_overridden",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_manual_stop_is_never_overridden",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_order_stream_deferred_pre_open",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 290,
+      "module": "src/app",
+      "name": "test_order_stream_deferred_pre_open",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_order_stream_deferred_pre_open",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:next_scheduled_iso",
+        "app.services.daily_startup_service:phase_for_time",
+        "app.tests.test_daily_startup_service:_ist"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_phase_for_time_and_next_scheduled",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 138,
+      "module": "src/app",
+      "name": "test_phase_for_time_and_next_scheduled",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_phase_for_time_and_next_scheduled",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:account_fingerprint",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_preference_pinning_and_revoke",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 373,
+      "module": "src/app",
+      "name": "test_preference_pinning_and_revoke",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_preference_pinning_and_revoke",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_preopen_start_then_verify_at_open",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 332,
+      "module": "src/app",
+      "name": "test_preopen_start_then_verify_at_open",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_preopen_start_then_verify_at_open",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_reconciliation_blocker_surfaces_at_start",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 277,
+      "module": "src/app",
+      "name": "test_reconciliation_blocker_surfaces_at_start",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_reconciliation_blocker_surfaces_at_start",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "remote.server:RemoteServer"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_remote_translate_set_daily_auto_start",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 436,
+      "module": "src/app",
+      "name": "test_remote_translate_set_daily_auto_start",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_remote_translate_set_daily_auto_start",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.services.daily_startup_service:read_result",
+        "app.services.daily_startup_service:write_request",
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_request_result_roundtrip",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 386,
+      "module": "src/app",
+      "name": "test_request_result_roundtrip",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_request_result_roundtrip",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_alert_codes",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_runtime_auth_expiry_alerts_once_per_episode",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 358,
+      "module": "src/app",
+      "name": "test_runtime_auth_expiry_alerts_once_per_episode",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_runtime_auth_expiry_alerts_once_per_episode",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.lifecycle.daily_startup:TimerAlreadyRunningError",
+        "app.lifecycle.daily_startup:TimerPidLock"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_timer_pidlock_rejects_live_holder",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 407,
+      "module": "src/app",
+      "name": "test_timer_pidlock_rejects_live_holder",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_timer_pidlock_rejects_live_holder",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_transient_auth_failures_are_bounded_per_day",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 203,
+      "module": "src/app",
+      "name": "test_transient_auth_failures_are_bounded_per_day",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_transient_auth_failures_are_bounded_per_day",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_unverified_special_session_fails_closed",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 232,
+      "module": "src/app",
+      "name": "test_unverified_special_session_fails_closed",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_unverified_special_session_fails_closed",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_valid_token_reused_start_needs_preference",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 151,
+      "module": "src/app",
+      "name": "test_valid_token_reused_start_needs_preference",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_valid_token_reused_start_needs_preference",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_verified_evening_special_session_not_started_in_morning",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 239,
+      "module": "src/app",
+      "name": "test_verified_evening_special_session_not_started_in_morning",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_verified_evening_special_session_not_started_in_morning",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_daily_startup_service:_ist",
+        "app.tests.test_daily_startup_service:_service"
+      ],
+      "dotted": "app.tests.test_daily_startup_service.test_weekend_and_holiday_skip_without_auth",
+      "file": "src/app/tests/test_daily_startup_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 223,
+      "module": "src/app",
+      "name": "test_weekend_and_holiday_skip_without_auth",
+      "public": true,
+      "qualified": "app.tests.test_daily_startup_service:test_weekend_and_holiday_skip_without_auth",
       "tests": []
     },
     {
@@ -35773,7 +37007,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 23,
+      "line": 27,
       "module": "src/broker/common",
       "name": "CredentialStore",
       "public": true,
@@ -35782,6 +37016,7 @@
     },
     {
       "called_by": [
+        "app.tests.test_daily_startup_service:test_file_credential_store_atomic_and_private",
         "broker.common.credentials_store:default_store",
         "broker.tests.test_credentials_manager:make_manager",
         "broker.tests.test_credentials_manager:test_clear_keeps_environment_fallback",
@@ -35814,7 +37049,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 38,
+      "line": 42,
       "module": "src/broker/common",
       "name": "FileCredentialStore",
       "public": true,
@@ -35840,7 +37075,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 121,
+      "line": 150,
       "module": "src/broker/common",
       "name": "WindowsCredentialStore",
       "public": true,
@@ -35859,7 +37094,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 79,
+      "line": 108,
       "module": "src/broker/common",
       "name": "_CREDENTIAL",
       "public": false,
@@ -35876,7 +37111,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 115,
+      "line": 144,
       "module": "src/broker/common",
       "name": "_win_cred_delete",
       "public": false,
@@ -35896,7 +37131,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 102,
+      "line": 131,
       "module": "src/broker/common",
       "name": "_win_cred_read",
       "public": false,
@@ -35915,7 +37150,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 96,
+      "line": 125,
       "module": "src/broker/common",
       "name": "_win_cred_write",
       "public": false,
@@ -35924,9 +37159,11 @@
     },
     {
       "called_by": [
+        "app.headless:_daily_login_url",
         "app.headless:_system_snapshot",
         "app.services.broker_manager:BrokerManager",
         "app.services.broker_selection_service:BrokerSelectionService",
+        "app.services.daily_startup_service:telegram_notifier",
         "app.tests.test_broker_selection_authority:test_compatibility_default_prefers_a_configured_broker_over_zerodha",
         "broker.common.manager:ProviderCredentialsManager",
         "broker.providers.fyers.credentials:_store_values",
@@ -35943,7 +37180,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 157,
+      "line": 186,
       "module": "src/broker/common",
       "name": "default_store",
       "public": true,
@@ -35953,6 +37190,7 @@
     {
       "called_by": [
         "app.headless:_system_snapshot",
+        "app.services.daily_startup_service:telegram_notifier",
         "broker.common.manager:ProviderCredentialsManager",
         "broker.providers.fyers.credentials:_store_values",
         "broker.providers.fyers.spec:fyers_management_spec",
@@ -35968,7 +37206,7 @@
       "file": "src/broker/common/credentials_store.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 33,
+      "line": 37,
       "module": "src/broker/common",
       "name": "provider_service",
       "public": true,
@@ -38251,6 +39489,7 @@
     },
     {
       "called_by": [
+        "app.headless:_daily_login_url",
         "broker.providers.fyers.live_auth:FyersAuthFlow",
         "broker.tests.test_fyers_live_auth:test_login_url_is_the_documented_endpoint"
       ],
@@ -38355,6 +39594,7 @@
     },
     {
       "called_by": [
+        "app.services.daily_startup_service:classify_day",
         "app.services.live_trading_service:LiveTradingService",
         "app.tests.test_autonomous_engine_lifecycle:test_4_fresh_data_evaluates_normally",
         "broker.providers.fyers.live_market_data:is_nse_market_open",
@@ -105824,6 +107064,7 @@
       ],
       "callers_complete": true,
       "calls": [
+        "app.headless:_daily_startup_tick",
         "app.headless:_download_action",
         "app.headless:_ensure_download_service",
         "app.headless:_live_action",
@@ -106214,7 +107455,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 192,
+      "line": 193,
       "module": "src/remote",
       "name": "ConfigError",
       "public": true,
@@ -106239,7 +107480,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 197,
+      "line": 198,
       "module": "src/remote",
       "name": "RemoteConfig",
       "public": true,
@@ -106253,6 +107494,7 @@
         "app.tests.test_broker_default_selection:test_gateway_rejects_select_broker_without_an_id",
         "app.tests.test_broker_default_selection:test_gateway_rejects_unknown_broker_ids_for_select_broker",
         "app.tests.test_broker_default_selection:test_gateway_translates_select_broker_onto_the_action_path",
+        "app.tests.test_daily_startup_service:test_remote_translate_set_daily_auto_start",
         "app.tests.test_set_default:test_gateway_translates_only_a_well_formed_broker_id",
         "broker.tests.test_unified_session:test_12_duplicate_ops_no_duplicate_orders",
         "remote.runner:main",
@@ -106301,7 +107543,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 541,
+      "line": 542,
       "module": "src/remote",
       "name": "RemoteServer",
       "public": true,
@@ -106320,7 +107562,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 511,
+      "line": 512,
       "module": "src/remote",
       "name": "_CommandCircuit",
       "public": false,
@@ -106342,7 +107584,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 443,
+      "line": 444,
       "module": "src/remote",
       "name": "_Connection",
       "public": false,
@@ -106361,7 +107603,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 471,
+      "line": 472,
       "module": "src/remote",
       "name": "_IdempotentResult",
       "public": false,
@@ -106380,7 +107622,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 408,
+      "line": 409,
       "module": "src/remote",
       "name": "_OutboundFrame",
       "public": false,
@@ -106399,7 +107641,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 477,
+      "line": 478,
       "module": "src/remote",
       "name": "_RequestStats",
       "public": false,
@@ -106419,7 +107661,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 420,
+      "line": 421,
       "module": "src/remote",
       "name": "_SnapshotBundle",
       "public": false,
@@ -106440,7 +107682,7 @@
       "file": "src/remote/server.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 433,
+      "line": 434,
       "module": "src/remote",
       "name": "_SnapshotFetch",
       "public": false,
@@ -106459,7 +107701,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 298,
+      "line": 299,
       "module": "src/remote",
       "name": "_accept_key",
       "public": false,
@@ -106478,7 +107720,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 303,
+      "line": 304,
       "module": "src/remote",
       "name": "_recv_exact",
       "public": false,
@@ -106500,7 +107742,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2213,
+      "line": 2228,
       "module": "src/remote",
       "name": "_stable_hash",
       "public": false,
@@ -106522,7 +107764,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 253,
+      "line": 254,
       "module": "src/remote",
       "name": "config_from_env",
       "public": true,
@@ -106541,7 +107783,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2221,
+      "line": 2236,
       "module": "src/remote",
       "name": "entry_tail_signature",
       "public": true,
@@ -106563,7 +107805,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 359,
+      "line": 360,
       "module": "src/remote",
       "name": "perform_handshake",
       "public": true,
@@ -106585,7 +107827,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 315,
+      "line": 316,
       "module": "src/remote",
       "name": "read_frame",
       "public": true,
@@ -106606,7 +107848,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 355,
+      "line": 356,
       "module": "src/remote",
       "name": "send_text",
       "public": true,
@@ -106626,7 +107868,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 342,
+      "line": 343,
       "module": "src/remote",
       "name": "write_frame",
       "public": true,
@@ -145639,6 +146881,12 @@
       "granularity": "module",
       "module": "src/app",
       "path": "src/app/tests/test_candle_sync_service.py",
+      "targets": []
+    },
+    {
+      "granularity": "module",
+      "module": "src/app",
+      "path": "src/app/tests/test_daily_startup_service.py",
       "targets": []
     },
     {

@@ -1038,6 +1038,7 @@ def _live_action(
             # Consent binds to the reviewed setup: any setup edit voids it.
             if hasattr(service, "clear_live_confirmation"):
                 service.clear_live_confirmation()
+            _daily_preference_clear(data_dir, "setup_changed")
 
             if broker_manager is not None:
                 try:
@@ -1087,6 +1088,7 @@ def _live_action(
                         # A mode switch voids any earlier consent.
                         if hasattr(service, "clear_live_confirmation"):
                             service.clear_live_confirmation()
+                        _daily_preference_clear(data_dir, "mode_changed")
                         note = f"mode set to {service.config.mode} — see Live Readiness"
         elif name == "start":
             current_status = getattr(service, "status", "")
@@ -1149,6 +1151,9 @@ def _live_action(
             # A finished run voids consent: the next START needs fresh consent.
             if hasattr(service, "clear_live_confirmation"):
                 service.clear_live_confirmation()
+            # Explicit manual STOP is never overridden by scheduled startup:
+            # revoke the standing auto-start authorization with it.
+            _daily_preference_clear(data_dir, "manual_stop")
             note = "strategy stopped"
         elif name == "confirm_live":
             # Operator confirmation is the persistent LIVE ARMED ceremony:
@@ -1167,7 +1172,28 @@ def _live_action(
                     service.clear_live_confirmation()
                 if hasattr(service, "note_armed"):
                     service.note_armed(False)
+            _daily_preference_clear(data_dir, "manual_disarm")
             note = "LIVE DISARMED — ARM required before the next START"
+        elif name == "set_daily_auto_start":
+            # Standing authorization for the EC2 08:45–09:15 scheduled startup.
+            # Enabling pins the currently confirmed broker account; disabling
+            # (or any STOP/DISARM/setup edit above) revokes it immediately.
+            enabled = _opt_bool(action.get("enabled"))
+            if enabled is None:
+                note = "daily auto-start unchanged — enabled flag required"
+            else:
+                daily_svc = _daily_startup_service_for(data_dir, strategy_dir, broker_manager)
+                if enabled:
+                    account_id = _daily_active_account_id(broker_manager)
+                    daily_svc.preference_set(True, account_id, source="headless_action")
+                    note = (
+                        "daily auto-start ENABLED for the confirmed broker account"
+                        if account_id
+                        else "daily auto-start ENABLED (account unpinned — connect broker first)"
+                    )
+                else:
+                    daily_svc.preference_clear("operator_disabled")
+                    note = "daily auto-start DISABLED"
         elif name == "confirm_account":
             account_id = str(action.get("account_id") or "").strip()
             service.confirm_account(account_id)
@@ -1192,6 +1218,7 @@ def _live_action(
                 selection_svc.select(requested, session_running=running)
                 note = f"default broker set to {requested}"
                 _LAST_SELECTION_ERROR = ""
+                _daily_preference_clear(data_dir, "broker_changed")
             except Exception as exc:  # noqa: BLE001
                 # A refused switch (mid-session, unknown broker) is reported,
                 # never silently applied. Latch it so the SYSTEM panel's next
@@ -1483,6 +1510,311 @@ def _live_session_running(
         return str(getattr(service, "status", "") or "") in ("RUNNING", "STARTING")
     except Exception:  # noqa: BLE001
         return True
+
+
+# ── EC2 daily startup (systemd timer CLI <-> this process) ─────────────
+# The timer CLI only publishes a request file; every broker/LIVE action runs
+# here, in the one process that owns the shared BrokerManager singleton and
+# the cached LiveTradingService, through the same gated paths the UI uses.
+
+_DAILY_STARTUP_SERVICES: dict[tuple[str, str], Any] = {}
+_DAILY_STARTUP_THREADS: dict[tuple[str, str], threading.Thread] = {}
+_DAILY_WATCH_LAST: dict[tuple[str, str], float] = {}
+_DAILY_AUTH_TIMEOUT_S = 240.0
+
+
+def _daily_resolve_manager(data_dir: str, broker_manager: Any = None) -> Any:
+    if broker_manager is not None:
+        return broker_manager
+    try:
+        from app.services.broker_manager import shared_manager
+
+        return shared_manager(data_dir)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("daily startup: broker manager unavailable: %s", exc)
+        return None
+
+
+def _daily_active_broker_row(manager: Any) -> dict[str, Any]:
+    """(active broker id, snapshot row, unified session) — all read-only."""
+    if manager is None:
+        return {}
+    try:
+        snap = manager.snapshot() or {}
+    except Exception:  # noqa: BLE001
+        return {}
+    active = str(snap.get("active_broker") or "").strip()
+    row: dict[str, Any] = {}
+    for broker_row in snap.get("brokers") or ():
+        if isinstance(broker_row, dict) and str(broker_row.get("id") or "") == active:
+            row = broker_row
+            break
+    session: dict[str, Any] = {}
+    if active:
+        with contextlib.suppress(Exception):
+            session = manager.get_session_snapshot(active) or {}
+    return {"broker_id": active, "row": row, "session": session}
+
+
+def _daily_active_account_id(broker_manager: Any) -> str:
+    info = _daily_active_broker_row(broker_manager)
+    session = info.get("session") or {}
+    row = info.get("row") or {}
+    return str(session.get("account_id") or row.get("account_id") or "").strip()
+
+
+def _daily_login_url(data_dir: str, session_date: str) -> str:
+    """Official FYERS browser-login URL for the manual-auth alert (no secrets)."""
+    try:
+        from broker.common.credentials_store import default_store
+        from broker.providers.fyers.live_auth import login_url as _fyers_login_url
+
+        config = default_store(data_dir).load("vayren:fyers") or {}
+        app_id = str(config.get("app_id") or "").strip()
+        redirect_uri = str(config.get("redirect_uri") or "").strip()
+        if app_id:
+            return _fyers_login_url(app_id, redirect_uri, f"daily-{session_date}")
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+class _DailyAuthPort:
+    """Auth proof over the shared BrokerManager (reuse-or-renew, bounded)."""
+
+    def __init__(self, data_dir: str, broker_manager: Any = None) -> None:
+        self._data_dir = str(data_dir)
+        self._manager = broker_manager
+
+    def _manager_now(self) -> Any:
+        return _daily_resolve_manager(self._data_dir, self._manager)
+
+    @staticmethod
+    def _ok_dict(info: dict[str, Any], *, reused: bool) -> dict[str, Any]:
+        row = info.get("row") or {}
+        session = info.get("session") or {}
+        raw_funds = row.get("funds")
+        funds: dict[str, Any] = raw_funds if isinstance(raw_funds, dict) else {}
+        return {
+            "ok": True,
+            "kind": "OK",
+            "reused": reused,
+            "degraded": str(session.get("state") or "") == "DEGRADED",
+            "state": str(session.get("state") or ""),
+            "account_id": str(session.get("account_id") or row.get("account_id") or ""),
+            "funds_available": funds.get("available"),
+            "positions_open": row.get("positions_open"),
+            "orders_open": row.get("orders_open"),
+        }
+
+    def ensure(self, request_id: str, session_date: str) -> dict[str, Any]:
+        manager = self._manager_now()
+        if manager is None:
+            return {"ok": False, "kind": "UNAVAILABLE", "reason": "broker manager unavailable"}
+        info = _daily_active_broker_row(manager)
+        broker_id = str(info.get("broker_id") or "")
+        if not broker_id:
+            return {"ok": False, "kind": "NO_BROKER", "reason": "no broker selected"}
+        session = info.get("session") or {}
+        if (
+            str(session.get("state") or "") in ("CONNECTED", "DEGRADED")
+            and bool(session.get("auth_valid", False))
+            and not bool(session.get("verification_stale", False))
+        ):
+            return self._ok_dict(info, reused=True)
+        try:
+            accepted, message, _snap = manager.connect_broker(broker_id, None, request_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("daily startup connect failed: %s", exc)
+            return {"ok": False, "kind": "AUTH_FAILED", "reason": "connect request failed"}
+        if not accepted:
+            lowered = str(message or "").lower()
+            if "rate" in lowered:
+                return {"ok": False, "kind": "RATE_LIMITED", "reason": str(message)[:200]}
+            return {"ok": False, "kind": "AUTH_FAILED", "reason": str(message)[:200]}
+        deadline = time.monotonic() + _DAILY_AUTH_TIMEOUT_S
+        delay = 1.0
+        settled_state = ""
+        settled_count = 0
+        while time.monotonic() < deadline:
+            info = _daily_active_broker_row(manager)
+            session = info.get("session") or {}
+            state = str(session.get("state") or "")
+            if state in ("CONNECTED", "DEGRADED") and bool(session.get("auth_valid", False)):
+                return self._ok_dict(info, reused=bool(session.get("token_reused", False)))
+            if state == "RATE_LIMITED" or float(session.get("retry_after_s") or 0.0) > 0:
+                return {
+                    "ok": False,
+                    "kind": "RATE_LIMITED",
+                    "reason": str(session.get("reason") or "venue rate limit")[:200],
+                }
+            if state in ("LOGIN_REQUIRED", "SESSION_EXPIRED", "ERROR"):
+                if state == settled_state:
+                    settled_count += 1
+                else:
+                    settled_state, settled_count = state, 1
+                if settled_count >= 3:
+                    if state == "ERROR":
+                        return {
+                            "ok": False,
+                            "kind": "AUTH_FAILED",
+                            "reason": str(session.get("reason") or state)[:200],
+                        }
+                    return {
+                        "ok": False,
+                        "kind": "AUTH_REQUIRED",
+                        "reason": str(session.get("reason") or state)[:200],
+                        "login_url": _daily_login_url(self._data_dir, session_date),
+                    }
+            time.sleep(delay)
+            delay = min(delay * 1.5, 5.0)
+        return {"ok": False, "kind": "AUTH_TIMEOUT", "reason": "authentication not settled in time"}
+
+
+class _DailyLivePort:
+    """Live status/start over the cached LiveTradingService singleton."""
+
+    def __init__(self, data_dir: str, strategy_dir: str, broker_manager: Any = None) -> None:
+        self._data_dir = str(data_dir)
+        self._strategy_dir = str(strategy_dir)
+        self._manager = broker_manager
+
+    def _service(self) -> Any:
+        manager = _daily_resolve_manager(self._data_dir, self._manager)
+        return _live_service(self._data_dir, self._strategy_dir, manager)
+
+    def _auth_state(self) -> str:
+        manager = _daily_resolve_manager(self._data_dir, self._manager)
+        info = _daily_active_broker_row(manager)
+        return str((info.get("session") or {}).get("state") or "")
+
+    def status(self) -> dict[str, Any]:
+        service = self._service()
+        if service is None:
+            return {"status": "UNAVAILABLE", "blockers": ("live service unavailable",)}
+        blockers: tuple[str, ...] = ()
+        with contextlib.suppress(Exception):
+            blockers = tuple(str(b) for b in (service.validate() or ()))
+        snap: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            snap = service.snapshot() or {}
+        return {
+            "status": str(getattr(service, "status", "") or ""),
+            "desired_status": str(getattr(service, "desired_status", "") or ""),
+            "blockers": blockers,
+            "recovery_pending": bool(getattr(service, "recovery_pending", False)),
+            "auth_state": self._auth_state(),
+            "strategy_state": str(snap.get("strategy_state_dim") or ""),
+            "market_data_state": str(snap.get("market_data_state") or ""),
+            "account_id": _daily_active_account_id(
+                _daily_resolve_manager(self._data_dir, self._manager)
+            ),
+        }
+
+    def start(self) -> dict[str, Any]:
+        service = self._service()
+        if service is None:
+            return {"ok": False, "reasons": ("live service unavailable",)}
+        if str(getattr(service, "status", "") or "") in ("RUNNING", "STARTING"):
+            return {"ok": True, "reasons": ("already running",)}
+        ok, reasons = service.start(confirmed=True)
+        reasons = tuple(str(r) for r in (reasons or ()))
+        if ok:
+            _LIVE_ACTION_ERRORS.pop("start", None)
+        else:
+            _LIVE_ACTION_ERRORS["start"] = "; ".join(reasons)
+        return {"ok": bool(ok), "reasons": reasons}
+
+
+def _daily_startup_service_for(data_dir: str, strategy_dir: str, broker_manager: Any = None) -> Any:
+    key = (str(data_dir), str(strategy_dir))
+    service = _DAILY_STARTUP_SERVICES.get(key)
+    if service is not None:
+        return service
+    from app.services.daily_startup_service import DailyStartupService, telegram_notifier
+
+    notifier = None
+    with contextlib.suppress(Exception):
+        notifier = telegram_notifier(data_dir)
+    service = DailyStartupService(
+        data_dir,
+        _DailyAuthPort(data_dir, broker_manager),
+        _DailyLivePort(data_dir, strategy_dir, broker_manager),
+        external_notifier=notifier,
+    )
+    _DAILY_STARTUP_SERVICES[key] = service
+    if len(_DAILY_STARTUP_SERVICES) > 4:
+        _DAILY_STARTUP_SERVICES.pop(next(iter(_DAILY_STARTUP_SERVICES)))
+    return service
+
+
+def _daily_preference_clear(data_dir: str, reason: str, strategy_dir: str = "") -> None:
+    """Revoke standing scheduled-start authorization (best-effort, audited)."""
+    try:
+        _daily_startup_service_for(data_dir, strategy_dir or str(data_dir), None).preference_clear(
+            reason
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("daily startup preference clear (%s) failed: %s", reason, exc)
+
+
+def _daily_run_request(svc: Any, request: dict[str, Any], key: tuple[str, str]) -> None:
+    try:
+        svc.run_request(request)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("daily startup request failed: %s", exc)
+    finally:
+        _DAILY_STARTUP_THREADS.pop(key, None)
+
+
+def _daily_startup_tick(
+    data_dir: str, strategy_dir: str, broker_manager: Any = None
+) -> dict[str, Any]:
+    """Poll hook (gateway poll loop): runtime auth watch + request claim.
+
+    Cheap by design: a throttled (30s) runtime watch read plus one stat per
+    tick; claimed requests execute on a dedicated daemon thread so the poll
+    loop and snapshots never block on broker/LIVE work.
+    """
+    out: dict[str, Any] = {"consumed": False, "watch_alert": False, "executing": False}
+    try:
+        svc = _daily_startup_service_for(data_dir, strategy_dir, broker_manager)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("daily startup service unavailable: %s", exc)
+        return out
+    key = (str(data_dir), str(strategy_dir))
+    now_mono = time.monotonic()
+    if now_mono - _DAILY_WATCH_LAST.get(key, 0.0) > 30.0:
+        _DAILY_WATCH_LAST[key] = now_mono
+        try:
+            live_port = _DailyLivePort(data_dir, strategy_dir, broker_manager)
+            service = live_port._service()  # noqa: SLF001 - same composition root
+            manager = _daily_resolve_manager(data_dir, broker_manager)
+            info = _daily_active_broker_row(manager)
+            light = {
+                "engine_status": str(getattr(service, "status", "") or "") if service else "",
+                "auth_state": str((info.get("session") or {}).get("state") or ""),
+            }
+            out["watch_alert"] = svc.watch_runtime(light) is not None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("daily startup runtime watch failed: %s", exc)
+    thread = _DAILY_STARTUP_THREADS.get(key)
+    if thread is not None and thread.is_alive():
+        out["executing"] = True
+        return out
+    try:
+        request = svc.consume_request()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("daily startup request claim failed: %s", exc)
+        return out
+    if request:
+        worker = threading.Thread(
+            target=_daily_run_request, args=(svc, request, key), daemon=True, name="daily-startup"
+        )
+        _DAILY_STARTUP_THREADS[key] = worker
+        worker.start()
+        out["consumed"] = True
+    return out
 
 
 def _live_service(data_dir: str, strategy_dir: str, broker_manager: Any = None) -> Any:

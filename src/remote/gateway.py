@@ -108,6 +108,27 @@ class HeadlessGateway(BackendGateway):
         self._market_stream_symbol: str = ""
         self._market_stream_last_poll: float = 0.0
         self._market_stream_consumer: str = "market_chart"
+        self._daily_tick_last: float = 0.0
+
+    def daily_startup_tick(self) -> dict[str, Any]:
+        """Claim EC2 daily-startup timer requests (throttled, never raises).
+
+        The systemd timer CLI publishes request files under the data dir;
+        the headless tick executes them here — in the gateway process that
+        owns the shared broker manager — on a dedicated thread. Called from
+        the server poll loop, including with zero clients connected.
+        """
+        now = time.monotonic()
+        if now - self._daily_tick_last < 2.0:
+            return {"consumed": False, "executing": False}
+        self._daily_tick_last = now
+        try:
+            from app.headless import _daily_startup_tick
+
+            return _daily_startup_tick(self._data_dir, self._strategy_dir, self._ensure_manager())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("daily startup tick failed: %s", exc)
+            return {"consumed": False, "executing": False}
 
     def _ensure_manager(self) -> Any | None:
         """The SYSTEM broker manager — shared singleton, not a second instance.

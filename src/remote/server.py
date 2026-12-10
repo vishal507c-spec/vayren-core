@@ -75,6 +75,7 @@ MUTATING_ACTIONS = (
     "confirm_account",
     "confirm_live",
     "disarm_live",
+    "set_daily_auto_start",
     "connect_broker",
     "disconnect_broker",
     "revoke_session",
@@ -1393,6 +1394,13 @@ class RemoteServer:
             return {"action": action}
         if action == "confirm_account":
             return {"action": "confirm_account", "account_id": args.get("account_id", "")}
+        if action == "set_daily_auto_start":
+            # Standing authorization for the EC2 scheduled startup only; the
+            # backend pins the confirmed account and any manual STOP/DISARM
+            # revokes it. Never defaults to enabled.
+            if not isinstance(args.get("enabled"), bool):
+                return None
+            return {"action": action, "enabled": bool(args["enabled"])}
         if action == "select_broker":
             # SYSTEM's "make this the default broker" action. Translated here
             # so the gateway's OWN selection store is updated — without this a
@@ -1862,6 +1870,13 @@ class RemoteServer:
                     self._publish_bundle(latest)
                 else:
                     self._maintain_connections()
+                # EC2 daily-startup timer requests run even with zero clients.
+                _daily_tick = getattr(self._gateway, "daily_startup_tick", None)
+                if callable(_daily_tick):
+                    try:
+                        _daily_tick()
+                    except Exception as tick_exc:  # noqa: BLE001
+                        logger.warning("remote: daily startup tick failed: %s", tick_exc)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("remote: poll cycle failed: %s", exc)
 
