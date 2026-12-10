@@ -404,6 +404,7 @@ pub struct PythonBackend {
     next_req_id: AtomicU64,
     waiters: Arc<Mutex<HashMap<u64, PendingSink>>>,
     default_stream: Arc<Mutex<Option<mpsc::Sender<BridgeResult<String>>>>>,
+    push_stream: Arc<Mutex<Option<mpsc::Sender<BridgeResult<String>>>>>,
     reader_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -579,9 +580,12 @@ impl PythonBackend {
                     Arc::new(Mutex::new(HashMap::new()));
                 let default_stream: Arc<Mutex<Option<mpsc::Sender<BridgeResult<String>>>>> =
                     Arc::new(Mutex::new(None));
+                let push_stream: Arc<Mutex<Option<mpsc::Sender<BridgeResult<String>>>>> =
+                    Arc::new(Mutex::new(None));
                 let reader_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
                 let r_waiters = Arc::clone(&waiters);
                 let r_stream = Arc::clone(&default_stream);
+                let r_push = Arc::clone(&push_stream);
                 let r_err = Arc::clone(&reader_error);
                 let _ = std::thread::Builder::new()
                     .name("vayren-ipc-reader".to_string())
@@ -617,6 +621,7 @@ impl PythonBackend {
                                 Ok(_) => {
                                     let line = std::mem::take(&mut buf);
                                     let is_progress = line.contains("\"lab_progress\"");
+                                    let is_delta_push = line.contains("\"market_delta_push\"");
                                     let req_id = extract_req_id(&line);
                                     if let Some(id) = req_id {
                                         if let Ok(mut map) = r_waiters.lock() {
@@ -630,6 +635,12 @@ impl PythonBackend {
                                                     PendingSink::OneShot(tx) => tx.send(Ok(line)),
                                                     PendingSink::Stream(tx) => tx.send(Ok(line)),
                                                 };
+                                            }
+                                        }
+                                    } else if is_delta_push {
+                                        if let Ok(ps) = r_push.lock() {
+                                            if let Some(ref tx) = *ps {
+                                                let _ = tx.send(Ok(line));
                                             }
                                         }
                                     } else if is_progress {
@@ -665,6 +676,7 @@ impl PythonBackend {
                     next_req_id: AtomicU64::new(1),
                     waiters,
                     default_stream,
+                    push_stream,
                     reader_error,
                 };
                 Ok((backend, data))
@@ -674,6 +686,14 @@ impl PythonBackend {
                 data.message
             ))),
             _ => Err(bridge_error("expected ready, got another response")),
+        }
+    }
+
+    /// Register the sink for unsolicited `market_delta_push` lines (live
+    /// provisional-candle updates emitted by the worker between polls).
+    pub fn set_push_sink(&self, tx: mpsc::Sender<BridgeResult<String>>) {
+        if let Ok(mut slot) = self.push_stream.lock() {
+            *slot = Some(tx);
         }
     }
 

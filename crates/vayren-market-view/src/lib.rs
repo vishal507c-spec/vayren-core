@@ -104,6 +104,7 @@ fn segments_model(rows: Vec<market::PlotSegment>) -> slint::ModelRc<MarketPlotSe
                 y2: s.y2,
                 color: s.color,
                 wide: s.wide,
+                thin: s.thin,
             })
             .collect(),
     )
@@ -272,6 +273,12 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
                 pill_solid: m.pill_solid,
                 tip: m.tip,
                 pill_w: m.pill_w,
+                trade_label: m.trade_label,
+                label_verb: m.label_verb.into(),
+                label_price: m.label_price.into(),
+                label_pnl: m.label_pnl.into(),
+                pnl_tone: m.pnl_tone,
+                label_off: m.label_off,
             })
             .collect(),
     ));
@@ -349,27 +356,6 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
             .collect(),
     ));
     ui.set_active_label(view.active_label.into());
-    ui.set_strategy_status(MarketStrategyStatus {
-        visible: view.strategy_status.visible,
-        strategy: view.strategy_status.strategy.into(),
-        symbol: view.strategy_status.symbol.into(),
-        timeframe: view.strategy_status.timeframe.into(),
-        runtime_status: view.strategy_status.runtime_status.into(),
-        events_generated: view.strategy_status.events_generated,
-        events_rendered: view.strategy_status.events_rendered,
-        last_event_time: view.strategy_status.last_event_time.into(),
-        last_error: view.strategy_status.last_error.into(),
-        data_status: view.strategy_status.data_status.into(),
-        message: view.strategy_status.message.into(),
-        tone: view.strategy_status.tone,
-        restore_status: view.strategy_status.restore_status.into(),
-        restored_count: view.strategy_status.restored_count,
-        unavailable_count: view.strategy_status.unavailable_count,
-        restore_message: view.strategy_status.restore_message.into(),
-        last_restore_error: view.strategy_status.last_restore_error.into(),
-        plot_revision: view.strategy_status.plot_revision as i32,
-        plots_unchanged: view.strategy_status.plots_unchanged,
-    });
     ui.set_trade_context(MarketTradeContext {
         visible: view.trade_context.visible,
         trade: view.trade_context.trade.into(),
@@ -688,6 +674,12 @@ fn apply_viewport_state(ui: &MarketHostWindow, state: &MarketState) {
                 pill_solid: m.pill_solid,
                 tip: m.tip,
                 pill_w: m.pill_w,
+                trade_label: m.trade_label,
+                label_verb: m.label_verb.into(),
+                label_price: m.label_price.into(),
+                label_pnl: m.label_pnl.into(),
+                pnl_tone: m.pnl_tone,
+                label_off: m.label_off,
             })
             .collect(),
     ));

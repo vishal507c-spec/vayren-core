@@ -1525,11 +1525,16 @@ class MarketLiveCoordinator:
         enable_background: bool = True,
         poll_interval_s: float = 0.25,
         reconcile_interval_s: float = 30.0,
+        delta_push_fn: Any = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._broker_manager = broker_manager
         self._enable_background = bool(enable_background)
         self._poll_interval_s = max(0.05, float(poll_interval_s))
+        self._delta_push_fn = delta_push_fn
+        self._last_tick_mono = 0.0
+        self._last_push_sig: tuple[str, Any, Any] | None = None
+        self._last_push_mono = 0.0
         self._reconcile_interval_s = max(5.0, float(reconcile_interval_s))
         self.service = LiveMarketCandleService(data_dir, history_fn=self._fetch_history_15m)
         self._consumer_id = "market_chart"
@@ -1794,6 +1799,7 @@ class MarketLiveCoordinator:
             except TypeError:
                 raw_ticks = ()
         if raw_ticks:
+            self._last_tick_mono = time.monotonic()
             self.service.ingest_ticks(raw_ticks, series_generation=gen)
             return True
         return bool(healthy)
@@ -1821,6 +1827,7 @@ class MarketLiveCoordinator:
         )
         ticks = res.get("ticks") or ()
         if ticks:
+            self._last_tick_mono = time.monotonic()
             self.service.ingest_ticks(ticks, series_generation=gen)
         return bool(res.get("connected", False))
 
@@ -1845,6 +1852,35 @@ class MarketLiveCoordinator:
         with contextlib.suppress(Exception):
             self.service.reconcile_history(symbol, lookback_days=2)
 
+    def _maybe_push_delta(self, symbol: str) -> None:
+        """Emit an unsolicited market-delta push when the provisional candle moved.
+
+        Coalesced to at most one push per 16ms and only on tick_seq change;
+        closed bars are peeked (``drain_closed=False``) so the polled
+        ``get_market_delta`` path still owns closed-bar delivery.
+        """
+        if self._delta_push_fn is None or not symbol:
+            return
+        now_m = time.monotonic()
+        if now_m - self._last_push_mono < 0.016:
+            return
+        try:
+            tf = str(getattr(self.service, "_active_timeframe", "") or BASE_STORE_INTERVAL)
+            delta = self.service.build_market_delta(symbol, tf, drain_closed=False)
+        except Exception:  # noqa: BLE001 - push must never break ingest
+            return
+        sig = (
+            str(delta.get("symbol") or symbol),
+            delta.get("tick_seq"),
+            delta.get("last_closed_stamp"),
+        )
+        if sig == self._last_push_sig:
+            return
+        self._last_push_sig = sig
+        self._last_push_mono = now_m
+        with contextlib.suppress(Exception):
+            self._delta_push_fn(delta)
+
     def _run_loop(self) -> None:
         while not self._stop.is_set():
             symbol = self.service._active_symbol  # noqa: SLF001
@@ -1852,6 +1888,7 @@ class MarketLiveCoordinator:
             broker_ready = False
             sleep_s = self._poll_interval_s
             if symbol:
+                prev_tick_mono = self._last_tick_mono
                 md, _bid = self._active_local_face()
                 try:
                     if md is not None:
@@ -1869,6 +1906,17 @@ class MarketLiveCoordinator:
                     )
                     sleep_s = 1.0
                 self._maybe_reconcile(symbol, broker_ready=broker_ready)
+                ticked = self._last_tick_mono != prev_tick_mono
+                if ticked:
+                    self._maybe_push_delta(symbol)
+                # Adaptive cadence: drain again in 10ms while ticks are
+                # flowing (remote poll is a local deque drain when the
+                # gateway pushes); idle keeps the legacy 250ms cadence.
+                recent_tick = self._last_tick_mono and (
+                    time.monotonic() - self._last_tick_mono < 1.0
+                )
+                if ticked or recent_tick:
+                    sleep_s = 0.01
             else:
                 sleep_s = 1.0
             self._wake.wait(timeout=sleep_s)

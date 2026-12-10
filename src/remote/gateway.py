@@ -21,6 +21,20 @@ from typing import Any, cast
 logger = logging.getLogger(__name__)
 
 
+def _seconds_to_next_bar_close() -> float:
+    """Seconds until the next venue 15m boundary (fallback: far future)."""
+    try:
+        from datetime import datetime
+
+        from data.candle_policy import VENUE_TZ
+
+        now = datetime.now(VENUE_TZ).replace(tzinfo=None)
+        elapsed = (now.minute % 15) * 60 + now.second
+        return float(15 * 60 - elapsed)
+    except Exception:  # noqa: BLE001 - cadence helper must never break the loop
+        return 3600.0
+
+
 class BackendGateway:
     """Minimal backend surface the remote server needs (injectable)."""
 
@@ -424,7 +438,10 @@ class HeadlessGateway(BackendGateway):
                         svc.collect_once()
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("ec2 candle buffer cycle failed: %s", exc)
-                    if self._buffer_stop.wait(timeout=poll_s):
+                    # Flush right after each 15m close instead of waiting
+                    # out a fixed 60s cadence (capped at poll_s either way).
+                    wait_s = min(poll_s, _seconds_to_next_bar_close() + 2.0)
+                    if self._buffer_stop.wait(timeout=wait_s):
                         break
 
             thread = threading.Thread(

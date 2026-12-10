@@ -7,7 +7,7 @@
 import { VayrenPalette, VayrenDesign } from "palette.slint";
 import { VBadge, VButton } from "components.slint";
 import { StrategyLabScreen, LabHeader, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabPoint, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow, LabPreset, RankWindow } from "lab.slint";
-import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketStrategyStatus, MarketTradeContext, MarketRecoveryStage, MarketRecoveryHealth, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow } from "market.slint";
+import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketTradeContext, MarketRecoveryStage, MarketRecoveryHealth, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow } from "market.slint";
 import { ResearchScreen, ResearchMetric, ResearchSignalRow, ResearchTradeRow, ResearchRobustRow, ResearchKv, ResearchCompareRow, ResearchStrategyRow, ResearchExperimentRow, ResearchField, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchKvGroup } from "research.slint";
 import { PortfolioKpi, PortfolioGate, PortfolioPosition, PortfolioAlloc, PortfolioOrder, PortfolioFill, PortfolioRisk } from "portfolio.slint";
 import { LiveScreen, LiveBar, LiveSetup, LiveMarket, LiveSymbolRow, LiveGate, LiveKv, LiveStat, LivePosition, LiveOrder, LiveFill, LiveEventRow, LiveTiers, LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveEligibility, LiveEligibilityRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway } from "live.slint";
@@ -539,7 +539,6 @@ export component AppWindow inherits Window {
     in-out property <string> market-settings-name: "";
     in-out property <[MarketSettingsRow]> market-settings-rows;
     in-out property <string> market-active-label: "";
-    in-out property <MarketStrategyStatus> market-strategy-status;
     in-out property <MarketTradeContext> market-trade-context;
     in-out property <bool> market-dl-open: false;
     in-out property <bool> market-dl-busy: false;
@@ -1008,7 +1007,6 @@ export component AppWindow inherits Window {
                     settings-name: root.market-settings-name;
                     settings-rows: root.market-settings-rows;
                     active-label: root.market-active-label;
-                    strategy-status: root.market-strategy-status;
                     trade-context: root.market-trade-context;
                     dl-open: root.market-dl-open;
                     dl-busy: root.market-dl-busy;

@@ -196,6 +196,11 @@ pub struct StrategyMarker {
     pub layer: i32,
     /// Position in the bridge query order (same rotation input).
     pub order: i32,
+    /// Structured plot semantics from the strategy plot API
+    /// (`semantic_style`, e.g. "entry_buy"/"exit_eod"/"invalidation");
+    /// "" for legacy producers without semantics. Presentation resolves
+    /// through this first — never through strategy/symbol/text identity.
+    pub semantic: String,
 }
 
 /// One strategy-owned ray (REF HIGH/LOW style horizontals).
@@ -208,6 +213,9 @@ pub struct StrategyRay {
     pub cap: i32,
     pub layer: i32,
     pub order: i32,
+    /// Structured semantics ("reference_high"/"reference_low"/...);
+    /// "" when the producer sent none (legacy rotation styling applies).
+    pub semantic: String,
 }
 
 /// One strategy-owned finite line segment or zone edge (`LINE` / `ZONE`).
@@ -259,30 +267,6 @@ pub struct StrategyStatus {
     pub restore_message: String,
     pub last_restore_error: String,
     /// Plot revision/diff contract: unchanged output must not replace arrays.
-    pub plot_revision: i64,
-    pub plots_unchanged: bool,
-}
-
-/// Projected compact status bar bound into Slint `MarketStrategyStatus`.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct StrategyStatusView {
-    pub visible: bool,
-    pub strategy: String,
-    pub symbol: String,
-    pub timeframe: String,
-    pub runtime_status: String,
-    pub events_generated: i32,
-    pub events_rendered: i32,
-    pub last_event_time: String,
-    pub last_error: String,
-    pub data_status: String,
-    pub message: String,
-    pub tone: i32,
-    pub restore_status: String,
-    pub restored_count: i32,
-    pub unavailable_count: i32,
-    pub restore_message: String,
-    pub last_restore_error: String,
     pub plot_revision: i64,
     pub plots_unchanged: bool,
 }
@@ -3471,6 +3455,8 @@ pub struct PlotSegment {
     pub series: i32,
     /// Highlighted (selected-trade) connection: thicker hairline.
     pub wide: bool,
+    /// Reference-level hairline (1px): genuine REF HIGH/LOW rays only.
+    pub thin: bool,
 }
 
 /// One marker glyph, normalized to the plot rect (mirrors the legacy painter:
@@ -3488,13 +3474,31 @@ pub struct MarkerGlyph {
     pub label: String,
     /// 0 none, 1 above, 2 below.
     pub pill: i32,
-    /// true = solid marker-color fill + white text (strategy); false = dark
-    /// fill + colored border (trade).
+    /// true = solid marker-color fill + white text (legacy strategy/text
+    /// pills); false = dark fill + colored border (legacy trade pills).
+    /// Ignored when `trade_label` is set (transparent reference labels).
     pub pill_solid: bool,
     /// 0 tip at anchor (strategy), 1 tip above (trade entry), 2 tip below.
     pub tip: i32,
     /// Pre-measured pill width, legacy fallback formula (len*6+6).
     pub pill_w: f32,
+    /// Reference trade-label style: transparent background (no pill fill or
+    /// border), split verb/price/P&L segments, 1px elbow connector and a
+    /// small triangle pointing at the anchor. `label` stays the joined
+    /// full text for every non-visual consumer.
+    pub trade_label: bool,
+    /// Label segments: action/reason verb ("BUY"/"SELL"/"EOD"/"SL"/...),
+    /// execution price, signed P&L in price points ("" when unknown).
+    pub label_verb: String,
+    pub label_price: String,
+    pub label_pnl: String,
+    /// P&L segment tone: 0 none/zero, 2 positive, 3 negative.
+    pub pnl_tone: i32,
+    /// Extra label shift away from the anchor (logical px) chosen by the
+    /// collision tiers; 0 = base reference geometry.
+    pub label_off: f32,
+    /// Focused single-trade detail markers win label collisions first.
+    pub focused: bool,
 }
 
 /// legacy pill measure fallback (`len(text) * 6.0 + 6.0`) — deterministic,
@@ -3507,6 +3511,274 @@ fn pill_w(text: &str) -> f32 {
 /// icon + gap + `NO TRADE` at 10px monospace + 8px side padding + border.
 /// Kept here so pill de-overlap reserves the capsule's real footprint.
 const NO_TRADE_PILL_W: f32 = 88.0;
+
+/// Trade-marker tones (Slint maps these to the palette trade-*/ref-*
+/// tokens): 7 coral SELL/SL, 8 mint BUY/TP, 9 sky E (EOD), 10 REF HIGH,
+/// 11 REF LOW, 12 golden NT (invalidation).
+const TRADE_SELL: i32 = 7;
+const TRADE_BUY: i32 = 8;
+const TRADE_EOD: i32 = 9;
+const REF_HIGH: i32 = 10;
+const REF_LOW: i32 = 11;
+const TRADE_NT: i32 = 12;
+/// Universal solid block arrows (entries + exits): 14 blue BUY (up),
+/// 15 red SELL (down). 13 kept for legacy pink mappings if any arrive.
+const TRADE_ARROW: i32 = 13;
+const ARROW_BUY: i32 = 14;
+const ARROW_SELL: i32 = 15;
+
+/// Horizontal label-centre shift (logical px) in the Slint trade geometry:
+/// the label sits this far right of the candle axis and the 1px connector
+/// elbows from the axis to the label. De-overlap reserves it here.
+const TRADE_LABEL_DX: f32 = 16.0;
+
+/// Label-centre distance from the anchor (logical px) in the Slint trade
+/// geometry: tip gap + triangle + connector runs + half the label row.
+/// De-overlap converts it through the estimated plot height.
+const TRADE_LABEL_CENTRE: f32 = 34.0;
+
+/// Price-centre distance for block arrows (kinds 8/9): tip gap (6) +
+/// arrow height (18) + gap (2) + half the price row (7).
+const TRADE_BLOCK_CENTRE: f32 = 33.0;
+
+/// Width estimate (px) of a transparent trade label at 12px medium:
+/// ~6.5px per glyph plus segment padding (digits/dots narrower, letters
+/// wider — the estimate only reserves collision/clamp space; Slint lays
+/// the real text out at its intrinsic width).
+fn trade_label_w(text: &str) -> f32 {
+    text.chars().count() as f32 * 6.5 + 4.0
+}
+
+/// `"{value:+.2f}"` with `-0.00` normalized to `+0.00` (reference P&L form).
+fn fmt_pnl2(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let v = if value == 0.0 { 0.0 } else { value };
+    format!("{v:+.2}")
+}
+
+fn pnl_tone_of(value: f64) -> i32 {
+    if !value.is_finite() || value == 0.0 {
+        0
+    } else if value > 0.0 {
+        2
+    } else {
+        3
+    }
+}
+
+fn parse_num(token: &str) -> Option<f64> {
+    let clean: String = token.chars().filter(|c| *c != ',' && *c != '₹').collect();
+    clean.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Split a producer label ("SELL 48.36", "EOD 48.11 +0.25", "BUY",
+/// "TARGET 120.00 -1.50") into verb/price/P&L segments for the transparent
+/// trade label. A lone verb (or empty text) borrows `fallback_price` as the
+/// price segment — always the marker's own execution/visual price, never a
+/// hardcoded value. Non-numeric tails stay verbatim in the price segment.
+fn split_trade_text(text: &str, fallback_price: f64) -> (String, String, String, i32) {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        let price = if fallback_price.is_finite() {
+            western2(fallback_price)
+        } else {
+            String::new()
+        };
+        return (String::new(), price, String::new(), 0);
+    }
+    let verb = tokens[0].to_ascii_uppercase();
+    if tokens.len() == 1 {
+        let price = if fallback_price.is_finite() {
+            western2(fallback_price)
+        } else {
+            String::new()
+        };
+        return (verb, price, String::new(), 0);
+    }
+    match parse_num(tokens[1]) {
+        Some(price) => {
+            let pnl_token = tokens.get(2).copied();
+            match pnl_token.and_then(parse_num) {
+                Some(pnl) => (verb, western2(price), fmt_pnl2(pnl), pnl_tone_of(pnl)),
+                None => {
+                    let tail = tokens[1..].join(" ");
+                    (verb, western2(price), tail, 0)
+                }
+            }
+        }
+        None => (verb, tokens[1..].join(" "), String::new(), 0),
+    }
+}
+
+/// `@price` for block arrows: plain (ungrouped) formatting at the
+/// instrument's axis precision (`dec`), e.g. `@1223`, `@48.36`,
+/// `@2746.50`. Non-finite renders "" — never an invented price.
+fn fmt_at_price(value: f64, dec: usize) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    let dec = dec.min(6);
+    format!("@{value:.dec$}", dec = dec)
+}
+
+/// Wick price of a bar for visual arrow anchoring: BUY arrows anchor to
+/// the bar low, SELL arrows to the bar high. The execution price itself
+/// is preserved untouched in the label/data — this is presentation only.
+fn wick_price(bars: &[MarketBar], pos: i32, fallback: f64, high: bool) -> f64 {
+    if pos >= 0 {
+        if let Some(bar) = bars.get(pos as usize) {
+            let wick = if high { bar.high } else { bar.low };
+            if wick.is_finite() {
+                return wick;
+            }
+        }
+    }
+    fallback
+}
+
+/// Build one universal hollow block-arrow marker (kind 8 up / 9 down).
+/// The visual label is the `@price` only; verb/P&L stay in the segment
+/// fields as data (hover/details read state) without permanent text.
+fn arrow_glyph(
+    x: f32,
+    y: f32,
+    kind: i32,
+    pill: i32,
+    price_at: &str,
+    verb: &str,
+    pnl: &str,
+    pnl_tone: i32,
+    focused: bool,
+) -> MarkerGlyph {
+    MarkerGlyph {
+        x,
+        y,
+        kind,
+        color: if kind == 8 { ARROW_BUY } else { ARROW_SELL },
+        // @price renders at 0.8x the elbow-label size (~9.6px font).
+        pill_w: price_at.chars().count() as f32 * 5.2 + 4.0,
+        label: price_at.to_string(),
+        pill,
+        pill_solid: false,
+        tip: 0,
+        trade_label: true,
+        label_verb: verb.to_string(),
+        label_price: price_at.to_string(),
+        label_pnl: pnl.to_string(),
+        pnl_tone,
+        label_off: 0.0,
+        focused,
+    }
+}
+
+/// Signed P&L in price points for a closed trade (the unit the OBR EOD
+/// label already uses: exit/entry difference after its own adjustments;
+/// here the raw execution prices are all the snapshot carries).
+fn trade_pnl(side_long: bool, entry_price: f64, exit_price: f64) -> Option<f64> {
+    if !entry_price.is_finite() || !exit_price.is_finite() {
+        return None;
+    }
+    Some(if side_long {
+        exit_price - entry_price
+    } else {
+        entry_price - exit_price
+    })
+}
+
+fn join_label(verb: &str, price: &str, pnl: &str) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !verb.is_empty() {
+        parts.push(verb);
+    }
+    if !price.is_empty() {
+        parts.push(price);
+    }
+    if !pnl.is_empty() {
+        parts.push(pnl);
+    }
+    parts.join(" ")
+}
+
+/// Build one reference-style transparent trade marker. `pill` keeps the
+/// shared placement vocabulary (1 above, 2 below); the Slint geometry
+/// points the small triangle at the anchor from that side.
+fn trade_glyph(
+    x: f32,
+    y: f32,
+    kind: i32,
+    color: i32,
+    pill: i32,
+    verb: &str,
+    price: &str,
+    pnl: &str,
+    pnl_tone: i32,
+    focused: bool,
+) -> MarkerGlyph {
+    let label = join_label(verb, price, pnl);
+    MarkerGlyph {
+        x,
+        y,
+        kind,
+        color,
+        pill_w: trade_label_w(&label),
+        label,
+        pill,
+        pill_solid: false,
+        tip: 0,
+        trade_label: true,
+        label_verb: verb.to_string(),
+        label_price: price.to_string(),
+        label_pnl: pnl.to_string(),
+        pnl_tone,
+        label_off: 0.0,
+        focused,
+    }
+}
+
+/// Exit verb + tone for ambient trades. Known reasons keep their reference
+/// identity (EOD blue, SL red, TARGET green); signal exits keep the legacy
+/// action verb (SELL/COVER) toned by the trade result; anything else is
+/// shown verbatim (uppercased first token) so no reason is silently lost.
+fn exit_verb_color(reason: &str, long: bool, pnl: Option<f64>, winning: bool) -> (String, i32) {
+    let norm: String = reason
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    // The backend `winning` flag stays the tone authority for signal
+    // exits (it already encodes the adjusted P&L); `pnl` here only mirrors
+    // that the caller computed the displayed amount from the same prices.
+    let _ = pnl;
+    let win_tone = if winning { TRADE_BUY } else { TRADE_SELL };
+    match norm.as_str() {
+        "EOD" | "TIME" | "TIMEEXIT" | "ENDOFDAY" => ("E".to_string(), TRADE_EOD),
+        "SL" | "STOP" | "STOPLOSS" | "EXITSL" => ("SL".to_string(), TRADE_SELL),
+        "TARGET" | "TP" | "TAKEPROFIT" => ("TP".to_string(), TRADE_BUY),
+        "SIGNAL" | "" => (if long { "SELL" } else { "COVER" }.to_string(), win_tone),
+        "END" => ("EXIT".to_string(), win_tone),
+        _ => {
+            let verb: String = reason
+                .split_whitespace()
+                .next()
+                .unwrap_or("EXIT")
+                .to_ascii_uppercase()
+                .chars()
+                .take(10)
+                .collect();
+            (
+                if verb.is_empty() {
+                    "EXIT".to_string()
+                } else {
+                    verb
+                },
+                win_tone,
+            )
+        }
+    }
+}
 
 /// Flat render view: every string formatted, every tone resolved, every
 /// collection pre-ordered. The screen binds these and reports actions.
@@ -3622,7 +3894,6 @@ pub struct MarketView {
     pub settings_name: String,
     pub settings_rows: Vec<SettingsRow>,
     pub active_label: String,
-    pub strategy_status: StrategyStatusView,
     pub trade_context: TradeContext,
     /// Chart display settings echo (Slint binds visibility + scale label).
     pub scale_mode: i32,
@@ -4726,6 +4997,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                     color: 1,
                     series: 0,
                     wide: false,
+                    thin: false,
                 });
             }
         }
@@ -4907,6 +5179,8 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             in_band: bool,
             label: String,
             color: i32,
+            /// REF HIGH/LOW rays draw unlabelled (no axis price tag).
+            tag: bool,
         }
         let mut raw: Vec<RayCandidate> = Vec::new();
         for (ri, ray) in state.strategy_rays.iter().enumerate() {
@@ -4933,6 +5207,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 in_band,
                 label,
                 color: store_color_code(ray.layer, ray.order),
+                tag: !matches!(ray.semantic.as_str(), "reference_high" | "reference_low"),
             });
         }
         let any_in_band = raw.iter().any(|c| c.in_band);
@@ -4959,7 +5234,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             count: usize,
         }
         let mut clusters: Vec<ClusteredRay> = Vec::new();
-        for c in raw {
+        for c in raw.into_iter().filter(|c| c.tag) {
             let clamped_pos = c.pos.clamp(0.0, 1.0);
             // Near-LTP rays are no longer dropped here: the pill placement
             // below stacks them clear of the LTP badge (spacing-resolved),
@@ -5004,11 +5279,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         for cl in clusters {
-            let label = if cl.count > 1 {
-                format!("{} (+{})", cl.base_label, cl.count - 1)
-            } else {
-                cl.base_label
-            };
+            let label = cl.base_label;
             ray_levels.push(RayLevel {
                 pos: cl.pos,
                 label,
@@ -5140,6 +5411,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         color: i32,
         series: i32,
         horizon: usize,
+        thin: bool,
     ) {
         let first = origin.floor().max(0.0) as usize;
         let mut end = horizon.saturating_sub(1);
@@ -5170,6 +5442,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             color,
             series,
             wide: false,
+            thin,
         });
     }
     // Overlay series -> segments. Dense series connect diagonally; sparse
@@ -5197,6 +5470,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                     color,
                     series: si as i32,
                     wide: false,
+                    thin: false,
                 });
             };
             let ray_eligible = matches!(
@@ -5234,6 +5508,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                         color,
                         si as i32,
                         next_idx,
+                        false,
                     );
                 }
                 continue;
@@ -5256,13 +5531,14 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             }
         }
     }
-    // Trade overlay (legacy `TradeOverlay.paint_overlay` semantics, same inputs):
-    // dashed win/loss connection entry->exit always paints; entry marker
-    // (up triangle, teal, BUY pill above) and exit marker (down triangle,
-    // win-colored, SELL pill below) paint unless the backend-flagged covered
-    // bar already owns a strategy visual — one event, one canonical visual.
-    // Slint has no dashed strokes: connections are pre-split into solid
-    // sub-segments here (same pixels class, honest geometry).
+    // Trade overlay (reference design, same backend inputs): transparent
+    // entry/exit labels with actual execution prices (exit carries signed
+    // P&L in price points) and NO entry->exit connection line. Long entry
+    // BUY sits below its candle (up triangle), short entry SELL above
+    // (down triangle); every exit sits below its candle (up triangle,
+    // EOD blue / SL red / TARGET green / signal toned by result). Markers
+    // paint unless the backend-flagged covered bar already owns a
+    // strategy visual — one event, one canonical visual.
     let mut markers: Vec<MarkerGlyph> = Vec::new();
     // Focused single-trade inspection (explicit user action): full detail
     // replaces the ambient markers for that trade only.
@@ -5279,156 +5555,89 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             }
             Some((state.x_of(pos as usize), norm(price)))
         };
-        let mut dashed = |x1: f32, y1: f32, x2: f32, y2: f32, color: i32, wide: bool| {
-            // legacy DashLine ~4px on/off at 1px width; view-space chunks match
-            // it at typical plot widths without any screen metrics.
-            let dx = x2 - x1;
-            let dy = y2 - y1;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len <= 0.0 {
-                return;
-            }
-            let dash = 0.006;
-            let gap = 0.0045;
-            let mut t = 0.0;
-            while t < 1.0 {
-                let t2 = (t + dash / len).min(1.0);
-                plot_segments.push(PlotSegment {
-                    x1: x1 + dx * t,
-                    y1: y1 + dy * t,
-                    x2: x1 + dx * t2,
-                    y2: y1 + dy * t2,
-                    color,
-                    series: -1,
-                    wide,
-                });
-                t += (dash + gap) / len;
-            }
-        };
         let is_long = |side: &str| side.eq_ignore_ascii_case("long");
         for (ti, trade) in state.trade_markers.iter().enumerate() {
             let entry = trade.entry_pos;
             let exit = trade.exit_pos;
-            let line_color = if trade.winning { 2 } else { 3 };
-            let wide = state.focused_trade == Some(ti);
+            let long = is_long(&trade.side);
             if ti == focused_no.unwrap_or(usize::MAX) {
                 continue; // focused detail below replaces ambient markers
             }
-            if let (Some((x1, y1)), Some((x2, y2))) =
-                (at(entry, trade.entry_price), at(exit, trade.exit_price))
-            {
-                dashed(x1, y1, x2, y2, line_color, wide);
-            }
             if !trade.entry_covered {
-                if let Some((x, y)) = at(entry, trade.entry_price) {
-                    markers.push(MarkerGlyph {
-                        x,
-                        y,
-                        kind: 0,
-                        color: 2,
-                        label: "BUY".to_string(),
-                        pill: 1,
-                        pill_solid: false,
-                        tip: 1,
-                        pill_w: pill_w("BUY"),
-                    });
+                // Entry direction from transaction side; arrow anchored
+                // at the candle wick (low for BUY, high for SELL) while
+                // the @ label carries the actual execution price.
+                let anchor = wick_price(&state.bars, entry, trade.entry_price, !long);
+                if let Some((x, y)) = at(entry, anchor) {
+                    let (kind, pill) = if long { (8, 2) } else { (9, 1) };
+                    let price = fmt_at_price(trade.entry_price, dec);
+                    let verb = if long { "BUY" } else { "SELL" };
+                    markers.push(arrow_glyph(x, y, kind, pill, &price, verb, "", 0, false));
                 }
             }
             if !trade.exit_covered {
-                if let Some((x, y)) = at(exit, trade.exit_price) {
-                    markers.push(MarkerGlyph {
-                        x,
-                        y,
-                        kind: 1,
-                        color: if trade.winning { 2 } else { 3 },
-                        label: "SELL".to_string(),
-                        pill: 2,
-                        pill_solid: false,
-                        tip: 2,
-                        pill_w: pill_w("SELL"),
-                    });
+                let anchor = wick_price(&state.bars, exit, trade.exit_price, long);
+                if let Some((x, y)) = at(exit, anchor) {
+                    let pnl = trade_pnl(long, trade.entry_price, trade.exit_price);
+                    let (verb, _tone_color) =
+                        exit_verb_color(&trade.exit_reason, long, pnl, trade.winning);
+                    // Exit transaction direction: long exits SELL (down
+                    // arrow above the high wick), short exits BUY/COVER
+                    // (up arrow below the low wick). Reason + P&L stay
+                    // in the marker data / hover, not permanent text.
+                    let (kind, pill) = if long { (9, 1) } else { (8, 2) };
+                    let price = fmt_at_price(trade.exit_price, dec);
+                    let (pnl_text, tone) = match pnl {
+                        Some(v) => (fmt_pnl2(v), pnl_tone_of(v)),
+                        None => (String::new(), 0),
+                    };
+                    markers.push(arrow_glyph(
+                        x, y, kind, pill, &price, &verb, &pnl_text, tone, false,
+                    ));
                 }
             }
         }
-        // Focused trade: solid connection + direction-aware price labels +
-        // short chevron for SHORT (legacy focused-mode math, same constants).
+        // Focused trade: the same universal direction arrows (focused
+        // markers win collisions); no connection line or chevron.
         if let Some(focus) = &state.focused {
             let long = is_long(&focus.side);
-            if let (Some((x1, y1)), Some((x2, y2))) = (
-                at(focus.entry_pos, focus.entry_price),
-                at(focus.exit_pos, focus.exit_price),
-            ) {
-                plot_segments.push(PlotSegment {
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    color: if focus.winning { 2 } else { 3 },
-                    series: -1,
-                    wide: true,
-                });
-                let entry_label = format!(
-                    "ENTRY {}  ₹{}",
-                    if long { "LONG" } else { "SHORT" },
-                    western2(focus.entry_price)
-                );
-                markers.push(MarkerGlyph {
-                    x: x1,
-                    y: y1,
-                    kind: 0,
-                    color: 2,
-                    pill: 1,
-                    pill_solid: false,
-                    tip: 1,
-                    pill_w: pill_w(&entry_label),
-                    label: entry_label,
-                });
-                let exit_label = format!(
-                    "EXIT {}  ₹{}",
-                    if long { "SELL" } else { "COVER" },
-                    western2(focus.exit_price)
-                );
-                markers.push(MarkerGlyph {
-                    x: x2,
-                    y: y2,
-                    kind: 1,
-                    color: if focus.winning { 2 } else { 3 },
-                    pill: 2,
-                    pill_solid: false,
-                    tip: 2,
-                    pill_w: pill_w(&exit_label),
-                    label: exit_label,
-                });
-                if !long {
-                    // midpoint chevron (4.0px pattern, view-normalized).
-                    let (mx, my) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
-                    let rightward = x1 < x2;
-                    let s = 0.006;
-                    let (ax, ay, bx, by, cx, cy) = if rightward {
-                        (mx - s, my - s * 0.6, mx + s * 0.4, my, mx - s, my + s * 0.6)
-                    } else {
-                        (mx + s, my - s * 0.6, mx - s * 0.4, my, mx + s, my + s * 0.6)
-                    };
-                    for (px, py, qx, qy) in [(ax, ay, bx, by), (bx, by, cx, cy)] {
-                        plot_segments.push(PlotSegment {
-                            x1: px,
-                            y1: py,
-                            x2: qx,
-                            y2: qy,
-                            color: 0,
-                            series: -1,
-                            wide: false,
-                        });
-                    }
-                }
+            let (entry_kind, entry_pill) = if long { (8, 2) } else { (9, 1) };
+            let anchor = wick_price(&state.bars, focus.entry_pos, focus.entry_price, !long);
+            if let Some((x, y)) = at(focus.entry_pos, anchor) {
+                let price = fmt_at_price(focus.entry_price, dec);
+                let verb = if long { "BUY" } else { "SELL" };
+                markers.push(arrow_glyph(
+                    x, y, entry_kind, entry_pill, &price, verb, "", 0, true,
+                ));
+            }
+            let anchor = wick_price(&state.bars, focus.exit_pos, focus.exit_price, long);
+            if let Some((x, y)) = at(focus.exit_pos, anchor) {
+                let pnl = trade_pnl(long, focus.entry_price, focus.exit_price);
+                let verb = if long { "SELL" } else { "COVER" };
+                let (kind, pill) = if long { (9, 1) } else { (8, 2) };
+                let price = fmt_at_price(focus.exit_price, dec);
+                let (pnl_text, tone) = match pnl {
+                    Some(v) => (fmt_pnl2(v), pnl_tone_of(v)),
+                    None => (String::new(), 0),
+                };
+                markers.push(arrow_glyph(
+                    x, y, kind, pill, &price, verb, &pnl_text, tone, true,
+                ));
             }
         }
-        // Strategy-owned rays (REF HIGH/LOW horizontals): emit only viewport-selected rays.
+        // Strategy-owned rays: genuine REF HIGH/LOW semantics take the
+        // universal unfilled hairlines (sky/lavender, 1px, no axis tag);
+        // every other ray keeps the legacy layer-rotation color.
         for ri in visible_ray_indices {
             let ray = &state.strategy_rays[ri];
             if !ray_has_tag(ray, frame, span) {
                 continue;
             }
+            let (color, thin) = match ray.semantic.as_str() {
+                "reference_high" => (REF_HIGH, true),
+                "reference_low" => (REF_LOW, true),
+                _ => (store_color_code(ray.layer, ray.order), false),
+            };
             emit_ray(
                 &mut plot_segments,
                 &norm,
@@ -5437,9 +5646,10 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 ray.start as usize,
                 ray.price,
                 ray.cap,
-                store_color_code(ray.layer, ray.order),
+                color,
                 -2,
                 total_bars,
+                thin,
             );
         }
         // Strategy-owned markers (entries, exits, EOD pills): glyph + pill
@@ -5460,21 +5670,22 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             // Plain CIRCLE_X (e.g. invalidation) is untouched.
             let no_trade = sm.kind == "NO_TRADE"
                 || (sm.kind == "CIRCLE_X" && sm.text.trim().eq_ignore_ascii_case("NO TRADE"));
-            // Glyph colors are fixed per kind (legacy `_marker_color`); only
-            // line/ray spans use the layer rotation.
+            // Glyph colors are fixed per kind: the arrow/triangle family
+            // takes the reference trade tones (BUY green, SELL red, EOD
+            // blue); other glyphs keep their legacy `_marker_color`.
             let (kind, color, below) = match sm.kind.as_str() {
-                "DOWN_ARROW" => (1, 3, false),
+                "DOWN_ARROW" => (1, TRADE_SELL, false),
                 "CIRCLE" => (3, 4, true),
                 "NO_TRADE" => (7, 1, true),
                 "CIRCLE_X" if no_trade => (7, 1, true),
                 "CIRCLE_X" => (4, 1, true),
                 "SQUARE" => (2, 1, true),
                 "DIAMOND" => (5, 5, true),
-                "TRIANGLE_UP" => (0, 2, true),
-                "TRIANGLE_DOWN" => (1, 3, false),
-                "TRIANGLE_BLUE" => (0, 4, true),
+                "TRIANGLE_UP" => (0, TRADE_BUY, true),
+                "TRIANGLE_DOWN" => (1, TRADE_SELL, false),
+                "TRIANGLE_BLUE" => (0, TRADE_EOD, true),
                 "DOT" => (6, 6, true),
-                _ => (0, 2, true), // UP_ARROW and unknown: teal up triangle
+                _ => (0, TRADE_BUY, true), // UP_ARROW and unknown: up triangle
             };
             let y = if kind == 7 {
                 state
@@ -5486,33 +5697,141 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             } else {
                 norm(sm.price)
             };
-            markers.push(MarkerGlyph {
-                x,
-                y,
-                kind,
-                color,
-                pill: if kind == 7 {
-                    2
-                } else if sm.text.is_empty() {
-                    0
-                } else if below {
-                    2
-                } else {
-                    1
-                },
-                pill_solid: kind != 7,
-                tip: 0,
-                pill_w: if kind == 7 {
-                    NO_TRADE_PILL_W
-                } else {
-                    pill_w(&sm.text)
-                },
-                label: if kind == 7 {
-                    "NO TRADE".to_string()
-                } else {
-                    sm.text.clone()
-                },
-            });
+            // Universal presentation resolution: structured semantics
+            // first (never strategy/symbol/text identity), then the
+            // structured marker kind, then legacy producer-text verbs.
+            // Every trade event (entry or exit) draws the shared hollow
+            // pink block arrow anchored at its candle wick (low for
+            // up arrows, high for down arrows) with the actual execution
+            // price as `@price`; reasons/P&L stay in marker data (hover
+            // reads state) without permanent scatter text. Exit
+            // direction for strategy rows follows the producer kind's
+            // placement family (rows carry no trade side); trade-overlay
+            // rows above resolve direction from the actual side.
+            // Invalidation keeps its separate golden NT glyph.
+            let sem_owned = sm.semantic.trim().to_ascii_lowercase();
+            let sem = sem_owned.as_str();
+            let (p_verb, p_price, p_pnl, p_tone) = split_trade_text(&sm.text, sm.price);
+            let first_word = p_verb.to_ascii_uppercase();
+            let trade_like = matches!(
+                first_word.as_str(),
+                "BUY" | "SELL" | "COVER" | "EOD" | "E" | "SL" | "TARGET" | "TP" | "EXIT" | "ENTRY"
+            );
+            let resolved = matches!(
+                sem,
+                "entry_buy"
+                    | "entry_sell"
+                    | "exit_eod"
+                    | "exit_time"
+                    | "exit_sl"
+                    | "exit_tp"
+                    | "invalidation"
+            ) || matches!(
+                sm.kind.as_str(),
+                "UP_ARROW" | "DOWN_ARROW" | "TRIANGLE_BLUE" | "TRIANGLE_UP" | "TRIANGLE_DOWN"
+            ) || trade_like;
+            if kind != 7 && resolved {
+                let ev_price = sm
+                    .text
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(parse_num)
+                    .unwrap_or(sm.price);
+                let at_price = fmt_at_price(ev_price, dec);
+                let y_up = norm(wick_price(&state.bars, sm.bar, sm.price, false));
+                let y_down = norm(wick_price(&state.bars, sm.bar, sm.price, true));
+                let push_arrow =
+                    |markers: &mut Vec<MarkerGlyph>, up: bool, verb: &str, pnl: &str, tone: i32| {
+                        let (gkind, gpill, gy) = if up { (8, 2, y_up) } else { (9, 1, y_down) };
+                        markers.push(arrow_glyph(
+                            x, gy, gkind, gpill, &at_price, verb, pnl, tone, false,
+                        ));
+                    };
+                match sem {
+                    "entry_buy" => push_arrow(&mut markers, true, "BUY", "", 0),
+                    "entry_sell" => push_arrow(&mut markers, false, "SELL", "", 0),
+                    "exit_eod" | "exit_time" => {
+                        push_arrow(&mut markers, below, "E", &p_pnl, p_tone)
+                    }
+                    "exit_sl" => push_arrow(&mut markers, below, "SL", &p_pnl, p_tone),
+                    "exit_tp" => push_arrow(&mut markers, below, "TP", &p_pnl, p_tone),
+                    // NT/invalidation: glyph only (small golden ⊗ at the
+                    // event candle/price) — no price tag, no verb text,
+                    // no connector. Distinct from the NO TRADE capsule.
+                    "invalidation" => markers.push(MarkerGlyph {
+                        x,
+                        y,
+                        kind: 10,
+                        color: TRADE_NT,
+                        pill: 0,
+                        pill_solid: false,
+                        tip: 0,
+                        pill_w: 0.0,
+                        label: String::new(),
+                        trade_label: true,
+                        label_verb: String::new(),
+                        label_price: String::new(),
+                        label_pnl: String::new(),
+                        pnl_tone: 0,
+                        label_off: 0.0,
+                        focused: false,
+                    }),
+                    _ => match sm.kind.as_str() {
+                        "UP_ARROW" | "TRIANGLE_UP" => push_arrow(&mut markers, true, "BUY", "", 0),
+                        "DOWN_ARROW" | "TRIANGLE_DOWN" => {
+                            push_arrow(&mut markers, false, "SELL", "", 0)
+                        }
+                        "TRIANGLE_BLUE" => push_arrow(&mut markers, true, "E", &p_pnl, p_tone),
+                        _ => match first_word.as_str() {
+                            "BUY" | "COVER" => push_arrow(&mut markers, true, "BUY", "", 0),
+                            "SELL" => push_arrow(&mut markers, false, "SELL", "", 0),
+                            "SL" => push_arrow(&mut markers, below, "SL", &p_pnl, p_tone),
+                            "TARGET" | "TP" => {
+                                push_arrow(&mut markers, below, "TP", &p_pnl, p_tone)
+                            }
+                            "EOD" | "E" => push_arrow(&mut markers, below, "E", &p_pnl, p_tone),
+                            _ => {
+                                push_arrow(&mut markers, below, first_word.as_str(), &p_pnl, p_tone)
+                            }
+                        },
+                    },
+                }
+            } else {
+                markers.push(MarkerGlyph {
+                    x,
+                    y,
+                    kind,
+                    color,
+                    pill: if kind == 7 {
+                        2
+                    } else if sm.text.is_empty() {
+                        0
+                    } else if below {
+                        2
+                    } else {
+                        1
+                    },
+                    pill_solid: kind != 7,
+                    tip: 0,
+                    pill_w: if kind == 7 {
+                        NO_TRADE_PILL_W
+                    } else {
+                        pill_w(&sm.text)
+                    },
+                    label: if kind == 7 {
+                        "NO TRADE".to_string()
+                    } else {
+                        sm.text.clone()
+                    },
+                    trade_label: false,
+                    label_verb: String::new(),
+                    label_price: String::new(),
+                    label_pnl: String::new(),
+                    pnl_tone: 0,
+                    label_off: 0.0,
+                    focused: false,
+                });
+            }
         }
         let owner_visible = |owner: &str| -> bool {
             if owner.is_empty() {
@@ -5556,6 +5875,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 color,
                 series: -2,
                 wide: line.wide,
+                thin: false,
             });
         }
         // Strategy-owned standalone text annotations (`TEXT` event kind).
@@ -5587,10 +5907,22 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 tip: 0,
                 pill_w: pill_w(&st.text),
                 label: st.text.clone(),
+                trade_label: false,
+                label_verb: String::new(),
+                label_price: String::new(),
+                label_pnl: String::new(),
+                pnl_tone: 0,
+                label_off: 0.0,
+                focused: false,
             });
         }
-        // De-overlap marker pills in 2D plot coordinates, newest & focused first.
-        // Colliding older pills fall back to glyph-only (pill=0) while hover reveals detail.
+        // De-overlap labels in 2D plot coordinates, focused & newest first.
+        // A colliding label first tries shifting further from its anchor in
+        // 20px tiers (the Slint geometry lengthens the connector by the
+        // same amount), so labels stay visible without hovering; only when
+        // every tier collides does it fall back to glyph-only. Rectangles
+        // are clamped into the plot the same way Slint clamps the label,
+        // so boundary labels reserve their on-screen footprint.
         if markers.len() > 1 {
             let pw_plot = (state.width_cap as f32 * 6.0).clamp(640.0, 1400.0);
             let ph_plot = if state.price_axis_h > 100.0 {
@@ -5603,11 +5935,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 .iter()
                 .enumerate()
                 .filter(|(_, m)| m.pill > 0 && !m.label.is_empty())
-                .map(|(i, m)| {
-                    let is_focused = !m.pill_solid
-                        && (m.label.starts_with("ENTRY ") || m.label.starts_with("EXIT "));
-                    (i, is_focused, m.x)
-                })
+                .map(|(i, m)| (i, m.focused, m.x))
                 .collect();
             order.sort_by(|a, b| {
                 b.1.cmp(&a.1)
@@ -5618,25 +5946,53 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             for (idx, _, _) in order {
                 let m = &mut markers[idx];
                 let pw_norm = (m.pill_w + 6.0) / pw_plot;
-                let x0 = (m.x - pw_norm * 0.5).clamp(0.0, (1.0 - pw_norm).max(0.0));
-                let x1 = x0 + pw_norm;
-                let y_off = 16.5 / ph_plot;
-                let cy = if m.pill == 1 {
-                    m.y - y_off
+                let centre_x = if m.trade_label && m.kind != 8 && m.kind != 9 {
+                    m.x + TRADE_LABEL_DX / pw_plot
                 } else {
-                    m.y + y_off
+                    m.x
                 };
-                let y0 = cy - ph_norm * 0.5;
-                let y1 = cy + ph_norm * 0.5;
-                let collides = placed
-                    .iter()
-                    .any(|&(bx0, by0, bx1, by1)| x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0);
-                if collides {
-                    m.pill = 0;
-                    m.pill_w = 0.0;
-                    m.label.clear();
+                let x0 = (centre_x - pw_norm * 0.5).clamp(0.0, (1.0 - pw_norm).max(0.0));
+                let x1 = x0 + pw_norm;
+                let base_off = if m.kind == 8 || m.kind == 9 {
+                    TRADE_BLOCK_CENTRE
+                } else if m.trade_label {
+                    TRADE_LABEL_CENTRE
                 } else {
-                    placed.push((x0, y0, x1, y1));
+                    16.5
+                };
+                let mut chosen: Option<(f32, f32, f32)> = None;
+                for tier in [0.0f32, 20.0, 40.0, 60.0] {
+                    let y_off = (base_off + tier) / ph_plot;
+                    let cy_raw = if m.pill == 1 {
+                        m.y - y_off
+                    } else {
+                        m.y + y_off
+                    };
+                    let cy = cy_raw.clamp(ph_norm * 0.5, (1.0 - ph_norm * 0.5).max(ph_norm * 0.5));
+                    let y0 = cy - ph_norm * 0.5;
+                    let y1 = cy + ph_norm * 0.5;
+                    let collides = placed
+                        .iter()
+                        .any(|&(bx0, by0, bx1, by1)| x0 < bx1 && x1 > bx0 && y0 < by1 && y1 > by0);
+                    if !collides {
+                        chosen = Some((tier, y0, y1));
+                        break;
+                    }
+                }
+                match chosen {
+                    Some((tier, y0, y1)) => {
+                        m.label_off = tier;
+                        placed.push((x0, y0, x1, y1));
+                    }
+                    None => {
+                        m.pill = 0;
+                        m.pill_w = 0.0;
+                        m.label.clear();
+                        m.label_verb.clear();
+                        m.label_price.clear();
+                        m.label_pnl.clear();
+                        m.pnl_tone = 0;
+                    }
                 }
             }
         }
@@ -5776,38 +6132,6 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             .unwrap_or_default()
     };
 
-    let strategy_status = if viewport_only {
-        StrategyStatusView::default()
-    } else {
-        let tone = match state.strategy_status.tone.as_str() {
-            "ok" => 1,
-            "warn" => 2,
-            "error" => 3,
-            _ => 0,
-        };
-        StrategyStatusView {
-            visible: state.strategy_status.visible,
-            strategy: state.strategy_status.strategy.clone(),
-            symbol: state.strategy_status.symbol.clone(),
-            timeframe: state.strategy_status.timeframe.clone(),
-            runtime_status: state.strategy_status.runtime_status.clone(),
-            events_generated: state.strategy_status.events_generated,
-            events_rendered: state.strategy_status.events_rendered,
-            last_event_time: state.strategy_status.last_event_time.clone(),
-            last_error: state.strategy_status.last_error.clone(),
-            data_status: state.strategy_status.data_status.clone(),
-            message: state.strategy_status.message.clone(),
-            tone,
-            restore_status: state.strategy_status.restore_status.clone(),
-            restored_count: state.strategy_status.restored_count,
-            unavailable_count: state.strategy_status.unavailable_count,
-            restore_message: state.strategy_status.restore_message.clone(),
-            last_restore_error: state.strategy_status.last_restore_error.clone(),
-            plot_revision: state.strategy_status.plot_revision,
-            plots_unchanged: state.strategy_status.plots_unchanged,
-        }
-    };
-
     let (_change_text, _change_tone) = last_change(&state.bars);
 
     // Viewport tier never reads the trade context, download console or
@@ -5922,7 +6246,6 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         settings_name,
         settings_rows,
         active_label,
-        strategy_status,
         trade_context,
         scale_mode: state.scale_mode.kind(),
         scale_label: state.scale_mode.label().to_string(),
@@ -5942,6 +6265,19 @@ fn snap_str(value: &serde_json::Value, key: &str) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+/// Structured plot semantics of a compiled strategy row: the plot-bus
+/// `semantic_style` key (older/alternate producers may send `semantic`).
+/// Lowercased/trimmed so presentation compares canonical keys only.
+fn semantic_of(row: &serde_json::Value) -> String {
+    let raw = snap_str(row, "semantic_style");
+    let raw = if raw.is_empty() {
+        snap_str(row, "semantic")
+    } else {
+        raw
+    };
+    raw.trim().to_ascii_lowercase()
 }
 
 fn snap_f64(value: &serde_json::Value, key: &str) -> Option<f64> {
@@ -6472,6 +6808,7 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                     text: snap_str(row, "text"),
                     layer: row.get("layer").and_then(|v| v.as_i64()).unwrap_or(60) as i32,
                     order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    semantic: semantic_of(row),
                 })
             })
             .collect();
@@ -6501,6 +6838,7 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                     cap: row.get("cap").and_then(|v| v.as_i64()).unwrap_or(-1) as i32,
                     layer: row.get("layer").and_then(|v| v.as_i64()).unwrap_or(60) as i32,
                     order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    semantic: semantic_of(row),
                 })
             })
             .collect();
@@ -7417,6 +7755,7 @@ mod tests {
             cap: 0,
             layer: 0,
             order: 0,
+            semantic: String::new(),
         }];
         st.popup_open = true;
         st.settings_open = true;
@@ -8059,11 +8398,20 @@ mod tests {
         }];
         let v = project(&st);
         assert!(!v.plot_segments.is_empty());
-        // Entry BUY pill + exit SELL pill + dashed connection segments.
-        let labels: Vec<&str> = v.markers.iter().map(|m| m.label.as_str()).collect();
-        assert!(labels.contains(&"BUY"));
-        assert!(labels.contains(&"SELL"));
-        // Hidden owner (eye off) drops the series (trade connections stay).
+        // Universal markers are hollow pink block arrows with `@price`
+        // only; long exit SELL is a down arrow. No connection segments.
+        let buy = v.markers.iter().find(|m| m.kind == 8).unwrap();
+        assert!(buy.trade_label && buy.pill == 2 && buy.color == ARROW_BUY);
+        assert_eq!(buy.label_verb, "BUY");
+        assert!(buy.label_price.starts_with('@') && buy.label_price.contains("110"));
+        assert_eq!(buy.label, buy.label_price);
+        let exit = v.markers.iter().find(|m| m.kind == 9).unwrap();
+        assert_eq!((exit.color, exit.pill), (ARROW_SELL, 1));
+        assert_eq!(exit.label_verb, "SELL");
+        assert!(exit.label_price.starts_with('@') && exit.label_price.contains("120"));
+        assert_eq!(exit.label_pnl, "+10.00");
+        assert!(v.plot_segments.iter().all(|s| s.series != -1));
+        // Hidden owner (eye off) drops the series (trade labels stay).
         st.indicators = vec![IndicatorEntry {
             id: String::new(),
             name: "SMA".to_string(),
@@ -8074,18 +8422,18 @@ mod tests {
         }];
         let v = project(&st);
         assert!(v.plot_segments.iter().all(|s| s.series != 0));
-        assert!(v.markers.iter().any(|m| m.label == "BUY"));
+        assert!(v.markers.iter().any(|m| m.kind == 8));
     }
 
     #[test]
-    fn covered_bars_suppress_signal_markers_but_keep_lines() {
+    fn covered_bars_suppress_signal_markers_without_connection_line() {
         let mut st = MarketState::default();
         st.set_bars("TEST", "15m", "NSE", bars(100));
         let first = st.first as usize;
         st.trade_markers = vec![TradeMarker {
             side: "LONG".to_string(),
             entry_price: 110.0,
-            exit_price: 120.0,
+            exit_price: 100.0,
             winning: false,
             entry_pos: first as i32,
             exit_pos: (first + 5) as i32,
@@ -8096,13 +8444,18 @@ mod tests {
         // Strategy owns the entry bar: entry triangle suppressed, exit stays.
         let v = project(&st);
         let labels: Vec<&str> = v.markers.iter().map(|m| m.label.as_str()).collect();
-        assert!(!labels.contains(&"BUY"));
-        assert!(labels.contains(&"SELL"));
-        // Connection line always paints (different information).
-        assert!(!v.plot_segments.is_empty());
-        // Losing exit renders the down-triangle loss tone.
-        let sell = v.markers.iter().find(|m| m.label == "SELL").unwrap();
-        assert_eq!((sell.kind, sell.color, sell.pill), (1, 3, 2));
+        assert!(!labels.iter().any(|l| l.starts_with("BUY")));
+        // Reference design: no entry->exit connection line is emitted.
+        assert!(v.plot_segments.is_empty());
+        // Losing long exit SELL is a pink down arrow above the wick; the
+        // reason/P&L remain in marker data (hover), not permanent text.
+        let sell = v.markers.iter().find(|m| m.kind == 9).unwrap();
+        assert_eq!((sell.kind, sell.color, sell.pill), (9, ARROW_SELL, 1));
+        assert!(sell.trade_label);
+        assert_eq!(sell.label_verb, "SELL");
+        assert!(sell.label_price.starts_with('@') && sell.label_price.contains("100"));
+        assert_eq!(sell.label_pnl, "-10.00");
+        assert_eq!(sell.pnl_tone, 3);
     }
 
     #[test]
@@ -8138,6 +8491,7 @@ mod tests {
                 text: "BUY 110.00".to_string(),
                 layer: 60,
                 order: 0,
+                semantic: String::new(),
             },
             StrategyMarker {
                 bar: (first + 5) as i32,
@@ -8146,6 +8500,7 @@ mod tests {
                 text: "EOD 115.00 +5.00".to_string(),
                 layer: 60,
                 order: 1,
+                semantic: String::new(),
             },
             StrategyMarker {
                 bar: (first + 8) as i32,
@@ -8154,20 +8509,348 @@ mod tests {
                 text: String::new(),
                 layer: 60,
                 order: 2,
+                semantic: String::new(),
             },
         ];
         let v = project(&st);
         assert_eq!(v.markers.len(), 3);
-        let eod = v
-            .markers
-            .iter()
-            .find(|m| m.label.starts_with("EOD"))
-            .unwrap();
-        assert_eq!((eod.kind, eod.color), (0, 4));
-        assert_eq!(eod.pill, 2); // UP-family pills sit below the anchor
-        assert!(eod.pill_solid);
+        let eod = v.markers.iter().find(|m| m.label_verb == "E").unwrap();
+        // TRIANGLE_BLUE (below placement) becomes an up pink arrow; the
+        // E/P&L live in data fields, the visual is `@price` only.
+        assert_eq!((eod.kind, eod.color), (8, ARROW_BUY));
+        assert_eq!(eod.pill, 2);
+        assert!(eod.trade_label && !eod.pill_solid);
+        assert!(eod.label_price.starts_with('@') && eod.label_price.contains("115"));
+        assert_eq!(eod.label_pnl, "+5.00");
+        assert_eq!(eod.pnl_tone, 2);
+        let buy = v.markers.iter().find(|m| m.label_verb == "BUY").unwrap();
+        assert!(buy.trade_label && buy.color == ARROW_BUY && buy.pill == 2);
+        assert!(buy.label_price.starts_with('@') && buy.label_price.contains("110"));
         let glyph_only = v.markers.iter().find(|m| m.kind == 4).unwrap();
         assert_eq!(glyph_only.pill, 0);
+    }
+
+    #[test]
+    fn semantic_resolution_drives_universal_marker_presentation() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        let first = st.first as i32;
+        let buy_price = 101.0 + first as f64;
+        let sl_price = 101.0 + (first + 5) as f64;
+        let nt_price = 101.0 + (first + 8) as f64;
+        st.strategy_markers = vec![
+            // Producer glyph kind is irrelevant once semantics exist.
+            StrategyMarker {
+                bar: first,
+                price: buy_price,
+                kind: "DIAMOND".to_string(),
+                text: String::new(),
+                layer: 60,
+                order: 0,
+                semantic: "entry_buy".to_string(),
+            },
+            StrategyMarker {
+                bar: first + 5,
+                price: sl_price,
+                kind: "DIAMOND".to_string(),
+                text: format!("SL {sl_price:.2} -1.25"),
+                layer: 60,
+                order: 1,
+                semantic: "exit_sl".to_string(),
+            },
+            StrategyMarker {
+                bar: first + 8,
+                price: nt_price,
+                kind: "CIRCLE_X".to_string(),
+                text: String::new(),
+                layer: 60,
+                order: 2,
+                semantic: "invalidation".to_string(),
+            },
+        ];
+        let v = project(&st);
+        let buy = v.markers.iter().find(|m| m.label_verb == "BUY").unwrap();
+        assert_eq!((buy.kind, buy.color, buy.pill), (8, ARROW_BUY, 2));
+        assert!(buy.label.starts_with('@'));
+        let sl = v.markers.iter().find(|m| m.label_verb == "SL").unwrap();
+        // DIAMOND (below placement) SL exit resolves to an up pink arrow.
+        assert_eq!((sl.kind, sl.color, sl.pill), (8, ARROW_BUY, 2));
+        assert_eq!((sl.label_pnl.as_str(), sl.pnl_tone), ("-1.25", 3));
+        let nt = v.markers.iter().find(|m| m.kind == 10).unwrap();
+        // NT is glyph-only: no price tag, verb text or connector (`pill`
+        // carries the label in this renderer; 0 = none ever drawn).
+        assert_eq!((nt.color, nt.pill), (TRADE_NT, 0));
+        assert!(nt.label.is_empty() && nt.label_price.is_empty() && nt.label_verb.is_empty());
+    }
+
+    #[test]
+    fn reference_rays_are_unfilled_thin_hairlines_without_axis_tags() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        let first = st.first as i32;
+        st.strategy_rays = vec![
+            StrategyRay {
+                start: first,
+                price: 150.0,
+                cap: 10,
+                layer: 30,
+                order: 0,
+                semantic: "reference_high".to_string(),
+            },
+            StrategyRay {
+                start: first,
+                price: 120.0,
+                cap: 10,
+                layer: 30,
+                order: 1,
+                semantic: "reference_low".to_string(),
+            },
+        ];
+        let v = project(&st);
+        let hi = v
+            .plot_segments
+            .iter()
+            .find(|s| s.color == REF_HIGH)
+            .expect("REF HIGH hairline");
+        let lo = v
+            .plot_segments
+            .iter()
+            .find(|s| s.color == REF_LOW)
+            .expect("REF LOW hairline");
+        assert!(hi.thin && lo.thin);
+        assert!(hi.y1 == hi.y2 && lo.y1 == lo.y2, "horizontal, unfilled");
+        assert!(v.ray_levels.is_empty(), "no reference price tags");
+    }
+
+    #[test]
+    fn short_entry_sell_above_and_eod_exit_below_reference_geometry() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        let first = st.first as usize;
+        st.trade_markers = vec![TradeMarker {
+            side: "SHORT".to_string(),
+            entry_price: 148.36,
+            exit_price: 148.11,
+            winning: true,
+            entry_pos: first as i32,
+            exit_pos: (first + 5) as i32,
+            entry_covered: false,
+            exit_covered: false,
+            exit_reason: "EOD".to_string(),
+        }];
+        let v = project(&st);
+        let sell = v.markers.iter().find(|m| m.kind == 9).unwrap();
+        // Universal SELL entry: hollow down pink arrow above the candle
+        // with `@price`; exit BUY (cover) is an up pink arrow below.
+        assert_eq!((sell.kind, sell.color, sell.pill), (9, ARROW_SELL, 1));
+        assert_eq!(sell.label_verb, "SELL");
+        assert!(sell.label_price.starts_with('@') && sell.label_price.contains("148"));
+        let eod = v.markers.iter().find(|m| m.label_verb == "E").unwrap();
+        assert_eq!((eod.kind, eod.color, eod.pill), (8, ARROW_BUY, 2));
+        assert!(eod.label_price.starts_with('@') && eod.label_price.contains("148"));
+        assert_eq!(eod.label_pnl, "+0.25");
+        assert_eq!(eod.pnl_tone, 2);
+        assert!(v.plot_segments.iter().all(|s| s.series != -1));
+    }
+
+    #[test]
+    fn exit_reasons_keep_reference_verbs_and_tones() {
+        for (reason, verb, color) in [
+            ("SL", "SL", TRADE_SELL),
+            ("TARGET", "TP", TRADE_BUY),
+            ("TP", "TP", TRADE_BUY),
+            ("TIME", "E", TRADE_EOD),
+        ] {
+            let (v, c) = exit_verb_color(reason, true, Some(-1.0), false);
+            assert_eq!((v.as_str(), c), (verb, color), "reason {reason}");
+        }
+        let (v, c) = exit_verb_color("SIGNAL", false, Some(2.0), true);
+        assert_eq!((v.as_str(), c), ("COVER", TRADE_BUY));
+    }
+
+    #[test]
+    fn split_trade_text_borrows_fallback_price_for_lone_verbs() {
+        let (verb, price, pnl, tone) = split_trade_text("SELL", 48.36);
+        assert_eq!(
+            (verb.as_str(), price.as_str(), pnl.as_str(), tone),
+            ("SELL", "48.36", "", 0)
+        );
+        let (verb, price, pnl, tone) = split_trade_text("EOD 48.11 +0.25", 0.0);
+        assert_eq!(
+            (verb.as_str(), price.as_str(), pnl.as_str(), tone),
+            ("EOD", "48.11", "+0.25", 2)
+        );
+        let (_, _, pnl, tone) = split_trade_text("SL 100.00 -3.50", 0.0);
+        assert_eq!((pnl.as_str(), tone), ("-3.50", 3));
+    }
+
+    #[test]
+    fn block_arrows_anchor_at_candle_wicks_not_execution_price() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        let first = st.first as i32;
+        let close = st.bars[first as usize].close;
+        let close2 = st.bars[(first + 5) as usize].close;
+        st.strategy_markers = vec![
+            StrategyMarker {
+                bar: first,
+                price: close,
+                kind: "UP_ARROW".to_string(),
+                text: String::new(),
+                layer: 60,
+                order: 0,
+                semantic: "entry_buy".to_string(),
+            },
+            StrategyMarker {
+                bar: first + 5,
+                price: close2,
+                kind: "DOWN_ARROW".to_string(),
+                text: String::new(),
+                layer: 60,
+                order: 1,
+                semantic: "entry_sell".to_string(),
+            },
+        ];
+        let v = project(&st);
+        let up = v.markers.iter().find(|m| m.kind == 8).unwrap();
+        let down = v.markers.iter().find(|m| m.kind == 9).unwrap();
+        let candle_up = v
+            .candles
+            .iter()
+            .find(|c| (c.x - up.x).abs() < 1e-6)
+            .unwrap();
+        let candle_down = v
+            .candles
+            .iter()
+            .find(|c| (c.x - down.x).abs() < 1e-6)
+            .unwrap();
+        // Visual anchor is the wick extreme; execution price stays in data.
+        assert!(
+            (up.y - candle_up.low).abs() < 1e-6,
+            "BUY anchors at low wick"
+        );
+        assert!(
+            (down.y - candle_down.high).abs() < 1e-6,
+            "SELL anchors at high wick"
+        );
+        assert!(up.label_price.starts_with('@'));
+        assert!(down.label_price.starts_with('@'));
+    }
+
+    #[test]
+    fn at_price_formatting_respects_precision() {
+        assert_eq!(fmt_at_price(1223.0, 0), "@1223");
+        assert_eq!(fmt_at_price(48.36, 2), "@48.36");
+        assert_eq!(fmt_at_price(2746.5, 2), "@2746.50");
+        assert_eq!(fmt_at_price(f64::NAN, 2), "");
+    }
+
+    #[test]
+    fn vikran_single_sell_per_event_and_refresh_never_duplicates() {
+        // Regression (VIKRAN 30m screenshot): one executed SELL drawn
+        // twice (`@53.31` + `@53.31`, stray SELL/E/P&L segments). Data
+        // side is proven single-row per event (bus dedups by event_id);
+        // the duplicate was the renderer drawing block-arrow AND elbow
+        // label for kinds 8/9. Two distinct fills at the same candle and
+        // price must BOTH survive (never dedupe by price), and applying
+        // the same snapshot again (refresh / stock switch back) must
+        // not accumulate labels.
+        let mut st = MarketState::default();
+        st.set_bars("VIKRAN", "30m", "NSE", bars(160));
+        let first = st.first as i32;
+        let bar = first + 10;
+        let sell_price = st.bars[bar as usize].high;
+        let exit_bar = bar + 20;
+        let exit_price = st.bars[exit_bar as usize].low;
+        let snap = serde_json::json!({
+            "selected_symbol": "VIKRAN", "timeframe": "30m", "exchange": "NSE",
+            "status": "ready",
+            "bars": bars_json(160),
+            "strategy_markers": [
+                {"bar": bar, "price": sell_price, "kind": "DOWN_ARROW",
+                 "text": format!("SELL {sell_price:.2}"), "layer": 60, "order": 1,
+                 "semantic_style": "entry_sell", "event_id": "VIKRAN:sell_a"},
+                {"bar": bar, "price": sell_price, "kind": "DOWN_ARROW",
+                 "text": format!("SELL {sell_price:.2}"), "layer": 60, "order": 1,
+                 "semantic_style": "entry_sell", "event_id": "VIKRAN:sell_b"},
+                {"bar": exit_bar, "price": exit_price, "kind": "TRIANGLE_BLUE",
+                 "text": format!("EOD {exit_price:.2} +0.25"), "layer": 60, "order": 3,
+                 "semantic_style": "exit_eod", "event_id": "VIKRAN:eod"},
+            ],
+            "strategy_rays": [],
+        });
+        let count_arrows = |st: &MarketState| {
+            let v = project(st);
+            let sells: Vec<(String, String, String)> = v
+                .markers
+                .iter()
+                .filter(|m| m.kind == 9)
+                .map(|m| (m.label.clone(), m.label_price.clone(), m.label_verb.clone()))
+                .collect();
+            let eod_pnl: Vec<String> = v
+                .markers
+                .iter()
+                .filter(|m| m.label_verb == "E")
+                .map(|m| m.label_pnl.clone())
+                .collect();
+            (sells, eod_pnl)
+        };
+        apply_snapshot_json(&mut st, &snap);
+        let (sells1, eod1) = count_arrows(&st);
+        assert_eq!(
+            sells1.len(),
+            2,
+            "both same-candle fills survive: {sells1:?}"
+        );
+        for (label, label_price, verb) in &sells1 {
+            assert_eq!(label, label_price, "one @price label per arrow");
+            assert!(label.starts_with('@'));
+            assert_eq!(verb, "SELL", "reason kept in data, not drawn");
+        }
+        assert_eq!(eod1.len(), 1);
+        assert_eq!(eod1[0], "+0.25", "P&L preserved for trade details");
+        // Refresh: same snapshot again must not accumulate duplicates.
+        apply_snapshot_json(&mut st, &snap);
+        let (sells2, eod2) = count_arrows(&st);
+        assert_eq!(sells2.len(), 2, "refresh must not re-add labels");
+        assert_eq!(eod2.len(), 1);
+    }
+
+    #[test]
+    fn colliding_trade_labels_shift_in_tiers_instead_of_dropping() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        let first = st.first as usize;
+        // Two exits anchored on the same bar/price: identical footprints.
+        let mk = |reason: &str| TradeMarker {
+            side: "LONG".to_string(),
+            entry_price: 110.0,
+            exit_price: 120.0,
+            winning: true,
+            entry_pos: first as i32,
+            exit_pos: (first + 5) as i32,
+            entry_covered: true,
+            exit_covered: false,
+            exit_reason: reason.to_string(),
+        };
+        st.trade_markers = vec![mk("EOD"), mk("TARGET")];
+        let v = project(&st);
+        let exits: Vec<&MarkerGlyph> = v
+            .markers
+            .iter()
+            .filter(|m| m.kind == 9 && !m.label.is_empty())
+            .collect();
+        assert_eq!(
+            exits.len(),
+            2,
+            "both labels stay visible: {:?}",
+            v.markers.iter().map(|m| &m.label).collect::<Vec<_>>()
+        );
+        let offsets: Vec<f32> = exits.iter().map(|m| m.label_off).collect();
+        assert!(
+            offsets.contains(&20.0),
+            "second label shifts one tier: {offsets:?}"
+        );
     }
 
     #[test]
@@ -8187,6 +8870,7 @@ mod tests {
                 text: "NO TRADE".to_string(),
                 layer: 60,
                 order: 4,
+                semantic: String::new(),
             },
             StrategyMarker {
                 bar,
@@ -8195,6 +8879,7 @@ mod tests {
                 text: String::new(),
                 layer: 60,
                 order: 5,
+                semantic: String::new(),
             },
         ];
         let v = project(&st);
@@ -9132,6 +9817,7 @@ mod tests {
             cap: -1,
             layer: 60,
             order: 0,
+            semantic: String::new(),
         });
         st.strategy_markers.push(StrategyMarker {
             bar: 10,
@@ -9140,6 +9826,7 @@ mod tests {
             text: String::new(),
             layer: 60,
             order: 0,
+            semantic: String::new(),
         });
         st.trade_markers.push(TradeMarker {
             side: "long".to_string(),
@@ -9179,6 +9866,7 @@ mod tests {
             cap: -1,
             layer: 60,
             order: 0,
+            semantic: String::new(),
         });
         st.set_bars("B", "15m", "", scale_bars());
         assert_eq!(st.strategy_rays.len(), 1);
@@ -9195,6 +9883,7 @@ mod tests {
             cap: -1,
             layer: 60,
             order: 0,
+            semantic: String::new(),
         });
         let view = project(&st);
         assert_eq!(view.ray_levels.len(), 1);
@@ -9218,6 +9907,7 @@ mod tests {
                 cap: -1,
                 layer: 60,
                 order: 0,
+                semantic: String::new(),
             });
         }
         // Crosshair tag also crowding the same slot.
@@ -9321,6 +10011,7 @@ mod tests {
             cap: -1,
             layer: 60,
             order: 0,
+            semantic: String::new(),
         });
         st.plot_series.push(PlotSeries {
             owner: "OBR".to_string(),
@@ -9336,6 +10027,7 @@ mod tests {
             text: String::new(),
             layer: 60,
             order: 0,
+            semantic: String::new(),
         });
         assert!(!project(&st).ray_levels.is_empty());
 
@@ -9378,6 +10070,7 @@ mod tests {
             cap: -1,
             layer: 60,
             order: 0,
+            semantic: String::new(),
         });
         // Control: a transformable ray still carries its tag and its line.
         st.strategy_rays.push(StrategyRay {
@@ -9386,6 +10079,7 @@ mod tests {
             cap: -1,
             layer: 60,
             order: 0,
+            semantic: String::new(),
         });
         let view = project(&st);
         assert_eq!(view.ray_levels.len(), 1);
@@ -9908,6 +10602,7 @@ mod tests {
             text: "BUY".to_string(),
             layer: 60,
             order: 0,
+            semantic: String::new(),
         }];
         let unchanged: serde_json::Value = serde_json::from_str(
             r#"{"selected_symbol":"TEST","timeframe":"15m",
@@ -10651,11 +11346,11 @@ mod tests {
         assert_eq!(st.strategy_text.len(), 1);
         assert!(v.plot_segments.len() >= 2, "ray + line segments rendered");
         assert_eq!(v.markers.len(), 2, "marker + standalone text rendered");
-        assert!(v.strategy_status.visible);
-        assert_eq!(v.strategy_status.strategy, "DummyStrategy");
-        assert_eq!(v.strategy_status.events_generated, 4);
-        assert_eq!(v.strategy_status.events_rendered, 4);
-        assert_eq!(v.strategy_status.tone, 1);
+        assert!(st.strategy_status.visible);
+        assert_eq!(st.strategy_status.strategy, "DummyStrategy");
+        assert_eq!(st.strategy_status.events_generated, 4);
+        assert_eq!(st.strategy_status.events_rendered, 4);
+        assert_eq!(st.strategy_status.tone, "ok");
 
         // Hiding DummyStrategy hides its owned line + text in projection.
         assert!(st.apply(MarketAction::HideIndicator("DummyStrategy".to_string())));
@@ -10871,6 +11566,7 @@ mod tests {
                 cap: 5,
                 layer: 60,
                 order: 0,
+                semantic: String::new(),
             });
         }
         // In-viewport cluster of 4 rays within 1px of 160.0 + 10 distinct levels.
@@ -10881,6 +11577,7 @@ mod tests {
                 cap: -1,
                 layer: 60,
                 order: j,
+                semantic: String::new(),
             });
         }
         for k in 0..10 {
@@ -10890,6 +11587,7 @@ mod tests {
                 cap: -1,
                 layer: 60,
                 order: k % 4,
+                semantic: String::new(),
             });
         }
         let view = project(&st);
@@ -10899,14 +11597,14 @@ mod tests {
             view.ray_levels.len()
         );
         assert!(
-            view.ray_levels.iter().any(|r| r.label.contains("(+")),
-            "nearby colliding rays must cluster with (+N) label: {:?}",
+            !view.ray_levels.iter().any(|r| r.label.contains("(+")),
+            "clustered REF axis labels must show only the base price, without a (+N) suffix: {:?}",
             view.ray_levels
         );
     }
 
     #[test]
-    fn marker_pills_deoverlap_newest_first_and_hover_reveals_details() {
+    fn marker_labels_deoverlap_via_tiers_newest_first_and_hover_reveals_details() {
         let mut st = MarketState::default();
         st.width_cap = 160;
         st.price_axis_h = 520.0;
@@ -10920,6 +11618,7 @@ mod tests {
                 text: "OLD_OBR_ENTRY".to_string(),
                 layer: 60,
                 order: 0,
+                semantic: String::new(),
             },
             StrategyMarker {
                 bar: b,
@@ -10928,17 +11627,24 @@ mod tests {
                 text: "NEW_OBR_EOD".to_string(),
                 layer: 60,
                 order: 1,
+                semantic: String::new(),
             },
         ];
         let view = project(&st);
         assert_eq!(view.markers.len(), 2, "both marker glyphs survive");
         let with_pills: Vec<&MarkerGlyph> = view.markers.iter().filter(|m| m.pill > 0).collect();
-        assert_eq!(
-            with_pills.len(),
-            1,
-            "only newest pill renders at collision point"
+        // Both labels stay visible: the newest keeps the base tier, the
+        // older colliding label shifts further from the anchor.
+        assert_eq!(with_pills.len(), 2, "tiers keep every label visible");
+        let newest = with_pills.iter().find(|m| m.label_verb == "E").unwrap();
+        assert_eq!(newest.label_off, 0.0);
+        let older = with_pills.iter().find(|m| m.label_verb == "BUY").unwrap();
+        assert!(older.label.starts_with('@') && older.label.contains("170"));
+        assert!(
+            older.label_off > 0.0,
+            "older label shifts: {}",
+            older.label_off
         );
-        assert_eq!(with_pills[0].label, "NEW_OBR_EOD");
 
         // Hover at colliding candle reveals stacked details.
         let x_center = st.x_of(b as usize);

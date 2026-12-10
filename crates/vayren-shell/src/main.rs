@@ -45,7 +45,7 @@ use vayren_shell::live;
 use vayren_shell::market;
 use vayren_shell::market_download;
 use vayren_shell::portfolio;
-use vayren_shell::python_bridge::{BackendCommand, BackendResponse, PythonBackend};
+use vayren_shell::python_bridge::{BackendCommand, BackendResponse, BridgeResult, PythonBackend};
 use vayren_shell::research_state;
 use vayren_shell::startup::{self, SharedBackend, SingleInstanceOutcome, StartupBannerState};
 use vayren_shell::{shell, ShellScreen};
@@ -1809,6 +1809,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let pending_live_delta: std::cell::RefCell<Option<serde_json::Value>> =
             std::cell::RefCell::new(None);
         let delta_seq = Arc::clone(&market_delta_seq);
+        // Unsolicited live-delta pushes from the Python worker: the bridge
+        // reader routes `market_delta_push` lines here; the forwarder turns
+        // each into the same FetchResult::MarketDelta the poll path uses.
+        let (push_tx, push_rx) = std::sync::mpsc::channel::<BridgeResult<String>>();
+        let last_delta_push: Arc<std::sync::Mutex<Option<std::time::Instant>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        {
+            let fwd_tx = tx.clone();
+            let fwd_seq = Arc::clone(&delta_seq);
+            let fwd_last = Arc::clone(&last_delta_push);
+            std::thread::Builder::new()
+                .name("vayren-delta-push".to_string())
+                .spawn(move || {
+                    while let Ok(line) = push_rx.recv() {
+                        let Ok(line) = line else { continue };
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                            continue;
+                        };
+                        let Some(data) = value.get("data").cloned() else {
+                            continue;
+                        };
+                        if let Ok(mut slot) = fwd_last.lock() {
+                            *slot = Some(std::time::Instant::now());
+                        }
+                        let id = fwd_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = fwd_tx.send(FetchResult::MarketDelta(id, Some(data)));
+                    }
+                })
+                .ok();
+        }
         let mut last_download: u64 = 0;
         let mut last_live: u64 = 0;
         // In-flight live answers (poll + actions) bound the backend load:
@@ -2526,6 +2556,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     next_live_poll = std::time::Instant::now() + std::time::Duration::from_secs(1);
                 }
+                // (Re)register the delta-push sink every tick: idempotent,
+                // and survives backend respawns (Retry swaps the handle).
+                if backend.is_ready() {
+                    backend.set_push_sink(push_tx.clone());
+                }
                 if ui.get_active_screen() == ShellScreen::Chart
                     && backend.is_ready()
                     && market_delta_busy == 0
@@ -2558,7 +2593,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             move |data| FetchResult::MarketDelta(id, data),
                         );
                     }
-                    let cadence_ms = if live_active { 250 } else { 1000 };
+                    // Push-driven live path: when unsolicited delta pushes
+                    // are flowing the poll is only a 1s safety resync.
+                    let push_fresh = last_delta_push
+                        .lock()
+                        .ok()
+                        .and_then(|slot| *slot)
+                        .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
+                        .unwrap_or(false);
+                    let cadence_ms = if push_fresh {
+                        1000
+                    } else if live_active {
+                        250
+                    } else {
+                        1000
+                    };
                     next_market_delta_poll =
                         std::time::Instant::now() + std::time::Duration::from_millis(cadence_ms);
                 }

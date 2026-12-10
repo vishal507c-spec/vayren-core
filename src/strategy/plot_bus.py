@@ -29,6 +29,8 @@ SEMANTIC_STYLE_SPECS: dict[str, dict[str, Any]] = {
     "entry_sell": {"color": 3, "layer": 60, "order": 1, "default_marker": "DOWN_ARROW"},
     "exit_time": {"color": 5, "layer": 60, "order": 2, "default_marker": "DIAMOND"},
     "exit_eod": {"color": 4, "layer": 60, "order": 3, "default_marker": "TRIANGLE_BLUE"},
+    "exit_sl": {"color": 3, "layer": 60, "order": 6, "default_marker": "DIAMOND"},
+    "exit_tp": {"color": 2, "layer": 60, "order": 7, "default_marker": "DIAMOND"},
     "no_trade": {"color": 1, "layer": 60, "order": 4, "default_marker": "CIRCLE_X"},
     "invalidation": {"color": 3, "layer": 60, "order": 5, "default_marker": "CIRCLE_X"},
     "reference_high": {"color": 3, "layer": 30, "order": 0},

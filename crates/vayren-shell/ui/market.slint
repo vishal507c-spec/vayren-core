@@ -126,6 +126,8 @@ export struct MarketPlotSeg {
     y2: float,
     color: int,
     wide: bool,
+    // Reference-level hairline (1.5px) for genuine REF HIGH/LOW rays.
+    thin: bool,
 }
 
 export struct MarketMarker {
@@ -148,6 +150,16 @@ export struct MarketMarker {
     tip: int,
     // Pre-measured pill width (Rust, legacy fallback formula).
     pill-w: float,
+    // Reference trade label: transparent segments (verb/price/P&L) with a
+    // 1px elbow connector and anchor-pointing triangle; no pill fill.
+    trade-label: bool,
+    label-verb: string,
+    label-price: string,
+    label-pnl: string,
+    // P&L segment tone: 0 none/zero, 2 positive, 3 negative.
+    pnl-tone: int,
+    // Extra label shift (logical px) from Rust collision tiers.
+    label-off: float,
 }
 
 export struct MarketTradeContext {
@@ -157,28 +169,6 @@ export struct MarketTradeContext {
     time: string,
     pnl: string,
     r: string,
-}
-
-export struct MarketStrategyStatus {
-    visible: bool,
-    strategy: string,
-    symbol: string,
-    timeframe: string,
-    runtime-status: string,
-    events-generated: int,
-    events-rendered: int,
-    last-event-time: string,
-    last-error: string,
-    data-status: string,
-    message: string,
-    tone: int,
-    restore-status: string,
-    restored-count: int,
-    unavailable-count: int,
-    restore-message: string,
-    last-restore-error: string,
-    plot-revision: int,
-    plots-unchanged: bool,
 }
 
 export struct MarketRecoveryStage {
@@ -1192,6 +1182,7 @@ component OverlaySeg inherits Rectangle {
     in property <length> grid-h;
     in property <brush> stroke;
     in property <bool> wide: false;
+    in property <bool> thin: false;
 
     property <float> dx: (x2 - x1) * plot-w / 1px;
     property <float> dy: (y2 - y1) * grid-h / 1px;
@@ -1203,7 +1194,7 @@ component OverlaySeg inherits Rectangle {
         x: x1 * plot-w;
         y: y1 * grid-h - 1px;
         width: len;
-        height: root.wide ? 3px : 2px;
+        height: root.wide ? 3px : root.thin ? 1px : 2px;
         border-radius: 1px;
         background: stroke;
         transform-rotation: Math.atan2(root.dy, root.dx);
@@ -1211,8 +1202,11 @@ component OverlaySeg inherits Rectangle {
     }
 }
 
-// Trade/strategy marker glyph + optional label pill (legacy overlay parity:
-// tip-anchored triangles, exact pill placement, two pill fills).
+// Trade/strategy marker glyph + label. Trade labels use the universal
+// design: hollow block entry arrows with price only, transparent
+// verb/price/P&L segments (12px medium) with a thin 1px elbow connector
+// and a small triangle pointing at the anchor with clearance from the
+// wick. Legacy non-trade markers keep their pills.
 component MarkerGlyph inherits Rectangle {
     in property <float> gx;
     in property <float> gy;
@@ -1226,13 +1220,40 @@ component MarkerGlyph inherits Rectangle {
     in property <length> grid-h;
     // Pill width comes pre-measured from Rust (legacy fallback formula).
     in property <length> pill-w;
+    in property <bool> trade-label;
+    in property <string> label-verb;
+    in property <string> label-price;
+    in property <string> label-pnl;
+    in property <int> pnl-tone;
+    in property <length> label-off;
 
     property <length> ax: gx * plot-w;
     property <length> ay: gy * grid-h;
     property <length> pill-h: 15px;
+    // Reference trade geometry (logical px — DPI-consistent, never scaled
+    // by the price axis): triangle tip 6px clear of the anchor, 9x7px
+    // triangle, connector runs 8px + 5px to the label row (16px tall).
+    property <length> tri-edge: (kind == 0 || kind == 1) ? 13px : kind == 10 ? 17px : 7px;
+    property <length> elbow-y: pill == 1 ? ay - tri-edge - 8px : ay + tri-edge + 8px;
+    property <length> label-edge: pill == 1 ? elbow-y - 5px - label-off : elbow-y + 5px + label-off;
+    property <length> label-h: 16px;
+    // Label centre: 16px to the side with room (right by default, left
+    // near the right edge), clamped inside the plot so boundary labels
+    // reposition instead of clipping; the connector jog follows.
+    property <length> label-cx: Math.max(pill-w / 2 + 6px, Math.min(ax + (ax + 16px + pill-w / 2 > plot-w - 6px ? -16px : 16px), Math.max(pill-w / 2 + 6px, plot-w - pill-w / 2 - 6px)));
+    // Hollow block-arrow group (arrow + @price as one unit, never
+    // detached): centred on the axis (clamped), just beyond the wick.
+    // Collision tiers shift the whole group out; near the plot edge the
+    // group clamps back inside so tip and price stay together.
+    property <length> block-cx: Math.max(pill-w / 2 + 6px, Math.min(ax, Math.max(pill-w / 2 + 6px, plot-w - pill-w / 2 - 6px)));
+    property <length> block-top: kind == 8 ? Math.max(0px, Math.min(ay + 26px + label-off, grid-h - 14px)) : Math.max(2px, ay - 40px - label-off);
+    // Label row top, clamped into the plot (connector lengthens/shortens
+    // to meet it, so the anchor side and triangle never flip).
+    property <length> label-top: pill == 1 ? Math.max(2px, label-edge - label-h) : Math.max(0px, Math.min(label-edge, grid-h - label-h - 2px));
+    property <length> label-bottom: label-top + label-h;
 
-    // up triangle
-    if kind == 0: Path {
+    // up triangle (legacy placement; reference trade triangles below)
+    if kind == 0 && (!trade-label || pill == 0): Path {
         x: ax - 4.2px;
         y: tip == 0 ? ay : ay - 7px;
         width: 8.4px;
@@ -1256,8 +1277,8 @@ component MarkerGlyph inherits Rectangle {
         Close {}
         fill: ink;
     }
-    // down triangle
-    if kind == 1: Path {
+    // down triangle (legacy placement; reference trade triangles below)
+    if kind == 1 && (!trade-label || pill == 0): Path {
         x: ax - 4.2px;
         y: tip == 0 ? ay - 7px : ay - 3.5px;
         width: 8.4px;
@@ -1379,8 +1400,187 @@ component MarkerGlyph inherits Rectangle {
             vertical-alignment: center;
         }
     }
-    // label pill (fixed above/below offsets, legacy reference gaps)
-    if pill > 0 && kind != 7: Rectangle {
+    // Universal solid block arrows (entries + exits): seven-point
+    // polygon, filled, sized 9x18 (compact — candles stay dominant).
+    // Up arrows sit below the wick, down arrows are the exact vertical
+    // mirror above it. @price only, no verb. Y derives from block-top
+    // so arrow + price clamp as one group.
+    if kind == 8: Path {
+        x: ax - 4.5px;
+        y: block-top - 20px;
+        width: 9px;
+        height: 18px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 140;
+        viewbox-height: 270;
+        MoveTo { x: 70; y: 0; }
+        LineTo { x: 140; y: 90; }
+        LineTo { x: 105; y: 90; }
+        LineTo { x: 105; y: 270; }
+        LineTo { x: 35; y: 270; }
+        LineTo { x: 35; y: 90; }
+        LineTo { x: 0; y: 90; }
+        Close {}
+        fill: ink;
+    }
+    if kind == 9: Path {
+        x: ax - 4.5px;
+        y: block-top + 16px;
+        width: 9px;
+        height: 18px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 140;
+        viewbox-height: 270;
+        MoveTo { x: 70; y: 270; }
+        LineTo { x: 140; y: 180; }
+        LineTo { x: 105; y: 180; }
+        LineTo { x: 105; y: 0; }
+        LineTo { x: 35; y: 0; }
+        LineTo { x: 35; y: 180; }
+        LineTo { x: 0; y: 180; }
+        Close {}
+        fill: ink;
+    }
+    // Block-arrow execution price beyond the arrow (no verb, no
+    // connector); priority glyph stays even when the price is dropped.
+    if trade-label && (kind == 8 || kind == 9) && pill > 0 && label-price != "": Text {
+        x: block-cx - self.width / 2;
+        y: block-top;
+        height: 14px;
+        text: label-price;
+        color: VayrenPalette.trade-price;
+        font-size: VayrenDesign.fs-trade-marker * 0.8;
+        font-weight: 500;
+        vertical-alignment: center;
+    }
+    // NT invalidation glyph: small hollow circled cross (outline only,
+    // transparent interior) centred exactly on the event candle/price.
+    // Glyph only — no price tag, no NT text, no connector line.
+    if trade-label && kind == 10: Rectangle {
+        x: ax - 6.5px;
+        y: ay - 6.5px;
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        border-width: 1.5px;
+        border-color: ink;
+        background: VayrenPalette.trade-clear;
+        Rectangle {
+            x: 6.5px - 3.6px;
+            y: 6.5px - 0.75px;
+            width: 7.2px;
+            height: 1.5px;
+            background: ink;
+            transform-rotation: 45deg;
+            transform-origin: { x: 3.6px, y: 0.75px };
+        }
+        Rectangle {
+            x: 6.5px - 3.6px;
+            y: 6.5px - 0.75px;
+            width: 7.2px;
+            height: 1.5px;
+            background: ink;
+            transform-rotation: -45deg;
+            transform-origin: { x: 3.6px, y: 0.75px };
+        }
+    }
+    // Reference trade triangle above the anchor: small, pointing DOWN at
+    // the candle, tip 6px clear of the anchor/wick.
+    if trade-label && pill == 1 && (kind == 0 || kind == 1): Path {
+        x: ax - 4.5px;
+        y: ay - 13px;
+        width: 9px;
+        height: 7px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 90;
+        viewbox-height: 70;
+        MoveTo { x: 45; y: 70; }
+        LineTo { x: 0; y: 0; }
+        LineTo { x: 90; y: 0; }
+        Close {}
+        fill: ink;
+    }
+    // Reference trade triangle below the anchor: small, pointing UP at
+    // the candle, tip 6px clear of the anchor/wick.
+    if trade-label && pill == 2 && (kind == 0 || kind == 1): Path {
+        x: ax - 4.5px;
+        y: ay + 6px;
+        width: 9px;
+        height: 7px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 90;
+        viewbox-height: 70;
+        MoveTo { x: 45; y: 0; }
+        LineTo { x: 0; y: 70; }
+        LineTo { x: 90; y: 70; }
+        Close {}
+        fill: ink;
+    }
+    // 1px elbow connector: axis vertical from the triangle/glyph edge to
+    // the elbow row, horizontal jog to the (possibly clamped) label
+    // centre, then vertical into the label edge. Lengthens with the
+    // collision-tier offset; never carries a fill, border or shadow.
+    // Block arrows (kinds 8/9) are excluded here: they render exactly
+    // one arrow + @price group above — drawing this elbow label too
+    // duplicates the price and scatters verb/P&L segments (VIKRAN).
+    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9: Rectangle {
+        x: ax;
+        y: pill == 1 ? elbow-y : ay + tri-edge;
+        width: 1px;
+        height: 8px;
+        background: ink;
+    }
+    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9: Rectangle {
+        x: Math.min(ax, label-cx);
+        y: elbow-y;
+        width: Math.abs(label-cx - ax);
+        height: 1px;
+        background: ink;
+    }
+    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9: Rectangle {
+        x: label-cx;
+        y: Math.min(elbow-y, pill == 1 ? label-bottom : label-top);
+        width: 1px;
+        height: Math.abs((pill == 1 ? label-bottom : label-top) - elbow-y);
+        background: ink;
+    }
+    // Transparent reference label: verb in the marker ink, execution
+    // price off-white, signed P&L green/red — no background rectangle.
+    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9: HorizontalLayout {
+        x: label-cx - self.width / 2;
+        y: label-top;
+        spacing: 4px;
+        Text {
+            height: 16px;
+            text: label-verb;
+            color: ink;
+            font-size: VayrenDesign.fs-trade-marker;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+        if label-price != "": Text {
+            height: 16px;
+            text: label-price;
+            color: VayrenPalette.trade-price;
+            font-size: VayrenDesign.fs-trade-marker;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+        if label-pnl != "": Text {
+            height: 16px;
+            text: label-pnl;
+            color: pnl-tone == 2 ? VayrenPalette.trade-buy : pnl-tone == 3 ? VayrenPalette.trade-sell : VayrenPalette.muted;
+            font-size: VayrenDesign.fs-trade-marker;
+            font-weight: 500;
+            vertical-alignment: center;
+        }
+    }
+    // label pill (legacy non-trade markers: fixed above/below offsets)
+    if pill > 0 && kind != 7 && !trade-label: Rectangle {
         x: ax - pill-w / 2;
         y: pill == 1 ? ay - 9px - pill-h : ay + 9px;
         width: pill-w;
@@ -2831,7 +3031,6 @@ export component MarketScreen inherits Rectangle {
     in property <string> settings-name;
     in property <[MarketSettingsRow]> settings-rows;
     in property <string> active-label;
-    in property <MarketStrategyStatus> strategy-status;
     in property <MarketTradeContext> trade-context;
     in property <bool> wide: true;
     in property <bool> medium: true;
@@ -3336,7 +3535,7 @@ export component MarketScreen inherits Rectangle {
                                 root.popup-x = self.absolute-position.x;
                             }
                         }
-                        if root.active-label != "" && !root.strategy-status.visible: Text {
+                        if root.active-label != "": Text {
                             text: root.active-label;
                             color: VayrenPalette.faint;
                             font-size: VayrenDesign.fs-label;
@@ -3392,93 +3591,6 @@ export component MarketScreen inherits Rectangle {
                         }
                     }
                     Rectangle { height: 1px; background: VayrenPalette.hairline; }
-
-                    if root.strategy-status.visible && root.strategy-status.runtime-status != "TIMEFRAME_UNSUPPORTED" && root.strategy-status.runtime-status != "DATA_LOADING": Rectangle {
-                        height: VayrenDesign.h-context;
-                        background: VayrenPalette.surface;
-                        HorizontalLayout {
-                            spacing: VayrenDesign.sp-md;
-                            padding-left: VayrenDesign.sp-lg;
-                            padding-right: VayrenDesign.sp-lg;
-                            Text {
-                                text: root.strategy-status.strategy != "" ? root.strategy-status.strategy : "Strategy";
-                                color: VayrenPalette.text-bright;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                                min-width: 0px;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: root.strategy-status.symbol
-                                    + (root.strategy-status.timeframe != "" ? " · " + root.strategy-status.timeframe : "");
-                                color: VayrenPalette.accent;
-                                font-size: VayrenDesign.fs-label;
-                                vertical-alignment: center;
-                                min-width: 0px;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: root.strategy-status.runtime-status;
-                                color: MarketTone.brush(root.strategy-status.tone);
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 600;
-                                vertical-alignment: center;
-                                min-width: 0px;
-                                overflow: elide;
-                            }
-                            if root.strategy-status.restore-status != "": Text {
-                                text: root.strategy-status.restore-status
-                                    + (root.strategy-status.restored-count > 0
-                                        ? " " + root.strategy-status.restored-count : "")
-                                    + (root.strategy-status.unavailable-count > 0
-                                        ? " · " + root.strategy-status.unavailable-count + " unavailable" : "");
-                                color: root.strategy-status.restore-status == "RESTORE_ERROR"
-                                    ? VayrenPalette.neg
-                                    : root.strategy-status.restore-status == "UNAVAILABLE"
-                                        ? VayrenPalette.amber : VayrenPalette.muted;
-                                font-size: VayrenDesign.fs-label;
-                                vertical-alignment: center;
-                                min-width: 0px;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: "Gen " + root.strategy-status.events-generated
-                                    + " · Ren " + root.strategy-status.events-rendered;
-                                color: VayrenPalette.text;
-                                font-size: VayrenDesign.fs-label;
-                                vertical-alignment: center;
-                            }
-                            if root.strategy-status.last-event-time != "": Text {
-                                text: "Last " + root.strategy-status.last-event-time;
-                                color: VayrenPalette.muted;
-                                font-size: VayrenDesign.fs-label;
-                                vertical-alignment: center;
-                                min-width: 0px;
-                                overflow: elide;
-                            }
-                            if root.strategy-status.data-status != "": Text {
-                                text: "Data " + root.strategy-status.data-status;
-                                color: VayrenPalette.muted;
-                                font-size: VayrenDesign.fs-label;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: root.strategy-status.last-error != ""
-                                    ? root.strategy-status.last-error
-                                    : root.strategy-status.message;
-                                color: root.strategy-status.last-error != ""
-                                    ? VayrenPalette.neg
-                                    : VayrenPalette.amber;
-                                font-size: VayrenDesign.fs-label;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                min-width: 0px;
-                                overflow: elide;
-                            }
-                        }
-                    }
-                    if root.strategy-status.visible && root.strategy-status.runtime-status != "TIMEFRAME_UNSUPPORTED" && root.strategy-status.runtime-status != "DATA_LOADING": Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
                     if root.trade-context.visible: Rectangle {
                         height: VayrenDesign.h-context;
@@ -3646,7 +3758,10 @@ export component MarketScreen inherits Rectangle {
                                 plot-w: plot.width;
                                 grid-h: plot.grid-h;
                                 wide: s.wide;
-                                stroke: s.color == 2 ? VayrenPalette.pos
+                                thin: s.thin;
+                                stroke: s.color == 10 ? VayrenPalette.ref-high
+                                    : s.color == 11 ? VayrenPalette.ref-low
+                                    : s.color == 2 ? VayrenPalette.pos
                                     : s.color == 1 ? VayrenPalette.amber
                                     : s.color == 3 ? VayrenPalette.neg
                                     : s.color == 4 ? VayrenPalette.strat-blue
@@ -3661,7 +3776,14 @@ export component MarketScreen inherits Rectangle {
                                 gx: m.x;
                                 gy: m.y;
                                 kind: m.kind;
-                                ink: m.color == 1 ? VayrenPalette.amber
+                                ink: m.color == 14 ? VayrenPalette.arrow-buy
+                                    : m.color == 15 ? VayrenPalette.arrow-sell
+                                    : m.color == 13 ? VayrenPalette.trade-arrow
+                                    : m.color == 7 ? VayrenPalette.trade-sell
+                                    : m.color == 8 ? VayrenPalette.trade-buy
+                                    : m.color == 9 ? VayrenPalette.trade-eod
+                                    : m.color == 12 ? VayrenPalette.trade-nt
+                                    : m.color == 1 ? VayrenPalette.amber
                                     : m.color == 3 ? VayrenPalette.neg
                                     : m.color == 4 ? VayrenPalette.strat-blue
                                     : m.color == 5 ? VayrenPalette.strat-purple
@@ -3674,6 +3796,12 @@ export component MarketScreen inherits Rectangle {
                                 plot-w: plot.width;
                                 grid-h: plot.grid-h;
                                 pill-w: m.pill-w * 1px;
+                                trade-label: m.trade-label;
+                                label-verb: m.label-verb;
+                                label-price: m.label-price;
+                                label-pnl: m.label-pnl;
+                                pnl-tone: m.pnl-tone;
+                                label-off: m.label-off * 1px;
                             }
 
                             // permanent OHLC header strip

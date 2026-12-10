@@ -68,6 +68,17 @@ impl SharedBackend {
         PythonBackend::lock_send(&handle, command)
     }
 
+    /// Forward a live-delta push sink to the current backend, if spawned.
+    pub fn set_push_sink(&self, tx: std::sync::mpsc::Sender<BridgeResult<String>>) -> bool {
+        match self.current() {
+            Ok(handle) => {
+                handle.set_push_sink(tx);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.inner
             .lock()

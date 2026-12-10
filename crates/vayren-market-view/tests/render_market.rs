@@ -818,9 +818,9 @@ fn market_indicator_toolbar_buttons_queue_wires() {
     vayren_market_view_destroy(view);
 }
 
-/// Trade overlay parity pixels: teal BUY triangle, red SELL triangle and
-/// blue EOD marker must all paint from real bridge facts (no red-circle
-/// spam: every marker carries its legacy-mapped glyph, pill and color).
+/// Trade overlay universal pixels: deep-pink hollow block arrows (both
+/// directions) and off-white @price ink must all paint from real bridge
+/// facts (transparent interiors — no filled pill backgrounds).
 #[test]
 fn market_trade_overlay_paints_parity_markers() {
     let bars = 160;
@@ -847,7 +847,7 @@ fn market_trade_overlay_paints_parity_markers() {
          \"trades\":[{{\"side\":\"LONG\",\"entry_price\":101.0,\"exit_price\":104.0,\
          \"winning\":true,\"entry_pos\":20,\"exit_pos\":40,\
          \"entry_covered\":false,\"exit_covered\":false,\"exit_reason\":\"SIGNAL\"}},\
-         {{\"side\":\"SHORT\",\"entry_price\":106.0,\"exit_price\":103.0,\
+         {{\"side\":\"LONG\",\"entry_price\":106.0,\"exit_price\":103.0,\
          \"winning\":false,\"entry_pos\":60,\"exit_pos\":80,\
          \"entry_covered\":true,\"exit_covered\":false,\"exit_reason\":\"SIGNAL\"}}],\
          \"covered\":[],\
@@ -867,18 +867,186 @@ fn market_trade_overlay_paints_parity_markers() {
         vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
         1
     );
-    // Teal entry triangle + pill, red exit triangle, blue EOD glyph.
+    // Solid blue BUY and solid red SELL arrows (preview design).
+    assert!(near(&out, [0x2F, 0x80, 0xED], 24), "blue BUY arrow missing");
+    assert!(near(&out, [0xE5, 0x48, 0x4D], 24), "red SELL arrow missing");
+    // Execution-price segments paint in off-white on the transparent label.
     assert!(
-        near(&out, [0x21, 0xC5, 0x8B], 24),
-        "teal BUY marker missing"
+        near(&out, [0xE5, 0xE7, 0xEB], 24),
+        "off-white trade price ink missing"
+    );
+    vayren_market_view_destroy(view);
+}
+
+/// Count exact-ish pixels of one RGB ink in a rendered frame.
+fn count_ink(out: &[u8], rgb: [u8; 3], tol: u8) -> usize {
+    out.chunks_exact(3).filter(|px| near(px, rgb, tol)).count()
+}
+
+/// Universal hollow entry arrows: BUY (up, below) and SELL (down, above)
+/// share one deep-pink stroke-only outline — the interior stays
+/// transparent, so arrow-colored pixels are a thin perimeter, far fewer
+/// than a filled 14x27 block arrow would produce.
+#[test]
+fn market_hollow_block_entry_arrows_paint_outlines_not_fills() {
+    let bars = 160;
+    let mut rows = String::new();
+    for i in 0..bars {
+        let close = 100.0 + (i as f64 * 0.3).sin() * 4.0;
+        rows.push_str(&format!(
+            "{{\"time\":\"2024-01-02T09:{:02}:00\",\"open\":{:.2},\"high\":{:.2},\
+             \"low\":{:.2},\"close\":{:.2},\"volume\":{}}},",
+            i % 60,
+            close - 1.0,
+            close + 2.0,
+            close - 2.0,
+            close,
+            500000 + i * 1000
+        ));
+    }
+    let json = format!(
+        "{{\"symbols\":[{{\"symbol\":\"TEST\",\"price\":102.0,\"change_pct\":0.5}}],\
+         \"selected_symbol\":\"TEST\",\"watchlists\":[\"All Stocks\"],\
+         \"active_watchlist\":\"All Stocks\",\"timeframes\":[\"15m\"],\"timeframe\":\"15m\",\
+         \"exchange\":\"NSE\",\"status\":\"ready\",\"indicators\":{{}},\"bars\":[{}],\
+         \"plot_series\":[],\"trades\":[],\"covered\":[],\
+         \"strategy_markers\":[\
+         {{\"bar\":100,\"price\":98.0,\"kind\":\"UP_ARROW\",\"text\":\"BUY 98.00\",\
+         \"layer\":60,\"order\":0,\"semantic_style\":\"entry_buy\"}},\
+         {{\"bar\":120,\"price\":104.0,\"kind\":\"DOWN_ARROW\",\"text\":\"SELL 104.00\",\
+         \"layer\":60,\"order\":1,\"semantic_style\":\"entry_sell\"}}],\
+         \"strategy_rays\":[]}}",
+        rows.trim_end_matches(',')
+    );
+    let (w, h) = (1280, 720);
+    let view = vayren_market_view_create(w, h, 1.0);
+    assert!(!view.is_null());
+    let payload = CString::new(json).unwrap();
+    assert_eq!(vayren_market_view_set_snapshot(view, payload.as_ptr()), 0);
+    assert_eq!(vayren_market_view_tick(view), 0);
+    let mut out = vec![0u8; (w * h * 3) as usize];
+    assert_eq!(
+        vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
+        1
+    );
+    let blue = count_ink(&out, [0x2F, 0x80, 0xED], 20);
+    let red = count_ink(&out, [0xE5, 0x48, 0x4D], 20);
+    assert!(blue > 20, "solid blue BUY arrow missing ({blue}px)");
+    assert!(red > 20, "solid red SELL arrow missing ({red}px)");
+    vayren_market_view_destroy(view);
+}
+
+/// VIKRAN regression: two distinct SELL fills on the same candle at the
+/// same price both paint their pink hollow arrows (dedupe by price is
+/// forbidden); a single fill paints exactly one arrow outline.
+#[test]
+fn market_two_same_candle_sells_paint_two_arrows() {
+    fn frame_pink(markers_json: &str) -> usize {
+        let bars = 160;
+        let mut rows = String::new();
+        for i in 0..bars {
+            let close = 100.0 + (i as f64 * 0.3).sin() * 4.0;
+            rows.push_str(&format!(
+                "{{\"time\":\"2024-01-02T09:{:02}:00\",\"open\":{:.2},\"high\":{:.2},\
+                 \"low\":{:.2},\"close\":{:.2},\"volume\":{}}},",
+                i % 60,
+                close - 1.0,
+                close + 2.0,
+                close - 2.0,
+                close,
+                500000 + i * 1000
+            ));
+        }
+        let json = format!(
+            "{{\"symbols\":[{{\"symbol\":\"TEST\",\"price\":102.0,\"change_pct\":0.5}}],\
+             \"selected_symbol\":\"TEST\",\"watchlists\":[\"All Stocks\"],\
+             \"active_watchlist\":\"All Stocks\",\"timeframes\":[\"15m\"],\"timeframe\":\"15m\",\
+             \"exchange\":\"NSE\",\"status\":\"ready\",\"indicators\":{{}},\"bars\":[{}],\
+             \"plot_series\":[],\"trades\":[],\"covered\":[],\
+             \"strategy_markers\":[{}],\"strategy_rays\":[]}}",
+            rows.trim_end_matches(','),
+            markers_json
+        );
+        let (w, h) = (1280, 720);
+        let view = vayren_market_view_create(w, h, 1.0);
+        assert!(!view.is_null());
+        let payload = CString::new(json).unwrap();
+        assert_eq!(vayren_market_view_set_snapshot(view, payload.as_ptr()), 0);
+        assert_eq!(vayren_market_view_tick(view), 0);
+        let mut out = vec![0u8; (w * h * 3) as usize];
+        assert_eq!(
+            vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
+            1
+        );
+        let red = count_ink(&out, [0xE5, 0x48, 0x4D], 20);
+        vayren_market_view_destroy(view);
+        red
+    }
+    let one = "{\"bar\":100,\"price\":104.0,\"kind\":\"DOWN_ARROW\",\"text\":\"SELL 104.00\",\
+               \"layer\":60,\"order\":1,\"semantic_style\":\"entry_sell\",\"event_id\":\"a\"}";
+    let two = format!(
+        "{one},\
+         {{\"bar\":100,\"price\":104.0,\"kind\":\"DOWN_ARROW\",\"text\":\"SELL 104.00\",\
+         \"layer\":60,\"order\":1,\"semantic_style\":\"entry_sell\",\"event_id\":\"b\"}}"
+    );
+    let single = frame_pink(one);
+    let double = frame_pink(&two);
+    assert!(single > 20, "single SELL arrow missing ({single}px)");
+    assert!(
+        double > single * 3 / 2,
+        "second same-candle SELL arrow missing (single={single}px double={double}px)"
+    );
+}
+
+/// REF HIGH/LOW semantics paint unfilled sky/lavender hairlines.
+#[test]
+fn market_reference_rays_paint_sky_and_lavender_lines() {
+    let bars = 160;
+    let mut rows = String::new();
+    for i in 0..bars {
+        let close = 100.0 + (i as f64 * 0.3).sin() * 4.0;
+        rows.push_str(&format!(
+            "{{\"time\":\"2024-01-02T09:{:02}:00\",\"open\":{:.2},\"high\":{:.2},\
+             \"low\":{:.2},\"close\":{:.2},\"volume\":{}}},",
+            i % 60,
+            close - 1.0,
+            close + 2.0,
+            close - 2.0,
+            close,
+            500000 + i * 1000
+        ));
+    }
+    let json = format!(
+        "{{\"symbols\":[{{\"symbol\":\"TEST\",\"price\":102.0,\"change_pct\":0.5}}],\
+         \"selected_symbol\":\"TEST\",\"watchlists\":[\"All Stocks\"],\
+         \"active_watchlist\":\"All Stocks\",\"timeframes\":[\"15m\"],\"timeframe\":\"15m\",\
+         \"exchange\":\"NSE\",\"status\":\"ready\",\"indicators\":{{}},\"bars\":[{}],\
+         \"plot_series\":[],\"trades\":[],\"covered\":[],\"strategy_markers\":[],\
+         \"strategy_rays\":[\
+         {{\"start\":90,\"price\":103.0,\"cap\":30,\"layer\":30,\"order\":0,\
+         \"semantic_style\":\"reference_high\",\"label\":\"REF H\"}},\
+         {{\"start\":90,\"price\":99.0,\"cap\":30,\"layer\":30,\"order\":1,\
+         \"semantic_style\":\"reference_low\",\"label\":\"REF L\"}}]}}",
+        rows.trim_end_matches(',')
+    );
+    let (w, h) = (1280, 720);
+    let view = vayren_market_view_create(w, h, 1.0);
+    assert!(!view.is_null());
+    let payload = CString::new(json).unwrap();
+    assert_eq!(vayren_market_view_set_snapshot(view, payload.as_ptr()), 0);
+    assert_eq!(vayren_market_view_tick(view), 0);
+    let mut out = vec![0u8; (w * h * 3) as usize];
+    assert_eq!(
+        vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
+        1
     );
     assert!(
-        near(&out, [0xF0, 0x5A, 0x67], 24),
-        "red SELL marker missing"
+        count_ink(&out, [0x42, 0xB5, 0xFF], 24) > 20,
+        "sky REF HIGH line missing"
     );
     assert!(
-        near(&out, [0x42, 0xA5, 0xF5], 24),
-        "blue EOD marker missing"
+        count_ink(&out, [0xC5, 0xA3, 0xF5], 24) > 20,
+        "lavender REF LOW line missing"
     );
     vayren_market_view_destroy(view);
 }

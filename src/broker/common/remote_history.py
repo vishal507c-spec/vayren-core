@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections import deque
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from typing import Any
@@ -645,26 +646,116 @@ class RemoteCandleBufferClient:
 
 
 class RemoteMarketStreamClient:
-    """Persistent-WSS non-stealing quote/tick poller for the desktop MARKET chart."""
+    """Persistent-WSS non-stealing quote/tick stream for the desktop MARKET chart.
+
+    A background reader thread owns socket receives: gateway-pushed
+    ``market_tick`` event frames accumulate in a deque that
+    :meth:`poll_ticks` drains without a network round-trip, while command
+    results resolve per-request futures. Against an older gateway that
+    never pushes, ``poll_ticks`` falls back to the legacy request/response
+    poll throttled to 250ms — degradation to the previous behaviour,
+    never worse.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._ws: _WsConn | None = None
         self._ws_url: str = ""
+        self._reader: threading.Thread | None = None
+        self._stop_reader = threading.Event()
+        self._pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._ticks: deque[dict[str, Any]] = deque(maxlen=4096)
+        self._last_push_mono = 0.0
+        self._last_rpc_poll_mono = 0.0
 
     def close(self) -> None:
+        self._stop_reader.set()
         with self._lock:
-            if self._ws is not None:
-                self._ws.__exit__(None, None, None)
-                self._ws = None
+            ws, self._ws = self._ws, None
             self._ws_url = ""
+            reader = self._reader
+            self._reader = None
+        if ws is not None:
+            ws.__exit__(None, None, None)
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=1.0)
+        with self._state_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for event, holder in pending:
+            holder.setdefault("error", "market stream closed")
+            event.set()
+
+    def _drop_conn(self) -> None:
+        self._stop_reader.set()
+        with self._lock:
+            ws, self._ws = self._ws, None
+            self._ws_url = ""
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                ws.__exit__(None, None, None)
+
+    def _reader_loop(self, ws: _WsConn) -> None:
+        while not self._stop_reader.is_set():
+            try:
+                raw = ws.recv(timeout=2.0)
+            except TimeoutError:
+                continue
+            except Exception:  # noqa: BLE001 - dead socket ends the reader
+                break
+            self._dispatch(raw)
+        with self._state_lock:
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for event, holder in pending:
+            holder.setdefault("error", "market stream connection lost")
+            event.set()
+
+    def _dispatch(self, raw: str) -> None:
+        try:
+            msg = json.loads(raw)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(msg, dict):
+            return
+        mtype = msg.get("type")
+        payload = msg.get("payload") or {}
+        if mtype == "event" and isinstance(payload, dict) and payload.get("kind") == "market_tick":
+            ticks = payload.get("ticks") or ()
+            with self._state_lock:
+                for tick in ticks:
+                    if isinstance(tick, dict):
+                        self._ticks.append(tick)
+                if ticks:
+                    self._last_push_mono = time.monotonic()
+            return
+        msg_req_id = msg.get("request_id") or (
+            payload.get("request_id") if isinstance(payload, dict) else None
+        )
+        if mtype == "command_result" and msg_req_id:
+            with self._state_lock:
+                entry = self._pending.pop(str(msg_req_id), None)
+            if entry is not None:
+                event, holder = entry
+                holder["payload"] = payload
+                event.set()
+        elif mtype == "error" and msg_req_id:
+            with self._state_lock:
+                entry = self._pending.pop(str(msg_req_id), None)
+            if entry is not None:
+                event, holder = entry
+                holder["error"] = payload
+                event.set()
 
     def _ensure_conn_locked(self) -> _WsConn:
         creds = _remote_credentials()
         if creds is None:
             raise RuntimeError("Remote broker URL/token not configured")
         url, token = creds
-        if self._ws is not None and self._ws_url == url:
+        reader_alive = self._reader is not None and self._reader.is_alive()
+        if self._ws is not None and self._ws_url == url and reader_alive:
             return self._ws
         if self._ws is not None:
             self._ws.__exit__(None, None, None)
@@ -689,58 +780,72 @@ class RemoteMarketStreamClient:
             raise
         self._ws = ws
         self._ws_url = url
+        self._stop_reader.clear()
+        self._reader = threading.Thread(
+            target=self._reader_loop, args=(ws,), name="market-stream-reader", daemon=True
+        )
+        self._reader.start()
         return ws
 
     def _rpc(self, op: str, **params: Any) -> dict[str, Any]:
-        with self._lock:
-            last_exc: Exception | None = None
-            for attempt in range(2):
-                try:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                with self._lock:
                     ws = self._ensure_conn_locked()
-                    req_id = f"ms-{uuid.uuid4().hex[:10]}"
-                    ws.send(
-                        json.dumps(
-                            {
-                                "type": "command",
-                                "v": 1,
-                                "ts": datetime.now(UTC).isoformat(),
-                                "request_id": req_id,
-                                "payload": {
-                                    "action": "market_stream",
-                                    "params": {"op": op, **params},
-                                },
-                            }
-                        )
-                    )
-                    deadline = time.monotonic() + 8.0
-                    while time.monotonic() < deadline:
-                        raw = ws.recv(timeout=max(0.5, deadline - time.monotonic()))
-                        msg = json.loads(raw)
-                        mtype = msg.get("type")
-                        payload = msg.get("payload") or {}
-                        msg_req_id = msg.get("request_id") or payload.get("request_id")
-                        if mtype == "command_result" and msg_req_id == req_id:
-                            nested = payload.get("market_stream")
-                            if isinstance(nested, dict):
-                                return nested
-                            return dict(payload) if isinstance(payload, dict) else {"ok": False}
-                        if mtype == "error" and msg_req_id in (req_id, None):
-                            raise RemoteBrokerError(
-                                _error_text(payload, "remote market_stream error"),
-                                http_status=payload.get("http_status"),
+                req_id = f"ms-{uuid.uuid4().hex[:10]}"
+                event = threading.Event()
+                holder: dict[str, Any] = {}
+                with self._state_lock:
+                    self._pending[req_id] = (event, holder)
+                try:
+                    with self._send_lock:
+                        ws.send(
+                            json.dumps(
+                                {
+                                    "type": "command",
+                                    "v": 1,
+                                    "ts": datetime.now(UTC).isoformat(),
+                                    "request_id": req_id,
+                                    "payload": {
+                                        "action": "market_stream",
+                                        "params": {"op": op, **params},
+                                    },
+                                }
                             )
-                    raise TimeoutError("Timed out waiting for remote market_stream")
-                except RemoteBrokerError:
+                        )
+                except Exception:
+                    with self._state_lock:
+                        self._pending.pop(req_id, None)
                     raise
-                except Exception as exc:
-                    last_exc = exc
-                    if self._ws is not None:
-                        self._ws.__exit__(None, None, None)
-                        self._ws = None
-                    if attempt == 0:
-                        continue
-            assert last_exc is not None
-            raise last_exc
+                if not event.wait(timeout=8.0):
+                    with self._state_lock:
+                        self._pending.pop(req_id, None)
+                    raise TimeoutError("Timed out waiting for remote market_stream")
+                if "error" in holder:
+                    err_payload = holder.get("error") or {}
+                    raise RemoteBrokerError(
+                        _error_text(err_payload, "remote market_stream error"),
+                        http_status=(
+                            err_payload.get("http_status")
+                            if isinstance(err_payload, dict)
+                            else None
+                        ),
+                    )
+                payload = holder.get("payload") or {}
+                nested = payload.get("market_stream") if isinstance(payload, dict) else None
+                if isinstance(nested, dict):
+                    return nested
+                return dict(payload) if isinstance(payload, dict) else {"ok": False}
+            except RemoteBrokerError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                self._drop_conn()
+                if attempt == 0:
+                    continue
+        assert last_exc is not None
+        raise last_exc
 
     def status(self) -> dict[str, Any]:
         return self._rpc("status")
@@ -749,7 +854,46 @@ class RemoteMarketStreamClient:
         return self._rpc("subscribe", symbol=str(symbol).strip().upper())
 
     def poll_ticks(self, symbol: str) -> dict[str, Any]:
-        return self._rpc("poll_ticks", symbol=str(symbol).strip().upper())
+        sym = str(symbol).strip().upper()
+        with self._state_lock:
+            ticks = list(self._ticks)
+            self._ticks.clear()
+            last_push = self._last_push_mono
+            last_rpc = self._last_rpc_poll_mono
+        if ticks:
+            return {
+                "ok": True,
+                "connected": True,
+                "reason": "",
+                "subscribed_symbol": sym,
+                "data_age_s": None,
+                "ticks": ticks,
+            }
+        now = time.monotonic()
+        reader_alive = self._reader is not None and self._reader.is_alive()
+        if reader_alive and now - last_push < 2.0:
+            return {
+                "ok": True,
+                "connected": True,
+                "reason": "",
+                "subscribed_symbol": sym,
+                "data_age_s": None,
+                "ticks": [],
+            }
+        if reader_alive and now - last_rpc < 0.25:
+            # Push silent so far (old gateway): throttle legacy RPC polls
+            # to the previous 250ms cadence instead of spinning the socket.
+            return {
+                "ok": True,
+                "connected": True,
+                "reason": "",
+                "subscribed_symbol": sym,
+                "data_age_s": None,
+                "ticks": [],
+            }
+        with self._state_lock:
+            self._last_rpc_poll_mono = now
+        return self._rpc("poll_ticks", symbol=sym)
 
     def unsubscribe(self) -> dict[str, Any]:
         with self._lock:
@@ -764,7 +908,7 @@ class RemoteMarketStreamClient:
         """Close active stream without blocking app shutdown on offline handshakes."""
         if not self._lock.acquire(blocking=False):
             return
-        has_ws = self._ws is not None
+        has_ws = self._ws is not None or (self._reader is not None and self._reader.is_alive())
         self._lock.release()
         if has_ws:
             with contextlib.suppress(Exception):

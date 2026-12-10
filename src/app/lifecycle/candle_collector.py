@@ -40,6 +40,17 @@ from data.candle_store import release_advisory_file_lock, try_advisory_file_lock
 
 logger = logging.getLogger(__name__)
 
+
+def _seconds_to_next_bar_close() -> float:
+    """Seconds until the next venue 15m boundary (fallback: far future)."""
+    try:
+        now = datetime.now(VENUE_TZ).replace(tzinfo=None)
+        elapsed = (now.minute % 15) * 60 + now.second
+        return float(15 * 60 - elapsed)
+    except Exception:  # noqa: BLE001 - cadence helper must never break the loop
+        return 3600.0
+
+
 DEFAULT_TASK_NAME = "VAYREN_CandleCollector_15m"
 DEFAULT_POLL_INTERVAL_SECONDS = 60.0
 DEFAULT_BACKFILL_DAYS = 30
@@ -368,7 +379,11 @@ def run_collector_daemon(
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 break
-            if halt.wait(timeout=poll_s):
+            # Pull right after each 15m close (EC2 collects at boundary+2s;
+            # +3s here lets that write land) instead of waiting out the
+            # fixed cadence; capped at poll_s, floored at 1s.
+            wait_s = max(1.0, min(poll_s, _seconds_to_next_bar_close() + 3.0))
+            if halt.wait(timeout=wait_s):
                 break
     logger.info("candle_collector daemon stopped cleanly")
     return 0

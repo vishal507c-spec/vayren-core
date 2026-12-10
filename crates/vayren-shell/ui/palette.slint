@@ -69,6 +69,25 @@ export global VayrenPalette {
     out property <color> strat-blue: #42A5F5;
     out property <color> strat-purple: #AB47BC;
     out property <color> strat-orange: #FF7043;
+    // Universal trade-marker design (shared renderer, all strategies):
+    // mint BUY/TP + positive-P&L ink, coral SELL/SL + negative-P&L ink,
+    // sky EOD (E) + REF-HIGH ink, lavender REF-LOW ink, golden NT
+    // (invalidation) ink, off-white price ink — transparent labels.
+    out property <color> trade-sell: #FF525D;
+    out property <color> trade-buy: #00D6A0;
+    out property <color> trade-eod: #42B5FF;
+    out property <color> trade-nt: #FFB82E;
+    out property <color> trade-price: #E5E7EB;
+    // Fully transparent fill for hollow marker outlines (chart shows
+    // through; never a background-colored fake fill).
+    out property <color> trade-clear: #00000000;
+    // Universal entry/exit block arrows: solid blue BUY (up), solid red
+    // SELL (down) — direction is color + geometry, preview design.
+    out property <color> trade-arrow: #D63384;
+    out property <color> arrow-buy: #2F80ED;
+    out property <color> arrow-sell: #E5484D;
+    out property <color> ref-high: #42B5FF;
+    out property <color> ref-low: #C5A3F5;
     // Legacy aliases — do NOT use in new code; kept so existing surfaces
     // keep compiling while they converge onto the canonical names above.
     out property <color> teal: #21C58B;
@@ -132,6 +151,10 @@ export global VayrenDesign {
     out property <length> fs-small: 12px;
     out property <length> fs-label: 11px;
     out property <length> fs-no-trade: 10px;
+    // Trade-marker labels (universal system): 12px medium, transparent,
+    // always visible — Slint logical px, so typography is DPI-consistent
+    // by construction at any zoom/pan/resize.
+    out property <length> fs-trade-marker: 12px;
     // Shell minima (§5) — smallest usable window, logical units.
     out property <length> shell-min-width: 1024px;
     out property <length> shell-min-height: 640px;

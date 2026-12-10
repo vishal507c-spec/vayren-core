@@ -456,6 +456,7 @@ class _Connection:
     authed_at: float = 0.0
     authed_iso: str = ""
     needs_resync: bool = False
+    market_stream_symbol: str = ""
     initial_snapshot_sent: bool = False
     initial_snapshot_inflight: bool = False
     last_snapshot_at: float = 0.0
@@ -636,9 +637,13 @@ class RemoteServer:
         self._stop.clear()
         accept = threading.Thread(target=self._accept_loop, name="remote-accept", daemon=True)
         poll = threading.Thread(target=self._poll_loop, name="remote-poll", daemon=True)
+        tick_pump = threading.Thread(
+            target=self._market_tick_pump_loop, name="remote-tick-pump", daemon=True
+        )
         accept.start()
         poll.start()
-        self._threads = [accept, poll]
+        tick_pump.start()
+        self._threads = [accept, poll, tick_pump]
         logger.info("remote transport listening on %s:%s", self._config.host, self.port)
 
     def stop(self) -> None:
@@ -1039,6 +1044,15 @@ class RemoteServer:
                 request_id=message.request_id,
             )
             return
+        if action == "market_stream":
+            # Track chart tick subscriptions so the push pump can stream
+            # drained ticks to exactly the subscribed connections. The
+            # command itself still executes through the deferred path.
+            ms_op = str(params.get("op") or "").strip().lower() if isinstance(params, dict) else ""
+            if ms_op == "subscribe":
+                conn.market_stream_symbol = str(params.get("symbol") or "").strip().upper()
+            elif ms_op == "unsubscribe":
+                conn.market_stream_symbol = ""
         if action in ("start", "stop"):
             # Async lifecycle: immediate ack, then a worker runs the backend
             # so START builds never block this connection thread (and never
@@ -1841,6 +1855,49 @@ class RemoteServer:
         except RuntimeError:
             with conn.state_lock:
                 conn.initial_snapshot_inflight = False
+
+    def _market_tick_pump_loop(self) -> None:
+        """Push drained live ticks to subscribed chart connections (~10ms).
+
+        One in-process poll per subscribed symbol per tick — no deferred
+        thread spawn or semaphore slot per poll, so the chart stream cannot
+        starve the bounded deferred pool that broker commands rely on.
+        Idle (no subscribers) costs one dict scan per 50ms.
+        """
+        while not self._stop.is_set():
+            with self._lock:
+                targets = [
+                    (conn, conn.market_stream_symbol)
+                    for conn in self._connections.values()
+                    if conn.market_stream_symbol and not conn.closed
+                ]
+            if not targets:
+                self._stop.wait(timeout=0.05)
+                continue
+            by_symbol: dict[str, list[Any]] = {}
+            for conn, sym in targets:
+                by_symbol.setdefault(sym, []).append(conn)
+            for sym, conns in by_symbol.items():
+                try:
+                    res = self._gateway.apply_command(
+                        {"action": "market_stream", "op": "poll_ticks", "symbol": sym}
+                    )
+                except Exception:  # noqa: BLE001 - pump must never die loudly
+                    continue
+                ticks = res.get("ticks") if isinstance(res, dict) else None
+                if not ticks:
+                    continue
+                payload = {
+                    "kind": "market_tick",
+                    "symbol": sym,
+                    "connected": bool(res.get("connected")),
+                    "ticks": list(ticks)[:200],
+                }
+                frame = make_envelope("event", payload)
+                for conn in conns:
+                    if not conn.closed:
+                        self._send(conn, dict(frame), drop_ok=True)
+            self._stop.wait(timeout=0.01)
 
     def _poll_loop(self) -> None:
         interval = max(0.05, self._config.poll_interval_s)

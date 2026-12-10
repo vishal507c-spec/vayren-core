@@ -3612,7 +3612,11 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     from app.services.market_strategy_service import MarketStrategyService
 
     market_strategy_service = MarketStrategyService(strategy_dir=str(strategy_dir))
-    market_live = MarketLiveCoordinator(data_dir, broker_manager)
+    market_live = MarketLiveCoordinator(
+        data_dir,
+        broker_manager,
+        delta_push_fn=lambda data: _emit({"type": "market_delta_push", "data": data}),
+    )
     candle_health_service = CandleDataHealthService(data_dir)
     candle_backup_service = CandleBackupService(data_dir)
 
