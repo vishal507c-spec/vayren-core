@@ -883,6 +883,59 @@ fn market_trade_overlay_paints_parity_markers() {
     vayren_market_view_destroy(view);
 }
 
+/// No-trade pill: the OBR `CIRCLE_X` + "NO TRADE" marker renders only the
+/// low-noise capsule (muted amber ink on dark slate) — the old bright
+/// amber dotted circle glyph must be gone from the frame.
+#[test]
+fn market_no_trade_marker_paints_muted_pill_not_amber_circle() {
+    let bars = 160;
+    let mut rows = String::new();
+    for i in 0..bars {
+        let close = 100.0 + (i as f64 * 0.3).sin() * 4.0;
+        rows.push_str(&format!(
+            "{{\"time\":\"2024-01-02T09:{:02}:00\",\"open\":{:.2},\"high\":{:.2},\
+             \"low\":{:.2},\"close\":{:.2},\"volume\":{}}},",
+            i % 60,
+            close - 1.0,
+            close + 2.0,
+            close - 2.0,
+            close,
+            500000 + i * 1000
+        ));
+    }
+    let json = format!(
+        "{{\"symbols\":[{{\"symbol\":\"TEST\",\"price\":112.4,\"change_pct\":2.31}}],\
+         \"selected_symbol\":\"TEST\",\"watchlists\":[\"All Stocks\"],\
+         \"active_watchlist\":\"All Stocks\",\"timeframes\":[\"15m\"],\"timeframe\":\"15m\",\
+         \"exchange\":\"NSE\",\"status\":\"ready\",\"indicators\":{{}},\"bars\":[{}],\
+         \"plot_series\":[],\"trades\":[],\"covered\":[],\
+         \"strategy_markers\":[{{\"bar\":100,\"price\":98.0,\"kind\":\"CIRCLE_X\",\
+         \"text\":\"NO TRADE\",\"layer\":60,\"order\":4}}],\
+         \"strategy_rays\":[]}}",
+        rows.trim_end_matches(',')
+    );
+    let (w, h) = (1280, 720);
+    let view = vayren_market_view_create(w, h, 1.0);
+    assert!(!view.is_null());
+    let payload = CString::new(json).unwrap();
+    assert_eq!(vayren_market_view_set_snapshot(view, payload.as_ptr()), 0);
+    assert_eq!(vayren_market_view_tick(view), 0);
+    let mut out = vec![0u8; (w * h * 3) as usize];
+    assert_eq!(
+        vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
+        1
+    );
+    assert!(
+        near(&out, [0xC2, 0x93, 0x40], 48),
+        "muted amber NO TRADE pill ink missing"
+    );
+    assert!(
+        !near(&out, [0xDD, 0xAA, 0x45], 20),
+        "old bright amber circle-x glyph still paints"
+    );
+    vayren_market_view_destroy(view);
+}
+
 #[test]
 fn historical_download_dock_renders_all_states_without_blanking() {
     let snapshots = [

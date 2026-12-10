@@ -1226,6 +1226,7 @@ class Strategy(PythonStrategy):
                 MarkerType.CIRCLE_X,
                 plot_id=f"no_trade_{idx}",
                 symbol=symbol,
+                text="NO TRADE",
                 semantic_style="no_trade",
             )
         if eng.ccInvalidated and bar is not None and self._invalidation_plotted_day != bar.date_key:

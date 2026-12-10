@@ -589,6 +589,58 @@ def test_11_obr_produces_plotevents_preserving_trading_signals() -> None:
     reset_strategy_registry()
 
 
+def test_no_trade_marker_carries_pill_label_and_invalidation_does_not() -> None:
+    """NO TRADE is a labeled pill marker; invalidation CIRCLE_X stays bare.
+
+    The MARKET chart keys the low-noise capsule off kind CIRCLE_X + text
+    "NO TRADE" (Rust kind 7), so the OBR no-trade event must carry that
+    exact text while the invalidation marker remains glyph-only.
+    """
+
+    def _bar(ts: str, o: float, h: float, low: float, c: float) -> Bar:
+        return Bar(
+            symbol="TEXRAIL",
+            open=o,
+            high=h,
+            low=low,
+            close=c,
+            volume=10_000,
+            timestamp=ts,
+            bar_size="30m",
+            source="sqlite",
+        )
+
+    reset_strategy_registry()
+    bars: list[Bar] = [_bar("2026-01-02 15:15:00", 100.0, 100.5, 99.5, 100.0)]
+    # Flat day (nothing breaks the 10:15 ref range): idle at the 15:15
+    # exit bar -> NO TRADE.
+    day0 = datetime(2026, 1, 5, 9, 15)
+    for slot in range(13):
+        ts = (day0 + timedelta(minutes=30 * slot)).strftime("%Y-%m-%d %H:%M:%S")
+        bars.append(_bar(ts, 100.0, 101.0, 99.0, 100.0))
+    # Next day breaks above refHigh -> invalidation, day blocked.
+    day1 = datetime(2026, 1, 6, 9, 15)
+    for slot in range(13):
+        ts = (day1 + timedelta(minutes=30 * slot)).strftime("%Y-%m-%d %H:%M:%S")
+        if slot == 3:
+            bars.append(_bar(ts, 100.5, 103.0, 100.0, 102.5))
+        else:
+            bars.append(_bar(ts, 100.0, 101.0, 99.0, 100.0))
+
+    rt = MarketStrategyRuntime(registry=get_strategy_registry())
+    res = rt.run("obr-c1c4", "TEXRAIL", "30m", tuple(bars))
+    assert res.status == PLOTS_RENDERED
+    markers = res.compiled.strategy_markers
+    no_trade = [m for m in markers if m["semantic_style"] == "no_trade"]
+    assert no_trade, "flat day must emit a no_trade marker"
+    assert all(m["kind"] == "CIRCLE_X" for m in no_trade)
+    assert all(m["text"] == "NO TRADE" for m in no_trade)
+    invalidated = [m for m in markers if m["semantic_style"] == "invalidation"]
+    assert invalidated, "refHigh break day must emit an invalidation marker"
+    assert all(m["kind"] == "CIRCLE_X" and m["text"] == "" for m in invalidated)
+    reset_strategy_registry()
+
+
 def test_13_dummy_strategy_pipeline_and_capabilities() -> None:
     bars = _make_30m_bars(days=1)
     reg = StrategyRegistry()

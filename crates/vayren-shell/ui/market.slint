@@ -132,7 +132,7 @@ export struct MarketMarker {
     x: float,
     y: float,
     // 0 up-triangle, 1 down-triangle, 2 square, 3 circle, 4 circle-x,
-    // 5 diamond, 6 dot.
+    // 5 diamond, 6 dot, 7 no-trade pill (no glyph; anchored at bar low).
     kind: int,
     // Shared tone convention (1 warn, 2 pos, 3 neg) plus 4 blue, 5 purple,
     // 6 muted.
@@ -1308,8 +1308,35 @@ component MarkerGlyph inherits Rectangle {
         border-radius: 2px;
         background: ink;
     }
+    // no-trade capsule (kind 7): no glyph — the pill itself is the marker.
+    // Rust anchors ay at the bar low; the capsule top sits 11px below the
+    // wick with no connector line. Fixed logical-px size (88x20, fully
+    // rounded) centred on ax: it stays crisp and centred at any zoom/pan
+    // and DPI (Slint logical coordinates, never scaled by the price axis).
+    if kind == 7 && pill > 0: Rectangle {
+        x: ax - 44px;
+        y: ay + 11px;
+        width: 88px;
+        height: 20px;
+        border-radius: 10px;
+        background: VayrenPalette.no-trade-bg;
+        border-width: 1px;
+        border-color: VayrenPalette.no-trade-border;
+        Text {
+            width: 100%;
+            height: 100%;
+            text: "⊘ NO TRADE";
+            color: VayrenPalette.no-trade-ink;
+            font-family: "monospace";
+            font-size: VayrenDesign.fs-no-trade;
+            font-weight: 500;
+            letter-spacing: 0.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
     // label pill (fixed above/below offsets, legacy reference gaps)
-    if pill > 0: Rectangle {
+    if pill > 0 && kind != 7: Rectangle {
         x: ax - pill-w / 2;
         y: pill == 1 ? ay - 9px - pill-h : ay + 9px;
         width: pill-w;

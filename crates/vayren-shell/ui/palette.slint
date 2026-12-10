@@ -57,6 +57,12 @@ export global VayrenPalette {
     out property <color> flash-info-bg: #00E5C81F;
     out property <color> amber: #DDAA45;
     out property <color> warn-dim: #4A3C18;
+    // No-Trade chart capsule (market marker kind 7): low-noise dark slate
+    // at 85% opacity (#141A23D9), hairline white border at 8% (#FFFFFF14),
+    // muted amber ink (#C29340) — the institutional pill spec, tokenized.
+    out property <color> no-trade-bg: #141A23D9;
+    out property <color> no-trade-border: #FFFFFF14;
+    out property <color> no-trade-ink: #C29340;
     // Strategy-marker parity tokens (legacy PlotOverlay glyph colors — the
     // reference chart paints EOD blue / diamond purple; no palette hue
     // matches, so they land here explicitly instead of as screen literals).
@@ -114,7 +120,8 @@ export global VayrenDesign {
     // Extra spacing / sizing (UI polish).
     out property <length> sp-3xl: 32px;
     out property <length> fs-kpi: 22px;
-    // Typography (§3.2). Floor: nothing renders below fs-label (11).
+    // Typography (§3.2). Floor: nothing renders below fs-label (11),
+    // except the no-trade chart micro-badge (fs-no-trade, 10px spec).
     out property <length> fs-display: 24px;
     out property <length> fs-hero: 26px;
     out property <length> fs-title: 18px;
@@ -124,6 +131,7 @@ export global VayrenDesign {
     out property <length> fs-table: 13px;
     out property <length> fs-small: 12px;
     out property <length> fs-label: 11px;
+    out property <length> fs-no-trade: 10px;
     // Shell minima (§5) — smallest usable window, logical units.
     out property <length> shell-min-width: 1024px;
     out property <length> shell-min-height: 640px;

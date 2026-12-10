@@ -3438,7 +3438,7 @@ pub struct MarkerGlyph {
     pub x: f32,
     pub y: f32,
     /// 0 up-triangle, 1 down-triangle, 2 square, 3 circle, 4 circle-x,
-    /// 5 diamond, 6 dot.
+    /// 5 diamond, 6 dot, 7 no-trade pill (no glyph; pill anchored at bar low).
     pub kind: i32,
     /// Shared tone convention (1 warn/amber, 2 pos, 3 neg) plus 4 blue,
     /// 5 purple, 6 muted.
@@ -3460,6 +3460,11 @@ pub struct MarkerGlyph {
 fn pill_w(text: &str) -> f32 {
     text.len() as f32 * 6.0 + 6.0
 }
+
+/// Fixed width (px) of the no-trade capsule in `market.slint` (kind 7):
+/// icon + gap + `NO TRADE` at 10px monospace + 8px side padding + border.
+/// Kept here so pill de-overlap reserves the capsule's real footprint.
+const NO_TRADE_PILL_W: f32 = 88.0;
 
 /// Flat render view: every string formatted, every tone resolved, every
 /// collection pre-ordered. The screen binds these and reports actions.
@@ -5398,12 +5403,20 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 continue;
             }
             let x = state.x_of(sm.bar as usize);
-            let y = norm(sm.price);
+            // The no-trade capsule (OBR `no_trade` semantic style, emitted as
+            // CIRCLE_X + "NO TRADE" text) replaces its dotted circle glyph:
+            // kind 7 carries no glyph, and its anchor is the bar's own low so
+            // the screen can sit the pill a fixed px gap below the wick.
+            // Plain CIRCLE_X (e.g. invalidation) is untouched.
+            let no_trade = sm.kind == "NO_TRADE"
+                || (sm.kind == "CIRCLE_X" && sm.text.trim().eq_ignore_ascii_case("NO TRADE"));
             // Glyph colors are fixed per kind (legacy `_marker_color`); only
             // line/ray spans use the layer rotation.
             let (kind, color, below) = match sm.kind.as_str() {
                 "DOWN_ARROW" => (1, 3, false),
                 "CIRCLE" => (3, 4, true),
+                "NO_TRADE" => (7, 1, true),
+                "CIRCLE_X" if no_trade => (7, 1, true),
                 "CIRCLE_X" => (4, 1, true),
                 "SQUARE" => (2, 1, true),
                 "DIAMOND" => (5, 5, true),
@@ -5413,22 +5426,42 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 "DOT" => (6, 6, true),
                 _ => (0, 2, true), // UP_ARROW and unknown: teal up triangle
             };
+            let y = if kind == 7 {
+                state
+                    .bars
+                    .get(sm.bar as usize)
+                    .filter(|b| b.low.is_finite())
+                    .map(|b| norm(b.low))
+                    .unwrap_or_else(|| norm(sm.price))
+            } else {
+                norm(sm.price)
+            };
             markers.push(MarkerGlyph {
                 x,
                 y,
                 kind,
                 color,
-                pill: if sm.text.is_empty() {
+                pill: if kind == 7 {
+                    2
+                } else if sm.text.is_empty() {
                     0
                 } else if below {
                     2
                 } else {
                     1
                 },
-                pill_solid: true,
+                pill_solid: kind != 7,
                 tip: 0,
-                pill_w: pill_w(&sm.text),
-                label: sm.text.clone(),
+                pill_w: if kind == 7 {
+                    NO_TRADE_PILL_W
+                } else {
+                    pill_w(&sm.text)
+                },
+                label: if kind == 7 {
+                    "NO TRADE".to_string()
+                } else {
+                    sm.text.clone()
+                },
             });
         }
         let owner_visible = |owner: &str| -> bool {
@@ -8084,6 +8117,50 @@ mod tests {
         assert!(eod.pill_solid);
         let glyph_only = v.markers.iter().find(|m| m.kind == 4).unwrap();
         assert_eq!(glyph_only.pill, 0);
+    }
+
+    #[test]
+    fn no_trade_circle_x_becomes_low_anchored_pill_kind() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        let first = st.first as i32;
+        let bar = first + 8;
+        let low = st.bars[bar as usize].low;
+        st.strategy_markers = vec![
+            StrategyMarker {
+                bar,
+                // Producer visual price sits below the low; the pill must
+                // re-anchor to the bar low itself (screen adds the px gap).
+                price: low - 5.0,
+                kind: "CIRCLE_X".to_string(),
+                text: "NO TRADE".to_string(),
+                layer: 60,
+                order: 4,
+            },
+            StrategyMarker {
+                bar,
+                price: low,
+                kind: "CIRCLE_X".to_string(),
+                text: String::new(),
+                layer: 60,
+                order: 5,
+            },
+        ];
+        let v = project(&st);
+        assert_eq!(v.markers.len(), 2);
+        let pill = v.markers.iter().find(|m| m.kind == 7).unwrap();
+        assert_eq!(pill.label, "NO TRADE");
+        assert_eq!(pill.pill, 2, "pill renders below the anchor");
+        assert!(!pill.pill_solid, "dark slate capsule, not a solid pill");
+        assert_eq!(pill.pill_w, NO_TRADE_PILL_W);
+        // Plain CIRCLE_X (invalidation) keeps the legacy glyph-only shape.
+        let glyph = v.markers.iter().find(|m| m.kind == 4).unwrap();
+        assert_eq!(glyph.pill, 0);
+        assert_eq!(pill.x, glyph.x, "pill centres on the same candle");
+        assert_eq!(
+            pill.y, glyph.y,
+            "pill anchors at the bar low, not the visual price"
+        );
     }
 
     #[test]
