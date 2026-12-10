@@ -13,8 +13,10 @@ error.
 from __future__ import annotations
 
 import logging
+import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +114,7 @@ def run_backtest(
     progress=None,
     should_cancel=None,
     load_workers: int | None = None,
+    exec_workers: int | None = None,
 ) -> dict:
     """Execute one backtest over real historical bars.
 
@@ -192,6 +195,37 @@ def run_backtest(
     except Exception as exc:
         raise BacktestError(f"Strategy failed: {strategy_name}: {exc}") from exc
     want_long = direction == "buy"
+
+    # ── parallel execution (process pool) ──
+    # Each worker loads + executes its own symbols at BASE capital and
+    # returns trades; the caller re-scales PnL by equity/base in universe
+    # order. Parity holds because fill quantity is fractional
+    # (available_equity / fill_price, no lot floor) and every downstream
+    # number (commission, PnL, r_multiple) is linear in quantity — the
+    # parity test in test_backtest_service.py pins this 1-to-1.
+    workers = _resolve_exec_workers(exec_workers, len(symbols), market)
+    if workers > 1:
+        return _run_backtest_parallel(
+            symbols=symbols,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            capital=capital,
+            want_long=want_long,
+            commission_pct=commission_pct,
+            data_dir=_worker_data_dir(market, data_dir),
+            code=_code,
+            compiled=_compiled,
+            params=_params,
+            strategy_name=strategy_name,
+            warmup=warmup,
+            workers=workers,
+            run=run,
+            market=market,
+            native_metrics=native_metrics,
+            native_positions=native_positions,
+        )
+
     all_trades: list[dict] = []
     ranking: list[dict] = []
     # Running realised P&L. Identical float accumulation order to the old
@@ -277,35 +311,7 @@ def run_backtest(
     if not ranking:
         run.set_stage("failed", 0.0)
         raise BacktestError(empty_reasons[0] if empty_reasons else "No symbols produced results")
-    run.set_stage("aggregate", 0.0)
-    ranking.sort(key=lambda row: row["net_profit"], reverse=True)
-    for position, row in enumerate(ranking, start=1):
-        row["rank"] = position
-    metrics = _aggregate_metrics(all_trades, capital, native_metrics)
-    curve = [{"equity": capital, "drawdown_pct": 0.0}]
-    curve.extend(
-        {"equity": equity, "drawdown_pct": dd}
-        for equity, dd in native_metrics.equity_curve_points(
-            capital, [t["pnl"] for t in all_trades]
-        )
-    )
-    notes: list[str] = []
-    if metrics["total_trades"] > 0:
-        notes.append(
-            f"Max DD -{metrics['max_drawdown_pct']:.2f}% over {len(all_trades)} closed trades"
-        )
-    # `run.failed` is always empty on this path: a failed symbol raises (see
-    # the fail-closed contract above), so an exclusion note here would be
-    # dead text. The name is carried by the progress event + the raised error.
-    run.set_stage("done" if not run.cancelled else "cancelled", 100.0)
-    run.publish(force=True)
-    return {
-        "metrics": metrics,
-        "ranking": ranking,
-        "trades": all_trades,
-        "equity_curve": curve,
-        "risk_notes": notes,
-    }
+    return _finalize_backtest(ranking, all_trades, capital, run, native_metrics)
 
 
 def _prefetch_bars(
@@ -404,6 +410,287 @@ def _prefetch_bars(
         # for every in-flight symbol to finish.
         pool.shutdown(wait=True, cancel_futures=True)
     return out, errors
+
+
+def _finalize_backtest(ranking, all_trades, capital, run, native_metrics) -> dict:
+    """Shared tail: rank sort, aggregate metrics, equity curve, result dict."""
+    run.set_stage("aggregate", 0.0)
+    ranking.sort(key=lambda row: row["net_profit"], reverse=True)
+    for position, row in enumerate(ranking, start=1):
+        row["rank"] = position
+    metrics = _aggregate_metrics(all_trades, capital, native_metrics)
+    curve = [{"equity": capital, "drawdown_pct": 0.0}]
+    curve.extend(
+        {"equity": equity, "drawdown_pct": dd}
+        for equity, dd in native_metrics.equity_curve_points(
+            capital, [t["pnl"] for t in all_trades]
+        )
+    )
+    notes: list[str] = []
+    if metrics["total_trades"] > 0:
+        notes.append(
+            f"Max DD -{metrics['max_drawdown_pct']:.2f}% over {len(all_trades)} closed trades"
+        )
+    # `run.failed` is always empty on this path: a failed symbol raises (see
+    # the fail-closed contract above), so an exclusion note here would be
+    # dead text. The name is carried by the progress event + the raised error.
+    run.set_stage("done" if not run.cancelled else "cancelled", 100.0)
+    run.publish(force=True)
+    return {
+        "metrics": metrics,
+        "ranking": ranking,
+        "trades": all_trades,
+        "equity_curve": curve,
+        "risk_notes": notes,
+    }
+
+
+# ── process-pool execution ──────────────────────────────────────────────
+# Workers load + execute their own symbols at BASE capital; the caller
+# re-scales each symbol's PnL by (equity_at_symbol / capital) in universe
+# order. Exact-parity argument: fill quantity is fractional
+# (available_equity / fill_price — no lot floor in the Rust kernel), and
+# commission/PnL/r_multiple are all linear in quantity, so a symbol run at
+# equity E is exactly the base-capital run scaled by E/capital (entry/exit
+# prices, times, reasons and counts unchanged). The parity test pins this.
+
+_WORKER_MARKET: Any = None
+_WORKER_COMPILED: Any = None
+_WORKER_PARAMS: Any = None
+
+
+def _resolve_exec_workers(requested: int | None, total: int, market) -> int:
+    """Pool size for parallel execution; 1 = sequential (current behaviour)."""
+    from app.services.market_data_service import MarketDataService
+
+    poolable = market is None or isinstance(market, MarketDataService)
+    if requested is not None:
+        try:
+            workers = int(requested)
+        except (TypeError, ValueError) as exc:
+            raise BacktestError(f"Invalid exec worker count {requested!r}") from exc
+        if workers < 1:
+            raise BacktestError(f"Invalid exec worker count {requested!r}")
+        workers = min(workers, 16)
+        if workers > 1 and (not poolable or total < 2):
+            logger.warning(
+                "Parallel backtest unavailable (injected market or tiny universe); sequential"
+            )
+            return 1
+        return workers
+    if total < 16 or not poolable:
+        return 1
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def _worker_data_dir(market, data_dir):
+    from app.services.market_data_service import MarketDataService
+
+    if isinstance(market, MarketDataService):
+        return market._data_dir
+    return data_dir
+
+
+def _init_backtest_worker(data_dir, code: str) -> None:
+    """Per-process setup: own market service + compiled strategy (once)."""
+    global _WORKER_MARKET, _WORKER_COMPILED, _WORKER_PARAMS
+
+    from app.services.market_data_service import MarketDataService
+    from strategy.language.compiler import compile_strategy
+    from strategy.models.parameters import StrategyParameters
+
+    _WORKER_MARKET = MarketDataService(data_dir)
+    _WORKER_COMPILED = compile_strategy(code)
+    _WORKER_PARAMS = StrategyParameters.from_specs(_WORKER_COMPILED.param_specs).validated(
+        _WORKER_COMPILED.param_specs
+    )
+
+
+def _backtest_worker_task(payload: dict) -> tuple[str, list[dict] | None, int, str | None]:
+    """Load + execute one symbol at base capital. Returns (symbol, trades, bars, err)."""
+    symbol = payload["symbol"]
+    try:
+        bars = _WORKER_MARKET.get_bars(
+            symbol, payload["timeframe"], None, payload["start"], payload["end"]
+        )
+    except Exception as exc:  # noqa: BLE001 - message parity with sequential path
+        return symbol, None, 0, str(exc)
+    warmup = payload["warmup"]
+    if len(bars) < warmup + 2:
+        return (
+            symbol,
+            None,
+            len(bars),
+            f"Insufficient data for {symbol}: {len(bars)} bars "
+            f"(strategy needs more than {warmup} warmup bars)",
+        )
+    try:
+        logic = _WORKER_COMPILED.create_logic(_WORKER_PARAMS, owner_id=payload["strategy_name"])
+    except Exception as exc:  # noqa: BLE001
+        return symbol, None, len(bars), f"Strategy failed: {payload['strategy_name']}: {exc}"
+    try:
+        from backtest import native_positions
+
+        trades = _run_symbol(
+            logic,
+            bars,
+            symbol,
+            payload["capital"],
+            warmup,
+            payload["want_long"],
+            native_positions,
+            payload["commission_pct"],
+        )
+    except BacktestError as exc:
+        return symbol, None, len(bars), str(exc)
+    except Exception as exc:  # noqa: BLE001
+        return symbol, None, len(bars), f"Strategy failed: {exc}"
+    return symbol, trades, len(bars), None
+
+
+def _run_backtest_parallel(
+    *,
+    symbols,
+    timeframe,
+    start,
+    end,
+    capital,
+    want_long,
+    commission_pct,
+    data_dir,
+    code,
+    compiled,
+    params,
+    strategy_name,
+    warmup,
+    workers,
+    run,
+    market,
+    native_metrics,
+    native_positions,
+) -> dict:
+    """Process-pool run: workers at base capital, caller re-scales in order."""
+    import multiprocessing as mp
+
+    def _payload(symbol: str) -> dict:
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "start": start,
+            "end": end,
+            "capital": capital,
+            "want_long": want_long,
+            "commission_pct": commission_pct,
+            "warmup": warmup,
+            "strategy_name": strategy_name,
+        }
+
+    results: dict[str, tuple[list[dict] | None, int, str | None]] = {}
+    started = time.monotonic()
+    completed = 0
+    try:
+        ctx = mp.get_context("spawn")
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=ctx,
+            initializer=_init_backtest_worker,
+            initargs=(data_dir, code),
+        ) as pool:
+            futures = {pool.submit(_backtest_worker_task, _payload(s)): s for s in symbols}
+            for future in as_completed(futures):
+                if run.cancel_requested():
+                    break
+                symbol = futures[future]
+                try:
+                    _, trades, nbars, err = future.result()
+                except Exception as exc:  # noqa: BLE001 - sequential fallback below
+                    trades, nbars, err = None, 0, f"Strategy failed: {exc}"
+                results[symbol] = (trades, nbars, err)
+                completed += 1
+                if trades is not None:
+                    run.symbol_done(trades, nbars, sum(t["pnl"] for t in trades))
+                elapsed = time.monotonic() - started
+                mean = elapsed / completed if completed else None
+                run.load_progress(
+                    done=completed,
+                    total=len(symbols),
+                    symbol=symbol,
+                    mean_secs=mean,
+                    eta_secs=None if mean is None else mean * (len(symbols) - completed),
+                    elapsed_secs=elapsed,
+                )
+    except Exception as exc:  # noqa: BLE001 - pool unavailable: sequential fallback
+        logger.warning("Parallel backtest pool failed (%s); sequential fallback", exc)
+
+    all_trades: list[dict] = []
+    ranking: list[dict] = []
+    realised_total = 0.0
+    empty_reasons: list[str] = []
+    for symbol in symbols:
+        if symbol not in results and run.cancelled:
+            break
+        entry = results.get(symbol)
+        equity = capital + realised_total
+        trades: list[dict] | None = None
+        err: str | None = None
+        if entry is not None and entry[2] is not None:
+            err = entry[2]
+        elif entry is not None and entry[0] is not None and equity > 0:
+            scale = equity / capital
+            trades = [{**t, "pnl": t["pnl"] * scale} for t in entry[0]]
+            if scale != 1.0:
+                # Progress net_pnl was accumulated at base capital during
+                # collection; correct it to the scaled (sequential) figure.
+                run.net_pnl += sum(t["pnl"] for t in trades) - sum(t["pnl"] for t in entry[0])
+        else:
+            # Missing (pool failure) or non-positive equity: run this symbol
+            # sequentially in-process, exactly like the serial path.
+            from app.services.market_data_service import MarketDataError
+
+            try:
+                bars = market.get_bars(symbol, timeframe, None, start, end)
+            except MarketDataError as exc:
+                err = str(exc)
+                bars = ()
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                bars = ()
+            if err is None and len(bars) < warmup + 2:
+                err = (
+                    f"Insufficient data for {symbol}: {len(bars)} bars "
+                    f"(strategy needs more than {warmup} warmup bars)"
+                )
+            if err is None:
+                try:
+                    logic = compiled.create_logic(params, owner_id=strategy_name)
+                    trades = _run_symbol(
+                        logic,
+                        bars,
+                        symbol,
+                        equity,
+                        warmup,
+                        want_long,
+                        native_positions,
+                        commission_pct,
+                    )
+                except BacktestError as exc:
+                    err = str(exc)
+                except Exception as exc:  # noqa: BLE001
+                    err = f"Strategy failed: {exc}"
+        if err is not None:
+            run.symbol_failed(symbol)
+            empty_reasons.append(err)
+            logger.warning("Backtest skipped symbol %s: %s", symbol, err)
+            continue
+        assert trades is not None
+        all_trades.extend(trades)
+        realised_total += sum(t["pnl"] for t in trades)
+        ranking.append(_rank_row(symbol, trades, capital))
+
+    if not ranking:
+        run.set_stage("failed", 0.0)
+        raise BacktestError(empty_reasons[0] if empty_reasons else "No symbols produced results")
+    return _finalize_backtest(ranking, all_trades, capital, run, native_metrics)
 
 
 def _run_symbol(

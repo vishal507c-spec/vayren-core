@@ -308,3 +308,34 @@ def test_lab_run_defaults_capital_to_ten_thousand(store: Path, tmp_path: Path) -
     zero_run = _lab_run(str(tmp_path), str(store), dict(command, capital=0), repository)
     assert zero_run["run"] == "failed"
     assert "capital" in zero_run["cfg_edit"]["config_error"].lower()
+
+
+def test_process_pool_matches_sequential_1_to_1(tmp_path: Path) -> None:
+    """Parallel (process-pool) execution must reproduce the sequential run:
+    identical trades/times/reasons, PnL/quantity equal within float rescaling
+    tolerance (workers run at base capital; caller re-scales by equity)."""
+    store = tmp_path / "multi"
+    store.mkdir()
+    for name in ("AAA", "BBB", "TREND"):
+        _write_trend_db(store / f"{name}.db", days=30)
+    symbols = ["AAA", "BBB", "TREND"]
+
+    sequential = _run(store, tmp_path, symbols=symbols, exec_workers=1)
+    parallel = _run(store, tmp_path, symbols=symbols, exec_workers=3)
+
+    assert parallel["metrics"]["total_trades"] == sequential["metrics"]["total_trades"] > 0
+    assert parallel["metrics"]["net_profit"] == pytest.approx(
+        sequential["metrics"]["net_profit"], rel=1e-9, abs=1e-6
+    )
+    assert [r["symbol"] for r in parallel["ranking"]] == [
+        r["symbol"] for r in sequential["ranking"]
+    ]
+    assert len(parallel["trades"]) == len(sequential["trades"])
+    exact_fields = ("symbol", "side", "entry_time", "exit_time", "bars", "reason", "winning")
+    for got, want in zip(parallel["trades"], sequential["trades"], strict=True):
+        for field in exact_fields:
+            assert got[field] == want[field], field
+        assert got["entry_px"] == pytest.approx(want["entry_px"], rel=1e-12)
+        assert got["exit_px"] == pytest.approx(want["exit_px"], rel=1e-12)
+        assert got["pnl"] == pytest.approx(want["pnl"], rel=1e-9, abs=1e-6)
+        assert got["r_multiple"] == pytest.approx(want["r_multiple"], rel=1e-9, abs=1e-9)

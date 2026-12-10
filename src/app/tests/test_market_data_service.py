@@ -196,3 +196,44 @@ def test_wal_revision_invalidates_get_bars_cache(tmp_path: Path) -> None:
     assert len(bars2) == 3
     assert bars2[-1].close == 104.5
     assert bars2[-1].volume == 900
+
+
+def test_bar_from_trusted_matches_validated_bar() -> None:
+    """Fast-path construction is field-identical to validated Bar (loader-trusted)."""
+    from market import Bar
+
+    kwargs = {
+        "symbol": "AAA",
+        "open": 10.0,
+        "high": 12.0,
+        "low": 9.0,
+        "close": 11.0,
+        "volume": 1000,
+        "timestamp": "2026-01-05 09:15:00",
+        "bar_size": "30m",
+        "source": "zerodha-sqlite",
+    }
+    assert Bar.from_trusted(**kwargs) == Bar(**kwargs)
+    from dataclasses import FrozenInstanceError
+
+    with pytest.raises(FrozenInstanceError):  # frozen contract still holds
+        Bar.from_trusted(**kwargs).close = 1.0  # type: ignore[misc]
+
+
+def test_disk_bars_cache_survives_new_instance(store: Path) -> None:
+    """A fresh service instance serves the persisted window without re-reading SQL."""
+    first = MarketDataService(store).get_bars("AAA", "15m")
+    assert len(first) == 4
+    assert list((store / ".bars_cache").glob("*.pkl"))
+
+    second = MarketDataService(store).get_bars("AAA", "15m")
+    assert second == first
+
+    # DB change (size+mtime rev) must bust the persisted entry too.
+    con = sqlite3.connect(str(store / "AAA.db"))
+    con.execute("INSERT INTO ohlcv VALUES ('2026-01-05 10:30:00', 13.0, 14.0, 12.0, 13.5, 700)")
+    con.commit()
+    con.close()
+    third = MarketDataService(store).get_bars("AAA", "15m")
+    assert len(third) == 5
+    assert third[-1].close == pytest.approx(13.5)

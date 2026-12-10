@@ -88,3 +88,42 @@ class Bar:
             raise ValueError(f"bar_size is not a known TIMEFRAME label: {self.bar_size!r}")
         if not isinstance(self.source, str):
             raise ValueError(f"source must be a string, got {self.source!r}")
+
+    @classmethod
+    def from_trusted(
+        cls,
+        *,
+        symbol: str,
+        open: float,
+        high: float,
+        low: float,
+        close: float,
+        volume: int,
+        timestamp: str,
+        bar_size: str = "1d",
+        vwap: float | None = None,
+        trades: int | None = None,
+        source: str = "",
+    ) -> Bar:
+        """Build a Bar WITHOUT re-validation, for loader paths only.
+
+        The canonical market-data loader validates every row (finite OHLC,
+        high>=low, close/open inside range, parseable stamp) before it
+        aggregates, so re-running __post_init__ per bar — including a
+        datetime parse and a ctypes seconds_of call — is pure waste on
+        10M+ bar backtests. Callers MUST pass already-validated values;
+        anything built here bypasses the fail-closed contract by design.
+        """
+        bar = object.__new__(cls)
+        object.__setattr__(bar, "symbol", symbol)
+        object.__setattr__(bar, "open", open)
+        object.__setattr__(bar, "high", high)
+        object.__setattr__(bar, "low", low)
+        object.__setattr__(bar, "close", close)
+        object.__setattr__(bar, "volume", volume)
+        object.__setattr__(bar, "timestamp", timestamp)
+        object.__setattr__(bar, "bar_size", bar_size)
+        object.__setattr__(bar, "vwap", vwap)
+        object.__setattr__(bar, "trades", trades)
+        object.__setattr__(bar, "source", source)
+        return bar

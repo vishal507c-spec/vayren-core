@@ -1499,7 +1499,7 @@
       "to": "src/core/native"
     }
   ],
-  "entity_count": 8108,
+  "entity_count": 8118,
   "files": [
     {
       "domain": "CORE",
@@ -9387,7 +9387,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 21224,
+  "relationship_count": 21280,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -11279,8 +11279,11 @@
     {
       "called_by": [
         "app.headless:_lab_run",
+        "app.services.backtest_service:_backtest_worker_task",
         "app.services.backtest_service:_make_logic",
         "app.services.backtest_service:_prefetch_bars",
+        "app.services.backtest_service:_resolve_exec_workers",
+        "app.services.backtest_service:_run_backtest_parallel",
         "app.services.backtest_service:_run_symbol",
         "app.services.backtest_service:_strategy_source",
         "app.services.backtest_service:describe_strategy",
@@ -11295,7 +11298,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 25,
+      "line": 27,
       "module": "src/app/services",
       "name": "BacktestError",
       "public": true,
@@ -11304,7 +11307,7 @@
     },
     {
       "called_by": [
-        "app.services.backtest_service:run_backtest"
+        "app.services.backtest_service:_finalize_backtest"
       ],
       "callers_complete": true,
       "calls": [
@@ -11314,11 +11317,72 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 632,
+      "line": 919,
       "module": "src/app/services",
       "name": "_aggregate_metrics",
       "public": false,
       "qualified": "app.services.backtest_service:_aggregate_metrics",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.backtest_service:_run_backtest_parallel"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.backtest_service:BacktestError",
+        "app.services.backtest_service:_run_symbol"
+      ],
+      "dotted": "app.services.backtest_service._backtest_worker_task",
+      "file": "src/app/services/backtest_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 509,
+      "module": "src/app/services",
+      "name": "_backtest_worker_task",
+      "public": false,
+      "qualified": "app.services.backtest_service:_backtest_worker_task",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.backtest_service:_run_backtest_parallel",
+        "app.services.backtest_service:run_backtest"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.backtest_service:_aggregate_metrics"
+      ],
+      "dotted": "app.services.backtest_service._finalize_backtest",
+      "file": "src/app/services/backtest_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 415,
+      "module": "src/app/services",
+      "name": "_finalize_backtest",
+      "public": false,
+      "qualified": "app.services.backtest_service:_finalize_backtest",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.backtest_service:_run_backtest_parallel"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.market_data_service:MarketDataService",
+        "strategy.language.compiler:compile_strategy",
+        "strategy.models.parameters:StrategyParameters"
+      ],
+      "dotted": "app.services.backtest_service._init_backtest_worker",
+      "file": "src/app/services/backtest_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 494,
+      "module": "src/app/services",
+      "name": "_init_backtest_worker",
+      "public": false,
+      "qualified": "app.services.backtest_service:_init_backtest_worker",
       "tests": []
     },
     {
@@ -11334,7 +11398,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 83,
+      "line": 85,
       "module": "src/app/services",
       "name": "_make_logic",
       "public": false,
@@ -11355,7 +11419,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 311,
+      "line": 317,
       "module": "src/app/services",
       "name": "_prefetch_bars",
       "public": false,
@@ -11364,6 +11428,7 @@
     },
     {
       "called_by": [
+        "app.services.backtest_service:_run_backtest_parallel",
         "app.services.backtest_service:run_backtest"
       ],
       "callers_complete": true,
@@ -11374,7 +11439,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 595,
+      "line": 882,
       "module": "src/app/services",
       "name": "_rank_row",
       "public": false,
@@ -11383,6 +11448,53 @@
     },
     {
       "called_by": [
+        "app.services.backtest_service:run_backtest"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.backtest_service:BacktestError",
+        "app.services.market_data_service:MarketDataService"
+      ],
+      "dotted": "app.services.backtest_service._resolve_exec_workers",
+      "file": "src/app/services/backtest_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 462,
+      "module": "src/app/services",
+      "name": "_resolve_exec_workers",
+      "public": false,
+      "qualified": "app.services.backtest_service:_resolve_exec_workers",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.backtest_service:run_backtest"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.backtest_service:BacktestError",
+        "app.services.backtest_service:_backtest_worker_task",
+        "app.services.backtest_service:_finalize_backtest",
+        "app.services.backtest_service:_init_backtest_worker",
+        "app.services.backtest_service:_rank_row",
+        "app.services.backtest_service:_run_symbol",
+        "app.services.market_data_service:MarketDataError"
+      ],
+      "dotted": "app.services.backtest_service._run_backtest_parallel",
+      "file": "src/app/services/backtest_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 551,
+      "module": "src/app/services",
+      "name": "_run_backtest_parallel",
+      "public": false,
+      "qualified": "app.services.backtest_service:_run_backtest_parallel",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.backtest_service:_backtest_worker_task",
+        "app.services.backtest_service:_run_backtest_parallel",
         "app.services.backtest_service:run_backtest"
       ],
       "callers_complete": true,
@@ -11398,7 +11510,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 409,
+      "line": 696,
       "module": "src/app/services",
       "name": "_run_symbol",
       "public": false,
@@ -11416,7 +11528,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 622,
+      "line": 909,
       "module": "src/app/services",
       "name": "_running_equities",
       "public": false,
@@ -11439,7 +11551,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 29,
+      "line": 31,
       "module": "src/app/services",
       "name": "_strategy_source",
       "public": false,
@@ -11456,11 +11568,30 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 578,
+      "line": 865,
       "module": "src/app/services",
       "name": "_trade",
       "public": false,
       "qualified": "app.services.backtest_service:_trade",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.services.backtest_service:run_backtest"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.services.market_data_service:MarketDataService"
+      ],
+      "dotted": "app.services.backtest_service._worker_data_dir",
+      "file": "src/app/services/backtest_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 486,
+      "module": "src/app/services",
+      "name": "_worker_data_dir",
+      "public": false,
+      "qualified": "app.services.backtest_service:_worker_data_dir",
       "tests": []
     },
     {
@@ -11478,7 +11609,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 57,
+      "line": 59,
       "module": "src/app/services",
       "name": "describe_strategy",
       "public": true,
@@ -11500,11 +11631,14 @@
       "calls": [
         "app.progress:RunProgress",
         "app.services.backtest_service:BacktestError",
-        "app.services.backtest_service:_aggregate_metrics",
+        "app.services.backtest_service:_finalize_backtest",
         "app.services.backtest_service:_prefetch_bars",
         "app.services.backtest_service:_rank_row",
+        "app.services.backtest_service:_resolve_exec_workers",
+        "app.services.backtest_service:_run_backtest_parallel",
         "app.services.backtest_service:_run_symbol",
         "app.services.backtest_service:_strategy_source",
+        "app.services.backtest_service:_worker_data_dir",
         "app.services.market_data_service:MarketDataError",
         "app.services.market_data_service:MarketDataService",
         "strategy.language.compiler:compile_strategy",
@@ -11514,7 +11648,7 @@
       "file": "src/app/services/backtest_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 100,
+      "line": 102,
       "module": "src/app/services",
       "name": "run_backtest",
       "public": true,
@@ -15019,7 +15153,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 69,
+      "line": 77,
       "module": "src/app/services",
       "name": "DiscoveryReport",
       "public": true,
@@ -15029,6 +15163,7 @@
     {
       "called_by": [
         "app.services.backtest_service:_prefetch_bars",
+        "app.services.backtest_service:_run_backtest_parallel",
         "app.services.backtest_service:run_backtest",
         "app.services.market_data_service:MarketDataService",
         "app.services.market_data_service:resolve_data_dir",
@@ -15047,7 +15182,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 46,
+      "line": 54,
       "module": "src/app/services",
       "name": "MarketDataError",
       "public": true,
@@ -15058,6 +15193,9 @@
       "called_by": [
         "app.headless:_live_action",
         "app.headless:_market_repository",
+        "app.services.backtest_service:_init_backtest_worker",
+        "app.services.backtest_service:_resolve_exec_workers",
+        "app.services.backtest_service:_worker_data_dir",
         "app.services.backtest_service:run_backtest",
         "app.services.candle_backup_service:CandleBackupService",
         "app.services.candle_reconciliation_service:_verify_derived_timeframe_bar",
@@ -15093,6 +15231,7 @@
         "app.tests.test_market_data_service:test_base_bars_normalize_to_canonical_shape",
         "app.tests.test_market_data_service:test_date_filtering",
         "app.tests.test_market_data_service:test_discovery_lists_real_symbols_and_skips_invalid",
+        "app.tests.test_market_data_service:test_disk_bars_cache_survives_new_instance",
         "app.tests.test_market_data_service:test_invalid_rows_are_skipped_not_fatal",
         "app.tests.test_market_data_service:test_quotes_and_ranges",
         "app.tests.test_market_data_service:test_timeframe_aggregation_uses_kernel",
@@ -15124,7 +15263,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 201,
+      "line": 209,
       "module": "src/app/services",
       "name": "MarketDataService",
       "public": true,
@@ -15142,7 +15281,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 51,
+      "line": 59,
       "module": "src/app/services",
       "name": "Quote",
       "public": true,
@@ -15157,7 +15296,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 157,
+      "line": 165,
       "module": "src/app/services",
       "name": "_epoch",
       "public": false,
@@ -15174,7 +15313,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 182,
+      "line": 190,
       "module": "src/app/services",
       "name": "_file_rev",
       "public": false,
@@ -15191,7 +15330,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 144,
+      "line": 152,
       "module": "src/app/services",
       "name": "_format_stamp",
       "public": false,
@@ -15208,7 +15347,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 111,
+      "line": 119,
       "module": "src/app/services",
       "name": "_parse_stamp",
       "public": false,
@@ -15225,7 +15364,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 161,
+      "line": 169,
       "module": "src/app/services",
       "name": "_valid_ohlcv",
       "public": false,
@@ -15246,7 +15385,7 @@
       "file": "src/app/services/market_data_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 78,
+      "line": 86,
       "module": "src/app/services",
       "name": "resolve_data_dir",
       "public": true,
@@ -16891,7 +17030,8 @@
       "called_by": [
         "app.tests.test_backtest_service:test_cost_none_keeps_default_commission",
         "app.tests.test_backtest_service:test_higher_cost_reduces_net_profit",
-        "app.tests.test_backtest_service:test_negative_cost_fails_closed"
+        "app.tests.test_backtest_service:test_negative_cost_fails_closed",
+        "app.tests.test_backtest_service:test_process_pool_matches_sequential_1_to_1"
       ],
       "callers_complete": true,
       "calls": [
@@ -16933,7 +17073,8 @@
     },
     {
       "called_by": [
-        "app.tests.test_backtest_service:store"
+        "app.tests.test_backtest_service:store",
+        "app.tests.test_backtest_service:test_process_pool_matches_sequential_1_to_1"
       ],
       "callers_complete": true,
       "calls": [],
@@ -16959,6 +17100,7 @@
         "app.tests.test_backtest_service:test_lab_run_defaults_capital_to_ten_thousand",
         "app.tests.test_backtest_service:test_negative_cost_fails_closed",
         "app.tests.test_backtest_service:test_obr_c1c4_runs_again_on_real_bars",
+        "app.tests.test_backtest_service:test_process_pool_matches_sequential_1_to_1",
         "app.tests.test_backtest_service:test_sell_mode_shorts",
         "app.tests.test_backtest_service:test_unknown_strategy_and_bad_inputs_fail_actionably"
       ],
@@ -17141,6 +17283,25 @@
       "name": "test_obr_c1c4_runs_again_on_real_bars",
       "public": true,
       "qualified": "app.tests.test_backtest_service:test_obr_c1c4_runs_again_on_real_bars",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_backtest_service:_run",
+        "app.tests.test_backtest_service:_write_trend_db",
+        "app.tests.test_backtest_service:store"
+      ],
+      "dotted": "app.tests.test_backtest_service.test_process_pool_matches_sequential_1_to_1",
+      "file": "src/app/tests/test_backtest_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 313,
+      "module": "src/app",
+      "name": "test_process_pool_matches_sequential_1_to_1",
+      "public": true,
+      "qualified": "app.tests.test_backtest_service:test_process_pool_matches_sequential_1_to_1",
       "tests": []
     },
     {
@@ -28745,6 +28906,7 @@
         "app.tests.test_market_data_service:test_base_bars_normalize_to_canonical_shape",
         "app.tests.test_market_data_service:test_date_filtering",
         "app.tests.test_market_data_service:test_discovery_lists_real_symbols_and_skips_invalid",
+        "app.tests.test_market_data_service:test_disk_bars_cache_survives_new_instance",
         "app.tests.test_market_data_service:test_quotes_and_ranges",
         "app.tests.test_market_data_service:test_timeframe_aggregation_uses_kernel",
         "app.tests.test_market_data_service:test_unknown_symbol_is_actionable",
@@ -28764,6 +28926,21 @@
       "name": "store",
       "public": true,
       "qualified": "app.tests.test_market_data_service:store",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_market_data_service.test_bar_from_trusted_matches_validated_bar",
+      "file": "src/app/tests/test_market_data_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 201,
+      "module": "src/app",
+      "name": "test_bar_from_trusted_matches_validated_bar",
+      "public": true,
+      "qualified": "app.tests.test_market_data_service:test_bar_from_trusted_matches_validated_bar",
       "tests": []
     },
     {
@@ -28819,6 +28996,24 @@
       "name": "test_discovery_lists_real_symbols_and_skips_invalid",
       "public": true,
       "qualified": "app.tests.test_market_data_service:test_discovery_lists_real_symbols_and_skips_invalid",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.services.market_data_service:MarketDataService",
+        "app.tests.test_market_data_service:store"
+      ],
+      "dotted": "app.tests.test_market_data_service.test_disk_bars_cache_survives_new_instance",
+      "file": "src/app/tests/test_market_data_service.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 223,
+      "module": "src/app",
+      "name": "test_disk_bars_cache_survives_new_instance",
+      "public": true,
+      "qualified": "app.tests.test_market_data_service:test_disk_bars_cache_survives_new_instance",
       "tests": []
     },
     {
@@ -112303,6 +112498,7 @@
     },
     {
       "called_by": [
+        "app.services.backtest_service:_init_backtest_worker",
         "app.services.backtest_service:_make_logic",
         "app.services.backtest_service:describe_strategy",
         "app.services.backtest_service:run_backtest",
@@ -113710,6 +113906,7 @@
     },
     {
       "called_by": [
+        "app.services.backtest_service:_init_backtest_worker",
         "app.services.backtest_service:_make_logic",
         "app.services.backtest_service:_run_symbol",
         "app.services.backtest_service:run_backtest",
@@ -114227,6 +114424,7 @@
         "strategy.tests.test_obr_v53_preservation:test_c1_captured_even_when_day_preseeded_by_snapshot",
         "strategy.tests.test_obr_v53_preservation:test_metalabel_fail_blocks_signal",
         "strategy.tests.test_obr_v53_preservation:test_missing_prev_day_close_fails_metalabel_and_blocks_entry",
+        "strategy.tests.test_obr_v53_preservation:test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs",
         "strategy.tests.test_obr_v53_preservation:test_post_break_ref_high_touch_before_fill_cancels_pending_sell",
         "strategy.tests.test_obr_v53_preservation:test_ref_high_after_entry_triggers_sl_exit_not_new_entry",
         "strategy.tests.test_obr_v53_preservation:test_subsequent_bar_hitting_cc_sell_low_fills_short_at_trigger",
@@ -122303,6 +122501,7 @@
         "strategy.tests.test_obr_v53_preservation:test_c1_captured_even_when_day_preseeded_by_snapshot",
         "strategy.tests.test_obr_v53_preservation:test_metalabel_fail_blocks_signal",
         "strategy.tests.test_obr_v53_preservation:test_missing_prev_day_close_fails_metalabel_and_blocks_entry",
+        "strategy.tests.test_obr_v53_preservation:test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs",
         "strategy.tests.test_obr_v53_preservation:test_post_break_ref_high_touch_before_fill_cancels_pending_sell",
         "strategy.tests.test_obr_v53_preservation:test_ref_high_after_entry_triggers_sl_exit_not_new_entry",
         "strategy.tests.test_obr_v53_preservation:test_subsequent_bar_hitting_cc_sell_low_fills_short_at_trigger",
@@ -122329,6 +122528,7 @@
         "strategy.tests.test_obr_v53_preservation:test_c1_captured_even_when_day_preseeded_by_snapshot",
         "strategy.tests.test_obr_v53_preservation:test_metalabel_fail_blocks_signal",
         "strategy.tests.test_obr_v53_preservation:test_missing_prev_day_close_fails_metalabel_and_blocks_entry",
+        "strategy.tests.test_obr_v53_preservation:test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs",
         "strategy.tests.test_obr_v53_preservation:test_post_break_ref_high_touch_before_fill_cancels_pending_sell",
         "strategy.tests.test_obr_v53_preservation:test_ref_high_after_entry_triggers_sl_exit_not_new_entry",
         "strategy.tests.test_obr_v53_preservation:test_subsequent_bar_hitting_cc_sell_low_fills_short_at_trigger",
@@ -122357,6 +122557,7 @@
         "strategy.tests.test_obr_v53_preservation:test_c1_captured_even_when_day_preseeded_by_snapshot",
         "strategy.tests.test_obr_v53_preservation:test_metalabel_fail_blocks_signal",
         "strategy.tests.test_obr_v53_preservation:test_missing_prev_day_close_fails_metalabel_and_blocks_entry",
+        "strategy.tests.test_obr_v53_preservation:test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs",
         "strategy.tests.test_obr_v53_preservation:test_post_break_ref_high_touch_before_fill_cancels_pending_sell",
         "strategy.tests.test_obr_v53_preservation:test_ref_high_after_entry_triggers_sl_exit_not_new_entry",
         "strategy.tests.test_obr_v53_preservation:test_subsequent_bar_hitting_cc_sell_low_fills_short_at_trigger",
@@ -122496,6 +122697,26 @@
       "name": "test_missing_prev_day_close_fails_metalabel_and_blocks_entry",
       "public": true,
       "qualified": "strategy.tests.test_obr_v53_preservation:test_missing_prev_day_close_fails_metalabel_and_blocks_entry",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "strategy.obr_c1c4_engine:Strategy",
+        "strategy.tests.test_obr_v53_preservation:_day_bars",
+        "strategy.tests.test_obr_v53_preservation:_feed",
+        "strategy.tests.test_obr_v53_preservation:_logic"
+      ],
+      "dotted": "strategy.tests.test_obr_v53_preservation.test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs",
+      "file": "src/strategy/tests/test_obr_v53_preservation.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 235,
+      "module": "src/strategy",
+      "name": "test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs",
+      "public": true,
+      "qualified": "strategy.tests.test_obr_v53_preservation:test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs",
       "tests": []
     },
     {

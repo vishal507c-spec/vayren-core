@@ -935,7 +935,10 @@ class OBREngine:
 class Strategy(PythonStrategy):
     """OBR — Opening Range Breakout (full Pine 1:1 engine).
 
-    The engine state machine above owns ALL OBR logic. This adapter only:
+    The engine state machine above owns ALL OBR logic; this adapter never
+    reads the base-class indicator deques, so per-bar history bookkeeping
+    is skipped in Lab runs (timestamps return automatically when plotting).
+    This adapter only:
       1. exposes the user-configurable parameters via param_specs(),
       2. converts each Strategy Lab bar into the engine's Bar (IST-aware),
       3. drives engine.process_bar() exactly once per bar (Lab owns iteration),
@@ -944,6 +947,8 @@ class Strategy(PythonStrategy):
            exitEventNow   -> close current position
            REF HIGH/LOW   -> plot_ray()
     """
+
+    maintain_history = False
 
     @staticmethod
     def param_specs():

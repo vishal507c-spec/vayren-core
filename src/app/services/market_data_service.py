@@ -19,10 +19,12 @@ does SQL IO, timestamp parsing/formatting and row validation only.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
+import pickle
 import sqlite3
 import sys
 import threading
@@ -39,8 +41,14 @@ _STAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 # must not re-read SQLite. Entries are whole experiment windows; rows are
 # shared Bar tuples (immutable), so a hit costs one dict lookup. LRU by
 # re-insertion, oldest evicted first — both caps bind, entries first.
-_BARS_CACHE_MAX_ENTRIES = 1024
-_BARS_CACHE_MAX_ROWS = 1_000_000
+_BARS_CACHE_MAX_ENTRIES = 2048
+_BARS_CACHE_MAX_ROWS = 6_000_000
+# Persisted (disk) bars cache: a 523-symbol universe cannot live in RAM
+# (~10M+ rows), but tweak→RUN repeats must not re-read/re-aggregate SQLite.
+# One pickle per (symbol, timeframe, window, db-rev) under <data_dir>/.bars_cache;
+# the db-rev in the key self-invalidates when a store file changes.
+_DISK_BARS_DIRNAME = ".bars_cache"
+_DISK_BARS_MAX_ROWS_PER_ENTRY = 200_000
 
 
 class MarketDataError(Exception):
@@ -211,6 +219,7 @@ class MarketDataService:
         self._base_seconds_cache: dict[str, int] = {}
         self._bars_cache: dict[tuple, tuple] = {}
         self._bars_cache_rows = 0
+        self._disk_bars_dir = self._data_dir / _DISK_BARS_DIRNAME
         self._ambiguity_cache: tuple[int, dict[str, str]] | None = None
         report = self.discovery_report()
         logger.info(
@@ -468,13 +477,21 @@ class MarketDataService:
         return list(rows)
 
     def _store_bars_cache(self, key: tuple | None, bars: tuple) -> None:
-        """Remember one experiment window (LRU, bounded by entries + rows).
+        """Remember one experiment window (memory LRU + persisted disk copy).
 
         ``None`` keys (unstatable DB) are never stored; a window bigger than
         the whole row budget is never stored either — one giant experiment
-        must not evict hundreds of small reusable ones.
+        must not evict hundreds of small reusable ones. The disk copy has
+        its own per-entry cap and survives process restarts (tweak→RUN
+        across shell launches), keyed by the same db-rev-bearing key.
         """
-        if key is None or len(bars) > _BARS_CACHE_MAX_ROWS:
+        if key is None:
+            return
+        self._remember_bars(key, bars)
+        self._store_disk_bars(key, bars)
+
+    def _remember_bars(self, key: tuple, bars: tuple) -> None:
+        if len(bars) > _BARS_CACHE_MAX_ROWS:
             return
         with self._cache_lock:
             if key in self._bars_cache:
@@ -487,6 +504,38 @@ class MarketDataService:
             ):
                 old_key = next(iter(self._bars_cache))
                 self._bars_cache_rows -= len(self._bars_cache.pop(old_key))
+
+    def _disk_bars_enabled(self) -> bool:
+        return not os.environ.get("VAYREN_DISABLE_DISK_BARS_CACHE")
+
+    def _disk_bars_path(self, key: tuple) -> Path:
+        digest = hashlib.sha256(repr(key).encode()).hexdigest()
+        return self._disk_bars_dir / f"{digest}.pkl"
+
+    def _load_disk_bars(self, key: tuple) -> tuple | None:
+        """Persisted window for `key`, or None (miss/corrupt/disabled)."""
+        if not self._disk_bars_enabled():
+            return None
+        try:
+            raw = self._disk_bars_path(key).read_bytes()
+            stored_key, bars = pickle.loads(raw)  # local cache dir; trusted
+        except Exception:  # noqa: BLE001 - cache is best-effort by contract
+            return None
+        if stored_key != key or not isinstance(bars, tuple):
+            return None
+        return bars
+
+    def _store_disk_bars(self, key: tuple, bars: tuple) -> None:
+        if not self._disk_bars_enabled() or len(bars) > _DISK_BARS_MAX_ROWS_PER_ENTRY:
+            return
+        try:
+            self._disk_bars_dir.mkdir(parents=True, exist_ok=True)
+            path = self._disk_bars_path(key)
+            tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
+            tmp.write_bytes(pickle.dumps((key, bars), protocol=4))
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - cache is best-effort by contract
+            pass
 
     def _base_seconds(self, symbol: str) -> int:
         """Detected base bar duration via the kernel mode of timestamp deltas."""
@@ -622,6 +671,10 @@ class MarketDataService:
                     del self._bars_cache[cache_key]
                     self._bars_cache[cache_key] = hit
                     return hit
+            disk_hit = self._load_disk_bars(cache_key)
+            if disk_hit is not None:
+                self._remember_bars(cache_key, disk_hit)
+                return disk_hit
         try:
             seconds = native_timeframe.seconds_of(wanted)
         except Exception as exc:
@@ -645,7 +698,7 @@ class MarketDataService:
             if limit is not None:
                 rows = rows[-limit:]
             bars = tuple(
-                Bar(
+                Bar.from_trusted(
                     symbol=sym,
                     open=o,
                     high=h,
@@ -725,7 +778,8 @@ class MarketDataService:
             day_text = f"{date.fromordinal(int(day)).isoformat()} 00:00:00"
             text = day_text
         bo, bh, bl, bc = float(o), float(h), float(lo), float(c)
-        return Bar(
+        # Trusted: buckets aggregate rows _read_rows already validated.
+        return Bar.from_trusted(
             symbol=symbol.upper(),
             open=bo,
             high=bh,

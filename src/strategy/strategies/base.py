@@ -62,7 +62,17 @@ def _parse_exit_time(time_str: object) -> tuple[int, int] | None:
 
 
 class PythonStrategy(StrategyLogic):
-    """Base for all native Python strategies — maintains indicator history."""
+    """Base for all native Python strategies — maintains indicator history.
+
+    Strategies whose logic keeps its own state (e.g. engine-driven adapters
+    that consume ``view.bar`` directly and never call the indicator helpers)
+    set ``maintain_history = False`` to skip the per-bar deque/timestamp
+    bookkeeping — on a 500-symbol Lab run that churn is measurable and the
+    maintained history is never read. Timestamp tracking stays on whenever
+    plotting is enabled, since plot events resolve bar timestamps from it.
+    """
+
+    maintain_history: bool = True
 
     def __init__(self, params: StrategyParameters | dict[str, float] | None = None) -> None:
         parsed: dict[str, float] = {}
@@ -176,16 +186,17 @@ class PythonStrategy(StrategyLogic):
 
     def on_bar(self, view: BarView) -> Signal | None:
         bar = view.bar
-        if len(self.closes) >= self._max_history and not self._history_warned:
-            logger.warning(
-                "indicator history truncated at max_history=%d — oldest bars dropped",
-                self._max_history,
-            )
-            self._history_warned = True
-        self.closes.append(bar.close)
-        self.highs.append(bar.high)
-        self.lows.append(bar.low)
-        self.volumes.append(bar.volume)
+        if self.maintain_history:
+            if len(self.closes) >= self._max_history and not self._history_warned:
+                logger.warning(
+                    "indicator history truncated at max_history=%d — oldest bars dropped",
+                    self._max_history,
+                )
+                self._history_warned = True
+            self.closes.append(bar.close)
+            self.highs.append(bar.high)
+            self.lows.append(bar.low)
+            self.volumes.append(bar.volume)
         self._pending_kind = None
         self._pending_sl = None
         self._pending_tp = None
@@ -201,7 +212,7 @@ class PythonStrategy(StrategyLogic):
             or ""
         )
         self._current_bar_timestamp = str(getattr(bar, "timestamp", "") or "") or None
-        if self._current_bar_timestamp:
+        if self._current_bar_timestamp and (self.maintain_history or self.plot_enabled):
             self._bar_timestamps[view.index] = self._current_bar_timestamp
 
         signal = self.on_bar_logic(view)

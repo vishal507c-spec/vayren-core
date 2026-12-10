@@ -230,3 +230,15 @@ def test_ref_high_after_entry_triggers_sl_exit_not_new_entry():
         sum(1 for ts, s in signals if ts.startswith("2026-11-23") and str(s.kind).endswith("SELL"))
         == 1
     )
+
+
+def test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs():
+    """OBR logic uses its own engine state; base deques/timestamps stay empty
+    in Lab runs (plot disabled) instead of churning per bar."""
+    logic = _logic()
+    _feed(logic, _day_bars())
+    strat = cast(ObrC1C4Strategy, logic)
+    assert strat.maintain_history is False
+    assert len(strat.closes) == 0
+    assert len(strat.highs) == 0
+    assert strat._bar_timestamps == {}
