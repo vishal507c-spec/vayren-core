@@ -452,6 +452,9 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
                     key: p.key.into(),
                     label: p.label.into(),
                     value: p.value.into(),
+                    minimum: p.minimum.into(),
+                    maximum: p.maximum.into(),
+                    decimals: p.decimals,
                 })
                 .collect::<Vec<_>>(),
         ))
