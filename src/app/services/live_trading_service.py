@@ -118,6 +118,37 @@ _STRATEGY_CHECKPOINT_KEYS = (
 )
 
 
+def _planned_short_levels(engine: Any, ref_high: Any) -> tuple[float | None, float | None]:
+    """Planned entry/stop for an armed OBR SLM SELL (display projection only).
+
+    The break candle only arms ``ccSellSet``/``ccSellLow``; the engine sets
+    ``entryPrice``/``slPrice`` on a later bar when the SLM fills. The planned
+    levels are already deterministic at arm time: the fill will use the same
+    slippage-adjusted ``ccSellLow`` and the REF high as the stop (see
+    ``obr_c1c4_engine.py`` LAYER 7). Returning them here lets the watchlist
+    size risk on the break-candle close without mutating engine state or
+    changing any trigger rule. Execution levels always take precedence at
+    the call site.
+    """
+    if not getattr(engine, "ccSellSet", False):
+        return None, None
+    cc_sell_low = getattr(engine, "ccSellLow", None)
+    if cc_sell_low is None or ref_high is None:
+        return None, None
+    price_fn = getattr(engine, "_sell_entry_price", None)
+    if price_fn is None:
+        return None, None
+    slippage = getattr(getattr(engine, "cfg", None), "sellSlippagePct", 0.0)
+    try:
+        planned_entry = float(price_fn(float(cc_sell_low), float(slippage)))
+        planned_stop = float(ref_high)
+    except (TypeError, ValueError):
+        return None, None
+    if planned_entry <= 0.0 or planned_stop <= 0.0:
+        return None, None
+    return planned_entry, planned_stop
+
+
 def _visible_reference_levels(engine: Any, today: date) -> tuple[Any | None, Any | None]:
     """Return today's captured REF high/low, or ``(None, None)`` when not valid.
 
@@ -5069,6 +5100,12 @@ class LiveTradingService:
                                 entry_price = getattr(eng, "entryPrice", None)
                             if getattr(eng, "slPrice", None):
                                 stop_price = getattr(eng, "slPrice", None)
+                            # Armed but not filled: show the planned levels the
+                            # SLM will use (same entry formula, stop = REF high)
+                            # so risk appears on the break-candle close. A live
+                            # position is never mixed with planned prices.
+                            if entry_price is None and stop_price is None and pos_qty == 0:
+                                entry_price, stop_price = _planned_short_levels(eng, ref_high)
 
             source_stamp = str(getattr(row, "as_of", "") or "") if row is not None else ""
             price_age_s: float | None = None
