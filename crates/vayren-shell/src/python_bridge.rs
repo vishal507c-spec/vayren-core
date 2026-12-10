@@ -262,6 +262,9 @@ pub enum BackendCommand {
         end: Option<String>,
         capital: f64,
         mode: String,
+        /// Param Socket values; omitted from JSON when empty (defaults apply).
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        parameters: std::collections::HashMap<String, f64>,
     },
     RunBacktest {
         strategy: String,
@@ -271,6 +274,8 @@ pub enum BackendCommand {
         end: Option<String>,
         capital: f64,
         mode: String,
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        parameters: std::collections::HashMap<String, f64>,
     },
     /// Measured data-completeness probe for the Lab config strip. The backend
     /// counts real rows; the percentage is derived in `lab_coverage` (Rust).
@@ -1149,6 +1154,7 @@ mod tests {
             end: None,
             capital: 10000.0,
             mode: "buy".to_string(),
+            parameters: std::collections::HashMap::new(),
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(
@@ -1190,11 +1196,12 @@ mod tests {
             end: None,
             capital: 10000.0,
             mode: "buy".to_string(),
+            parameters: std::collections::HashMap::from([("fast_period".to_string(), 9.0)]),
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"run_backtest","strategy":"SMA Crossover","symbols":["RELIANCE"],"timeframe":"15m","start":"2026-01-01","end":null,"capital":10000.0,"mode":"buy"}"#
+            r#"{"type":"run_backtest","strategy":"SMA Crossover","symbols":["RELIANCE"],"timeframe":"15m","start":"2026-01-01","end":null,"capital":10000.0,"mode":"buy","parameters":{"fast_period":9.0}}"#
         );
     }
 

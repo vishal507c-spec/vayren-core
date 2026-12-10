@@ -70,6 +70,9 @@ def describe_strategy(name: str, strategy_dir=None) -> dict:
             "key": spec.key,
             "label": spec.label,
             "value": str(spec.default),
+            "minimum": spec.minimum,
+            "maximum": spec.maximum,
+            "decimals": spec.decimals,
         }
         for spec in compiled.param_specs
     ]
@@ -115,6 +118,7 @@ def run_backtest(
     should_cancel=None,
     load_workers: int | None = None,
     exec_workers: int | None = None,
+    parameters: dict | None = None,
 ) -> dict:
     """Execute one backtest over real historical bars.
 
@@ -190,6 +194,25 @@ def run_backtest(
     except Exception as exc:
         raise BacktestError(f"Strategy failed: {strategy_name}: {exc}") from exc
     _params = _Params.from_specs(_compiled.param_specs).validated(_compiled.param_specs)
+    if parameters is not None:
+        # Param Socket overrides (Lab parameter box): merged over defaults and
+        # fully spec-validated — unknown keys, non-numbers and out-of-range
+        # values fail closed with an actionable message, never clamp silently.
+        if not isinstance(parameters, dict):
+            raise BacktestError(f"Invalid parameters for {strategy_name}: must be an object")
+        from strategy.models.parameters import ParameterError
+
+        merged = dict(_params)
+        for key, value in parameters.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise BacktestError(
+                    f"Invalid parameters for {strategy_name}: {key!r} must be a number"
+                )
+            merged[str(key)] = value
+        try:
+            _params = _Params(merged).validated(_compiled.param_specs)
+        except (ParameterError, TypeError, ValueError) as exc:
+            raise BacktestError(f"Invalid parameters for {strategy_name}: {exc}") from exc
     try:
         warmup = max(0, int(_compiled.create_logic(_params, owner_id=strategy_name).warmup()))
     except Exception as exc:
@@ -491,7 +514,7 @@ def _worker_data_dir(market, data_dir):
     return data_dir
 
 
-def _init_backtest_worker(data_dir, code: str) -> None:
+def _init_backtest_worker(data_dir, code: str, params_dict: dict) -> None:
     """Per-process setup: own market service + compiled strategy (once)."""
     global _WORKER_MARKET, _WORKER_COMPILED, _WORKER_PARAMS
 
@@ -501,9 +524,7 @@ def _init_backtest_worker(data_dir, code: str) -> None:
 
     _WORKER_MARKET = MarketDataService(data_dir)
     _WORKER_COMPILED = compile_strategy(code)
-    _WORKER_PARAMS = StrategyParameters.from_specs(_WORKER_COMPILED.param_specs).validated(
-        _WORKER_COMPILED.param_specs
-    )
+    _WORKER_PARAMS = StrategyParameters(params_dict).validated(_WORKER_COMPILED.param_specs)
 
 
 def _backtest_worker_task(payload: dict) -> tuple[str, list[dict] | None, int, str | None]:
@@ -594,7 +615,7 @@ def _run_backtest_parallel(
             max_workers=workers,
             mp_context=ctx,
             initializer=_init_backtest_worker,
-            initargs=(data_dir, code),
+            initargs=(data_dir, code, dict(params)),
         ) as pool:
             futures = {pool.submit(_backtest_worker_task, _payload(s)): s for s in symbols}
             for future in as_completed(futures):

@@ -2303,14 +2303,14 @@ def _lab_workspace(
         timeframes, first_date, last_date = [], "", ""
     timeframe = str(command.get("timeframe") or "").strip()
     strat_tf = strat_def.timeframe if strat_def and strat_def.timeframe else ""
-    if not timeframe and strat_tf:
-        timeframe = strat_tf
     asked_timeframe = timeframe
-    if timeframe not in timeframes:
-        if strat_tf:
-            timeframe = strat_tf
-        else:
-            timeframe = "15m" if "15m" in timeframes else (timeframes[0] if timeframes else "")
+    if not timeframe:
+        # Socket lock: a carried timeframe is NEVER overridden on strategy
+        # switch (an unsupported one fails closed at run time instead of
+        # silently becoming a different timeframe than the user picked).
+        timeframe = strat_tf or (
+            "15m" if "15m" in timeframes else (timeframes[0] if timeframes else "")
+        )
     dates_start = str(command.get("start") or command.get("dates_start") or "").strip()
     dates_end = str(command.get("end") or command.get("dates_end") or "").strip()
     if not dates_start:
@@ -2413,17 +2413,24 @@ def _lab_workspace(
         _DESCRIBE_CACHE[describe_key] = detail
         if len(_DESCRIBE_CACHE) > 32:
             _DESCRIBE_CACHE.pop(next(iter(_DESCRIBE_CACHE)))
-    # Source ships only when it changed: the first snapshot populates the
-    # editor, later polls omit the key and Rust keeps its buffer — every
-    # poll stays a small JSON line but the editor never goes blank.
-    code_text = str(detail.get("code", ""))
-    code_key = (selected, strategy_dir, describe_key[2])
-    if _LAST_SENT_CODE.get(code_key) != code_text:
-        _LAST_SENT_CODE[code_key] = code_text
-        if len(_LAST_SENT_CODE) > 32:
-            _LAST_SENT_CODE.pop(next(iter(_LAST_SENT_CODE)))
-        snapshot["code"] = code_text
-    snapshot["params"] = detail["params"]
+    # Source ALWAYS ships for the selected strategy: omitting it on "unchanged"
+    # snapshots let the Rust keep-if-empty buffer retain the PREVIOUS
+    # strategy's code under the new name (editor cross-contamination).
+    snapshot["code"] = str(detail.get("code", ""))
+    # Params echo: carried (Param Socket) values win over defaults so the
+    # box shows exactly what the next RUN will execute; invalid carried
+    # values fall back to the spec default and fail validation at run time.
+    carried_params = command.get("parameters")
+    carried_params = carried_params if isinstance(carried_params, dict) else {}
+    params_out: list[dict] = []
+    for entry in detail["params"]:
+        row = dict(entry)
+        raw_value = carried_params.get(str(row.get("key", "")))
+        if raw_value is not None and not isinstance(raw_value, bool):
+            with suppress(TypeError, ValueError):
+                row["value"] = str(float(raw_value))
+        params_out.append(row)
+    snapshot["params"] = params_out
     snapshot["rankby"] = {
         "labels": ["Net P&L", "Return %", "Trades", "Win %", "Profit Factor", "Max DD"],
         "current": 0,
@@ -2620,6 +2627,9 @@ def _lab_run(
         parameters: dict[str, Any] = {}
         if isinstance(raw_parameters, dict):
             parameters = {str(key): value for key, value in raw_parameters.items()}
+        # Param Socket values ride the run separately from the manifest's
+        # capital echo; run_backtest spec-validates them (fail-closed).
+        user_parameters = {k: v for k, v in parameters.items() if k != "capital"}
         parameters["capital"] = capital
         manifest = LabUniverseService(data_dir).create_run_manifest(
             symbols=symbols,
@@ -2683,6 +2693,7 @@ def _lab_run(
                 repository,
                 progress=_fresh_progress(),
                 should_cancel=should_cancel,
+                parameters=user_parameters,
             )
             _forward_leg(legs[-1])
             if progress.cancel_requested() or _legs_cancelled():
@@ -2706,6 +2717,7 @@ def _lab_run(
                 repository,
                 progress=_fresh_progress(),
                 should_cancel=should_cancel,
+                parameters=user_parameters,
             )
             _forward_leg(legs[-1])
             workspace["results"] = buy_results
@@ -2725,6 +2737,7 @@ def _lab_run(
                 repository,
                 progress=progress,
                 should_cancel=should_cancel,
+                parameters=user_parameters,
             )
     except BacktestError as exc:
         workspace["run"] = "failed"

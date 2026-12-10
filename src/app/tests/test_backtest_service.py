@@ -310,6 +310,52 @@ def test_lab_run_defaults_capital_to_ten_thousand(store: Path, tmp_path: Path) -
     assert "capital" in zero_run["cfg_edit"]["config_error"].lower()
 
 
+def test_run_backtest_parameters_override_and_validation(store: Path, tmp_path: Path) -> None:
+    """Param Socket: validated overrides reach the engine; bad values fail closed."""
+    overridden = _run(store, tmp_path, parameters={"commissionPct": 0.1})
+    assert overridden["metrics"]["total_trades"] > 0
+    # refIndex override reaches the engine: on this fixture ref=2 changes the
+    # reference candle and every setup invalidates (0 trades, still a result).
+    ref_changed = _run(store, tmp_path, parameters={"refIndex": 2})
+    assert ref_changed["metrics"]["total_trades"] == 0
+    with pytest.raises(BacktestError, match="Invalid parameters"):
+        _run(store, tmp_path, parameters={"no_such_param": 1})
+    with pytest.raises(BacktestError, match="Invalid parameters"):
+        _run(store, tmp_path, parameters={"refIndex": 99})  # above spec maximum
+    with pytest.raises(BacktestError, match="Invalid parameters"):
+        _run(store, tmp_path, parameters={"refIndex": "three"})
+
+
+def test_lab_run_echoes_carried_params_and_always_sends_code(store: Path, tmp_path: Path) -> None:
+    """Socket lock: workspace echoes carried timeframe/params and always
+    carries the selected strategy's code (no dedup omission)."""
+    sys.path.insert(0, str(ROOT / "src"))
+    from app.headless import _lab_run
+    from app.services.market_data_service import MarketDataService
+
+    _shared_lab_universe(store)
+    repository = MarketDataService(store)
+    command = {
+        "strategy": "OBR C1C4",
+        "symbols": ["TREND"],
+        "timeframe": "30m",
+        "start": "2026-01-01",
+        "end": "2026-02-28",
+        "capital": 500000.0,
+        "mode": "sell",
+        "parameters": {"refIndex": 4},
+    }
+    workspace = _lab_run(str(tmp_path), str(store), command, repository)
+    assert workspace["run"] == "complete"
+    assert workspace["cfg_edit"]["timeframe"] == "30m"
+    assert workspace.get("code"), "code must always ship for the selected strategy"
+    echoed = {str(p.get("key")): str(p.get("value")) for p in workspace.get("params", [])}
+    assert echoed.get("refIndex") in ("4", "4.0")
+    # Spec bounds ride along for the Slint socket box.
+    ref_row = next(p for p in workspace["params"] if p.get("key") == "refIndex")
+    assert ref_row.get("minimum") == 1 and ref_row.get("maximum") == 10
+
+
 def test_process_pool_matches_sequential_1_to_1(tmp_path: Path) -> None:
     """Parallel (process-pool) execution must reproduce the sequential run:
     identical trades/times/reasons, PnL/quantity equal within float rescaling

@@ -3238,6 +3238,9 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
                     key: p.key.into(),
                     label: p.label.into(),
                     value: p.value.into(),
+                    minimum: p.minimum.into(),
+                    maximum: p.maximum.into(),
+                    decimals: p.decimals,
                 })
                 .collect::<Vec<_>>(),
         ))
@@ -3417,6 +3420,9 @@ pub struct LabRunRequest {
     pub end: String,
     pub capital: f64,
     pub mode: String,
+    /// Param Socket values (key, parsed number) — the strategy-specific
+    /// block that is the ONLY thing allowed to change on a switch.
+    pub parameters: Vec<(String, f64)>,
 }
 
 impl LabRunRequest {
@@ -3471,6 +3477,20 @@ impl LabRunRequest {
             LabMode::Compare => "compare",
         }
         .to_string();
+        // Param Socket drafts ride every gather (RUN and SELECT): empty
+        // values fall back to spec defaults backend-side; a non-empty
+        // unparseable value blocks the request honestly (no silent default).
+        let mut parameters = Vec::new();
+        for p in &state.params {
+            let text = p.value.trim();
+            if text.is_empty() {
+                continue;
+            }
+            match text.parse::<f64>() {
+                Ok(v) if v.is_finite() => parameters.push((p.key.clone(), v)),
+                _ => return None,
+            }
+        }
         Some(LabRunRequest {
             strategy: name,
             symbols,
@@ -3479,6 +3499,7 @@ impl LabRunRequest {
             end: state.cfg_dates_end.clone(),
             capital,
             mode,
+            parameters,
         })
     }
 }
@@ -3543,6 +3564,7 @@ pub struct LabSelectRequest {
     pub end: String,
     pub capital: f64,
     pub mode: String,
+    pub parameters: Vec<(String, f64)>,
 }
 
 impl LabSelectRequest {
@@ -3561,6 +3583,7 @@ impl LabSelectRequest {
             end: run.end,
             capital: run.capital,
             mode: run.mode,
+            parameters: run.parameters,
         })
     }
 }

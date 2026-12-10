@@ -368,12 +368,32 @@ pub const TRADE_RESULT_ALL: i32 = 0;
 pub const TRADE_RESULT_WIN: i32 = 1;
 pub const TRADE_RESULT_LOSS: i32 = 2;
 
-/// One strategy parameter (spec label + current value, both backend-owned).
+/// One strategy parameter (spec label + bounds + current value).
+/// `minimum`/`maximum` are display strings ("" = unbounded in the spec
+/// payload); the backend remains the validation authority.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParamItem {
     pub key: String,
     pub label: String,
     pub value: String,
+    pub minimum: String,
+    pub maximum: String,
+    pub decimals: i32,
+}
+
+/// Per-strategy socket cache entry: switching strategies preserves each
+/// strategy's own results/params/code instead of showing the previous
+/// strategy's numbers under the new name. Keyed by strategy name in
+/// `LabState::strategy_cache`; `fingerprint` is the run_key the results
+/// belong to (config + strategy + mode + params).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CachedStrategyState {
+    pub results: Option<LabResults>,
+    pub results_buy: Option<LabResults>,
+    pub results_sell: Option<LabResults>,
+    pub fingerprint: String,
+    pub params: Vec<ParamItem>,
+    pub code: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -564,6 +584,11 @@ pub struct LabState {
     pub synced_code: String,
     /// Backend-owned parameter specs + current values.
     pub params: Vec<ParamItem>,
+    /// Per-strategy socket cache (see `CachedStrategyState`).
+    pub strategy_cache: std::collections::HashMap<String, CachedStrategyState>,
+    /// Strategy that owns the current editor buffer; cleared on switch so
+    /// one strategy's code can never be saved under another's name.
+    pub code_owner: Option<String>,
     /// Raw editable config echoes (LineEdit bindings commit on Enter).
     pub cfg_universe_csv: String,
     pub timeframes: Vec<String>,
@@ -688,17 +713,97 @@ impl LabState {
         self.selected.and_then(|i| self.strategies.get(i))
     }
 
+    /// Snapshot the outgoing strategy's results/params/code into the
+    /// per-strategy cache (no-op without a selection). Code is only cached
+    /// when the buffer is owned by that strategy — never another's.
+    pub fn stash_into_cache(&mut self) {
+        let Some(name) = self.selected_strategy().map(|s| s.name.clone()) else {
+            return;
+        };
+        let code = if self.code_owner.as_deref() == Some(name.as_str()) {
+            self.code.clone()
+        } else {
+            String::new()
+        };
+        self.strategy_cache.insert(
+            name,
+            CachedStrategyState {
+                results: self.results.clone(),
+                results_buy: self.results_buy.clone(),
+                results_sell: self.results_sell.clone(),
+                fingerprint: self.results_fingerprint.clone().unwrap_or_default(),
+                params: self.params.clone(),
+                code,
+            },
+        );
+    }
+
     /// Select a library row — the workspace header updates in the same
     /// projection; "No strategy" can no longer coexist with a selection.
+    /// Switching stashes the outgoing strategy's socket state and restores
+    /// the incoming one's own cached results/params/code (or clean slots) —
+    /// the previous strategy's numbers are never shown under the new name.
+    /// The shared shell config (universe/timeframe/dates/capital/mode) is
+    /// NEVER touched here: it is locked across switches.
     pub fn select(&mut self, index: usize) -> bool {
         if index >= self.strategies.len() {
             return false;
         }
-        if self.selected != Some(index) {
+        let prev_name = self
+            .selected
+            .and_then(|i| self.strategies.get(i))
+            .map(|s| s.name.clone());
+        let new_name = self.strategies[index].name.clone();
+        if prev_name.as_deref() != Some(new_name.as_str()) {
+            self.stash_into_cache();
             // The available list and applied selection are shared across
             // strategies. Keep an open selector draft isolated from snapshots.
             if !self.sym_open {
                 self.sym_draft = self.universe_selected.clone();
+            }
+            self.selected = Some(index);
+            match self.strategy_cache.get(&new_name).cloned() {
+                Some(cached) => {
+                    self.results = cached.results;
+                    self.results_buy = cached.results_buy;
+                    self.results_sell = cached.results_sell;
+                    self.results_fingerprint = if cached.fingerprint.is_empty() {
+                        None
+                    } else {
+                        Some(cached.fingerprint)
+                    };
+                    self.params = cached.params;
+                    self.code = cached.code.clone();
+                    self.synced_code = cached.code;
+                    self.code_owner = if self.code.is_empty() {
+                        None
+                    } else {
+                        Some(new_name.clone())
+                    };
+                }
+                None => {
+                    self.results = None;
+                    self.results_buy = None;
+                    self.results_sell = None;
+                    self.results_fingerprint = None;
+                    self.params.clear();
+                    self.code.clear();
+                    self.synced_code.clear();
+                    self.code_owner = None;
+                }
+            }
+            self.detail = None;
+            self.compare = None;
+            self.trade_detail = None;
+            self.selected_trade = -1;
+            if self.results.is_some() {
+                self.run = RunState::Complete;
+                self.refresh_staleness();
+                self.rebuild_rank_view();
+                self.rebuild_trade_view();
+            } else {
+                self.run = RunState::Ready;
+                self.outdated = false;
             }
         }
         self.selected = Some(index);
@@ -810,10 +915,18 @@ impl LabState {
     }
 
     pub fn interaction_param(&mut self, key: &str, value: &str) {
-        let value = value.trim();
-        if !key.is_empty() && !value.is_empty() {
-            self.queue_action(format!("paramset:{key}:{value}"));
+        // Param Socket draft edit: local only (sent inside the next RUN /
+        // SELECT gather). Changing a value invalidates completed results
+        // through the run_key fingerprint like any config edit.
+        if key.is_empty() {
+            return;
         }
+        for p in &mut self.params {
+            if p.key == key {
+                p.value = value.trim().to_string();
+            }
+        }
+        self.refresh_staleness();
     }
 
     pub fn interaction_timeframe(&mut self, timeframe: &str) {
@@ -1529,11 +1642,29 @@ impl LabState {
         self.outdated = fp != &self.run_key();
     }
 
-    /// Identity of the exact run inputs: display fingerprint plus direction
-    /// mode. The mode changes results, so it must mark a completed run
-    /// outdated too — the display `fingerprint()` alone cannot see it.
+    /// Identity of the exact run inputs: display fingerprint plus strategy,
+    /// direction mode and param socket values. All of them change results,
+    /// so any of them must mark a completed run outdated — the display
+    /// `fingerprint()` alone cannot see strategy/params.
     pub fn run_key(&self) -> String {
-        format!("{}|mode={}", self.config.fingerprint(), self.mode.kind())
+        let strategy = self
+            .selected_strategy()
+            .map(|s| s.name.as_str())
+            .unwrap_or_default();
+        let mut params = String::new();
+        for p in &self.params {
+            params.push_str(&p.key);
+            params.push('=');
+            params.push_str(&p.value);
+            params.push(';');
+        }
+        format!(
+            "{}|strategy={}|mode={}|params={}",
+            self.config.fingerprint(),
+            strategy,
+            self.mode.kind(),
+            params
+        )
     }
 
     /// Engine bridge entry point: attach completed results for the CURRENT
@@ -1546,6 +1677,7 @@ impl LabState {
         // New data invalidates the index layer (same contract as a snapshot).
         self.rebuild_rank_view();
         self.rebuild_trade_view();
+        self.stash_into_cache();
     }
 
     pub fn start_run(&mut self) -> bool {
@@ -1653,6 +1785,9 @@ pub struct ParamView {
     pub key: String,
     pub label: String,
     pub value: String,
+    pub minimum: String,
+    pub maximum: String,
+    pub decimals: i32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3635,6 +3770,9 @@ pub fn project(state: &LabState) -> LabView {
                 key: p.key.clone(),
                 label: p.label.clone(),
                 value: p.value.clone(),
+                minimum: p.minimum.clone(),
+                maximum: p.maximum.clone(),
+                decimals: p.decimals,
             })
             .collect(),
         cfg_universe_csv: state.cfg_universe_csv.clone(),
@@ -4346,6 +4484,84 @@ mod tests {
         // Selection is unmistakable in the library list too.
         assert!(view.library[0].selected);
         assert!(!view.library[1].selected);
+    }
+
+    #[test]
+    fn switch_preserves_per_strategy_results_params_and_code() {
+        // Socket cache: A results/params/code must survive a B detour and
+        // never render under B's name in between.
+        let mut st = state_with_obr();
+        assert!(st.select(0));
+        st.code = "code-A".into();
+        st.code_owner = Some("OBR".into());
+        st.params = vec![ParamItem {
+            key: "refIndex".into(),
+            label: "REF".into(),
+            value: "3".into(),
+            minimum: "1".into(),
+            maximum: "10".into(),
+            decimals: 0,
+        }];
+        st.apply_result(results());
+        assert!(st.results.is_some());
+
+        assert!(st.select(1));
+        assert_eq!(st.selected_strategy().unwrap().name, "SMA");
+        assert!(st.results.is_none(), "B must not show A's results");
+        assert!(st.params.is_empty());
+        assert!(st.code.is_empty(), "B must not inherit A's editor buffer");
+        assert_eq!(st.code_owner, None);
+        // Locked shell config untouched by the switch.
+        assert_eq!(st.config.timeframe, "15m");
+        assert_eq!(st.config.capital, "₹10,00,000");
+
+        assert!(st.select(0));
+        assert!(st.results.is_some(), "A results restored from cache");
+        assert_eq!(st.params.len(), 1);
+        assert_eq!(st.params[0].value, "3");
+        assert_eq!(st.code, "code-A");
+        assert_eq!(st.code_owner.as_deref(), Some("OBR"));
+        assert!(!st.outdated);
+    }
+
+    #[test]
+    fn param_edit_invalidates_results_via_run_key() {
+        let mut st = state_with_obr();
+        assert!(st.select(0));
+        st.params = vec![ParamItem {
+            key: "refIndex".into(),
+            label: "REF".into(),
+            value: "3".into(),
+            minimum: "1".into(),
+            maximum: "10".into(),
+            decimals: 0,
+        }];
+        st.apply_result(results());
+        assert!(!st.outdated);
+        st.interaction_param("refIndex", "5");
+        assert_eq!(st.params[0].value, "5");
+        assert!(st.outdated, "params are part of run identity");
+        assert!(
+            st.pending_actions.is_empty(),
+            "param edits are local drafts"
+        );
+    }
+
+    #[test]
+    fn snapshot_empty_config_never_overwrites_locked_controls() {
+        let mut st = state_with_obr();
+        assert!(st.select(0));
+        let before = st.config.clone();
+        apply_snapshot_json(
+            &mut st,
+            &serde_json::json!({
+                "selected_name": "OBR",
+                "config": {"universe": "", "timeframe": "", "dates": "", "capital": ""},
+                "cfg_edit": {"dates_start": "", "dates_end": ""},
+            }),
+        );
+        assert_eq!(st.config, before);
+        assert_eq!(st.cfg_dates_start, "");
     }
 
     #[test]
@@ -6322,17 +6538,19 @@ pub fn apply_snapshot_json(state: &mut LabState, value: &serde_json::Value) {
             let _ = index;
         }
     }
-    if value.get("config").is_some() {
-        let config = value
-            .get("config")
-            .cloned()
-            .unwrap_or(serde_json::json!({}));
-        state.config = LabConfig {
-            universe: opt_str(&config, "universe"),
-            timeframe: opt_str(&config, "timeframe"),
-            dates: opt_str(&config, "dates"),
-            capital: opt_str(&config, "capital"),
+    if let Some(config) = value.get("config") {
+        // Socket lock: an empty/missing echo field NEVER overwrites the
+        // user's locked shell control — only a real value lands.
+        let lock_field = |slot: &mut String, key: &str| {
+            let v = opt_str(config, key);
+            if !v.trim().is_empty() {
+                *slot = v;
+            }
         };
+        lock_field(&mut state.config.universe, "universe");
+        lock_field(&mut state.config.timeframe, "timeframe");
+        lock_field(&mut state.config.dates, "dates");
+        lock_field(&mut state.config.capital, "capital");
     }
     match value.get("mode").and_then(|v| v.as_str()) {
         Some("sell") => state.mode = LabMode::Short,
@@ -6707,8 +6925,35 @@ fn parse_capital(value: &serde_json::Value) -> String {
 fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
     if let Some(results) = value.get("results") {
         if results.is_null() {
-            state.results = None;
-            state.results_fingerprint = None;
+            // Select snapshots carry results:null by design. Restore the
+            // SELECTED strategy's own cached results when their fingerprint
+            // still matches the locked config — never wipe them, and never
+            // keep another strategy's (cache is name-keyed, fingerprint-
+            // checked). A mismatch clears honestly to READY slots.
+            let current_key = state.run_key();
+            let selected_name = state
+                .selected_strategy()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let restored = state
+                .strategy_cache
+                .get(&selected_name)
+                .filter(|c| !c.fingerprint.is_empty() && c.fingerprint == current_key)
+                .and_then(|c| c.results.clone());
+            match restored {
+                Some(cached_results) => {
+                    state.results = Some(cached_results);
+                    state.results_fingerprint = Some(current_key);
+                    state.run = RunState::Complete;
+                    state.outdated = false;
+                    state.rebuild_rank_view();
+                    state.rebuild_trade_view();
+                }
+                None => {
+                    state.results = None;
+                    state.results_fingerprint = None;
+                }
+            }
         } else if results.is_object() {
             state.results = Some(block_to_results(results));
             state.results_fingerprint = Some(state.run_key());
@@ -6723,26 +6968,34 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
             state.rebuild_trade_view();
         }
     }
-    // Editor buffer: adopt the backend echo only when it carries source.
-    // An absent or empty `code` means "unchanged" (polls omit the ~39KB
-    // blob), so local edits are never clobbered; dirty is derived in
-    // `project`.
-    let code = opt_str(value, "code");
-    if !code.is_empty() {
+    // Editor buffer: the backend ALWAYS ships the selected strategy's code
+    // now, so a present `code` key is authoritative (adopt + record owner);
+    // an ABSENT key (legacy poll shapes) keeps the local buffer. This kills
+    // the cross-contamination where an omitted code left the PREVIOUS
+    // strategy's source in the editor under the new name.
+    if value.get("code").is_some() {
+        let code = opt_str(value, "code");
         state.code = code.clone();
         state.synced_code = code;
+        state.code_owner = state.selected_strategy().map(|s| s.name.clone());
     }
     if let Some(params) = value.get("params").and_then(|v| v.as_array()) {
+        let fmt_num = |v: Option<&serde_json::Value>| -> String {
+            match v {
+                Some(v) if v.is_i64() || v.is_u64() => v.to_string(),
+                Some(v) => v.as_f64().map_or_else(String::new, |n| format!("{n}")),
+                None => String::new(),
+            }
+        };
         state.params = params
             .iter()
             .map(|p| ParamItem {
                 key: opt_str(p, "key"),
                 label: opt_str(p, "label"),
-                value: match p.get("value") {
-                    Some(v) if v.is_i64() || v.is_u64() => v.to_string(),
-                    Some(v) => v.as_f64().map_or_else(String::new, |n| format!("{n}")),
-                    None => String::new(),
-                },
+                value: fmt_num(p.get("value")),
+                minimum: fmt_num(p.get("minimum")),
+                maximum: fmt_num(p.get("maximum")),
+                decimals: p.get("decimals").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
             })
             .filter(|p| !p.key.is_empty())
             .collect();
@@ -6778,9 +7031,18 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
             .position(|t| *t == current)
             .map(|i| i as i32)
             .unwrap_or(-1);
-        state.cfg_dates_start = opt_str(cfg, "dates_start");
-        state.cfg_dates_end = opt_str(cfg, "dates_end");
-        state.cfg_capital = parse_capital(cfg);
+        // Socket lock for editable echoes too: empty never overwrites.
+        let dates_start = opt_str(cfg, "dates_start");
+        if !dates_start.trim().is_empty() {
+            state.cfg_dates_start = dates_start;
+        }
+        let dates_end = opt_str(cfg, "dates_end");
+        if !dates_end.trim().is_empty() {
+            state.cfg_dates_end = dates_end;
+        }
+        if cfg.get("capital").is_some() {
+            state.cfg_capital = parse_capital(cfg);
+        }
         state.config_error = {
             let scoped = opt_str(cfg, "config_error");
             if !scoped.trim().is_empty() {
@@ -7029,6 +7291,9 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
         }
     }
     apply_saved_universe_json(state, value);
+    // Socket cache stays fresh for the selected strategy after every
+    // snapshot (results/params/code echoes all landed above).
+    state.stash_into_cache();
 }
 
 /// Adopt the selected strategy's PERSISTED stock universe from the snapshot.

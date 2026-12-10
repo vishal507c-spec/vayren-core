@@ -267,6 +267,9 @@ export struct LabParam {
     key: string,
     label: string,
     value: string,
+    minimum: string,
+    maximum: string,
+    decimals: int,
 }
 
 export struct LabDetailMetric {
@@ -1367,6 +1370,70 @@ export component StrategyLabScreen inherits Rectangle {
                         }
                     }
 
+                    // ════ PARAM SOCKET (strategy-specific, fixed height) ════
+                    // The ONLY region that changes per strategy. Reserved
+                    // 140px whether or not params exist, so switching
+                    // strategies never moves anything below it.
+                    Rectangle {
+                        height: 140px;
+                        border-radius: LabPalette.section-radius;
+                        background: LabPalette.panel;
+                        border-width: 1px;
+                        border-color: LabPalette.line;
+                        VerticalLayout {
+                            padding-left: 18px;
+                            padding-right: 18px;
+                            padding-top: 12px;
+                            padding-bottom: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: "PARAMETERS";
+                                font-size: 10px;
+                                letter-spacing: 1.4px;
+                                color: LabPalette.dim;
+                                font-weight: 600;
+                                height: 14px;
+                            }
+                            ScrollView {
+                                height: 92px;
+                                viewport-height: Math.max(self.height, root.params.length * 42px);
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    for p in root.params: HorizontalLayout {
+                                        spacing: 10px;
+                                        height: LabPalette.field-h;
+                                        Text {
+                                            text: p.label;
+                                            width: 190px;
+                                            font-size: 11.5px;
+                                            color: LabPalette.lab-muted;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        LabCtlInput {
+                                            horizontal-stretch: 1;
+                                            val: p.value;
+                                            committed(t) => { root.param-committed(p.key, t); }
+                                        }
+                                        Text {
+                                            text: (p.minimum != "" || p.maximum != "") ? p.minimum + " – " + p.maximum : "";
+                                            width: 130px;
+                                            font-size: 10px;
+                                            color: LabPalette.dim;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    if root.params.length == 0: Text {
+                                        text: "No parameters for this strategy";
+                                        font-size: 11px;
+                                        color: LabPalette.dim;
+                                        height: 20px;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // ════ 02 CONFIGURE THE EXPERIMENT ════
                     VerticalLayout {
                         spacing: 0;
@@ -1720,9 +1787,14 @@ export component StrategyLabScreen inherits Rectangle {
                                 // inside a stretched layout) both lay the track
                                 // out at ZERO in Slint 1.17, which silently
                                 // erased the whole bar.
-                                if root.lab.cov-on: Rectangle {
+                                // Fixed slot: reserved 44px always; content
+                                // (incl. panel bg) only when measured.
+                                Rectangle {
                                     height: 44px;
-                                    background: LabPalette.panel2;
+                                    Rectangle {
+                                        visible: root.lab.cov-on;
+                                        width: 100%; height: 100%;
+                                        background: LabPalette.panel2;
                                     Rectangle {
                                         x: 22px; y: 19px;
                                         width: 6px; height: 6px;
@@ -1787,6 +1859,7 @@ export component StrategyLabScreen inherits Rectangle {
                                         overflow: elide;
                                     }
                                     Rectangle { y: 0; height: 1px; width: 100%; background: LabPalette.line2; }
+                                    }
                                 }
                                 // ── LIVE RUN PROGRESS ──
                                 // Every value below was measured by the
@@ -1794,10 +1867,13 @@ export component StrategyLabScreen inherits Rectangle {
                                 // no local ticker: if the backend stops
                                 // sending, the panel freezes exactly where it
                                 // was, which is what "stuck" must look like.
-                                if root.lab.prog-active: Rectangle {
+                                // Fixed slot: reserved 132px always; panel
+                                // content only while a run is active.
+                                Rectangle {
                                     height: 132px;
-                                    background: LabPalette.panel2;
+                                    background: root.lab.prog-active ? LabPalette.panel2 : transparent;
                                     VerticalLayout {
+                                        visible: root.lab.prog-active;
                                         padding-left: 22px; padding-right: 22px;
                                         padding-top: 14px; padding-bottom: 14px;
                                         spacing: 9px;
@@ -2070,10 +2146,14 @@ Rectangle {
                                 // Nothing to read yet — the receipt says so in
                                 // one line and offers the action that resolves
                                 // it, instead of a skeleton full of dashes.
-                                if !root.lab.show-results && !root.lab.run-stop: Rectangle {
+                                // Fixed slot: reserved 44px always (socket), so
+                                // results appearing/disappearing on a switch
+                                // never shifts content below.
+                                Rectangle {
                                     height: 44px;
-                                    background: LabPalette.inset;
+                                    background: (!root.lab.show-results && !root.lab.run-stop) ? LabPalette.inset : transparent;
                                     HorizontalLayout {
+                                        visible: !root.lab.show-results && !root.lab.run-stop;
                                         padding-left: 18px;
                                         padding-right: 18px;
                                         spacing: 12px;
@@ -2102,10 +2182,13 @@ Rectangle {
                                     Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
                                 }
                                 // stale banner — reference 1:1 (Shown vs Yours now).
-                                if root.lab.outdated: Rectangle {
-                                    height: (root.lab.stale-exec-line != "" || root.lab.stale-cur-line != "") ? 76px : 34px;
-                                    background: LabPalette.amber-05;
+                                // Fixed slot: reserved at max height (76px)
+                                // always; content toggles visibility.
+                                Rectangle {
+                                    height: 76px;
+                                    background: root.lab.outdated ? LabPalette.amber-05 : transparent;
                                     VerticalLayout {
+                                        visible: root.lab.outdated;
                                         padding-left: 18px;
                                         padding-right: 18px;
                                         spacing: 2px;
@@ -2247,10 +2330,11 @@ overflow: elide;
                                         }
                                     }
                                 }
-                                // diagnostics
-                                if root.lab.diag-show: Rectangle {
+                                // diagnostics (fixed 54px slot)
+                                Rectangle {
                                     height: 54px;
                                     HorizontalLayout {
+                                        visible: root.lab.diag-show;
                                         padding-left: 18px;
                                         padding-right: 18px;
                                         spacing: 11px;
@@ -2286,10 +2370,11 @@ overflow: elide;
                                         }
                                     }
                                 }
-                                // risk gate
-                                if root.lab.risk-gate-show: Rectangle {
+                                // risk gate (fixed 62px slot)
+                                Rectangle {
                                     height: 62px;
                                     Rectangle {
+                                        visible: root.lab.risk-gate-show;
                                         x: 18px; y: 8px;
                                         width: parent.width - 36px; height: parent.height - 16px;
                                         border-radius: 10px;
@@ -2319,16 +2404,17 @@ overflow: elide;
                                     }
                                     Rectangle { y: 0; height: 1px; width: 100%; background: LabPalette.line2; }
                                 }
-                                if root.lab.run-id != "" || root.lab.run-ts != "": Rectangle {
+                                Rectangle {
                                     height: 26px;
                                     Text {
+                                        visible: root.lab.run-id != "" || root.lab.run-ts != "";
                                         text: "Run " + root.lab.run-id + "  ·  Hash " + root.lab.cfg-hash + "  ·  " + root.lab.run-ts;
                                         font-size: 10px;
                                         font-family: "monospace";
                                         color: LabPalette.lab-faint;
                                         x: 18px; y: (parent.height - self.height) / 2;
                                     }
-                                    Rectangle { y: 0; height: 1px; width: 100%; background: LabPalette.line2; }
+                                    Rectangle { visible: root.lab.run-id != "" || root.lab.run-ts != ""; y: 0; height: 1px; width: 100%; background: LabPalette.line2; }
                                 }
                             }
                         }

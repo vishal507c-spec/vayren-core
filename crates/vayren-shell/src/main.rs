@@ -1213,6 +1213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     end: Some(request.end).filter(|s| !s.is_empty()),
                     capital: request.capital,
                     mode: request.mode,
+                    parameters: request.parameters.into_iter().collect(),
                 },
                 move |data| FetchResult::LabSelect(id, data),
             );
@@ -1235,6 +1236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 end: Some(request.end).filter(|s| !s.is_empty()),
                 capital: request.capital,
                 mode: request.mode,
+                parameters: request.parameters.into_iter().collect(),
             };
             let backend = Arc::clone(&backend);
             let tx = tx.clone();
