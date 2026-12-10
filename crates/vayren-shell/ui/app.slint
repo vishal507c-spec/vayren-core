@@ -209,6 +209,8 @@ export component AppWindow inherits Window {
     // symbol/timeframe refetch through the Python bridge).
     callback market-panel-toggle();
     callback market-symbol-selected(string);
+    callback market-symbol-prev();
+    callback market-symbol-next();
     callback market-timeframe-picked(string);
     callback market-filter-changed(string);
     callback market-sort-asc();
@@ -454,6 +456,7 @@ export component AppWindow inherits Window {
     in-out property <int> market-live-badge-tone: 0;
     in-out property <string> market-live-detail-message: "";
     in-out property <[MarketWatchRow]> market-watch-rows;
+    in-out property <int> market-watch-selected-index: -1;
     in-out property <[string]> market-watchlists;
     in-out property <[string]> market-custom-watchlists;
     in-out property <string> market-watchlist-name: "";
@@ -922,6 +925,7 @@ export component AppWindow inherits Window {
                     live-badge-tone: root.market-live-badge-tone;
                     live-detail-message: root.market-live-detail-message;
                     watch-rows: root.market-watch-rows;
+                    watch-selected-index: root.market-watch-selected-index;
                     watchlists: root.market-watchlists;
                     custom-watchlists: root.market-custom-watchlists;
                     watchlist-name: root.market-watchlist-name;
@@ -1063,6 +1067,8 @@ export component AppWindow inherits Window {
                     medium: root.width >= 820px;
                     panel-toggle() => { root.market-panel-toggle(); }
                     symbol-selected(s) => { root.market-symbol-selected(s); }
+                    symbol-prev() => { root.market-symbol-prev(); }
+                    symbol-next() => { root.market-symbol-next(); }
                     timeframe-picked(s) => { root.market-timeframe-picked(s); }
                     filter-changed(s) => { root.market-filter-changed(s); }
                     sort-asc() => { root.market-sort-asc(); }

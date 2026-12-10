@@ -313,8 +313,15 @@ export struct DlSymbolRow {
 component WatchTextField inherits Rectangle {
     in property <string> text;
     in property <string> placeholder-text: "";
+    // True while the inner text input owns keyboard focus (drives the
+    // watchlist arrow-key guard in MarketScreen).
+    out property <bool> text-focused: ti.has-focus;
     callback edited(string);
     callback accepted(string);
+    // Bubbled focus mirror: the field may live inside a conditional panel,
+    // so parents mirror this instead of reaching for the inner input id.
+    callback focus-changed(bool);
+    changed text-focused => { root.focus-changed(root.text-focused); }
 
     property <string> cur: root.text;
     changed text => {
@@ -793,6 +800,43 @@ component WatchRowItem inherits Rectangle {
         width: parent.width;
         height: 1px;
         background: VayrenPalette.hairline-soft;
+    }
+}
+
+// Watchlist list with selection auto-scroll: the ListView sits inside the
+// conditional panel, so the selected-index reaction lives here (same
+// component scope as the list) instead of reaching in from MarketScreen.
+component WatchListView inherits Rectangle {
+    in property <[MarketWatchRow]> rows;
+    in property <bool> show-trend: true;
+    in property <int> selected-index: -1;
+    callback picked(string);
+    callback pin-toggled(string);
+    callback remove-requested(string);
+
+    changed selected-index => { root.ensure-visible(root.selected-index); }
+
+    function ensure-visible(idx: int) {
+        if idx < 0 || watch-list.visible-height <= 0px { return; }
+        let row-h = 30px;
+        let top = idx * row-h + watch-list.viewport-y;
+        if top < 0px {
+            watch-list.viewport-y += -top;
+        } else if top + row-h > watch-list.visible-height {
+            watch-list.viewport-y -= top + row-h - watch-list.visible-height;
+        }
+    }
+
+    watch-list := ListView {
+        width: 100%;
+        height: 100%;
+        for row in root.rows: WatchRowItem {
+            entry: row;
+            show-trend: root.show-trend;
+            picked(sym) => { root.picked(sym); }
+            pin-toggled(sym) => { root.pin-toggled(sym); }
+            remove-requested(sym) => { root.remove-requested(sym); }
+        }
     }
 }
 
@@ -1996,6 +2040,11 @@ component DownloadDock inherits Rectangle {
     in property <[DlCalDay]> cal-days;
     in property <[string]> weekdays;
 
+    // True while a dock editor (search field / pickers) owns keyboard
+    // focus; bubbled so MarketScreen's arrow keys never steal them.
+    property <bool> editor-focused: dl-filter-edit.has-focus || dl-watchlist-pick.has-focus || dl-interval-pick.has-focus;
+    changed editor-focused => { root.editor-focus-changed(root.editor-focused); }
+
     callback close();
     callback confirm-cancel-and-close();
     callback dismiss-close-confirm();
@@ -2005,6 +2054,7 @@ component DownloadDock inherits Rectangle {
     callback select-all();
     callback clear-all();
     callback filter-changed(string);
+    callback editor-focus-changed(bool);
     callback open-cal(string);
     callback close-cal();
     callback cal-prev();
@@ -2223,7 +2273,7 @@ component DownloadDock inherits Rectangle {
                                 font-size: VayrenDesign.fs-label;
                                 font-weight: 600;
                             }
-                            ComboBox {
+                            dl-watchlist-pick := ComboBox {
                                 enabled: !root.is-active;
                                 model: root.watchlists;
                                 current-index: root.watchlist-index;
@@ -2238,7 +2288,7 @@ component DownloadDock inherits Rectangle {
                                 font-size: VayrenDesign.fs-label;
                                 font-weight: 600;
                             }
-                            ComboBox {
+                            dl-interval-pick := ComboBox {
                                 enabled: !root.is-active;
                                 model: root.interval-items;
                                 current-index: root.interval-index;
@@ -2253,7 +2303,7 @@ component DownloadDock inherits Rectangle {
                                 font-size: VayrenDesign.fs-label;
                                 font-weight: 600;
                             }
-                            LineEdit {
+                            dl-filter-edit := LineEdit {
                                 enabled: !root.is-active;
                                 text: root.filter;
                                 placeholder-text: "Search in watchlist\u{2026}";
@@ -2679,6 +2729,17 @@ export component MarketScreen inherits Rectangle {
     in property <int> live-badge-tone: 0;
     in property <string> live-detail-message: "";
     in property <[MarketWatchRow]> watch-rows;
+    // Download-dock editor focus mirror (arrow-key guard below reads it).
+    property <bool> dl-text-focused: false;
+    // Watchlist-search focus mirror, bubbled by WatchTextField (the field
+    // lives inside the conditional panel, so its id is not reachable here).
+    property <bool> watch-search-focused: false;
+    // Auto-scroll: Rust projects the selected row's index in the visible
+    // list; when it moves (click or arrow keys) the list scrolls just
+    // enough to keep that row in view.
+    in property <int> watch-selected-index: -1;
+    // Auto-scroll reaction lives inside WatchListView (the conditional
+    // panel's list id is not reachable from here); it binds this index.
     in property <[string]> watchlists;
     in property <[string]> custom-watchlists;
     in property <string> watchlist-name;
@@ -2865,6 +2926,10 @@ export component MarketScreen inherits Rectangle {
     // â”€â”€ reported interactions (screen -> Rust) â”€â”€
     callback panel-toggle();
     callback symbol-selected(string);
+    // Keyboard watchlist navigation (FocusScope below); Rust steps within
+    // the visible filtered+sorted list and runs the click selection flow.
+    callback symbol-prev();
+    callback symbol-next();
     callback timeframe-picked(string);
     callback filter-changed(string);
     callback sort-asc();
@@ -3119,6 +3184,7 @@ export component MarketScreen inherits Rectangle {
                             text: root.filter;
                             placeholder-text: "Search in list…";
                             edited(t) => { root.filter-changed(t); }
+                            focus-changed(v) => { root.watch-search-focused = v; }
                         }
                         if root.filter != "": SmallButton {
                             label: "×";
@@ -3186,19 +3252,21 @@ export component MarketScreen inherits Rectangle {
                     }
                     Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
-                    if root.watch-rows.length > 0: ListView {
-                        horizontal-stretch: 1;
+                    Rectangle {
                         vertical-stretch: 1;
-                        for row in root.watch-rows: WatchRowItem {
-                            entry: row;
+                        WatchListView {
+                            width: 100%;
+                            height: 100%;
+                            rows: root.watch-rows;
                             show-trend: root.wide;
-                            picked(sym) => { root.symbol-selected(sym); }
+                            selected-index: root.watch-selected-index;
+                            picked(sym) => { ks.focus(); root.symbol-selected(sym); }
                             pin-toggled(sym) => { root.toggle-pin-symbol(sym); }
                             remove-requested(sym) => { root.remove-watchlist-symbol(sym); }
                         }
-                    }
-                    if root.watch-rows.length == 0: Rectangle {
-                        vertical-stretch: 1;
+                        if root.watch-rows.length == 0: Rectangle {
+                            width: 100%;
+                            height: 100%;
                         VerticalLayout {
                             alignment: center;
                             spacing: 8px;
@@ -3225,6 +3293,7 @@ export component MarketScreen inherits Rectangle {
                                     picked => { root.open-add-stocks(); }
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -3743,6 +3812,11 @@ export component MarketScreen inherits Rectangle {
                                         root.menu-y = plot.absolute-position.y + self.mouse-y;
                                     } else if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left
                                         && self.width > 0px && self.height > 0px {
+                                        // Chart interaction returns keyboard
+                                        // focus to the nav scope (releases
+                                        // any text input) so arrows work
+                                        // without clicking the watchlist.
+                                        ks.focus();
                                         root.dragging = true;
                                         root.drag-start(self.mouse-x / self.width, self.mouse-y / self.height);
                                     } else if ev.kind == PointerEventKind.up {
@@ -4675,6 +4749,7 @@ export component MarketScreen inherits Rectangle {
                 select-all() => { root.dl-select-all(); }
                 clear-all() => { root.dl-clear-all(); }
                 filter-changed(t) => { root.dl-filter-changed(t); }
+                editor-focus-changed(v) => { root.dl-text-focused = v; }
                 open-cal(which) => { root.dl-open-cal(which); }
                 close-cal() => { root.dl-close-cal(); }
                 cal-prev() => { root.dl-cal-prev(); }
@@ -4702,6 +4777,24 @@ export component MarketScreen inherits Rectangle {
         key-pressed(ev) => {
             if ev.modifiers.alt && (ev.text == "r" || ev.text == "R") {
                 root.reset-view();
+                return accept;
+            }
+            if ev.text == Key.UpArrow || ev.text == Key.DownArrow {
+                // Focus safety: never steal arrows from a text input, an
+                // editor, or an open modal/popup — those keep native
+                // behavior. Plain arrows only (no Ctrl/Alt/Meta chords).
+                if ev.modifiers.control || ev.modifiers.alt || ev.modifiers.meta
+                    || root.watch-search-focused
+                    || (root.dl-text-focused && root.dl-open)
+                    || root.popup-open || root.settings-open || root.add-popup-open
+                    || root.new-list-open || root.recovery-health.panel-open {
+                    return reject;
+                }
+                if ev.text == Key.UpArrow {
+                    root.symbol-prev();
+                } else {
+                    root.symbol-next();
+                }
                 return accept;
             }
             if ev.text == Key.LeftArrow {

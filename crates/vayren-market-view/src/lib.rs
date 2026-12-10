@@ -167,6 +167,7 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
             })
             .collect(),
     ));
+    ui.set_watch_selected_index(view.watch_selected_index);
     ui.set_watchlists(model(
         view.watchlists
             .into_iter()
@@ -840,6 +841,16 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
     bind!(on_trade_prev, "trade:prev", MarketAction::TradePrev);
     bind!(on_trade_next, "trade:next", MarketAction::TradeNext);
     bind!(on_trade_open, "trade:open", MarketAction::TradeOpen);
+    bind!(
+        on_symbol_prev,
+        "symbol:prev",
+        MarketAction::SelectPrevSymbol
+    );
+    bind!(
+        on_symbol_next,
+        "symbol:next",
+        MarketAction::SelectNextSymbol
+    );
     macro_rules! bind_str {
         ($set:ident, $make:expr) => {{
             let strong = state.clone();

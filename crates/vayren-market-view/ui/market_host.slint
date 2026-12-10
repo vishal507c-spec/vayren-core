@@ -47,6 +47,7 @@ export component MarketHostWindow inherits Window {
     in-out property <string> live-detail-message: "";
     in-out property <MarketRecoveryHealth> recovery-health;
     in-out property <[MarketWatchRow]> watch-rows;
+    in-out property <int> watch-selected-index: -1;
     in-out property <[string]> watchlists;
     in-out property <[string]> custom-watchlists;
     in-out property <string> watchlist-name;
@@ -217,6 +218,8 @@ export component MarketHostWindow inherits Window {
 
     callback panel-toggle();
     callback symbol-selected(string);
+    callback symbol-prev();
+    callback symbol-next();
     callback timeframe-picked(string);
     callback filter-changed(string);
     callback sort-asc();
@@ -289,6 +292,7 @@ export component MarketHostWindow inherits Window {
         live-badge-tone: root.live-badge-tone;
         live-detail-message: root.live-detail-message;
         watch-rows: root.watch-rows;
+        watch-selected-index: root.watch-selected-index;
         watchlists: root.watchlists;
         custom-watchlists: root.custom-watchlists;
         watchlist-name: root.watchlist-name;
@@ -377,6 +381,8 @@ export component MarketHostWindow inherits Window {
         medium: root.medium;
         panel-toggle() => { root.panel-toggle(); }
         symbol-selected(s) => { root.symbol-selected(s); }
+        symbol-prev() => { root.symbol-prev(); }
+        symbol-next() => { root.symbol-next(); }
         timeframe-picked(s) => { root.timeframe-picked(s); }
         filter-changed(s) => { root.filter-changed(s); }
         sort-asc() => { root.sort-asc(); }

@@ -652,6 +652,7 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
             })
             .collect(),
     ));
+    ui.set_market_watch_selected_index(view.watch_selected_index);
     ui.set_market_watchlists(market_model(
         view.watchlists
             .into_iter()
@@ -2429,6 +2430,49 @@ pub fn wire_market_with_settings(
             persist(&strong.borrow());
             apply_market_selection(&ui, &strong.borrow());
             fetch(Some(name.to_string()), Some(timeframe));
+        });
+    }
+    // Arrow-key stepping runs the exact click selection flow above: the
+    // domain picks the neighbor in the visible list (clamped), then the
+    // same persist + full refresh + bridge fetch fire. Rapid taps stay
+    // safe because every fetch is req-id multiplexed — only the newest
+    // snapshot lands, stale responses are dropped in the bridge.
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let fetch = fetch.clone();
+        let persist = persist.clone();
+        ui.on_market_symbol_prev(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let timeframe = strong.borrow().timeframe.clone();
+            if strong
+                .borrow_mut()
+                .interact("symbol:prev", market::MarketAction::SelectPrevSymbol)
+            {
+                persist(&strong.borrow());
+                apply_market_selection(&ui, &strong.borrow());
+                let name = strong.borrow().selected_symbol.clone();
+                fetch(Some(name), Some(timeframe));
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let fetch = fetch.clone();
+        let persist = persist.clone();
+        ui.on_market_symbol_next(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let timeframe = strong.borrow().timeframe.clone();
+            if strong
+                .borrow_mut()
+                .interact("symbol:next", market::MarketAction::SelectNextSymbol)
+            {
+                persist(&strong.borrow());
+                apply_market_selection(&ui, &strong.borrow());
+                let name = strong.borrow().selected_symbol.clone();
+                fetch(Some(name), Some(timeframe));
+            }
         });
     }
     {
