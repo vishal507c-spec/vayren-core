@@ -159,7 +159,11 @@ export component MarketPreview inherits Window {
         ];
         ray-levels: [];
         plot-segments: [];
-        markers: [];
+        // PREVIEW-ONLY demo EOD marker (kind 17) so the new diamond group is
+        // visible in slint-viewer. Dummy preview values — NOT a real result.
+        markers: [
+            { x: 0.854, y: 0.7279, kind: 17, color: 9, label: "E @1,155.88 −₹0.67", pill: 2, pill-solid: false, tip: 0, pill-w: 72.0, trade-label: true, label-verb: "E", label-price: "@1,155.88", label-pnl: "−₹0.67", pnl-tone: 3, label-off: 0.0 },
+        ];
         hover-x: 0.5;
         hover-y: 0.5;
         hover-price: "";

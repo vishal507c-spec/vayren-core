@@ -590,11 +590,12 @@ def test_11_obr_produces_plotevents_preserving_trading_signals() -> None:
 
 
 def test_no_trade_marker_carries_pill_label_and_invalidation_does_not() -> None:
-    """NO TRADE is a labeled pill marker; invalidation CIRCLE_X stays bare.
+    """NO TRADE carries semantic_style=no_trade; invalidation stays bare.
 
-    The MARKET chart keys the low-noise capsule off kind CIRCLE_X + text
-    "NO TRADE" (Rust kind 7), so the OBR no-trade event must carry that
-    exact text while the invalidation marker remains glyph-only.
+    The shared MARKET chart renders the no_trade semantic (legacy key:
+    kind CIRCLE_X + text "NO TRADE") as its uniform glyph-only golden
+    circled-cross, so the OBR no-trade event must keep that exact text
+    while the invalidation marker remains glyph-only at its own bar.
     """
 
     def _bar(ts: str, o: float, h: float, low: float, c: float) -> Bar:

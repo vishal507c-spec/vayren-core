@@ -134,7 +134,8 @@ export struct MarketMarker {
     x: float,
     y: float,
     // 0 up-triangle, 1 down-triangle, 2 square, 3 circle, 4 circle-x,
-    // 5 diamond, 6 dot, 7 no-trade pill (no glyph; anchored at bar low).
+    // 5 diamond, 6 dot, 16 no-trade golden circled-cross (below bar low),
+    // 17 EOD hollow-blue diamond group (below bar low).
     kind: int,
     // Shared tone convention (1 warn, 2 pos, 3 neg) plus 4 blue, 5 purple,
     // 6 muted.
@@ -1247,6 +1248,9 @@ component MarkerGlyph inherits Rectangle {
     // group clamps back inside so tip and price stay together.
     property <length> block-cx: Math.max(pill-w / 2 + 6px, Math.min(ax, Math.max(pill-w / 2 + 6px, plot-w - pill-w / 2 - 6px)));
     property <length> block-top: kind == 8 ? Math.max(0px, Math.min(ay + 26px + label-off, grid-h - 14px)) : Math.max(2px, ay - 40px - label-off);
+    // EOD diamond group top (kind 17): 4px below the low wick; collision
+    // tiers shift the whole group, clamped so its last text row stays in.
+    property <length> eod-top: Math.max(0px, Math.min(ay + 4px + label-off, grid-h - 35px));
     // Label row top, clamped into the plot (connector lengthens/shortens
     // to meet it, so the anchor side and triangle never flip).
     property <length> label-top: pill == 1 ? Math.max(2px, label-edge - label-h) : Math.max(0px, Math.min(label-edge, grid-h - label-h - 2px));
@@ -1373,31 +1377,37 @@ component MarkerGlyph inherits Rectangle {
         border-radius: 2px;
         background: ink;
     }
-    // no-trade capsule (kind 7): no glyph — the pill itself is the marker.
-    // Rust anchors ay at the bar low; the capsule top sits 11px below the
-    // wick with no connector line. Fixed logical-px size (88x20, fully
-    // rounded) centred on ax: it stays crisp and centred at any zoom/pan
-    // and DPI (Slint logical coordinates, never scaled by the price axis).
-    if kind == 7 && pill > 0: Rectangle {
-        x: ax - 44px;
-        y: ay + 11px;
-        width: 88px;
-        height: 20px;
-        border-radius: 10px;
-        background: VayrenPalette.no-trade-bg;
-        border-width: 1px;
-        border-color: VayrenPalette.no-trade-border;
-        Text {
-            width: 100%;
-            height: 100%;
-            text: "⊘ NO TRADE";
-            color: VayrenPalette.no-trade-ink;
-            font-family: "monospace";
-            font-size: VayrenDesign.fs-no-trade;
-            font-weight: 500;
-            letter-spacing: 0.5px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
+    // NO TRADE glyph (kind 16): the same small hollow golden circled-cross
+    // as NT invalidation (kind 10 — 13px, 1.5px outline, transparent
+    // centre), placed 6px below the anchor bar's low wick. Rust anchors ay
+    // at that low and emits at most one per completed zero-trade day.
+    // No text, price tag, box fill or connector line.
+    if kind == 16: Rectangle {
+        x: ax - 6.5px;
+        y: ay + 6px;
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        border-width: 1.5px;
+        border-color: ink;
+        background: VayrenPalette.trade-clear;
+        Rectangle {
+            x: 6.5px - 3.6px;
+            y: 6.5px - 0.75px;
+            width: 7.2px;
+            height: 1.5px;
+            background: ink;
+            transform-rotation: 45deg;
+            transform-origin: { x: 3.6px, y: 0.75px };
+        }
+        Rectangle {
+            x: 6.5px - 3.6px;
+            y: 6.5px - 0.75px;
+            width: 7.2px;
+            height: 1.5px;
+            background: ink;
+            transform-rotation: -45deg;
+            transform-origin: { x: 3.6px, y: 0.75px };
         }
     }
     // Universal solid block arrows (entries + exits): seven-point
@@ -1486,6 +1496,57 @@ component MarkerGlyph inherits Rectangle {
             transform-origin: { x: 3.6px, y: 0.75px };
         }
     }
+    // EOD exit group (kind 17): small hollow blue diamond centred on the
+    // candle axis, 4px below the low wick (Rust ay), with a short horizontal
+    // bar in its centre. Below it, two centred regular-weight lines at
+    // ~0.66x the trade font (~18% below block-arrow @price): execution
+    // price in light grey, then day P&L (green/red/grey by pnl-tone).
+    // No verb/box/connector/arrow — elbow branches below exclude kind 17.
+    if kind == 17: Path {
+        x: ax - 5.5px;
+        y: eod-top;
+        width: 11px;
+        height: 11px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 110;
+        viewbox-height: 110;
+        MoveTo { x: 55; y: 2; }
+        LineTo { x: 108; y: 55; }
+        LineTo { x: 55; y: 108; }
+        LineTo { x: 2; y: 55; }
+        Close {}
+        fill: VayrenPalette.trade-clear;
+        stroke: ink;
+        stroke-width: 1.5px;
+    }
+    if kind == 17: Rectangle {
+        x: ax - 2.5px;
+        y: eod-top + 4.75px;
+        width: 5px;
+        height: 1.5px;
+        background: ink;
+    }
+    if kind == 17 && label-price != "": Text {
+        x: block-cx - self.width / 2;
+        y: eod-top + 13px;
+        height: 11px;
+        text: label-price;
+        color: VayrenPalette.trade-price;
+        font-size: VayrenDesign.fs-trade-marker * 0.66;
+        font-weight: 400;
+        vertical-alignment: center;
+    }
+    if kind == 17 && label-pnl != "": Text {
+        x: block-cx - self.width / 2;
+        y: eod-top + 24px;
+        height: 11px;
+        text: label-pnl;
+        color: pnl-tone == 2 ? VayrenPalette.trade-buy : pnl-tone == 3 ? VayrenPalette.trade-sell : VayrenPalette.muted;
+        font-size: VayrenDesign.fs-trade-marker * 0.66;
+        font-weight: 400;
+        vertical-alignment: center;
+    }
     // Reference trade triangle above the anchor: small, pointing DOWN at
     // the candle, tip 6px clear of the anchor/wick.
     if trade-label && pill == 1 && (kind == 0 || kind == 1): Path {
@@ -1524,24 +1585,24 @@ component MarkerGlyph inherits Rectangle {
     // the elbow row, horizontal jog to the (possibly clamped) label
     // centre, then vertical into the label edge. Lengthens with the
     // collision-tier offset; never carries a fill, border or shadow.
-    // Block arrows (kinds 8/9) are excluded here: they render exactly
+    // Block arrows (8/9) and the EOD diamond group (17) are excluded here: they render exactly
     // one arrow + @price group above — drawing this elbow label too
     // duplicates the price and scatters verb/P&L segments (VIKRAN).
-    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9: Rectangle {
+    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9 && kind != 17: Rectangle {
         x: ax;
         y: pill == 1 ? elbow-y : ay + tri-edge;
         width: 1px;
         height: 8px;
         background: ink;
     }
-    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9: Rectangle {
+    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9 && kind != 17: Rectangle {
         x: Math.min(ax, label-cx);
         y: elbow-y;
         width: Math.abs(label-cx - ax);
         height: 1px;
         background: ink;
     }
-    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9: Rectangle {
+    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9 && kind != 17: Rectangle {
         x: label-cx;
         y: Math.min(elbow-y, pill == 1 ? label-bottom : label-top);
         width: 1px;
@@ -1550,7 +1611,7 @@ component MarkerGlyph inherits Rectangle {
     }
     // Transparent reference label: verb in the marker ink, execution
     // price off-white, signed P&L green/red — no background rectangle.
-    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9: HorizontalLayout {
+    if trade-label && pill > 0 && label-verb != "" && kind != 8 && kind != 9 && kind != 17: HorizontalLayout {
         x: label-cx - self.width / 2;
         y: label-top;
         spacing: 4px;

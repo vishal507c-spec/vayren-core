@@ -1051,11 +1051,11 @@ fn market_reference_rays_paint_sky_and_lavender_lines() {
     vayren_market_view_destroy(view);
 }
 
-/// No-trade pill: the OBR `CIRCLE_X` + "NO TRADE" marker renders only the
-/// low-noise capsule (muted amber ink on dark slate) — the old bright
-/// amber dotted circle glyph must be gone from the frame.
+/// NO TRADE day marker: the `CIRCLE_X` + "NO TRADE" marker renders only the
+/// small golden hollow circled-cross below the day's last candle (same ink
+/// as NT invalidation) — no pill, no text.
 #[test]
-fn market_no_trade_marker_paints_muted_pill_not_amber_circle() {
+fn market_no_trade_marker_paints_golden_circled_cross_not_pill() {
     let bars = 160;
     let mut rows = String::new();
     for i in 0..bars {
@@ -1093,13 +1093,65 @@ fn market_no_trade_marker_paints_muted_pill_not_amber_circle() {
         vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
         1
     );
+    let golden = count_ink(&out, [0xFF, 0xB8, 0x2E], 24);
+    assert!(golden > 10, "golden NO TRADE circled-cross ink (#FFB82E) missing");
+    // Core-flat pill ink (#C29340 text at tol 8) must not dominate: the old
+    // capsule painted dozens of exact text pixels. Anti-aliased edge blends
+    // of the golden outline can approach #C29340, so compare exact cores
+    // rather than demanding its total absence.
+    let pill_core = count_ink(&out, [0xC2, 0x93, 0x40], 8);
     assert!(
-        near(&out, [0xC2, 0x93, 0x40], 48),
-        "muted amber NO TRADE pill ink missing"
+        pill_core < golden,
+        "old NO TRADE pill ink core still paints ({pill_core} px vs golden {golden} px)"
+    );
+    vayren_market_view_destroy(view);
+}
+
+/// EOD exit: the shared hollow-blue diamond (trade-eod ink) paints at the
+/// exit candle — no blue BUY-style block arrow for the same exit.
+#[test]
+fn market_eod_exit_paints_hollow_blue_diamond() {
+    let bars = 160;
+    let mut rows = String::new();
+    for i in 0..bars {
+        let close = 100.0 + (i as f64 * 0.3).sin() * 4.0;
+        rows.push_str(&format!(
+            "{{\"time\":\"2024-01-02T09:{:02}:00\",\"open\":{:.2},\"high\":{:.2},\
+             \"low\":{:.2},\"close\":{:.2},\"volume\":{}}},",
+            i % 60,
+            close - 1.0,
+            close + 2.0,
+            close - 2.0,
+            close,
+            500000 + i * 1000
+        ));
+    }
+    let json = format!(
+        "{{\"symbols\":[{{\"symbol\":\"TEST\",\"price\":102.0,\"change_pct\":0.5}}],\
+         \"selected_symbol\":\"TEST\",\"watchlists\":[\"All Stocks\"],\
+         \"active_watchlist\":\"All Stocks\",\"timeframes\":[\"15m\"],\"timeframe\":\"15m\",\
+         \"exchange\":\"NSE\",\"status\":\"ready\",\"indicators\":{{}},\"bars\":[{}],\
+         \"plot_series\":[],\"trades\":[],\"covered\":[],\
+         \"strategy_markers\":[{{\"bar\":100,\"price\":98.0,\"kind\":\"TRIANGLE_BLUE\",\
+         \"text\":\"EOD 102.00 -0.67\",\"layer\":60,\"order\":0,\
+         \"semantic_style\":\"exit_eod\"}}],\
+         \"strategy_rays\":[]}}",
+        rows.trim_end_matches(',')
+    );
+    let (w, h) = (1280, 720);
+    let view = vayren_market_view_create(w, h, 1.0);
+    assert!(!view.is_null());
+    let payload = CString::new(json).unwrap();
+    assert_eq!(vayren_market_view_set_snapshot(view, payload.as_ptr()), 0);
+    assert_eq!(vayren_market_view_tick(view), 0);
+    let mut out = vec![0u8; (w * h * 3) as usize];
+    assert_eq!(
+        vayren_market_view_render(view, out.as_mut_ptr(), out.len()),
+        1
     );
     assert!(
-        !near(&out, [0xDD, 0xAA, 0x45], 20),
-        "old bright amber circle-x glyph still paints"
+        count_ink(&out, [0x55, 0xAE, 0xFA], 24) > 8,
+        "hollow blue EOD diamond ink (#55AEFA) missing"
     );
     vayren_market_view_destroy(view);
 }

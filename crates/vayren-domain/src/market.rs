@@ -3466,7 +3466,8 @@ pub struct MarkerGlyph {
     pub x: f32,
     pub y: f32,
     /// 0 up-triangle, 1 down-triangle, 2 square, 3 circle, 4 circle-x,
-    /// 5 diamond, 6 dot, 7 no-trade pill (no glyph; pill anchored at bar low).
+    /// 5 diamond, 6 dot, 16 no-trade golden circled-cross (below bar low),
+    /// 17 EOD hollow-blue diamond group (below bar low).
     pub kind: i32,
     /// Shared tone convention (1 warn/amber, 2 pos, 3 neg) plus 4 blue,
     /// 5 purple, 6 muted.
@@ -3507,10 +3508,14 @@ fn pill_w(text: &str) -> f32 {
     text.len() as f32 * 6.0 + 6.0
 }
 
-/// Fixed width (px) of the no-trade capsule in `market.slint` (kind 7):
-/// icon + gap + `NO TRADE` at 10px monospace + 8px side padding + border.
-/// Kept here so pill de-overlap reserves the capsule's real footprint.
-const NO_TRADE_PILL_W: f32 = 88.0;
+/// NO TRADE day marker glyph kind (16): the same small hollow golden
+/// circled-cross as NT invalidation (kind 10), drawn below the day's last
+/// candle low instead of centred on a price.
+const NO_TRADE_GLYPH: i32 = 16;
+
+/// EOD exit marker glyph kind (17): small hollow blue diamond below the
+/// exit candle's low wick, with `@exit` + day-P&L lines beneath it.
+const EOD_GLYPH: i32 = 17;
 
 /// Trade-marker tones (Slint maps these to the palette trade-*/ref-*
 /// tokens): 7 coral SELL/SL, 8 mint BUY/TP, 9 sky E (EOD), 10 REF HIGH,
@@ -3541,6 +3546,11 @@ const TRADE_LABEL_CENTRE: f32 = 34.0;
 /// arrow height (18) + gap (2) + half the price row (7).
 const TRADE_BLOCK_CENTRE: f32 = 33.0;
 
+/// Group-centre distance for the EOD diamond group (kind 17): wick gap (4)
+/// + diamond (11) + gap (2) + two text rows (~11 each) — centre of the
+/// whole group below the candle low, for de-overlap reservation.
+const EOD_GROUP_CENTRE: f32 = 24.0;
+
 /// Width estimate (px) of a transparent trade label at 12px medium:
 /// ~6.5px per glyph plus segment padding (digits/dots narrower, letters
 /// wider — the estimate only reserves collision/clamp space; Slint lays
@@ -3565,6 +3575,19 @@ fn pnl_tone_of(value: f64) -> i32 {
         2
     } else {
         3
+    }
+}
+
+/// Day-P&L rupee line for the EOD diamond group: profit `+₹12.34` (tone 2,
+/// green), loss `−₹0.67` (tone 3, red), zero `₹0.00` (tone 0, grey).
+/// Sub-cent residues round to the grey zero form so sign and tone agree.
+fn fmt_day_pnl_rupee(value: f64) -> (String, i32) {
+    if !value.is_finite() || value.abs() < 0.005 {
+        ("₹0.00".to_string(), 0)
+    } else if value > 0.0 {
+        (format!("+₹{value:.2}"), 2)
+    } else {
+        (format!("−₹{:.2}", -value), 3)
     }
 }
 
@@ -3667,6 +3690,38 @@ fn arrow_glyph(
         label_verb: verb.to_string(),
         label_price: price_at.to_string(),
         label_pnl: pnl.to_string(),
+        pnl_tone,
+        label_off: 0.0,
+        focused,
+    }
+}
+
+/// Build one EOD-exit diamond marker (kind 17): hollow blue diamond under
+/// the exit candle's low wick with `@exit` (line 1) and formatted day P&L
+/// (line 2) as permanent data; verb "E" stays in the label fields for
+/// hover/details but is never drawn by the Slint kind-17 branch.
+fn eod_glyph(
+    x: f32,
+    y: f32,
+    price_at: &str,
+    day_pnl: &str,
+    pnl_tone: i32,
+    focused: bool,
+) -> MarkerGlyph {
+    MarkerGlyph {
+        x,
+        y,
+        kind: EOD_GLYPH,
+        color: TRADE_EOD,
+        pill_w: trade_label_w(price_at).max(trade_label_w(day_pnl)),
+        label: join_label("E", price_at, day_pnl),
+        pill: 2,
+        pill_solid: false,
+        tip: 0,
+        trade_label: true,
+        label_verb: "E".to_string(),
+        label_price: price_at.to_string(),
+        label_pnl: day_pnl.to_string(),
         pnl_tone,
         label_off: 0.0,
         focused,
@@ -5556,6 +5611,62 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             Some((state.x_of(pos as usize), norm(price)))
         };
         let is_long = |side: &str| side.eq_ignore_ascii_case("long");
+        // Shared EOD day-P&L (per calendar day of exit): real overlay fills
+        // are authoritative; strategy exit-marker texts are the fallback
+        // when no fill exits that day. The EOD glyph shows this formatted
+        // total — never a single trade's amount when the day had more.
+        let day_key = |time: &str| time.get(..10).unwrap_or(time).to_string();
+        let mut day_pnl_trades: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for tm in &state.trade_markers {
+            if tm.exit_pos >= 0 {
+                if let (Some(b), Some(v)) = (
+                    state.bars.get(tm.exit_pos as usize),
+                    trade_pnl(is_long(&tm.side), tm.entry_price, tm.exit_price),
+                ) {
+                    *day_pnl_trades.entry(day_key(&b.time)).or_insert(0.0) += v;
+                }
+            }
+        }
+        let mut day_pnl_strategy: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for sm in &state.strategy_markers {
+            if sm.bar < 0 {
+                continue;
+            }
+            let s = sm.semantic.trim().to_ascii_lowercase();
+            let (_, _, p_pnl, _) = split_trade_text(&sm.text, sm.price);
+            let exit_like = matches!(
+                s.as_str(),
+                "exit_eod" | "exit_time" | "exit_sl" | "exit_tp"
+            ) || matches!(p_pnl.parse::<f64>(), Ok(_))
+                && matches!(
+                    sm.text
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_uppercase()
+                        .as_str(),
+                    "EOD" | "E" | "SL" | "TP" | "TARGET" | "EXIT"
+                );
+            if exit_like {
+                if let (Some(b), Ok(v)) = (
+                    state.bars.get(sm.bar as usize),
+                    p_pnl.parse::<f64>(),
+                ) {
+                    *day_pnl_strategy.entry(day_key(&b.time)).or_insert(0.0) += v;
+                }
+            }
+        }
+        let eod_day_pnl = |day: &str| -> (String, i32) {
+            if let Some(v) = day_pnl_trades.get(day) {
+                fmt_day_pnl_rupee(*v)
+            } else if let Some(v) = day_pnl_strategy.get(day) {
+                fmt_day_pnl_rupee(*v)
+            } else {
+                ("₹0.00".to_string(), 0)
+            }
+        };
         for (ti, trade) in state.trade_markers.iter().enumerate() {
             let entry = trade.entry_pos;
             let exit = trade.exit_pos;
@@ -5576,24 +5687,39 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 }
             }
             if !trade.exit_covered {
-                let anchor = wick_price(&state.bars, exit, trade.exit_price, long);
-                if let Some((x, y)) = at(exit, anchor) {
-                    let pnl = trade_pnl(long, trade.entry_price, trade.exit_price);
-                    let (verb, _tone_color) =
-                        exit_verb_color(&trade.exit_reason, long, pnl, trade.winning);
-                    // Exit transaction direction: long exits SELL (down
-                    // arrow above the high wick), short exits BUY/COVER
-                    // (up arrow below the low wick). Reason + P&L stay
-                    // in the marker data / hover, not permanent text.
-                    let (kind, pill) = if long { (9, 1) } else { (8, 2) };
-                    let price = fmt_at_price(trade.exit_price, dec);
-                    let (pnl_text, tone) = match pnl {
-                        Some(v) => (fmt_pnl2(v), pnl_tone_of(v)),
-                        None => (String::new(), 0),
-                    };
-                    markers.push(arrow_glyph(
-                        x, y, kind, pill, &price, &verb, &pnl_text, tone, false,
-                    ));
+                let pnl = trade_pnl(long, trade.entry_price, trade.exit_price);
+                let (verb, _tone_color) =
+                    exit_verb_color(&trade.exit_reason, long, pnl, trade.winning);
+                if verb == "E" {
+                    // EOD exit: shared hollow-blue diamond below the low
+                    // wick (kind 17) replaces the direction arrow entirely.
+                    let anchor = wick_price(&state.bars, exit, trade.exit_price, false);
+                    if let Some((x, y)) = at(exit, anchor) {
+                        let price = fmt_at_price(trade.exit_price, dec);
+                        let (pnl_text, tone) = state
+                            .bars
+                            .get(exit as usize)
+                            .map(|b| eod_day_pnl(&day_key(&b.time)))
+                            .unwrap_or_else(|| ("₹0.00".to_string(), 0));
+                        markers.push(eod_glyph(x, y, &price, &pnl_text, tone, false));
+                    }
+                } else {
+                    let anchor = wick_price(&state.bars, exit, trade.exit_price, long);
+                    if let Some((x, y)) = at(exit, anchor) {
+                        // Exit transaction direction: long exits SELL (down
+                        // arrow above the high wick), short exits BUY/COVER
+                        // (up arrow below the low wick). Reason + P&L stay
+                        // in the marker data / hover, not permanent text.
+                        let (kind, pill) = if long { (9, 1) } else { (8, 2) };
+                        let price = fmt_at_price(trade.exit_price, dec);
+                        let (pnl_text, tone) = match pnl {
+                            Some(v) => (fmt_pnl2(v), pnl_tone_of(v)),
+                            None => (String::new(), 0),
+                        };
+                        markers.push(arrow_glyph(
+                            x, y, kind, pill, &price, &verb, &pnl_text, tone, false,
+                        ));
+                    }
                 }
             }
         }
@@ -5610,19 +5736,39 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                     x, y, entry_kind, entry_pill, &price, verb, "", 0, true,
                 ));
             }
-            let anchor = wick_price(&state.bars, focus.exit_pos, focus.exit_price, long);
-            if let Some((x, y)) = at(focus.exit_pos, anchor) {
-                let pnl = trade_pnl(long, focus.entry_price, focus.exit_price);
-                let verb = if long { "SELL" } else { "COVER" };
-                let (kind, pill) = if long { (9, 1) } else { (8, 2) };
-                let price = fmt_at_price(focus.exit_price, dec);
-                let (pnl_text, tone) = match pnl {
-                    Some(v) => (fmt_pnl2(v), pnl_tone_of(v)),
-                    None => (String::new(), 0),
-                };
-                markers.push(arrow_glyph(
-                    x, y, kind, pill, &price, verb, &pnl_text, tone, true,
-                ));
+            let focus_pnl = trade_pnl(long, focus.entry_price, focus.exit_price);
+            // FocusedTrade carries no reason; the indexed overlay trade is
+            // the authority — an EOD/TIME reason gets the same diamond.
+            let focus_is_eod = focused_no
+                .and_then(|i| state.trade_markers.get(i))
+                .is_some_and(|tm| {
+                    exit_verb_color(&tm.exit_reason, long, focus_pnl, tm.winning).0 == "E"
+                });
+            if focus_is_eod {
+                let anchor = wick_price(&state.bars, focus.exit_pos, focus.exit_price, false);
+                if let Some((x, y)) = at(focus.exit_pos, anchor) {
+                    let price = fmt_at_price(focus.exit_price, dec);
+                    let (pnl_text, tone) = state
+                        .bars
+                        .get(focus.exit_pos as usize)
+                        .map(|b| eod_day_pnl(&day_key(&b.time)))
+                        .unwrap_or_else(|| ("₹0.00".to_string(), 0));
+                    markers.push(eod_glyph(x, y, &price, &pnl_text, tone, true));
+                }
+            } else {
+                let anchor = wick_price(&state.bars, focus.exit_pos, focus.exit_price, long);
+                if let Some((x, y)) = at(focus.exit_pos, anchor) {
+                    let verb = if long { "SELL" } else { "COVER" };
+                    let (kind, pill) = if long { (9, 1) } else { (8, 2) };
+                    let price = fmt_at_price(focus.exit_price, dec);
+                    let (pnl_text, tone) = match focus_pnl {
+                        Some(v) => (fmt_pnl2(v), pnl_tone_of(v)),
+                        None => (String::new(), 0),
+                    };
+                    markers.push(arrow_glyph(
+                        x, y, kind, pill, &price, verb, &pnl_text, tone, true,
+                    ));
+                }
             }
         }
         // Strategy-owned rays: genuine REF HIGH/LOW semantics take the
@@ -5652,10 +5798,115 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 thin,
             );
         }
+        // Shared NO TRADE resolution (all strategies/stocks): a `no_trade`
+        // semantic (or legacy NO_TRADE / CIRCLE_X+"NO TRADE"/"NT") marker
+        // means that strategy's session finished with zero fills. It renders
+        // once per calendar day as the small golden circled-cross below the
+        // day's last candle; suppressed on traded days and while the
+        // trailing day is still a running (live/provisional) session.
+        let mut last_bar_of_day: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (i, b) in state.bars.iter().enumerate() {
+            last_bar_of_day.insert(day_key(&b.time), i);
+        }
+        let trailing_day = state.bars.last().map(|b| day_key(&b.time));
+        let mut traded_days: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for tm in &state.trade_markers {
+            for pos in [tm.entry_pos, tm.exit_pos] {
+                if pos >= 0 {
+                    if let Some(b) = state.bars.get(pos as usize) {
+                        traded_days.insert(day_key(&b.time));
+                    }
+                }
+            }
+        }
+        if let Some(f) = &state.focused {
+            for pos in [f.entry_pos, f.exit_pos] {
+                if pos >= 0 {
+                    if let Some(b) = state.bars.get(pos as usize) {
+                        traded_days.insert(day_key(&b.time));
+                    }
+                }
+            }
+        }
+        for sm in &state.strategy_markers {
+            let s = sm.semantic.trim().to_ascii_lowercase();
+            let traded_sem = matches!(
+                s.as_str(),
+                "entry_buy"
+                    | "entry_sell"
+                    | "exit_eod"
+                    | "exit_time"
+                    | "exit_sl"
+                    | "exit_tp"
+            );
+            if traded_sem && sm.bar >= 0 {
+                if let Some(b) = state.bars.get(sm.bar as usize) {
+                    traded_days.insert(day_key(&b.time));
+                }
+            }
+        }
+        let mut no_trade_days_done: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         // Strategy-owned markers (entries, exits, EOD pills): glyph + pill
         // on the exact bar; UP-family pills below, DOWN-family above — the
         // painter's placement rule, no pill de-collision in Slint (noted).
         for sm in &state.strategy_markers {
+            let sem_owned = sm.semantic.trim().to_ascii_lowercase();
+            let nt_first = sm.text.trim().split_whitespace().next().unwrap_or("");
+            let no_trade = sem_owned == "no_trade"
+                || sm.kind == "NO_TRADE"
+                || (sm.kind == "CIRCLE_X"
+                    && (sm.text.trim().eq_ignore_ascii_case("NO TRADE")
+                        || nt_first.eq_ignore_ascii_case("NT")));
+            if no_trade {
+                if sm.bar >= 0 {
+                    if let Some(day) =
+                        state.bars.get(sm.bar as usize).map(|b| day_key(&b.time))
+                    {
+                        let running_trailing = trailing_day.as_deref() == Some(day.as_str())
+                            && (state.live_is_active || state.provisional_bar_time.is_some());
+                        if !running_trailing
+                            && !traded_days.contains(&day)
+                            && !no_trade_days_done.contains(&day)
+                        {
+                            if let Some(&last_idx) = last_bar_of_day.get(&day) {
+                                if (last_idx as f64 + 1.0) > state.first
+                                    && (last_idx as f64) < state.first + count as f64
+                                {
+                                    no_trade_days_done.insert(day);
+                                    let y = state
+                                        .bars
+                                        .get(last_idx)
+                                        .filter(|b| b.low.is_finite())
+                                        .map(|b| norm(b.low))
+                                        .unwrap_or_else(|| norm(sm.price));
+                                    markers.push(MarkerGlyph {
+                                        x: state.x_of(last_idx),
+                                        y,
+                                        kind: NO_TRADE_GLYPH,
+                                        color: TRADE_NT,
+                                        pill: 0,
+                                        pill_solid: false,
+                                        tip: 0,
+                                        pill_w: 0.0,
+                                        label: String::new(),
+                                        trade_label: true,
+                                        label_verb: String::new(),
+                                        label_price: String::new(),
+                                        label_pnl: String::new(),
+                                        pnl_tone: 0,
+                                        label_off: 0.0,
+                                        focused: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if sm.bar < 0
                 || (sm.bar as f64 + 1.0) <= state.first
                 || sm.bar as f64 >= state.first + count as f64
@@ -5663,21 +5914,12 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 continue;
             }
             let x = state.x_of(sm.bar as usize);
-            // The no-trade capsule (OBR `no_trade` semantic style, emitted as
-            // CIRCLE_X + "NO TRADE" text) replaces its dotted circle glyph:
-            // kind 7 carries no glyph, and its anchor is the bar's own low so
-            // the screen can sit the pill a fixed px gap below the wick.
-            // Plain CIRCLE_X (e.g. invalidation) is untouched.
-            let no_trade = sm.kind == "NO_TRADE"
-                || (sm.kind == "CIRCLE_X" && sm.text.trim().eq_ignore_ascii_case("NO TRADE"));
             // Glyph colors are fixed per kind: the arrow/triangle family
             // takes the reference trade tones (BUY green, SELL red, EOD
             // blue); other glyphs keep their legacy `_marker_color`.
             let (kind, color, below) = match sm.kind.as_str() {
                 "DOWN_ARROW" => (1, TRADE_SELL, false),
                 "CIRCLE" => (3, 4, true),
-                "NO_TRADE" => (7, 1, true),
-                "CIRCLE_X" if no_trade => (7, 1, true),
                 "CIRCLE_X" => (4, 1, true),
                 "SQUARE" => (2, 1, true),
                 "DIAMOND" => (5, 5, true),
@@ -5687,16 +5929,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 "DOT" => (6, 6, true),
                 _ => (0, TRADE_BUY, true), // UP_ARROW and unknown: up triangle
             };
-            let y = if kind == 7 {
-                state
-                    .bars
-                    .get(sm.bar as usize)
-                    .filter(|b| b.low.is_finite())
-                    .map(|b| norm(b.low))
-                    .unwrap_or_else(|| norm(sm.price))
-            } else {
-                norm(sm.price)
-            };
+            let y = norm(sm.price);
             // Universal presentation resolution: structured semantics
             // first (never strategy/symbol/text identity), then the
             // structured marker kind, then legacy producer-text verbs.
@@ -5709,7 +5942,6 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             // placement family (rows carry no trade side); trade-overlay
             // rows above resolve direction from the actual side.
             // Invalidation keeps its separate golden NT glyph.
-            let sem_owned = sm.semantic.trim().to_ascii_lowercase();
             let sem = sem_owned.as_str();
             let (p_verb, p_price, p_pnl, p_tone) = split_trade_text(&sm.text, sm.price);
             let first_word = p_verb.to_ascii_uppercase();
@@ -5730,7 +5962,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 sm.kind.as_str(),
                 "UP_ARROW" | "DOWN_ARROW" | "TRIANGLE_BLUE" | "TRIANGLE_UP" | "TRIANGLE_DOWN"
             ) || trade_like;
-            if kind != 7 && resolved {
+            if resolved {
                 let ev_price = sm
                     .text
                     .split_whitespace()
@@ -5747,17 +5979,25 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                             x, gy, gkind, gpill, &at_price, verb, pnl, tone, false,
                         ));
                     };
+                // EOD exit: shared diamond group below the low wick.
+                let push_eod = |markers: &mut Vec<MarkerGlyph>| {
+                    let (pnl_text, tone) = state
+                        .bars
+                        .get(sm.bar as usize)
+                        .map(|b| eod_day_pnl(&day_key(&b.time)))
+                        .unwrap_or_else(|| ("₹0.00".to_string(), 0));
+                    markers.push(eod_glyph(x, y_up, &at_price, &pnl_text, tone, false));
+                };
                 match sem {
                     "entry_buy" => push_arrow(&mut markers, true, "BUY", "", 0),
                     "entry_sell" => push_arrow(&mut markers, false, "SELL", "", 0),
-                    "exit_eod" | "exit_time" => {
-                        push_arrow(&mut markers, below, "E", &p_pnl, p_tone)
-                    }
+                    "exit_eod" | "exit_time" => push_eod(&mut markers),
                     "exit_sl" => push_arrow(&mut markers, below, "SL", &p_pnl, p_tone),
                     "exit_tp" => push_arrow(&mut markers, below, "TP", &p_pnl, p_tone),
                     // NT/invalidation: glyph only (small golden ⊗ at the
                     // event candle/price) — no price tag, no verb text,
-                    // no connector. Distinct from the NO TRADE capsule.
+                    // no connector. NO TRADE reuses this glyph (kind 16)
+                    // below the day's last candle.
                     "invalidation" => markers.push(MarkerGlyph {
                         x,
                         y,
@@ -5781,7 +6021,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                         "DOWN_ARROW" | "TRIANGLE_DOWN" => {
                             push_arrow(&mut markers, false, "SELL", "", 0)
                         }
-                        "TRIANGLE_BLUE" => push_arrow(&mut markers, true, "E", &p_pnl, p_tone),
+                        "TRIANGLE_BLUE" => push_eod(&mut markers),
                         _ => match first_word.as_str() {
                             "BUY" | "COVER" => push_arrow(&mut markers, true, "BUY", "", 0),
                             "SELL" => push_arrow(&mut markers, false, "SELL", "", 0),
@@ -5789,7 +6029,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                             "TARGET" | "TP" => {
                                 push_arrow(&mut markers, below, "TP", &p_pnl, p_tone)
                             }
-                            "EOD" | "E" => push_arrow(&mut markers, below, "E", &p_pnl, p_tone),
+                            "EOD" | "E" => push_eod(&mut markers),
                             _ => {
                                 push_arrow(&mut markers, below, first_word.as_str(), &p_pnl, p_tone)
                             }
@@ -5802,27 +6042,17 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                     y,
                     kind,
                     color,
-                    pill: if kind == 7 {
-                        2
-                    } else if sm.text.is_empty() {
+                    pill: if sm.text.is_empty() {
                         0
                     } else if below {
                         2
                     } else {
                         1
                     },
-                    pill_solid: kind != 7,
+                    pill_solid: true,
                     tip: 0,
-                    pill_w: if kind == 7 {
-                        NO_TRADE_PILL_W
-                    } else {
-                        pill_w(&sm.text)
-                    },
-                    label: if kind == 7 {
-                        "NO TRADE".to_string()
-                    } else {
-                        sm.text.clone()
-                    },
+                    pill_w: pill_w(&sm.text),
+                    label: sm.text.clone(),
                     trade_label: false,
                     label_verb: String::new(),
                     label_price: String::new(),
@@ -5946,7 +6176,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             for (idx, _, _) in order {
                 let m = &mut markers[idx];
                 let pw_norm = (m.pill_w + 6.0) / pw_plot;
-                let centre_x = if m.trade_label && m.kind != 8 && m.kind != 9 {
+                let centre_x = if m.trade_label && m.kind != 8 && m.kind != 9 && m.kind != EOD_GLYPH {
                     m.x + TRADE_LABEL_DX / pw_plot
                 } else {
                     m.x
@@ -5955,6 +6185,8 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 let x1 = x0 + pw_norm;
                 let base_off = if m.kind == 8 || m.kind == 9 {
                     TRADE_BLOCK_CENTRE
+                } else if m.kind == EOD_GLYPH {
+                    EOD_GROUP_CENTRE
                 } else if m.trade_label {
                     TRADE_LABEL_CENTRE
                 } else {
@@ -7438,6 +7670,43 @@ mod tests {
             .collect()
     }
 
+    /// Two 13-bar 30m sessions (09:15..15:15): day0 base 100, day1 base 200.
+    fn two_day_bars() -> Vec<MarketBar> {
+        let mut v = Vec::new();
+        for (day, base) in [("2026-01-02", 100.0), ("2026-01-05", 200.0)] {
+            for slot in 0..13 {
+                let mins = 9 * 60 + 15 + 30 * slot;
+                v.push(MarketBar {
+                    time: format!("{day}T{:02}:{:02}:00", mins / 60, mins % 60),
+                    open: base,
+                    high: base + 2.0,
+                    low: base - 2.0,
+                    close: base + 0.5,
+                    volume: 1000.0,
+                });
+            }
+        }
+        v
+    }
+
+    fn strat_marker(
+        bar: i32,
+        price: f64,
+        kind: &str,
+        text: &str,
+        semantic: &str,
+    ) -> StrategyMarker {
+        StrategyMarker {
+            bar,
+            price,
+            kind: kind.to_string(),
+            text: text.to_string(),
+            layer: 60,
+            order: 4,
+            semantic: semantic.to_string(),
+        }
+    }
+
     /// Interaction bench (§23 measurement): worst-case zoom-out on a
     /// production-scale dataset, then timed pan/zoom loops through the
     /// viewport projection. Prints timings under `--nocapture`; asserts only
@@ -8515,13 +8784,13 @@ mod tests {
         let v = project(&st);
         assert_eq!(v.markers.len(), 3);
         let eod = v.markers.iter().find(|m| m.label_verb == "E").unwrap();
-        // TRIANGLE_BLUE (below placement) becomes an up pink arrow; the
-        // E/P&L live in data fields, the visual is `@price` only.
-        assert_eq!((eod.kind, eod.color), (8, ARROW_BUY));
+        // TRIANGLE_BLUE EOD becomes the shared hollow-blue diamond group
+        // below the low wick: `@price` line + day-P&L line as data.
+        assert_eq!((eod.kind, eod.color), (EOD_GLYPH, TRADE_EOD));
         assert_eq!(eod.pill, 2);
         assert!(eod.trade_label && !eod.pill_solid);
         assert!(eod.label_price.starts_with('@') && eod.label_price.contains("115"));
-        assert_eq!(eod.label_pnl, "+5.00");
+        assert_eq!(eod.label_pnl, "+₹5.00");
         assert_eq!(eod.pnl_tone, 2);
         let buy = v.markers.iter().find(|m| m.label_verb == "BUY").unwrap();
         assert!(buy.trade_label && buy.color == ARROW_BUY && buy.pill == 2);
@@ -8640,15 +8909,15 @@ mod tests {
         }];
         let v = project(&st);
         let sell = v.markers.iter().find(|m| m.kind == 9).unwrap();
-        // Universal SELL entry: hollow down pink arrow above the candle
-        // with `@price`; exit BUY (cover) is an up pink arrow below.
+        // Universal SELL entry: solid down arrow above the candle with
+        // `@price`; the EOD cover exit is the hollow-blue diamond below.
         assert_eq!((sell.kind, sell.color, sell.pill), (9, ARROW_SELL, 1));
         assert_eq!(sell.label_verb, "SELL");
         assert!(sell.label_price.starts_with('@') && sell.label_price.contains("148"));
         let eod = v.markers.iter().find(|m| m.label_verb == "E").unwrap();
-        assert_eq!((eod.kind, eod.color, eod.pill), (8, ARROW_BUY, 2));
+        assert_eq!((eod.kind, eod.color, eod.pill), (EOD_GLYPH, TRADE_EOD, 2));
         assert!(eod.label_price.starts_with('@') && eod.label_price.contains("148"));
-        assert_eq!(eod.label_pnl, "+0.25");
+        assert_eq!(eod.label_pnl, "+₹0.25");
         assert_eq!(eod.pnl_tone, 2);
         assert!(v.plot_segments.iter().all(|s| s.series != -1));
     }
@@ -8808,7 +9077,7 @@ mod tests {
             assert_eq!(verb, "SELL", "reason kept in data, not drawn");
         }
         assert_eq!(eod1.len(), 1);
-        assert_eq!(eod1[0], "+0.25", "P&L preserved for trade details");
+        assert_eq!(eod1[0], "+₹0.25", "day P&L preserved for trade details");
         // Refresh: same snapshot again must not accumulate duplicates.
         apply_snapshot_json(&mut st, &snap);
         let (sells2, eod2) = count_arrows(&st);
@@ -8833,7 +9102,9 @@ mod tests {
             exit_covered: false,
             exit_reason: reason.to_string(),
         };
-        st.trade_markers = vec![mk("EOD"), mk("TARGET")];
+        // Two identical-footprint TARGET exits (EOD now diamonds below the
+        // low, so it no longer collides with the above-candle TARGET label).
+        st.trade_markers = vec![mk("TARGET"), mk("TARGET")];
         let v = project(&st);
         let exits: Vec<&MarkerGlyph> = v
             .markers
@@ -8854,48 +9125,245 @@ mod tests {
     }
 
     #[test]
-    fn no_trade_circle_x_becomes_low_anchored_pill_kind() {
+    fn eod_strategy_marker_renders_diamond_below_low_with_price_and_day_pnl() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "30m", "NSE", two_day_bars());
+        st.first = 0.0;
+        st.count = 26;
+        let exit_bar: i32 = 12;
+        let low = st.bars[exit_bar as usize].low;
+        st.strategy_markers = vec![
+            strat_marker(8, 99.0, "DIAMOND", "SL 99.00 -1.25", "exit_sl"),
+            strat_marker(exit_bar, low - 3.0, "TRIANGLE_BLUE", "EOD 155.88 -0.67", "exit_eod"),
+            // Plain glyph at the same bar/low: position reference.
+            strat_marker(exit_bar, low, "CIRCLE_X", "", ""),
+        ];
+        let v = project(&st);
+        let eods: Vec<_> = v.markers.iter().filter(|m| m.kind == EOD_GLYPH).collect();
+        assert_eq!(eods.len(), 1, "exactly one EOD diamond for the exit");
+        let eod = eods[0];
+        assert_eq!((eod.color, eod.pill), (TRADE_EOD, 2));
+        assert_eq!(eod.label_verb, "E");
+        assert_eq!(eod.label_price, "@155.88");
+        // No overlay fills: strategy texts sum to the day total (-1.25-0.67).
+        assert_eq!(eod.label_pnl, "−₹1.92");
+        assert_eq!(eod.pnl_tone, 3);
+        assert!(!eod.label.contains("EOD"), "no EOD text on the glyph: {}", eod.label);
+        let plain = v.markers.iter().find(|m| m.kind == 4).unwrap();
+        assert_eq!((eod.x, eod.y), (plain.x, plain.y), "diamond anchors at the exit candle low");
+        assert!(v.markers.iter().any(|m| m.label_verb == "SL"), "SL arrow unchanged");
+        assert!(
+            !v.markers.iter().any(|m| m.label_verb == "E" && m.kind != EOD_GLYPH),
+            "no second arrow for the same EOD exit"
+        );
+        // Zero day P&L renders the grey ₹0.00 form (tone 0).
+        st.strategy_markers =
+            vec![strat_marker(25, 198.0, "TRIANGLE_BLUE", "EOD 201.00 +0.00", "exit_eod")];
+        let v = project(&st);
+        let eod = v.markers.iter().find(|m| m.kind == EOD_GLYPH).unwrap();
+        assert_eq!(eod.label_pnl, "₹0.00");
+        assert_eq!(eod.pnl_tone, 0);
+    }
+
+    #[test]
+    fn eod_day_pnl_prefers_real_fills_and_aggregates_same_day_exits() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "30m", "NSE", two_day_bars());
+        st.first = 0.0;
+        st.count = 26;
+        let mk_trade = |entry_pos: i32, exit_pos: i32, entry: f64, exit: f64, reason: &str, covered: bool| {
+            TradeMarker {
+                side: "LONG".to_string(),
+                entry_price: entry,
+                exit_price: exit,
+                winning: exit >= entry,
+                entry_pos,
+                exit_pos,
+                entry_covered: covered,
+                exit_covered: covered,
+                exit_reason: reason.to_string(),
+            }
+        };
+        // Day0 fills: +3.00 (TARGET) and -4.67 (EOD) -> day total -1.67.
+        st.trade_markers = vec![
+            mk_trade(2, 10, 100.0, 103.0, "TARGET", false),
+            mk_trade(4, 12, 106.0, 101.33, "EOD", true),
+        ];
+        // Strategy text claims +9.99, but the covered EOD fill is the
+        // authority for both the glyph owner and the day P&L.
+        st.strategy_markers =
+            vec![strat_marker(12, 101.33, "TRIANGLE_BLUE", "EOD 101.33 +9.99", "exit_eod")];
+        let v = project(&st);
+        let eods: Vec<_> = v.markers.iter().filter(|m| m.kind == EOD_GLYPH).collect();
+        assert_eq!(eods.len(), 1);
+        assert_eq!(eods[0].label_price, "@101.33");
+        assert_eq!(eods[0].label_pnl, "−₹1.67");
+        assert_eq!(eods[0].pnl_tone, 3);
+        assert!(v.markers.iter().any(|m| m.label_verb == "TP"), "TARGET arrow unchanged");
+        // Focused detail on the EOD fill renders the same diamond group.
+        st.strategy_markers = vec![];
+        st.focused_trade = Some(1);
+        st.focused = Some(FocusedTrade {
+            side: "LONG".to_string(),
+            entry_pos: 4,
+            exit_pos: 12,
+            entry_price: 106.0,
+            exit_price: 101.33,
+            winning: false,
+        });
+        let v = project(&st);
+        let eods: Vec<_> = v.markers.iter().filter(|m| m.kind == EOD_GLYPH).collect();
+        assert_eq!(eods.len(), 1);
+        assert!(eods[0].focused);
+        assert_eq!(eods[0].label_pnl, "−₹1.67");
+    }
+
+    #[test]
+    fn eod_diamond_collision_shifts_one_group_a_tier() {
         let mut st = MarketState::default();
         st.set_bars("TEST", "15m", "NSE", bars(100));
         let first = st.first as i32;
-        let bar = first + 8;
-        let low = st.bars[bar as usize].low;
+        let bar = first + 5;
         st.strategy_markers = vec![
-            StrategyMarker {
-                bar,
-                // Producer visual price sits below the low; the pill must
-                // re-anchor to the bar low itself (screen adds the px gap).
-                price: low - 5.0,
-                kind: "CIRCLE_X".to_string(),
-                text: "NO TRADE".to_string(),
-                layer: 60,
-                order: 4,
-                semantic: String::new(),
-            },
-            StrategyMarker {
-                bar,
-                price: low,
-                kind: "CIRCLE_X".to_string(),
-                text: String::new(),
-                layer: 60,
-                order: 5,
-                semantic: String::new(),
-            },
+            strat_marker(bar, 108.0, "TRIANGLE_BLUE", "EOD 108.00 +1.00", "exit_eod"),
+            strat_marker(bar, 108.5, "TRIANGLE_BLUE", "EOD 108.50 +2.00", "exit_eod"),
         ];
         let v = project(&st);
-        assert_eq!(v.markers.len(), 2);
-        let pill = v.markers.iter().find(|m| m.kind == 7).unwrap();
-        assert_eq!(pill.label, "NO TRADE");
-        assert_eq!(pill.pill, 2, "pill renders below the anchor");
-        assert!(!pill.pill_solid, "dark slate capsule, not a solid pill");
-        assert_eq!(pill.pill_w, NO_TRADE_PILL_W);
-        // Plain CIRCLE_X (invalidation) keeps the legacy glyph-only shape.
-        let glyph = v.markers.iter().find(|m| m.kind == 4).unwrap();
-        assert_eq!(glyph.pill, 0);
-        assert_eq!(pill.x, glyph.x, "pill centres on the same candle");
+        let eods: Vec<_> = v.markers.iter().filter(|m| m.kind == EOD_GLYPH).collect();
+        assert_eq!(eods.len(), 2, "both EOD groups stay visible");
+        let offsets: Vec<f32> = eods.iter().map(|m| m.label_off).collect();
+        assert!(offsets.contains(&0.0) && offsets.contains(&20.0), "tiers: {offsets:?}");
+        assert!(eods.iter().all(|m| m.label_pnl == "+₹3.00"), "both show the day total");
+    }
+
+    #[test]
+    fn no_trade_completed_zero_trade_day_renders_one_golden_cross_below_last_candle() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "30m", "NSE", two_day_bars());
+        // Pin the viewport to all 26 bars so bar indices below are absolute.
+        st.first = 0.0;
+        st.count = 26;
+        let first = st.first as i32;
+        let day0_last = first + 12;
+        let low = st.bars[day0_last as usize].low;
+        st.strategy_markers = vec![
+            // Producer NO TRADE at day0's final bar (visual price below low).
+            strat_marker(day0_last, low - 5.0, "CIRCLE_X", "NO TRADE", "no_trade"),
+            // Plain CIRCLE_X at the same bar/low: x/y reference for the glyph.
+            strat_marker(day0_last, low, "CIRCLE_X", "", ""),
+            // Intraday invalidation keeps its own event bar/price (kind 10).
+            strat_marker(first + 4, 102.0, "CIRCLE_X", "", "invalidation"),
+        ];
+        let v = project(&st);
+        let marks: Vec<_> = v.markers.iter().filter(|m| m.kind == NO_TRADE_GLYPH).collect();
+        assert_eq!(marks.len(), 1, "one NO TRADE glyph for the zero-trade day");
+        let glyph = marks[0];
+        assert_eq!((glyph.color, glyph.pill), (TRADE_NT, 0));
+        assert!(
+            glyph.label.is_empty() && glyph.label_price.is_empty() && glyph.label_verb.is_empty(),
+            "no text/price tag on the glyph"
+        );
+        assert!(!v.markers.iter().any(|m| m.label == "NO TRADE"));
+        let plain = v.markers.iter().find(|m| m.kind == 4).unwrap();
         assert_eq!(
-            pill.y, glyph.y,
-            "pill anchors at the bar low, not the visual price"
+            (glyph.x, glyph.y),
+            (plain.x, plain.y),
+            "glyph sits on the day's last candle (screen offsets below its low)"
+        );
+        let inv = v.markers.iter().find(|m| m.kind == 10).unwrap();
+        assert_eq!((inv.color, inv.pill), (TRADE_NT, 0));
+        assert_ne!(inv.x, glyph.x, "invalidation keeps its own bar");
+    }
+
+    #[test]
+    fn no_trade_marker_suppressed_on_traded_day() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "30m", "NSE", two_day_bars());
+        // Pin the viewport to all 26 bars so bar indices below are absolute.
+        st.first = 0.0;
+        st.count = 26;
+        let first = st.first as i32;
+        // Day0: entry activity same day. Day1: a real fill (trade marker).
+        st.strategy_markers = vec![
+            strat_marker(first + 12, 98.0, "CIRCLE_X", "NO TRADE", "no_trade"),
+            strat_marker(first + 3, 100.0, "UP_ARROW", "BUY 100.00", "entry_buy"),
+            strat_marker(first + 25, 198.0, "CIRCLE_X", "NO TRADE", "no_trade"),
+        ];
+        st.trade_markers = vec![TradeMarker {
+            side: "short".to_string(),
+            entry_price: 200.0,
+            exit_price: 201.0,
+            winning: false,
+            entry_pos: first + 20,
+            exit_pos: first + 25,
+            entry_covered: false,
+            exit_covered: false,
+            exit_reason: "TIME".to_string(),
+        }];
+        let v = project(&st);
+        assert!(
+            !v.markers.iter().any(|m| m.kind == NO_TRADE_GLYPH),
+            "any fill/entry that day suppresses its NO TRADE glyph"
+        );
+    }
+
+    #[test]
+    fn no_trade_marker_suppressed_while_trailing_session_runs() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "30m", "NSE", two_day_bars());
+        // Pin the viewport to all 26 bars so bar indices below are absolute.
+        st.first = 0.0;
+        st.count = 26;
+        let first = st.first as i32;
+        st.strategy_markers =
+            vec![strat_marker(first + 25, 198.0, "CIRCLE_X", "NO TRADE", "no_trade")];
+        st.live_is_active = true;
+        let v = project(&st);
+        assert!(
+            !v.markers.iter().any(|m| m.kind == NO_TRADE_GLYPH),
+            "running trailing session is not a completed NO TRADE day"
+        );
+        st.live_is_active = false;
+        st.provisional_bar_time = Some(st.bars.last().unwrap().time.clone());
+        let v = project(&st);
+        assert!(
+            !v.markers.iter().any(|m| m.kind == NO_TRADE_GLYPH),
+            "forming (provisional) trailing candle is still incomplete"
+        );
+        st.provisional_bar_time = None;
+        let v = project(&st);
+        assert_eq!(
+            v.markers.iter().filter(|m| m.kind == NO_TRADE_GLYPH).count(),
+            1,
+            "same marker renders once the session is closed"
+        );
+    }
+
+    #[test]
+    fn no_trade_duplicate_markers_render_once_at_last_candle() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "30m", "NSE", two_day_bars());
+        // Pin the viewport to all 26 bars so bar indices below are absolute.
+        st.first = 0.0;
+        st.count = 26;
+        let first = st.first as i32;
+        let day0_last = first + 12;
+        let low = st.bars[day0_last as usize].low;
+        // Refresh/replay duplicates: same bar twice plus an earlier same-day one.
+        st.strategy_markers = vec![
+            strat_marker(first + 5, 98.0, "CIRCLE_X", "NO TRADE", "no_trade"),
+            strat_marker(day0_last, low - 5.0, "CIRCLE_X", "NO TRADE", "no_trade"),
+            strat_marker(day0_last, low - 5.0, "CIRCLE_X", "NO TRADE", "no_trade"),
+            strat_marker(day0_last, low, "CIRCLE_X", "", ""),
+        ];
+        let v = project(&st);
+        let marks: Vec<_> = v.markers.iter().filter(|m| m.kind == NO_TRADE_GLYPH).collect();
+        assert_eq!(marks.len(), 1, "duplicate NO TRADE markers collapse to one");
+        let plain = v.markers.iter().find(|m| m.kind == 4).unwrap();
+        assert_eq!(
+            (marks[0].x, marks[0].y),
+            (plain.x, plain.y),
+            "the single glyph anchors at the day's last candle low"
         );
     }
 
