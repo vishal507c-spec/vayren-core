@@ -1094,7 +1094,10 @@ fn market_no_trade_marker_paints_golden_circled_cross_not_pill() {
         1
     );
     let golden = count_ink(&out, [0xFF, 0xB8, 0x2E], 24);
-    assert!(golden > 10, "golden NO TRADE circled-cross ink (#FFB82E) missing");
+    assert!(
+        golden > 10,
+        "golden NO TRADE circled-cross ink (#FFB82E) missing"
+    );
     // Core-flat pill ink (#C29340 text at tol 8) must not dominate: the old
     // capsule painted dozens of exact text pixels. Anti-aliased edge blends
     // of the golden outline can approach #C29340, so compare exact cores
