@@ -656,9 +656,9 @@ class DailyStartupService:
         # Today's recorded manual STOP bars today's remaining phases; the
         # legacy cleared_reason check keeps pre-fix preference files
         # fail-closed until the operator explicitly re-enables auto-start.
-        manual_stop = bool(state.get("manual_stop")) or str(
-            pref.get("cleared_reason") or ""
-        ) == "manual_stop"
+        manual_stop = (
+            bool(state.get("manual_stop")) or str(pref.get("cleared_reason") or "") == "manual_stop"
+        )
         halted = str(live.get("desired_status") or "").upper() == "HALTED"
         account_ok = True
         pref_hash = str(pref.get("account_hash") or "")

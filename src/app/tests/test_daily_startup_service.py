@@ -295,9 +295,7 @@ def test_explicit_disable_blocks_future_scheduled_starts(tmp_path: Path) -> None
 
 def test_today_stop_blocks_start_and_late_retry(tmp_path: Path) -> None:
     # STOP recorded today (before 09:00) bars today's scheduled start.
-    early, _auth, live, clock = _service(
-        tmp_path / "early", now=_ist(2026, 12, 11, 8, 0)
-    )
+    early, _auth, live, clock = _service(tmp_path / "early", now=_ist(2026, 12, 11, 8, 0))
     early.preference_set(True, "ACC1", source="test")
     early.record_manual_stop()
     clock.now = _ist(2026, 12, 11, 9, 0)
@@ -306,9 +304,7 @@ def test_today_stop_blocks_start_and_late_retry(tmp_path: Path) -> None:
     assert live.start_calls == 0
     assert early.auto_status()["state"] == "blocked"
     # STOP recorded today after a successful start bars the 09:15 late retry.
-    service, _auth2, live2, clock2 = _service(
-        tmp_path / "late", now=_ist(2026, 12, 11, 9, 0)
-    )
+    service, _auth2, live2, clock2 = _service(tmp_path / "late", now=_ist(2026, 12, 11, 9, 0))
     service.preference_set(True, "ACC1", source="test")
     assert service.run_phase("start", "first-start")["outcome"] == "START_OK"
     assert live2.start_calls == 1
