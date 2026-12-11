@@ -262,6 +262,72 @@ def test_manual_stop_is_never_overridden(tmp_path: Path) -> None:
     assert "MANUAL_STOP_RESPECTED" in _alert_codes(service)
 
 
+def test_yesterdays_evening_stop_keeps_tomorrow_scheduled_start(tmp_path: Path) -> None:
+    # Regression (2026-12-11 audit): preference enabled on Dec 10, a normal
+    # manual STOP that same evening, then next morning's 09:00 scheduled
+    # start must still attempt — the STOP is same-day only.
+    service, _auth, live, clock = _service(tmp_path, now=_ist(2026, 12, 10, 20, 50))
+    service.preference_set(True, "ACC1", source="timer_cli")
+    service.record_manual_stop()
+    assert service.preference_load()["enabled"] is True
+    clock.now = _ist(2026, 12, 11, 9, 0)
+    done = service.run_phase("start", "next-day")
+    assert done["outcome"] == "START_OK"
+    assert live.start_calls == 1
+    status = service.auto_status()
+    assert status["state"] == "started"
+    assert status["preference_enabled"] is True
+    assert status["manual_stop_today"] is False
+
+
+def test_explicit_disable_blocks_future_scheduled_starts(tmp_path: Path) -> None:
+    # The deliberate "turn auto-start off" path (headless operator_disabled
+    # clear) revokes every future scheduled start until re-enabled.
+    service, _auth, live, clock = _service(tmp_path, now=_ist(2026, 12, 10, 20, 50))
+    service.preference_set(True, "ACC1", source="test")
+    service.preference_clear("operator_disabled")
+    assert service.auto_status()["state"] == "disabled"
+    clock.now = _ist(2026, 12, 11, 9, 0)
+    done = service.run_phase("start", "next-day")
+    assert done["outcome"] == "BLOCKED_AUTO_START_DISABLED"
+    assert live.start_calls == 0
+
+
+def test_today_stop_blocks_start_and_late_retry(tmp_path: Path) -> None:
+    # STOP recorded today (before 09:00) bars today's scheduled start.
+    early, _auth, live, clock = _service(
+        tmp_path / "early", now=_ist(2026, 12, 11, 8, 0)
+    )
+    early.preference_set(True, "ACC1", source="test")
+    early.record_manual_stop()
+    clock.now = _ist(2026, 12, 11, 9, 0)
+    blocked = early.run_phase("start", "today-stop")
+    assert blocked["outcome"] == "BLOCKED_MANUAL_STOP"
+    assert live.start_calls == 0
+    assert early.auto_status()["state"] == "blocked"
+    # STOP recorded today after a successful start bars the 09:15 late retry.
+    service, _auth2, live2, clock2 = _service(
+        tmp_path / "late", now=_ist(2026, 12, 11, 9, 0)
+    )
+    service.preference_set(True, "ACC1", source="test")
+    assert service.run_phase("start", "first-start")["outcome"] == "START_OK"
+    assert live2.start_calls == 1
+    service.record_manual_stop()
+    clock2.now = _ist(2026, 12, 11, 9, 15)
+    verify = service.run_phase("verify", "late-retry")
+    assert verify["outcome"] == "ENGINE_NOT_RUNNING_AT_VERIFY"
+    assert live2.start_calls == 1  # the STOP was respected; no second start
+
+
+def test_auto_status_disabled_by_default_then_enabled(tmp_path: Path) -> None:
+    service, _auth, _live, _clock = _service(tmp_path, now=_ist(2026, 12, 11, 8, 45))
+    assert service.auto_status()["state"] == "disabled"
+    service.preference_set(True, "ACC1", source="test")
+    status = service.auto_status()
+    assert status["state"] == "enabled"
+    assert status["preference_enabled"] is True
+
+
 def test_account_mismatch_blocks_start(tmp_path: Path) -> None:
     service, _auth, live, _clock = _service(
         tmp_path,

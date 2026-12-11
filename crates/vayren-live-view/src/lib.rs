@@ -183,6 +183,8 @@ fn apply_view(ui: &LiveHostWindow, state: &LiveState) {
         universe_exchange: view.setup.universe_exchange.into(),
         pending_start: view.setup.pending_start,
         pending_stop: view.setup.pending_stop,
+        daily_auto_status: view.setup.daily_auto_status,
+        daily_auto_enabled: view.setup.daily_auto_enabled,
         confirm_dialog_open: view.setup.confirm_dialog_open,
         lifecycle_stage: view.setup.lifecycle_stage.into(),
         lifecycle_detail: view.setup.lifecycle_detail.into(),
@@ -536,6 +538,10 @@ fn wire_view(ui: &LiveHostWindow, state: Rc<RefCell<LiveState>>, refresh: Rc<Cel
     wire_unit!(on_inspector_toggled, LiveState::toggle_inspector);
     wire_unit!(on_broker_capital_refresh, LiveState::refresh_broker_capital);
     wire_unit!(on_confirm_requested, LiveState::confirm_live);
+    wire_unit!(
+        on_daily_auto_toggle_requested,
+        LiveState::toggle_daily_auto_start
+    );
     wire_unit!(on_confirm_cancel_requested, LiveState::close_confirm_dialog);
     {
         // CLEAR EVENTS is UI-hygiene only (same contract as shell::wire_live):

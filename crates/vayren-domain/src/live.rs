@@ -766,6 +766,11 @@ pub struct LiveState {
     /// Commands transmitted before a link drop whose server outcome is UNKNOWN
     /// and must be reconciled by an authoritative snapshot before retry.
     pub unreconciled_commands: Vec<String>,
+    /// Daily auto-start indicator state from the backend snapshot
+    /// (`daily_auto_start.state`): 0 disabled, 1 enabled, 2 started today
+    /// by the 09:00 schedule, 3 blocked today. Backend facts only — never
+    /// inferred from the local session state.
+    pub daily_auto_status: i32,
 }
 
 impl Default for LiveState {
@@ -872,6 +877,7 @@ impl Default for LiveState {
             snapshot_stale: false,
             snapshot_stale_reason: String::new(),
             unreconciled_commands: Vec::new(),
+            daily_auto_status: 0,
         }
     }
 }
@@ -1522,6 +1528,26 @@ impl LiveState {
         }
     }
 
+    /// ⏰ Auto indicator tap: toggle the standing daily auto-start
+    /// preference on the backend (09:00 IST scheduled START on eligible
+    /// trading days). Toggling off is the explicit revoke; a normal manual
+    /// STOP never touches this preference. The indicator state itself only
+    /// changes when the next backend snapshot confirms it.
+    pub fn toggle_daily_auto_start(&mut self) {
+        let currently_on = self.daily_auto_status != 0;
+        self.action_note = Some(if currently_on {
+            "daily auto-start DISABLED — no scheduled 09:00 STARTs".into()
+        } else {
+            "daily auto-start ENABLED — next eligible 09:00 IST scheduled START".into()
+        });
+        if self.host_mode {
+            self.push_action(serde_json::json!({
+                "action": "set_daily_auto_start",
+                "enabled": !currently_on,
+            }));
+        }
+    }
+
     pub fn select_watchlist_symbol(&mut self, symbol: &str) {
         if !symbol.trim().is_empty() {
             self.selected_symbol = symbol.to_string();
@@ -1995,6 +2021,14 @@ impl LiveState {
         }
         if v.get("status_reason").is_some() {
             self.status_reason = str_of(v, "status_reason");
+        }
+        if let Some(auto) = v.get("daily_auto_start") {
+            let state_word = auto.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            let pref_enabled = auto
+                .get("preference_enabled")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            self.daily_auto_status = daily_auto_status_code(state_word, pref_enabled);
         }
         if let Some(k) = v.get("kill") {
             if let Some(h) = k.get("halted").and_then(|h| h.as_bool()) {
@@ -2917,6 +2951,19 @@ fn money_opt(value: Option<f64>) -> String {
     value.map_or_else(|| "N/A".into(), money)
 }
 
+/// Map the backend `daily_auto_start.state` word (+ preference flag) to the
+/// indicator code: 0 disabled, 1 enabled, 2 started today (scheduled),
+/// 3 blocked today. Unknown words fail closed to the preference flag.
+fn daily_auto_status_code(state_word: &str, preference_enabled: bool) -> i32 {
+    match state_word {
+        "started" => 2,
+        "blocked" => 3,
+        "enabled" => 1,
+        _ if preference_enabled => 1,
+        _ => 0,
+    }
+}
+
 /// JSON string field with honest "" default (null/missing/wrong type).
 fn str_of(v: &serde_json::Value, key: &str) -> String {
     match v.get(key) {
@@ -3293,6 +3340,11 @@ pub struct SetupView {
     pub timeframe_selected: i32,
     pub pending_start: bool,
     pub pending_stop: bool,
+    /// Daily auto-start indicator: 0 disabled, 1 enabled, 2 started today
+    /// by the 09:00 schedule, 3 blocked today (backend facts only).
+    pub daily_auto_status: i32,
+    /// Standing preference on/off (any non-disabled indicator state).
+    pub daily_auto_enabled: bool,
     /// Async lifecycle progress (same facts as the gateway's
     /// `command_progress` frames, mirrored in every snapshot).
     pub lifecycle_stage: String,
@@ -4981,6 +5033,8 @@ pub fn project(state: &LiveState) -> LiveView {
         pending_stop: state.session != SessionStatus::Stopped
             && (state.pending_action.as_deref() == Some("stop")
                 || state.session == SessionStatus::Stopping),
+        daily_auto_status: state.daily_auto_status,
+        daily_auto_enabled: state.daily_auto_status != 0,
         lifecycle_stage: state.lifecycle_stage.clone(),
         lifecycle_detail: state.lifecycle_detail.clone(),
         lifecycle_done: state.lifecycle_done as i32,
@@ -7337,6 +7391,48 @@ mod tests {
         assert!(st.pending_action.is_none());
         assert!(!st.start_clickable(), "running means START is not offered");
         assert!(st.can_stop(), "a running session must offer STOP");
+    }
+
+    #[test]
+    fn daily_auto_status_maps_backend_snapshot_states() {
+        let mut st = LiveState::default();
+        assert_eq!(st.daily_auto_status, 0, "unreported stays disabled");
+        for (word, enabled, want) in [
+            ("disabled", false, 0),
+            ("enabled", true, 1),
+            ("started", true, 2),
+            ("blocked", true, 3),
+            ("", true, 1),
+            ("", false, 0),
+            ("unknown-word", false, 0),
+        ] {
+            st.apply_snapshot(&serde_json::json!({
+                "daily_auto_start": {"state": word, "preference_enabled": enabled},
+            }));
+            assert_eq!(st.daily_auto_status, want, "state={word} enabled={enabled}");
+            let view = project(&st);
+            assert_eq!(view.setup.daily_auto_status, want);
+            assert_eq!(view.setup.daily_auto_enabled, want != 0);
+        }
+    }
+
+    #[test]
+    fn daily_auto_toggle_queues_set_daily_auto_start_action() {
+        let mut st = start_ready_state();
+        assert_eq!(st.daily_auto_status, 0);
+        st.toggle_daily_auto_start();
+        let first: serde_json::Value = serde_json::from_str(&st.drain_actions().remove(0)).unwrap();
+        assert_eq!(first["action"], "set_daily_auto_start");
+        assert_eq!(first["enabled"], serde_json::Value::Bool(true));
+        // Backend confirms enabled; the next tap disables (explicit revoke).
+        st.apply_snapshot(&serde_json::json!({
+            "daily_auto_start": {"state": "enabled", "preference_enabled": true},
+        }));
+        st.toggle_daily_auto_start();
+        let second: serde_json::Value =
+            serde_json::from_str(&st.drain_actions().remove(0)).unwrap();
+        assert_eq!(second["action"], "set_daily_auto_start");
+        assert_eq!(second["enabled"], serde_json::Value::Bool(false));
     }
 
     #[test]

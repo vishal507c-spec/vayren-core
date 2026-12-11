@@ -16,9 +16,12 @@ precheck -> start -> verify) for a single IST trading session:
 * LIVE start is delegated to the injected live port (the existing
   ``LiveTradingService`` through headless). A scheduled start additionally
   requires the persistent auto-start preference (see
-  :meth:`DailyStartupService.preference_load`): an explicit manual STOP or
-  DISARM clears it and is never overridden. Engine already RUNNING is
-  verified, never double-started.
+  :meth:`DailyStartupService.preference_load`), enabled once by the
+  operator: a normal manual STOP bars only today's remaining scheduled
+  phases (recorded same-day, see :meth:`record_manual_stop`) and leaves
+  tomorrow's preference intact, while an explicit disable or DISARM
+  revokes it for future days. Engine already RUNNING is verified, never
+  double-started.
 
 State, audit and alerts are JSON files under ``<data_dir>/live/`` written
 atomically (tempfile + fsync + ``os.replace``); the audit log rotates at
@@ -383,7 +386,7 @@ class DailyStartupService:
         return payload
 
     def preference_clear(self, reason: str) -> dict[str, Any]:
-        """Revoke the standing authorization (manual STOP/DISARM/setup edit)."""
+        """Revoke the standing authorization (explicit disable/DISARM/setup edit)."""
         payload: dict[str, Any] = {
             "enabled": False,
             "account_hash": "",
@@ -400,6 +403,64 @@ class DailyStartupService:
             }
         )
         return payload
+
+    def record_manual_stop(self) -> dict[str, Any]:
+        """Record today's normal manual STOP (preference untouched).
+
+        The marker lives in today's per-session state only: it bars today's
+        remaining scheduled phases (including a 09:15 late-start retry),
+        while tomorrow loads a fresh state and the standing preference —
+        enabled once by the operator — attempts the 09:00 start again.
+        """
+        session_date = classify_day(self._now()).session_date
+        state = self._load_state(session_date)
+        marker = {
+            "at_ist": self._now().isoformat(),
+            "source": "manual_stop",
+            "session_date": session_date,
+        }
+        state["manual_stop"] = marker
+        self._save_state(state)
+        self._audit(
+            {
+                "event": "manual_stop_recorded",
+                "session_date": session_date,
+                "at_ist": marker["at_ist"],
+                "source": "daily_startup_service",
+            }
+        )
+        return marker
+
+    def auto_status(self) -> dict[str, Any]:
+        """UI-facing daily auto-start status from preference + today's audit state."""
+        pref = self.preference_load()
+        enabled = bool(pref.get("enabled", False))
+        classification = classify_day(self._now())
+        session_date = classification.session_date
+        state = self._load_state(session_date)
+        phases = dict(state.get("phases") or {})
+        start_outcome = str((phases.get("start") or {}).get("outcome") or "")
+        verify_outcome = str((phases.get("verify") or {}).get("outcome") or "")
+        manual_stop_today = bool(state.get("manual_stop"))
+        if not enabled:
+            status = "disabled"
+        elif start_outcome in ("START_OK", "LATE_START_OK", "ALREADY_RUNNING"):
+            status = "started"
+        elif (
+            start_outcome.startswith("BLOCKED")
+            or verify_outcome == "ENGINE_NOT_RUNNING_AT_VERIFY"
+            or manual_stop_today
+        ):
+            status = "blocked"
+        else:
+            status = "enabled"
+        return {
+            "state": status,
+            "preference_enabled": enabled,
+            "manual_stop_today": manual_stop_today,
+            "today_start_outcome": start_outcome,
+            "session_date": session_date,
+        }
 
     # ── state / audit / alerts ─────────────────────────────────────────
     def record_event(self, event: dict[str, Any]) -> None:
@@ -592,7 +653,12 @@ class DailyStartupService:
         ]
         recon = [b for b in blockers if "reconcil" in b.lower()]
         hard = [b for b in blockers if b not in recon]
-        manual_stop = str(pref.get("cleared_reason") or "") == "manual_stop"
+        # Today's recorded manual STOP bars today's remaining phases; the
+        # legacy cleared_reason check keeps pre-fix preference files
+        # fail-closed until the operator explicitly re-enables auto-start.
+        manual_stop = bool(state.get("manual_stop")) or str(
+            pref.get("cleared_reason") or ""
+        ) == "manual_stop"
         halted = str(live.get("desired_status") or "").upper() == "HALTED"
         account_ok = True
         pref_hash = str(pref.get("account_hash") or "")

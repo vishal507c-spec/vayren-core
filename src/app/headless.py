@@ -1151,9 +1151,11 @@ def _live_action(
             # A finished run voids consent: the next START needs fresh consent.
             if hasattr(service, "clear_live_confirmation"):
                 service.clear_live_confirmation()
-            # Explicit manual STOP is never overridden by scheduled startup:
-            # revoke the standing auto-start authorization with it.
-            _daily_preference_clear(data_dir, "manual_stop")
+            # A normal manual STOP bars only today's remaining scheduled
+            # phases (the 09:15 late-start retry included); the standing
+            # auto-start preference survives for tomorrow. Explicit
+            # disable/DISARM below is what revokes it.
+            _daily_record_manual_stop(data_dir, strategy_dir)
             note = "strategy stopped"
         elif name == "confirm_live":
             # Operator confirmation is the persistent LIVE ARMED ceremony:
@@ -1176,8 +1178,9 @@ def _live_action(
             note = "LIVE DISARMED — ARM required before the next START"
         elif name == "set_daily_auto_start":
             # Standing authorization for the EC2 08:45–09:15 scheduled startup.
-            # Enabling pins the currently confirmed broker account; disabling
-            # (or any STOP/DISARM/setup edit above) revokes it immediately.
+            # Enabling pins the currently confirmed broker account; explicit
+            # disabling (or DISARM/setup edits above) revokes it immediately.
+            # A normal manual STOP only bars today's remaining phases.
             enabled = _opt_bool(action.get("enabled"))
             if enabled is None:
                 note = "daily auto-start unchanged — enabled flag required"
@@ -1758,6 +1761,16 @@ def _daily_preference_clear(data_dir: str, reason: str, strategy_dir: str = "") 
         logger.warning("daily startup preference clear (%s) failed: %s", reason, exc)
 
 
+def _daily_record_manual_stop(data_dir: str, strategy_dir: str = "") -> None:
+    """Record today's manual STOP marker only (preference untouched)."""
+    try:
+        _daily_startup_service_for(
+            data_dir, strategy_dir or str(data_dir), None
+        ).record_manual_stop()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("daily startup manual-stop record failed: %s", exc)
+
+
 def _daily_run_request(svc: Any, request: dict[str, Any], key: tuple[str, str]) -> None:
     try:
         svc.run_request(request)
@@ -1902,6 +1915,13 @@ def _trading_service_snapshot(data_dir: str, strategy_dir: str, broker_manager: 
         snap["safe_disconnect"] = _safe_disconnect_service(
             data_dir, strategy_dir, broker_manager
         ).snapshot()
+    # Daily auto-start status (preference + today's scheduled outcome) for
+    # the LIVE screen's Auto indicator — read-only projection of the same
+    # files the 09:00 gateway phase executes from.
+    with contextlib.suppress(Exception):
+        snap["daily_auto_start"] = _daily_startup_service_for(
+            data_dir, strategy_dir, broker_manager
+        ).auto_status()
     return snap
 
 

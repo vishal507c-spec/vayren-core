@@ -58,6 +58,8 @@ export struct LiveSetup {
     universe-exchange: string,
     pending-start: bool,
     pending-stop: bool,
+    daily-auto-status: int,
+    daily-auto-enabled: bool,
     lifecycle-stage: string,
     lifecycle-detail: string,
     lifecycle-done: int,
@@ -1286,6 +1288,7 @@ export component LiveScreen inherits Rectangle {
     callback refresh-stocks();
     callback broker-capital-refresh();
     callback refresh-server-code();
+    callback daily-auto-toggle-requested();
 
     // The selected timeframe is the BACKEND's selection (index into
     // timeframe-names), never a locally shadowed string.
@@ -1584,6 +1587,29 @@ property <string> expanded-order-id: "";
                     clicked => { root.start-requested(); }
                 }
 
+                // ⏰ Daily auto-start indicator: backend preference + today's
+                // 09:00 outcome (1 enabled, 2 started, 3 blocked, else
+                // disabled). Tapping toggles the standing preference.
+                Rectangle {
+                    width: 128px;
+                    height: 34px;
+                    border-radius: 4px;
+                    background: root.setup.daily-auto-status == 2 ? VayrenPalette.pos-dim : root.setup.daily-auto-status == 3 ? VayrenPalette.warn-dim : VayrenPalette.surface;
+                    border-width: 1px;
+                    border-color: root.setup.daily-auto-status == 2 ? VayrenPalette.pos : root.setup.daily-auto-status == 3 ? VayrenPalette.amber : root.setup.daily-auto-status == 1 ? VayrenPalette.live-teal : VayrenPalette.muted;
+                    Text {
+                        text: "⏰ Auto " + (root.setup.daily-auto-status == 2 ? "Started" : root.setup.daily-auto-status == 3 ? "Blocked" : root.setup.daily-auto-status == 1 ? "Enabled" : "Disabled");
+                        color: root.setup.daily-auto-status == 2 ? VayrenPalette.pos : root.setup.daily-auto-status == 3 ? VayrenPalette.amber : root.setup.daily-auto-status == 1 ? VayrenPalette.live-teal : VayrenPalette.muted;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => { root.daily-auto-toggle-requested(); }
+                    }
+                }
+
                 VButton {
                     width: 100px;
                     height: 34px;
@@ -1756,6 +1782,27 @@ property <string> expanded-order-id: "";
                         variant: (!root.setup.start-clickable && root.bar.note != "" && root.bar.note-tone == 3) ? 3 : 0;
                         enabled: root.setup.start-clickable;
                         clicked => { root.start-requested(); }
+                    }
+
+                    // ⏰ Daily auto-start indicator (see wide layout above).
+                    Rectangle {
+                        width: 128px;
+                        height: 34px;
+                        border-radius: 4px;
+                        background: root.setup.daily-auto-status == 2 ? VayrenPalette.pos-dim : root.setup.daily-auto-status == 3 ? VayrenPalette.warn-dim : VayrenPalette.surface;
+                        border-width: 1px;
+                        border-color: root.setup.daily-auto-status == 2 ? VayrenPalette.pos : root.setup.daily-auto-status == 3 ? VayrenPalette.amber : root.setup.daily-auto-status == 1 ? VayrenPalette.live-teal : VayrenPalette.muted;
+                        Text {
+                            text: "⏰ Auto " + (root.setup.daily-auto-status == 2 ? "Started" : root.setup.daily-auto-status == 3 ? "Blocked" : root.setup.daily-auto-status == 1 ? "Enabled" : "Disabled");
+                            color: root.setup.daily-auto-status == 2 ? VayrenPalette.pos : root.setup.daily-auto-status == 3 ? VayrenPalette.amber : root.setup.daily-auto-status == 1 ? VayrenPalette.live-teal : VayrenPalette.muted;
+                            font-size: 11px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        TouchArea {
+                            clicked => { root.daily-auto-toggle-requested(); }
+                        }
                     }
 
                     VButton {

@@ -97,6 +97,7 @@ export component LiveHostWindow inherits Window {
     callback broker-capital-refresh();
     callback confirm-requested();
     callback confirm-cancel-requested();
+    callback daily-auto-toggle-requested();
 
     LiveScreen {
         width: 100%;
@@ -173,5 +174,6 @@ export component LiveHostWindow inherits Window {
         broker-capital-refresh() => { root.broker-capital-refresh(); }
         confirm-requested() => { root.confirm-requested(); }
         confirm-cancel-requested() => { root.confirm-cancel-requested(); }
+        daily-auto-toggle-requested() => { root.daily-auto-toggle-requested(); }
     }
 }

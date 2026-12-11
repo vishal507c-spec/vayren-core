@@ -5127,6 +5127,8 @@ pub fn apply_live(ui: &AppWindow, state: &LiveState) {
         universe_exchange: view.setup.universe_exchange.into(),
         pending_start: view.setup.pending_start,
         pending_stop: view.setup.pending_stop,
+        daily_auto_status: view.setup.daily_auto_status,
+        daily_auto_enabled: view.setup.daily_auto_enabled,
         lifecycle_stage: view.setup.lifecycle_stage.into(),
         lifecycle_detail: view.setup.lifecycle_detail.into(),
         lifecycle_done: view.setup.lifecycle_done,
@@ -5780,6 +5782,10 @@ where
     wire_unit!(on_live_start_requested, LiveState::start);
     wire_unit!(on_live_stop_requested, LiveState::stop);
     wire_unit!(on_live_confirm_requested, LiveState::confirm_live);
+    wire_unit!(
+        on_live_daily_auto_toggle_requested,
+        LiveState::toggle_daily_auto_start
+    );
     wire_unit!(
         on_live_confirm_cancel_requested,
         LiveState::close_confirm_dialog
@@ -6919,6 +6925,8 @@ mod tests {
             universe_exchange: "NSE".into(),
             pending_start: false,
             pending_stop: false,
+            daily_auto_status: 0,
+            daily_auto_enabled: false,
             lifecycle_stage: "".into(),
             lifecycle_detail: "".into(),
             lifecycle_done: 0,

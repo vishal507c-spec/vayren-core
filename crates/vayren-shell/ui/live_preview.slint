@@ -76,6 +76,9 @@ export component LivePreview inherits Window {
             universe-exchange: "NSE",
             pending-start: false,
             pending-stop: false,
+            // PREVIEW-ONLY demo auto-start state (1 = Enabled).
+            daily-auto-status: 1,
+            daily-auto-enabled: true,
         };
 
         strategy-names: ["OBR C1C4", "OBR"];

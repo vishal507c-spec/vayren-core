@@ -1410,8 +1410,9 @@ class RemoteServer:
             return {"action": "confirm_account", "account_id": args.get("account_id", "")}
         if action == "set_daily_auto_start":
             # Standing authorization for the EC2 scheduled startup only; the
-            # backend pins the confirmed account and any manual STOP/DISARM
-            # revokes it. Never defaults to enabled.
+            # backend pins the confirmed account. Explicit disable/DISARM
+            # revokes it; a normal manual STOP bars only today's remaining
+            # scheduled phases. Never defaults to enabled.
             if not isinstance(args.get("enabled"), bool):
                 return None
             return {"action": action, "enabled": bool(args["enabled"])}
