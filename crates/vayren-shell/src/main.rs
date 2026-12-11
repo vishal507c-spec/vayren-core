@@ -709,6 +709,30 @@ fn default_strategy_dir() -> String {
     format!("{}/.vayren/strategies", home_dir())
 }
 
+/// Requested closed-history limit of the most recent full snapshot — the
+/// index BASIS of the bars/markers this shell currently shows.
+///
+/// Live provisional appends grow `bars.len()` past the backend's closed
+/// count, so a viewport request must reuse this tracked limit verbatim:
+/// deriving it from `bars.len()` tail-shifts the backend list by one bar
+/// and draws every marker one candle ahead of its event candle.
+#[derive(Debug, Clone)]
+struct SnapshotLimitTracker(std::sync::Arc<std::sync::Mutex<Option<i64>>>);
+
+impl SnapshotLimitTracker {
+    fn new(initial: Option<i64>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(initial)))
+    }
+
+    fn record(&self, sent: Option<i64>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = sent;
+    }
+
+    fn viewport_limit(&self) -> Option<i64> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 /// Parse the `--limit` CLI value.
 ///
 /// A garbage value used to parse to `None`, which the bridge reads as "no
@@ -772,6 +796,29 @@ mod universe_action_tests {
     fn refuses_non_universe_and_malformed_input() {
         assert_eq!(parse_universe_action("symbols:TCS,INFY"), None);
         assert_eq!(parse_universe_action("universe:not-json"), None);
+    }
+
+    #[test]
+    fn snapshot_limit_tracker_keeps_closed_basis_through_provisional() {
+        use super::SnapshotLimitTracker;
+        // Full snapshot basis: 1500 closed bars. A live provisional append
+        // grows bars.len() to 1501 in the chart, but the viewport request
+        // must still send the tracked 1500 — sending 1501 tail-shifts the
+        // backend list by one older bar and draws every marker one candle
+        // ahead of its event candle.
+        let tracker = SnapshotLimitTracker::new(Some(1500));
+        assert_eq!(tracker.viewport_limit(), Some(1500));
+        // Backfill replaces the basis wholesale; viewport follows the new
+        // sent limit exactly.
+        tracker.record(Some(7500));
+        assert_eq!(tracker.viewport_limit(), Some(7500));
+        // A fresh interactive snapshot (refresh / stock switch) re-bases.
+        tracker.record(Some(1500));
+        assert_eq!(tracker.viewport_limit(), Some(1500));
+        // Clones share the same basis (dispatch closures capture clones).
+        let clone = tracker.clone();
+        clone.record(Some(9000));
+        assert_eq!(tracker.viewport_limit(), Some(9000));
     }
 }
 
@@ -874,6 +921,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     const DEFAULT_INTERACTIVE_BARS: i64 = 1500;
     let interactive_limit: Option<i64> = snapshot_limit.or(Some(DEFAULT_INTERACTIVE_BARS));
+    // Basis of the bars list Rust shows; updated at every full-snapshot
+    // dispatch (fast switch, backfill, indicator action, startup).
+    let snapshot_limit_tracker = SnapshotLimitTracker::new(interactive_limit);
 
     println!("VAYREN starting...");
     println!("Data dir: {}", data_dir);
@@ -1438,7 +1488,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let vp_gen = Arc::clone(&viewport_generation);
         let vp_pending = Arc::clone(&viewport_pending);
         let bf_key = backfill_key.clone();
+        let limit_tracker = snapshot_limit_tracker.clone();
         move |symbol: Option<String>, timeframe: Option<String>| {
+            limit_tracker.record(interactive_limit);
             vp_gen.fetch_add(1, Ordering::SeqCst);
             *vp_pending.lock().unwrap() = None;
             bf_key.borrow_mut().clear();
@@ -1584,6 +1636,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&market_seq);
         let state = market_state.clone();
+        let limit_tracker = snapshot_limit_tracker.clone();
         move |wire: String| {
             let (symbol, timeframe) = {
                 let st = state.borrow();
@@ -1598,6 +1651,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 symbol: symbol.clone(),
                 timeframe: timeframe.clone(),
             };
+            // This snapshot replaces bars+markers together (same backend
+            // basis either way), then becomes the tracked basis for later
+            // viewport requests — record exactly what was sent.
+            let sent_limit = snapshot_limit.or_else(|| {
+                let cur = state.borrow().bars.len() as i64;
+                Some(cur.max(DEFAULT_INTERACTIVE_BARS))
+            });
+            limit_tracker.record(sent_limit);
             spawn_fetch(
                 &backend,
                 &tx,
@@ -1605,10 +1666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     action: wire,
                     symbol,
                     timeframe,
-                    limit: snapshot_limit.or_else(|| {
-                        let cur = state.borrow().bars.len() as i64;
-                        Some(cur.max(DEFAULT_INTERACTIVE_BARS))
-                    }),
+                    limit: sent_limit,
                     restore: None,
                     visible_start: None,
                     visible_end: None,
@@ -1624,6 +1682,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&market_seq);
         let state = market_state.clone();
+        let limit_tracker = snapshot_limit_tracker.clone();
         Rc::new(move |first: usize, count: usize, generation: u64| {
             let (symbol, timeframe) = {
                 let st = state.borrow();
@@ -1644,10 +1703,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 BackendCommand::ViewportUpdate {
                     symbol,
                     timeframe,
-                    limit: snapshot_limit.or_else(|| {
-                        let cur = state.borrow().bars.len() as i64;
-                        Some(cur.max(DEFAULT_INTERACTIVE_BARS))
-                    }),
+                    // Exact basis of the bars Rust currently shows — never
+                    // bars.len(): live provisional appends inflate that by
+                    // one, which would tail-shift the backend list and draw
+                    // every marker one candle ahead of its event candle.
+                    limit: limit_tracker.viewport_limit(),
                     visible_start: first as i64,
                     visible_end: first.saturating_add(count.max(1)) as i64,
                     generation,
@@ -1666,6 +1726,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&market_seq);
         let bf_key = backfill_key.clone();
+        let limit_tracker = snapshot_limit_tracker.clone();
         Rc::new(move |first: usize, count: usize| {
             if let Some((sym, tf, cur_len)) = state.borrow().needs_older_bars() {
                 let key = format!("{sym}\u{1}{tf}\u{1}{cur_len}");
@@ -1676,6 +1737,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         snapshot_limit.or(Some((cur_len as i64).saturating_add(6000)))
                     };
+                    // The backfill snapshot replaces the bars basis —
+                    // later viewport requests must reuse this exact limit.
+                    limit_tracker.record(next_limit);
                     let has_ind = state.borrow().has_strategy_indicators();
                     let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
                     let meta = MarketFetchMeta {
@@ -4257,6 +4321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let snapshot_symbol = snapshot_symbol.clone();
         let snapshot_timeframe = snapshot_timeframe.clone();
         let restore_payload = restore_payload.clone();
+        let limit_tracker = snapshot_limit_tracker.clone();
         let skip_lab = visual_kind.is_some();
         move |gen: u64| {
             let backend = Arc::clone(&backend);
@@ -4269,6 +4334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let snapshot_symbol = snapshot_symbol.clone();
             let snapshot_timeframe = snapshot_timeframe.clone();
             let restore_payload = restore_payload.clone();
+            let limit_tracker = limit_tracker.clone();
             std::thread::spawn(move || {
                 let stale = || {
                     window_closed.load(Ordering::SeqCst)
@@ -4335,6 +4401,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     gen,
                     Ok(Some("Loading market chart & workspaces…".into())),
                 ));
+                limit_tracker.record(interactive_limit);
                 match SharedBackend::lock_send(
                     &backend,
                     BackendCommand::GetMarketSnapshot {
