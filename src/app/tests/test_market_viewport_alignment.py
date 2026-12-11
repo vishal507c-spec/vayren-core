@@ -120,7 +120,9 @@ def test_tracked_limit_keeps_markers_on_event_candles_after_provisional() -> Non
     for semantic in ("reference_high", "entry_sell", "exit_eod"):
         event = _pick(buggy_events, semantic)
         anchor = event.start_bar if event.event_kind == "RAY" else event.anchor_bar
-        assert anchor == idx_by_ts[event.timestamp] + 1, semantic
+        timestamp = event.timestamp
+        assert timestamp is not None
+        assert anchor == idx_by_ts[timestamp] + 1, semantic
 
 
 def test_refresh_stock_switch_and_backfill_keep_alignment() -> None:

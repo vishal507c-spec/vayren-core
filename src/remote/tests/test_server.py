@@ -816,6 +816,67 @@ def test_event_streaming_then_resubscribe_replays() -> None:
         server.stop()
 
 
+def test_resubscribe_replays_across_shared_sequence_gaps() -> None:
+    """Sparse event seqs must replay, not force a resync snapshot.
+
+    Sequence numbers are shared with state_update/command frames, so the first
+    event often lands on seq>1. That gap is not loss: the ring still holds the
+    event, and a ``last_seq=0`` resubscribe must replay it instead of falling
+    back to a full snapshot (which delivered no replayed event).
+    """
+    gateway = FakeGateway()
+    server, _ = start_server(gateway)
+    try:
+        client, _welcome, _snapshot = authed_client(server)
+        try:
+            server._next_seq()  # consume a seq the way a state_update frame does
+            gateway.live["events"] = [
+                {
+                    "timestamp": "t1",
+                    "strategy": "OBR",
+                    "symbol": "AAA",
+                    "event": "ORDER SUBMITTED · c1",
+                    "status": "info",
+                    "category": "ORDERS",
+                },
+            ]
+            names: list[str] = []
+            seqs: list[int] = []
+            deadline = time.monotonic() + 5.0
+            while not names and time.monotonic() < deadline:
+                message = client.recv_obj(timeout=2.0)
+                assert message is not None, "expected the streamed event"
+                if message["type"] == "event":
+                    names.append(message["payload"]["name"])
+                    seqs.append(message["seq"])
+            assert names == ["ORDER_SENT"]
+            assert seqs[0] > 1, "expected a sparse event sequence"
+        finally:
+            client.close()
+        second = WsClient(server.port)
+        try:
+            second.send_obj({"type": "hello", "v": 1, "payload": {"token": TRADE_TOKEN}})
+            assert second.recv_obj() is not None
+            assert second.recv_obj() is not None
+            second.send_obj(
+                {"type": "subscribe", "v": 1, "payload": {"channels": ["events"], "last_seq": 0}}
+            )
+            replayed: list[str] = []
+            replayed_seqs: list[int] = []
+            deadline = time.monotonic() + 5.0
+            while not replayed and time.monotonic() < deadline:
+                message = second.recv_obj(timeout=2.0)
+                if message is not None and message["type"] == "event":
+                    replayed.append(message["payload"]["name"])
+                    replayed_seqs.append(message["seq"])
+            assert replayed == ["ORDER_SENT"]
+            assert replayed_seqs == seqs
+        finally:
+            second.close()
+    finally:
+        server.stop()
+
+
 def collect_wire_texts(messages: list[dict[str, Any]]) -> str:
     return json.dumps(messages).lower()
 

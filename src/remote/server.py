@@ -566,6 +566,10 @@ class RemoteServer:
         self._connection_seq = 0
         self._message_seq = 0
         self._event_ring: deque[tuple[int, dict[str, Any]]] = deque(maxlen=256)
+        # Highest event seq evicted from the ring. Resubscribes from before
+        # this point may have lost an event and must resync; sparse seq gaps
+        # below it do NOT imply loss (seqs are shared with non-event frames).
+        self._event_floor = 0
         self._seen_commands: OrderedDict[str, _IdempotentResult] = OrderedDict()
         self._dropped_messages = 0
         # Async lifecycle state (START/STOP run on workers so the
@@ -2073,16 +2077,26 @@ class RemoteServer:
         with self._lock:
             self._message_seq += 1
             seq = self._message_seq
+            if len(self._event_ring) == self._event_ring.maxlen:
+                self._event_floor = max(self._event_floor, self._event_ring[0][0])
             self._event_ring.append((seq, projected))
             return seq
 
     def _replay_missed(self, conn: _Connection, last_seq: int) -> bool:
-        """Replay ring events after ``last_seq``; False when a resync is due."""
+        """Replay ring events after ``last_seq``; False when a resync is due.
+
+        Event seqs come from the shared message counter, so they are sparse
+        by design: state_update/command frames consume numbers that never
+        appear in the ring. A gap between ``last_seq`` and the oldest event
+        is therefore not evidence of loss; only an event evicted from the
+        bounded ring (below ``_event_floor``) forces a resync snapshot.
+        """
         with self._lock:
             ring = list(self._event_ring)
+            floor = self._event_floor
         if not ring:
             return True
-        if last_seq < ring[0][0] - 1:
+        if last_seq < floor:
             return False
         for seq, projected in ring:
             if seq > last_seq:

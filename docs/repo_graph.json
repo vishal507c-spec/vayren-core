@@ -1503,7 +1503,7 @@
       "to": "src/core/native"
     }
   ],
-  "entity_count": 8255,
+  "entity_count": 8266,
   "files": [
     {
       "domain": "CORE",
@@ -3623,6 +3623,16 @@
       "owner": "route:app-composition",
       "owner_source": "route",
       "path": "src/app/tests/test_market_strategy_plotting.py",
+      "retention_state": null
+    },
+    {
+      "domain": "APP_COMPOSITION",
+      "is_test": true,
+      "language": "PYTHON",
+      "module": "src/app",
+      "owner": "route:app-composition",
+      "owner_source": "route",
+      "path": "src/app/tests/test_market_viewport_alignment.py",
       "retention_state": null
     },
     {
@@ -8300,6 +8310,7 @@
         "src/app/tests/test_live_ui_audit_findings.py",
         "src/app/tests/test_market_data_service.py",
         "src/app/tests/test_market_strategy_plotting.py",
+        "src/app/tests/test_market_viewport_alignment.py",
         "src/app/tests/test_nov26_full_session_replay.py",
         "src/app/tests/test_order_path_test.py",
         "src/app/tests/test_phase4_dashboard.py",
@@ -9446,7 +9457,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 21569,
+  "relationship_count": 21605,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -31343,6 +31354,162 @@
       "name": "test_viewport_change_recompiles_without_rerunning_logic",
       "public": true,
       "qualified": "app.tests.test_market_strategy_plotting:test_viewport_change_recompiles_without_rerunning_logic",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_market_viewport_alignment:test_refresh_stock_switch_and_backfill_keep_alignment",
+        "app.tests.test_market_viewport_alignment:test_tracked_limit_keeps_markers_on_event_candles_after_provisional"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_market_viewport_alignment:_day_bars"
+      ],
+      "dotted": "app.tests.test_market_viewport_alignment._all_bars",
+      "file": "src/app/tests/test_market_viewport_alignment.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 61,
+      "module": "src/app",
+      "name": "_all_bars",
+      "public": false,
+      "qualified": "app.tests.test_market_viewport_alignment:_all_bars",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_market_viewport_alignment:test_refresh_stock_switch_and_backfill_keep_alignment",
+        "app.tests.test_market_viewport_alignment:test_tracked_limit_keeps_markers_on_event_candles_after_provisional"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_market_viewport_alignment:_pick"
+      ],
+      "dotted": "app.tests.test_market_viewport_alignment._assert_aligned",
+      "file": "src/app/tests/test_market_viewport_alignment.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 83,
+      "module": "src/app",
+      "name": "_assert_aligned",
+      "public": false,
+      "qualified": "app.tests.test_market_viewport_alignment:_assert_aligned",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_market_viewport_alignment:_all_bars"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_market_viewport_alignment._day_bars",
+      "file": "src/app/tests/test_market_viewport_alignment.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 33,
+      "module": "src/app",
+      "name": "_day_bars",
+      "public": false,
+      "qualified": "app.tests.test_market_viewport_alignment:_day_bars",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_market_viewport_alignment:_assert_aligned",
+        "app.tests.test_market_viewport_alignment:test_tracked_limit_keeps_markers_on_event_candles_after_provisional"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_market_viewport_alignment._pick",
+      "file": "src/app/tests/test_market_viewport_alignment.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 77,
+      "module": "src/app",
+      "name": "_pick",
+      "public": false,
+      "qualified": "app.tests.test_market_viewport_alignment:_pick",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_market_viewport_alignment:test_refresh_stock_switch_and_backfill_keep_alignment",
+        "app.tests.test_market_viewport_alignment:test_tracked_limit_keeps_markers_on_event_candles_after_provisional"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "app.tests.test_market_viewport_alignment._provisional_after",
+      "file": "src/app/tests/test_market_viewport_alignment.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 97,
+      "module": "src/app",
+      "name": "_provisional_after",
+      "public": false,
+      "qualified": "app.tests.test_market_viewport_alignment:_provisional_after",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "app.tests.test_market_viewport_alignment:test_refresh_stock_switch_and_backfill_keep_alignment",
+        "app.tests.test_market_viewport_alignment:test_tracked_limit_keeps_markers_on_event_candles_after_provisional"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "strategy.market_runtime:MarketStrategyRuntime",
+        "strategy.registry:get_strategy_registry",
+        "strategy.registry:reset_strategy_registry"
+      ],
+      "dotted": "app.tests.test_market_viewport_alignment._run_events",
+      "file": "src/app/tests/test_market_viewport_alignment.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 69,
+      "module": "src/app",
+      "name": "_run_events",
+      "public": false,
+      "qualified": "app.tests.test_market_viewport_alignment:_run_events",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_market_viewport_alignment:_all_bars",
+        "app.tests.test_market_viewport_alignment:_assert_aligned",
+        "app.tests.test_market_viewport_alignment:_provisional_after",
+        "app.tests.test_market_viewport_alignment:_run_events"
+      ],
+      "dotted": "app.tests.test_market_viewport_alignment.test_refresh_stock_switch_and_backfill_keep_alignment",
+      "file": "src/app/tests/test_market_viewport_alignment.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 128,
+      "module": "src/app",
+      "name": "test_refresh_stock_switch_and_backfill_keep_alignment",
+      "public": true,
+      "qualified": "app.tests.test_market_viewport_alignment:test_refresh_stock_switch_and_backfill_keep_alignment",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "app.tests.test_market_viewport_alignment:_all_bars",
+        "app.tests.test_market_viewport_alignment:_assert_aligned",
+        "app.tests.test_market_viewport_alignment:_pick",
+        "app.tests.test_market_viewport_alignment:_provisional_after",
+        "app.tests.test_market_viewport_alignment:_run_events"
+      ],
+      "dotted": "app.tests.test_market_viewport_alignment.test_tracked_limit_keeps_markers_on_event_candles_after_provisional",
+      "file": "src/app/tests/test_market_viewport_alignment.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 102,
+      "module": "src/app",
+      "name": "test_tracked_limit_keeps_markers_on_event_candles_after_provisional",
+      "public": true,
+      "qualified": "app.tests.test_market_viewport_alignment:test_tracked_limit_keeps_markers_on_event_candles_after_provisional",
       "tests": []
     },
     {
@@ -108393,7 +108560,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2286,
+      "line": 2300,
       "module": "src/remote",
       "name": "_stable_hash",
       "public": false,
@@ -108434,7 +108601,7 @@
       "file": "src/remote/server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2294,
+      "line": 2308,
       "module": "src/remote",
       "name": "entry_tail_signature",
       "public": true,
@@ -110683,6 +110850,7 @@
         "remote.tests.test_server:test_event_streaming_then_resubscribe_replays",
         "remote.tests.test_server:test_idle_timeout_closes_silent_client",
         "remote.tests.test_server:test_plaintext_non_loopback_refused",
+        "remote.tests.test_server:test_resubscribe_replays_across_shared_sequence_gaps",
         "remote.tests.test_server:test_unknown_endpoint_rejected",
         "remote.tests.test_server:test_wedged_connection_slot_is_reaped_so_the_gateway_recovers",
         "remote.tests.test_snapshot_wedge_repro:_WedgingGateway",
@@ -110711,6 +110879,7 @@
         "remote.tests.test_server:test_auth_timeout_closes_quiet_client",
         "remote.tests.test_server:test_bad_token_attempts_then_close",
         "remote.tests.test_server:test_event_streaming_then_resubscribe_replays",
+        "remote.tests.test_server:test_resubscribe_replays_across_shared_sequence_gaps",
         "remote.tests.test_server:test_unauthenticated_command_rejected",
         "remote.tests.test_server:test_unknown_endpoint_rejected",
         "remote.tests.test_server:test_unsupported_schema_version_rejected",
@@ -110752,6 +110921,7 @@
         "remote.tests.test_server:test_recovery_and_desired_state_are_subscribable",
         "remote.tests.test_server:test_refresh_capital_reaches_the_backend",
         "remote.tests.test_server:test_refresh_capital_reports_the_real_failure",
+        "remote.tests.test_server:test_resubscribe_replays_across_shared_sequence_gaps",
         "remote.tests.test_server:test_snapshot_carries_the_authoritative_broker_session",
         "remote.tests.test_server:test_start_requires_explicit_confirmation",
         "remote.tests.test_server:test_sync_candles_ignores_a_client_supplied_universe",
@@ -110788,7 +110958,7 @@
       "file": "src/remote/tests/test_server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 819,
+      "line": 880,
       "module": "src/remote",
       "name": "collect_wire_texts",
       "public": true,
@@ -110870,6 +111040,7 @@
         "remote.tests.test_server:test_auth_timeout_closes_quiet_client",
         "remote.tests.test_server:test_event_streaming_then_resubscribe_replays",
         "remote.tests.test_server:test_idle_timeout_closes_silent_client",
+        "remote.tests.test_server:test_resubscribe_replays_across_shared_sequence_gaps",
         "remote.tests.test_server:test_unknown_endpoint_rejected",
         "remote.tests.test_server:test_wedged_connection_slot_is_reaped_so_the_gateway_recovers",
         "remote.tests.test_snapshot_wedge_repro:test_cold_snapshot_timeout_returns_explicit_error_not_silent_hang",
@@ -110926,7 +111097,7 @@
       "file": "src/remote/tests/test_server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 875,
+      "line": 936,
       "module": "src/remote",
       "name": "test_auth_timeout_closes_quiet_client",
       "public": true,
@@ -111073,7 +111244,7 @@
       "file": "src/remote/tests/test_server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 900,
+      "line": 961,
       "module": "src/remote",
       "name": "test_idle_timeout_closes_silent_client",
       "public": true,
@@ -111110,7 +111281,7 @@
       "file": "src/remote/tests/test_server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 823,
+      "line": 884,
       "module": "src/remote",
       "name": "test_no_broker_secrets_on_wire",
       "public": true,
@@ -111148,7 +111319,7 @@
       "file": "src/remote/tests/test_server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 869,
+      "line": 930,
       "module": "src/remote",
       "name": "test_plaintext_non_loopback_refused",
       "public": true,
@@ -111226,6 +111397,26 @@
       "name": "test_refresh_capital_reports_the_real_failure",
       "public": true,
       "qualified": "remote.tests.test_server:test_refresh_capital_reports_the_real_failure",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "remote.tests.test_server:FakeGateway",
+        "remote.tests.test_server:WsClient",
+        "remote.tests.test_server:authed_client",
+        "remote.tests.test_server:start_server"
+      ],
+      "dotted": "remote.tests.test_server.test_resubscribe_replays_across_shared_sequence_gaps",
+      "file": "src/remote/tests/test_server.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 819,
+      "module": "src/remote",
+      "name": "test_resubscribe_replays_across_shared_sequence_gaps",
+      "public": true,
+      "qualified": "remote.tests.test_server:test_resubscribe_replays_across_shared_sequence_gaps",
       "tests": []
     },
     {
@@ -111367,7 +111558,7 @@
       "file": "src/remote/tests/test_server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 859,
+      "line": 920,
       "module": "src/remote",
       "name": "test_unknown_endpoint_rejected",
       "public": true,
@@ -111404,7 +111595,7 @@
       "file": "src/remote/tests/test_server.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 919,
+      "line": 980,
       "module": "src/remote",
       "name": "test_wedged_connection_slot_is_reaped_so_the_gateway_recovers",
       "public": true,
@@ -115661,6 +115852,7 @@
         "app.tests.test_market_strategy_plotting:_SpyRuntime",
         "app.tests.test_market_strategy_plotting:_spy_service",
         "app.tests.test_market_strategy_plotting:test_parameter_change_invalidates_overlay_cache",
+        "app.tests.test_market_viewport_alignment:_run_events",
         "strategy.tests.test_market_plotting:_counting_runtime",
         "strategy.tests.test_market_plotting:test_10_no_future_data_leakage_and_timeframe_enforcement",
         "strategy.tests.test_market_plotting:test_11_obr_produces_plotevents_preserving_trading_signals",
@@ -117410,6 +117602,7 @@
         "app.tests.test_market_strategy_plotting:test_parameter_change_invalidates_overlay_cache",
         "app.tests.test_market_strategy_plotting:test_restore_one_failure_does_not_stop_other_strategies",
         "app.tests.test_market_strategy_plotting:test_restore_replaces_runtime_state_instead_of_appending",
+        "app.tests.test_market_viewport_alignment:_run_events",
         "app.tests.test_system_wide_bug_hunt:test_obr_c1c4_stop_loss_resolution",
         "strategy.eligibility_engine:EligibilityEngine",
         "strategy.market_runtime:MarketStrategyRuntime",
@@ -117469,6 +117662,7 @@
         "app.tests.test_market_strategy_plotting:test_symbol_timeframe_strategy_change_clears_old_plots",
         "app.tests.test_market_strategy_plotting:test_unchanged_overlay_reports_plots_unchanged_with_stable_revision",
         "app.tests.test_market_strategy_plotting:test_viewport_change_recompiles_without_rerunning_logic",
+        "app.tests.test_market_viewport_alignment:_run_events",
         "strategy.tests.test_market_plotting:test_10_no_future_data_leakage_and_timeframe_enforcement",
         "strategy.tests.test_market_plotting:test_11_obr_produces_plotevents_preserving_trading_signals",
         "strategy.tests.test_market_plotting:test_1_strategy_registry_discovery",
@@ -147760,6 +147954,12 @@
       "granularity": "module",
       "module": "src/app",
       "path": "src/app/tests/test_market_strategy_plotting.py",
+      "targets": []
+    },
+    {
+      "granularity": "module",
+      "module": "src/app",
+      "path": "src/app/tests/test_market_viewport_alignment.py",
       "targets": []
     },
     {
