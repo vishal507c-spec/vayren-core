@@ -331,7 +331,10 @@ def test_graph_has_no_canonical_prose() -> None:
     # 2026-12-07: +~110 KB across 7,965 entities / 20,806 relationships for
     # non-blocking startup, concurrent IPC, WAL invalidation, MARKET chart
     # responsiveness, volume/countdown/clustering, & regression suites (~641 B/entity < 700).
-    assert size < 5_300_000, f"graph artifact grew past the cap: {size} B"
+    # 2026-12-11: +~4 KB across 8,254 entities / 21,569 relationships for the
+    # daily auto-start preference semantics (same-day STOP marker), LIVE Auto
+    # indicator plumbing, and their regression suites (~643 B/entity < 700).
+    assert size < 5_320_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0
