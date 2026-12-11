@@ -676,6 +676,11 @@ pub struct LabState {
     /// Set when the backend's acknowledged selection differs from the local
     /// applied echo; the operator must review and apply again.
     pub universe_stale_notice: String,
+    /// True once a backend selection has been adopted (first snapshot echo)
+    /// or acknowledged (Apply-save). Before that, an echoed selection is
+    /// the FIRST adoption, not an external change: it must never raise the
+    /// stale notice against the initial empty local selection.
+    pub universe_adopted: bool,
     /// A coverage probe failure that is NOT a zero-bar measurement: an
     /// unresolved identity or a real store read error.
     pub coverage_issue: String,
@@ -1560,6 +1565,7 @@ impl LabState {
             };
             self.saved_universe_error.clear();
             self.universe_stale_notice.clear();
+            self.universe_adopted = true;
             if !self.sym_open {
                 self.sym_draft = self.universe_selected.clone();
             }
@@ -6259,6 +6265,44 @@ mod tests {
     }
 
     #[test]
+    fn first_snapshot_adopts_saved_selection_without_stale_notice() {
+        let mut st = two_strategy_state();
+        st.engine_wired = true;
+        st.cfg_capital = "10000".into();
+        st.timeframes = vec!["30m".into()];
+        st.timeframe_index = 0;
+        // Cold start: the local selection is still the initial empty vec
+        // while the backend returns its persisted selection. That is
+        // adoption, not an external change — RUN must be available at
+        // once, with no false "review and apply again" notice.
+        let snap: serde_json::Value = serde_json::from_str(
+            r#"{"universe":{"symbols":["RELIANCE","TCS"],"selected":["RELIANCE","TCS"],"revision":12}}"#,
+        )
+        .unwrap();
+        apply_snapshot_json(&mut st, &snap);
+        assert_eq!(st.universe_selected, vec!["RELIANCE", "TCS"]);
+        assert!(st.universe_adopted);
+        assert!(st.universe_stale_notice.is_empty());
+        assert_eq!(run_block_reason(&st), "");
+        assert!(gather_valid(&st));
+        assert!(st.start_run());
+        st.run = RunState::Ready;
+
+        // A LATER differing echo is a real external change after adoption:
+        // the stale notice must raise and RUN must block again.
+        let snap2: serde_json::Value = serde_json::from_str(
+            r#"{"universe":{"symbols":["RELIANCE","TCS"],"selected":["TCS"],"revision":13}}"#,
+        )
+        .unwrap();
+        apply_snapshot_json(&mut st, &snap2);
+        assert_eq!(
+            run_block_reason(&st),
+            "Selection changed. Review and apply it again."
+        );
+        assert!(!st.start_run());
+    }
+
+    #[test]
     fn coverage_probe_errors_are_visible_not_a_silent_zero_percent() {
         let mut st = two_strategy_state();
         apply_coverage_json(
@@ -7262,12 +7306,21 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
         // OLD selection. Keep the acknowledged state until the ACK arrives;
         // overwriting here is what made an unacknowledged draft look applied.
         if has_echo && !state.universe_apply_pending {
-            if !universes_differ(&echoed_selected, &state.universe_selected) {
+            // The FIRST echo is adoption, not an external change: the local
+            // selection starts empty, so any persisted backend selection
+            // would otherwise raise a false stale notice on every cold
+            // start and freeze RUN until a manual re-Apply. Only an echo
+            // that differs from an already adopted/acknowledged selection
+            // is a real change the operator must review.
+            if !state.universe_adopted
+                || !universes_differ(&echoed_selected, &state.universe_selected)
+            {
                 state.universe_stale_notice.clear();
             } else {
                 state.universe_stale_notice =
                     "Selection changed. Review and apply it again.".into();
             }
+            state.universe_adopted = true;
             state.universe_selected = echoed_selected;
             state.cfg_universe_csv = state.universe_selected.join(",");
             state.cfg_universe_count = count_symbols(&state.cfg_universe_csv);
@@ -7334,6 +7387,7 @@ fn apply_saved_universe_json(state: &mut LabState, value: &serde_json::Value) {
     state.saved_universe_symbols = symbols;
     if state.universe_state != UniverseSaveState::Pending && !was_dirty {
         if value.get("universe").is_none() {
+            state.universe_adopted = true;
             state.universe_selected = state.saved_universe_symbols.clone();
             state.cfg_universe_csv = state.universe_selected.join(",");
             state.cfg_universe_count = state.universe_selected.len();
