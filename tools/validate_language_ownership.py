@@ -339,7 +339,7 @@ def _defines(path: Path, name: str, kind: str, *, ast_cache: Any = None) -> bool
     return False
 
 
-def run(cache: Any = None) -> tuple[int, str]:
+def run(cache: Any = None, *, files: list[str] | None = None) -> tuple[int, str]:
     lines: list[str] = []
     errors: list[str] = []
     warnings: list[str] = []
@@ -353,7 +353,11 @@ def run(cache: Any = None) -> tuple[int, str]:
         errors.append("missing required file: docs/language_retention.json")
 
     rules = policy.get("rules", [])
-    current = _current_py_files(cache)
+    scoped = [f.replace("\\", "/") for f in files] if files is not None else None
+    if scoped is not None:
+        current = sorted(f for f in scoped if f.endswith(".py") and (ROOT / f).is_file())
+    else:
+        current = _current_py_files(cache)
 
     per_file_retention: dict[str, dict] = {}
     for file_path, entry in retention_data.get("files", {}).items():
@@ -450,11 +454,12 @@ def run(cache: Any = None) -> tuple[int, str]:
             if _defines(target, name, kind, ast_cache=cache):
                 errors.append(f"migrated authority reintroduced in Python: {name} in {rel}")
 
-    for file_path, entry in per_file_retention.items():
-        if not (ROOT / file_path).is_file():
-            state = entry.get("state", "") if isinstance(entry, dict) else "?"
-            if state != "MIGRATED":
-                errors.append(f"retention references deleted file: {file_path}")
+    if scoped is None:
+        for file_path, entry in per_file_retention.items():
+            if not (ROOT / file_path).is_file():
+                state = entry.get("state", "") if isinstance(entry, dict) else "?"
+                if state != "MIGRATED":
+                    errors.append(f"retention references deleted file: {file_path}")
 
     cargo = ROOT / "Cargo.toml"
     core_manifest = ROOT / "crates" / "vayren-core" / "Cargo.toml"
@@ -469,16 +474,26 @@ def run(cache: Any = None) -> tuple[int, str]:
             if deps:
                 errors.append(f"vayren-core must stay dependency-free (std only): {deps[:120]}")
 
-    crate_skip = SKIP_DIRS | {"target", "node_modules"}
-    crates_root = ROOT / "crates"
-    if crates_root.is_dir():
-        for dirpath, dirnames, filenames in os.walk(crates_root):
-            dirnames[:] = [d for d in dirnames if d not in crate_skip]
-            for fname in filenames:
-                if fname.endswith(".rs"):
-                    rs = Path(dirpath) / fname
-                    if rust_module_forbidden(rs.relative_to(ROOT).as_posix()):
-                        errors.append(f"Rust absorbed a Python-owned domain module: {rs}")
+    if scoped is not None:
+        for rel in scoped:
+            if (
+                rel.startswith("crates/")
+                and rel.endswith(".rs")
+                and (ROOT / rel).is_file()
+                and rust_module_forbidden(rel)
+            ):
+                errors.append(f"Rust absorbed a Python-owned domain module: {ROOT / rel}")
+    else:
+        crate_skip = SKIP_DIRS | {"target", "node_modules"}
+        crates_root = ROOT / "crates"
+        if crates_root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(crates_root):
+                dirnames[:] = [d for d in dirnames if d not in crate_skip]
+                for fname in filenames:
+                    if fname.endswith(".rs"):
+                        rs = Path(dirpath) / fname
+                        if rust_module_forbidden(rs.relative_to(ROOT).as_posix()):
+                            errors.append(f"Rust absorbed a Python-owned domain module: {rs}")
 
     _ast_cache: dict[str, ast.Module | None] = {}
     for rel in current:

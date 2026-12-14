@@ -43,7 +43,6 @@ ACTIVE_DOCS = [
     "src/broker/README.md",
     "tools/README.md",
     "tools/forensics/README.md",
-    "tools/speed/README.md",
 ]
 
 # NOTE: runs/scoreboard/speed jsonl paths are intentionally absent here — the
@@ -111,13 +110,17 @@ def test_desktop_shortcut_launches_rust_directly() -> None:
     )
     assert "python" not in target.lower(), "no Python launcher in the desktop path"
     assert "launch_native" not in args, "shortcut must bypass scripts/launch_native.py"
-    # Production shortcut must open the EC2 gateway in remote mode, not a
-    # local backend: the authoritative session lives on the server and a
-    # local session cannot place or cancel an order through the venue link.
-    assert "--remote-ui" in args and "wss://" in args and "/vayren/v1" in args, (
-        f"shortcut must target the TLS remote gateway route: {args}"
+    # Shortcut keeps the canonical local data/strategy directories and never
+    # forces --local or leaks tokens/secrets in argv; packaged auto-remote
+    # routing lives in vayren_remote_client::launch::resolve_launch_mode.
+    assert "--data-dir" in args and "--strategy-dir" in args, (
+        f"shortcut must preserve canonical --data-dir and --strategy-dir args: {args}"
     )
     assert "--local" not in args, "shortcut must not contain --local override"
+    low_args = args.lower()
+    assert "token" not in low_args and "secret" not in low_args, (
+        "shortcut args must never embed credentials"
+    )
 
 
 def test_production_build_remote_first_guard() -> None:
@@ -140,10 +143,16 @@ def test_production_build_remote_first_guard() -> None:
         "Makefile must wire `exe:` target to build_rust.py --package"
     )
 
-    # 4. Fail-closed assertion in vayren-shell main.rs
+    # 4. Fail-closed assertion in vayren-shell main.rs & launch.rs remote contract
     shell_main = (ROOT / "crates" / "vayren-shell" / "src" / "main.rs").read_text(encoding="utf-8")
     assert "PRODUCTION STARTUP ASSERTION FAILED" in shell_main, (
         "vayren-shell main.rs must guard packaged-remote against silent local fallback"
+    )
+    launch_rs = (ROOT / "crates" / "vayren-remote-client" / "src" / "launch.rs").read_text(
+        encoding="utf-8"
+    )
+    assert "if packaged_remote_default" in launch_rs and "LaunchMode::Remote" in launch_rs, (
+        "launch.rs must default packaged builds to LaunchMode::Remote regardless of --data-dir"
     )
 
 
@@ -151,8 +160,7 @@ def test_no_stale_deleted_refs_in_active_docs() -> None:
     offenders: list[str] = []
     for rel in ACTIVE_DOCS:
         path = ROOT / rel
-        if not path.is_file():
-            continue
+        assert path.is_file(), f"ACTIVE_DOCS lists missing file: {rel}"
         text = path.read_text(encoding="utf-8")
         for name in DELETED_NAMES:
             if name in text:

@@ -120,6 +120,7 @@ def test_pyright_include_covers_all_domains() -> None:
         "src/risk",
         "src/execution",
         "src/broker",
+        "src/remote",
         "tools",
     ]
     missing = [e for e in expected if e not in include]

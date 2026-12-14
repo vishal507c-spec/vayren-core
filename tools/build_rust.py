@@ -13,6 +13,7 @@ Fail-closed: any cargo failure exits nonzero with the log tail.
 from __future__ import annotations
 
 import argparse
+import os
 import platform
 import shutil
 import subprocess
@@ -113,6 +114,14 @@ def _failure_summary(output: str, limit: int = 40) -> list[str]:
     return hits[:limit]
 
 
+def cargo_env() -> dict[str, str]:
+    """Return environment enabling local `sccache` wrapper when installed and unset."""
+    env = os.environ.copy()
+    if "RUSTC_WRAPPER" not in env and shutil.which("sccache") is not None:
+        env["RUSTC_WRAPPER"] = "sccache"
+    return env
+
+
 def _run(argv: list[str]) -> int:
     print(f"+ {' '.join(argv)}", flush=True)
     # Stream live and decode as UTF-8 with replacement: cargo speaks UTF-8
@@ -122,6 +131,7 @@ def _run(argv: list[str]) -> int:
     proc = subprocess.Popen(
         argv,
         cwd=ROOT,
+        env=cargo_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

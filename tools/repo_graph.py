@@ -79,6 +79,7 @@ EXCLUDED_DIRS = {
     ".pytest_cache",
     ".ruff_cache",
     ".context_cache",
+    ".repo_index",
     ".forensics",
     "node_modules",
 }
@@ -155,6 +156,7 @@ DOMAIN_MODULE_MAP = {
     "risk": "src/risk",
     "execution": "src/execution",
     "broker": "src/broker",
+    "remote": "src/remote",
 }
 
 # Cap on the `unresolved` list carried in the artifact. Truncation is REPORTED,
@@ -663,6 +665,16 @@ def normalize_route_dep(raw: str, modules: list[str]) -> str | None:
 
 
 def build_graph() -> tuple[dict, list[dict]]:
+    graph, _meta, timing = _build_graph_impl(want_filemeta=False)
+    return graph, timing
+
+
+def build_graph_with_filemeta() -> tuple[dict, dict[str, dict], list[dict]]:
+    """Build derived graph + matching filemeta in a single parse pass."""
+    return _build_graph_impl(want_filemeta=True)
+
+
+def _build_graph_impl(*, want_filemeta: bool = False) -> tuple[dict, dict[str, dict], list[dict]]:
     started = time.perf_counter()
     unresolved = UnresolvedNotes(unresolved_cap())
 
@@ -830,6 +842,7 @@ def build_graph() -> tuple[dict, list[dict]]:
     py_alias_data: dict[str, dict] = {}
     py_local_data: dict[str, dict[str, str]] = {}
     py_imported_data: dict[str, list[str]] = {}
+    all_py_imported: dict[str, list[str]] = {}
     rs_texts: dict[str, str] = {}
     for record in files:
         relpath = record["path"]
@@ -842,11 +855,13 @@ def build_graph() -> tuple[dict, list[dict]]:
             found, local, alias_data, imported = _parse_python_analysis(relpath, text, unresolved)
             py_local_data[relpath] = local
             py_alias_data[relpath] = alias_data
+            if want_filemeta:
+                all_py_imported[relpath] = imported
             if not record["is_test"]:
                 py_imported_data[relpath] = imported
         elif relpath.endswith(".rs"):
             found = parse_rust_symbols(relpath, text.splitlines())
-            if not record["is_test"]:
+            if not record["is_test"] or want_filemeta:
                 rs_texts[relpath] = text
         else:
             found = parse_slint_symbols(relpath, text.splitlines())
@@ -1084,8 +1099,43 @@ def build_graph() -> tuple[dict, list[dict]]:
         "validators": validators,
         "unresolved": sorted(unresolved.record(), key=lambda u: (u["kind"], u["ref"])),
     }
+    filemeta: dict[str, dict] = {}
+    if want_filemeta:
+        dotted_by_file: dict[str, set[str]] = {}
+        for symbol in symbols:
+            dotted_by_file.setdefault(symbol["file"], set()).add(symbol["dotted"])
+        for record in files:
+            relpath = record["path"]
+            alias_targets: list[str] = []
+            imports: list[str] = []
+            if relpath.endswith(".py"):
+                if relpath in py_alias_data:
+                    alias_targets = sorted(set(py_alias_data[relpath]["aliases"].values()))
+                imp_set: set[str] = set()
+                for mod_name in all_py_imported.get(relpath, ()):
+                    target = _actual_module_cached(mod_name, modules_key)
+                    if target:
+                        imp_set.add(target)
+                imports = sorted(imp_set)
+            elif relpath.endswith(".rs"):
+                imp_set = set()
+                for line in rs_texts.get(relpath, "").splitlines():
+                    match = RS_USE_RE.match(line)
+                    if match:
+                        target = f"crates/{match.group(1).replace('_', '-')}"
+                        if target in modules:
+                            imp_set.add(target)
+                imports = sorted(imp_set)
+            filemeta[relpath] = {
+                "module": record["module"],
+                "is_test": record["is_test"],
+                "dotted": sorted(dotted_by_file.get(relpath, ())),
+                "alias_targets": alias_targets,
+                "imports": imports,
+            }
+
     elapsed_ms = (time.perf_counter() - started) * 1000.0
-    return graph, [{"kind": "build", "elapsed_ms": round(elapsed_ms, 1)}]
+    return graph, filemeta, [{"kind": "build", "elapsed_ms": round(elapsed_ms, 1)}]
 
 
 def owning_parent_module(module_id: str, modules: list[str]) -> str | None:
@@ -1096,7 +1146,14 @@ def owning_parent_module(module_id: str, modules: list[str]) -> str | None:
 def write_graph(graph: dict, path: Path | None = None) -> int:
     path = path or GRAPH_PATH
     text = json.dumps(graph, indent=2, sort_keys=True) + "\n"
-    path.write_text(text, encoding="utf-8", newline="\n")
+    newline = "\n"
+    if path.is_file():
+        try:
+            if b"\r\n" in path.read_bytes():
+                newline = "\r\n"
+        except OSError:
+            pass
+    path.write_text(text, encoding="utf-8", newline=newline)
     return len(text.encode("utf-8"))
 
 
@@ -1276,16 +1333,28 @@ def main(argv: list[str] | None = None) -> int:
         if not args.name:
             print("REPO_GRAPH FAIL: --name is required with --query", file=sys.stderr)
             return 1
+        result = None
+        sqlite_used = False
         try:
-            graph = load_graph()
-        except (OSError, ValueError, GraphError) as exc:
-            print(f"REPO_GRAPH FAIL: {exc}", file=sys.stderr)
-            return 1
-        try:
-            result = run_query(graph, args.query, args.name)
-        except GraphError as exc:
-            print(f"REPO_GRAPH FAIL: {exc}", file=sys.stderr)
-            return 1
+            import repo_index as _repo_index
+
+            sqlite_res = _repo_index.query_sqlite(args.query, args.name)
+            if sqlite_res is not _repo_index._SQLITE_MISS:
+                result = sqlite_res
+                sqlite_used = True
+        except Exception:  # noqa: BLE001 - fall back to authoritative JSON graph cleanly
+            sqlite_used = False
+        if not sqlite_used:
+            try:
+                graph = load_graph()
+            except (OSError, ValueError, GraphError) as exc:
+                print(f"REPO_GRAPH FAIL: {exc}", file=sys.stderr)
+                return 1
+            try:
+                result = run_query(graph, args.query, args.name)
+            except GraphError as exc:
+                print(f"REPO_GRAPH FAIL: {exc}", file=sys.stderr)
+                return 1
         if result is None or result == []:
             print(json.dumps({"status": "UNKNOWN", "query": args.query, "name": args.name}))
             return 2

@@ -298,3 +298,72 @@ def test_main_never_launches_tests_when_build_fails(
     launches = _record_launches(monkeypatch)
     assert run_tests.main(["--lean"]) == 1
     assert launches == []
+
+
+def test_core_only_freshness_ignores_unrelated_view_crates_and_supports_only_flag(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_tree(_fake_root, fresh=True)
+    # Editing an unrelated UI crate must keep core_only=True fresh while lean=True invalidates.
+    ui_file = _fake_root / "crates" / "vayren-market-view" / "ui" / "market_host.slint"
+    ui_file.parent.mkdir(parents=True, exist_ok=True)
+    ui_file.write_text("export component MarketHost {}\n", encoding="utf-8")
+    assert run_tests.native_fresh(core_only=True) is True
+    assert run_tests.native_fresh(lean=True) is False
+
+    # Editing crates/vayren-core invalidates core_only=True immediately.
+    core_file = _fake_root / "crates" / "vayren-core" / "src" / "lib.rs"
+    core_file.write_text("pub fn changed() -> u32 { 1 }\n", encoding="utf-8")
+    assert run_tests.native_fresh(core_only=True) is False
+
+    # Verify --only filters PARTS without dropping guard checks.
+    _make_tree(_fake_root, fresh=True)
+    expected = run_tests._expected_artifact(core_only=True)
+    monkeypatch.setattr(run_tests, "_resolve_library", lambda: expected)
+    monkeypatch.delenv("VAYREN_NATIVE_LIB", raising=False)
+    assert run_tests.main(["--verify-core-only"]) == 0
+    steps = run_tests._build_steps(["src/core/tests"], safe_parallel=False)
+    assert [s[0] for s in steps] == ["src/core/tests"]
+
+
+def test_remote_latency_runs_isolated_after_wave2_parallel_steps(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_tree(_fake_root, fresh=True)
+    rem_lat = _fake_root / "src" / "remote" / "tests" / "test_snapshot_wedge_repro.py"
+    rem_lat.parent.mkdir(parents=True, exist_ok=True)
+    rem_lat.write_text("def test_ok(): pass\n", encoding="utf-8")
+    rem_par = _fake_root / "src" / "remote" / "tests" / "test_protocol.py"
+    rem_par.write_text("def test_ok(): pass\n", encoding="utf-8")
+    brk = _fake_root / "src" / "broker" / "tests" / "test_registry.py"
+    brk.parent.mkdir(parents=True, exist_ok=True)
+    brk.write_text("def test_ok(): pass\n", encoding="utf-8")
+
+    expected = run_tests._expected_artifact(lean=True)
+    monkeypatch.setattr(run_tests, "_resolve_library", lambda: expected)
+    monkeypatch.setattr(run_tests, "ensure_native", lambda *_a, **_k: 0)
+    monkeypatch.delenv("VAYREN_NATIVE_LIB", raising=False)
+
+    order: list[tuple[str, ...]] = []
+    orig_run = run_tests.subprocess.run
+
+    class _FakeProc:
+        returncode = 0
+        stdout = ""
+
+    def _recording(cmd: list[str], **kwargs: object) -> object:
+        if len(cmd) >= 3 and cmd[1:3] == ["-m", "pytest"]:
+            order.append(tuple(cmd))
+            return _FakeProc()
+        return orig_run(cmd, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(run_tests.subprocess, "run", _recording)
+    assert (
+        run_tests.main(
+            ["--lean", "--safe-parallel", "--only", "src/broker/tests", "src/remote/tests"]
+        )
+        == 0
+    )
+    assert len(order) == 3
+    assert "test_snapshot_wedge_repro.py" in " ".join(order[-1])
+    assert "-n" not in order[-1]

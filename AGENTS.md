@@ -6,23 +6,16 @@
 **Owns:** AI workflow, coding standards, naming, forbidden, validation. **Not owns:** Language ownership → `AI_ENTRY.md` §1 (machine: `docs/ownership_policy.json`); detailed boundaries/events/contracts/state → `docs/architecture.md`, `module_contracts.md`, `event_catalog.md`, `ai_memory.md`.
 **When to read:** ALWAYS first, before any code change. **Related:** `AI_ENTRY.md` (entry + language map), `docs/` (contracts/state).
 
-## Pehle Padho, Phir Code Karo
+## Localized Fast Start (Pehle Read Overhead Band Karo)
 
-Ye repository ka **Brain** `docs/` folder mein hai. AI agent ko code chhune se pehle ye sab padhna **zaroori** hai:
+**Localized task (file ya module known):** Turn 1 mein **SEEDHA sirf target + test file slices padho** — `AI_ENTRY.md`, `docs/ownership_policy.json`, `docs/architecture.md`, `module_contracts.md`, ya `Makefile` mat padho. Quick ownership map:
+- Python-owned (`PYTHON`): `src/strategy/`, `src/broker/`, `src/core/ai/`, `src/data/provider/`, `src/app/`, `src/remote/`, `src/execution/adaptive/`
+- Rust+Slint (`RUST`/`SLINT`): `crates/*`, `*.slint`, plus bridge-only `src/data/settings.py`, `src/market/`, `src/backtest/`, `src/risk/`, `src/execution/` (non-adaptive)
+- Tests (`TEST`): `*/tests/`
 
-| File | Isme kya hai |
-|---|---|
-| `AI_ENTRY.md` §1 (repo root) | **SABSE UPAR** — Rust/Python/Slint ownership, fixed rules (har decision par lagega) |
-| `architecture.md` | Module map, layers, event flow, future modules |
-| `event_catalog.md` | Events + owner + payload |
-| `module_contracts.md` | Har module ka public API + SQLite schema |
-| `ai_memory.md` | Abhi kya state hai, kya baaki hai |
+Jab files unknown hon tabhi ONE call `python tools/context_engine.py --task "<task>" --brief` chalao (`<0.4s` route + ownership + tails). Full `AI_ENTRY.md`/`docs/*` sirf cross-layer architecture design ke liye padho.
 
-> `AI_ENTRY.md` §1 language ownership ka single source hai — Rust→Core/Perf, Python→Strategy/AI, Rust+Slint→UI. Naya code wahi se decide karo. Ownership duplicate mat karo, reference karo.
->
-> **FAST PATH (default):** `AI_ENTRY.md` se route mil jaye to poora `docs/` har task par mat padho — entry jahan bheje (module + contract + policy), wahi padho. Neeche wali table full-reference list hai, har-task checklist nahi.
-
-Code badalne ke baad `ai_memory.md` update karo.
+Behavioral/architectural milestones par hi `docs/ai_memory.md` update karo (ordinary localized fixes par skip karo).
 
 **Standards (consolidated):** Legacy `project_rules`/`coding_standards`/`naming_conventions`/`roadmap` docs → ye file + `docs/architecture.md` mein merge ho chuke hain. Detail neeche.
 
@@ -122,21 +115,14 @@ TODO/FIXME / dead code / mock logic / sample trading logic  ❌
 
 **One Module = One Responsibility:** Naya kaam → naya module (`05_strategy`...), purana expand nahi. Trading logic chart mein nahi, market sirf store, chart sirf dikhata hai. Har public class ka ek clear kaam + docstring.
 
-## Workflow — 10x Fast Speed Protocol
+## Workflow — 3–6 Turn Direct Execution Protocol
 
 ```
-□ 1. Fast Routing (1s): `python tools/route.py --task "<task>"` — poore docs padhne ki zaroorat nahi
-□ 2. Targeted Ingestion: Sirf required slice padho (StartLine/EndLine, max 50-100 lines)
-□ 3. Target Language decide karo (AI_ENTRY.md §1) → naya code target mein, directly related slice migrate
-□ 4. Surgical Edit: Single contiguous block, 5-20 lines, zero whole-file rewrites
-□ 5. Sub-Second Validation (Fast Inner Loop — har edit par):
-     - Python: `pytest <touched-module>/tests -q` (<1s) + `ruff check <file>` (30ms)
-     - Rust: `cargo check -p <crate>` (0.17s) — edit time par heavy cargo build nahi
-     - Automated Impact: `python tools/benchmark.py impact --run` (<2s)
-□ 6. Coding-time forensics: `python tools/forensics/__main__.py mark --phase PHASE --action ...`
-□ 7. Full Gate (Run ONCE at task finish): `make check` (105s) — har edit par nahi, sirf task end par
-□ 8. Task end par LAST command: `python tools/forensics/__main__.py report --name "..."`
-□ 9. docs/ai_memory.md update karo
+□ 1. One-Shot Context (Turn 1): Target + test slices seedha padho (`Read` / `read_file`), ya file unknown ho to `python tools/context_engine.py --task "<task>" --brief`. Chhote localized tasks par `update_focus`/`update_steps` calls skip karo.
+□ 2. Direct Parallel Edit (Turn 2): Target + test edits saath mein lagao; PEP8/ruff formatting match karo (top-level defs ke beech 2 blank lines, double quotes, sorted imports, <=100 cols) taaki first pass green ho.
+□ 3. Single Verification Command (Turn 3): `python tools/benchmark.py impact --run` (ya `make fast`) — ye auto `docs/repo_graph.json` sync + ruff + pyright + scoped governance + DLL freshness + tests + safety escalation + Slint UI check karta hai.
+□ 4. Finish Cleanly (No Redundant Ceremony): `impact --run` PASS dikhaye toh uske baad extra `git status`, `git diff`, file re-reads, `ruff`, `pyright`, `pytest`, ya `forensics` mat chalao.
+□ 5. Full `make check` (`python tools/gate_guard.py --run-check`) SIRF Level 4 (`full gate required: True`) config/build changes, public-API/cross-layer merges, release, deploy, ya `main` merge par chalao.
 ```
 
 ## Language & Migration — Ownership Reference (Invisible Feature-Driven)
@@ -173,11 +159,11 @@ Migration rules sirf instructions nahi — `make check` / CI mein **hard gate** 
 
 ## Auto Fast-Gate Rule (har edit par, bina poochhe)
 
-- Har code/config edit ke turant baad sirf judi validation chalao: `make fast` (Windows par na ho to `python tools/benchmark.py impact --run`). Agar fail ho to usi edit mein fix karo, aage mat badho.
-- Full `make check` sirf task ke end par chalao (upar wala rule), har edit par nahi.
+- Har code/config edit ke turant baad sirf judi validation chalao: `make fast` (Windows par na ho to `python tools/benchmark.py impact --run`). Ordinary localized tasks mein yehi final task verification hai (strategy/risk/execution/broker/core changes par safety regression automatically escalate hoti hai).
+- Full `make check` sirf mandatory triggers par chalao: Level 4 root config/build changes (`full gate required: True`), cross-layer/public-API changes, release (`tools/release.py`), EC2 deploy, ya `main` branch merge (`verify_gate`). Har localized task par `make check` mat chalao.
 - Jo test flaky ho (timing/socket wala, jaise `test_auth_timeout_closes_quiet_client`) use gate ka blocker mat maano; alag se report karo.
 - Shared/tracked files par gate tests live tree ko badal sakte hain; gate ke beech koi commit/edit mat karo, warna result hil jata hai.
-- Kaam khatam hone par `docs/ai_memory.md` update karo, aur ek line mein batao gate kitne se kitne mein chala.
+- Behavioral/architectural milestones par hi `docs/ai_memory.md` update karo, aur ek line mein gate timing batao.
 
 ## Commit Style
 
@@ -231,7 +217,7 @@ Public API badla → README update karo, tests saath mein, `make check` pass kiy
 | `make dev` | Charting app kholo (`python -m app`) |
 | `make fast` | **Fast Inner Loop:** Sirf changed files test & lint karo (<2s, 100x speedup) |
 | `make check-fast` | Fast lint, cargo check & governance without full gate |
-| `make check` | Poora verification gate (sirf task finish par) |
+| `make check` | Poora verification gate (sirf Level 4/public-API/release/deploy/main merge par) |
 | `make format` | Formatting auto-fix |
 
 > Windows note: Repository tooling uses GNU Make. Agar GNU Make installed nahi hai (`winget install ezwinports.make` ya `choco install make`), toh direct command run karo (`python tools/benchmark.py impact --run` for `fast`, etc.).

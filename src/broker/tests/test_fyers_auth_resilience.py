@@ -22,6 +22,7 @@ Covers all 16 mission-critical failure, recovery, and regression scenarios:
 from __future__ import annotations
 
 import socket
+import time
 import urllib.error
 from typing import Any
 from unittest.mock import MagicMock
@@ -328,7 +329,7 @@ def test_process_crash_recovery_resets_in_progress_state(tmp_path: Any) -> None:
     manager._states["fyers"]["status"] = BrokerStatus.AUTHENTICATING
 
     # Watchdog timeout test
-    manager._auth_started_at["fyers"] = 0.0  # long ago
+    manager._auth_started_at["fyers"] = time.monotonic() - manager.AUTH_TIMEOUT_S - 1.0
     manager._check_auth_timeout("fyers")
     assert manager.state("fyers")["status"] == BrokerStatus.ERROR
     assert "timed out after 30s" in manager.state("fyers")["reason"]
@@ -478,7 +479,7 @@ def test_auth_timeout_bumps_generation_and_blocks_late_activate(tmp_path: Any) -
     manager._set_status("fyers", BrokerStatus.CONFIGURING, "verifying account…")
     assert manager._auth_started_at["fyers"] == first_started
 
-    manager._auth_started_at["fyers"] = 0.0
+    manager._auth_started_at["fyers"] = time.monotonic() - manager.AUTH_TIMEOUT_S - 1.0
     manager._check_auth_timeout("fyers")
     assert manager.state("fyers")["status"] == BrokerStatus.ERROR
     assert manager._generation("fyers") == 3

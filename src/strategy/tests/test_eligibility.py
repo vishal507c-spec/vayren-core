@@ -9,6 +9,7 @@ order submission).
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -550,108 +551,13 @@ def test_34_engine_never_submits_orders() -> None:
 # ── 35-40: regression (existing suites stay green) ─────────────────
 
 
-def test_35_phase1_suite_passes() -> None:
-    import subprocess
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "src/strategy/tests/test_universe.py",
-            "src/app/tests/test_strategy_universe_phase1.py",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
-    assert result.returncode == 0, result.stdout[-2000:]
+def _included_suites() -> set[str]:
+    """Suites already executing in the outer orchestrator (avoid nested duplicate runs)."""
+    raw = os.environ.get("VAYREN_INCLUDED_SUITES", "")
+    return {part.strip().replace("\\", "/").rstrip("/") for part in raw.split(",") if part.strip()}
 
 
-def test_36_phase2_suite_passes() -> None:
-    import subprocess
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "src/strategy/tests/test_instruments.py",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
-    assert result.returncode == 0, result.stdout[-2000:]
-
-
-def test_37_phase3_suite_passes() -> None:
-    import subprocess
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "src/strategy/tests/test_provider_mapping.py",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
-    assert result.returncode == 0, result.stdout[-2000:]
-
-
-def test_38_phase4_suite_passes() -> None:
-    import subprocess
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "src/strategy/tests/test_market_data_router.py",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
-    assert result.returncode == 0, result.stdout[-2000:]
-
-
-def test_39_phase5_suite_passes() -> None:
-    import subprocess
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "src/strategy/tests/test_execution_router.py",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ],
-        capture_output=True,
-        text=True,
-        cwd=ROOT,
-    )
-    assert result.returncode == 0, result.stdout[-2000:]
-
-
-def test_40_execution_risk_suites_pass() -> None:
+def _run_subprocess_suite(targets: list[str], *, xdist: bool = False) -> None:
     import importlib.util
     import subprocess
 
@@ -659,16 +565,62 @@ def test_40_execution_risk_suites_pass() -> None:
         sys.executable,
         "-m",
         "pytest",
-        "src/execution/tests",
-        "src/risk/tests",
+        *targets,
         "-q",
         "-p",
         "no:cacheprovider",
     ]
-    if importlib.util.find_spec("xdist") is not None:
+    if xdist and importlib.util.find_spec("xdist") is not None:
         cmd.extend(["-n", "auto", "--dist", "loadfile"])
     result = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     assert result.returncode == 0, result.stdout[-2000:]
+
+
+def test_35_phase1_suite_passes() -> None:
+    inc = _included_suites()
+    needed = [
+        t
+        for t in (
+            "src/strategy/tests/test_universe.py",
+            "src/app/tests/test_strategy_universe_phase1.py",
+        )
+        if not any(t == s or t.startswith(s + "/") for s in inc)
+    ]
+    if not needed:
+        pytest.skip("covered in outer test run (VAYREN_INCLUDED_SUITES)")
+    _run_subprocess_suite(needed)
+
+
+def test_36_phase2_suite_passes() -> None:
+    if "src/strategy/tests" in _included_suites():
+        pytest.skip("covered in outer src/strategy/tests run")
+    _run_subprocess_suite(["src/strategy/tests/test_instruments.py"])
+
+
+def test_37_phase3_suite_passes() -> None:
+    if "src/strategy/tests" in _included_suites():
+        pytest.skip("covered in outer src/strategy/tests run")
+    _run_subprocess_suite(["src/strategy/tests/test_provider_mapping.py"])
+
+
+def test_38_phase4_suite_passes() -> None:
+    if "src/strategy/tests" in _included_suites():
+        pytest.skip("covered in outer src/strategy/tests run")
+    _run_subprocess_suite(["src/strategy/tests/test_market_data_router.py"])
+
+
+def test_39_phase5_suite_passes() -> None:
+    if "src/strategy/tests" in _included_suites():
+        pytest.skip("covered in outer src/strategy/tests run")
+    _run_subprocess_suite(["src/strategy/tests/test_execution_router.py"])
+
+
+def test_40_execution_risk_suites_pass() -> None:
+    inc = _included_suites()
+    needed = [t for t in ("src/execution/tests", "src/risk/tests") if t not in inc]
+    if not needed:
+        pytest.skip("covered in outer test run (VAYREN_INCLUDED_SUITES)")
+    _run_subprocess_suite(needed, xdist=True)
 
 
 # ── §29 architecture proofs ────────────────────────────────────────

@@ -50,19 +50,28 @@ GOVERNANCE_COMMANDS = [
     "python tools/validate_architecture_gate.py",
     "python tools/validate_authority.py",
     "python tools/validate_routes.py",
+    "python tools/validate_repo_graph.py",
     "python tools/context_engine.py --check",
 ]
 
 L5_COMMANDS = [
     "ruff check .",
     "ruff format --check .",
-    "pyright",
+    "pyright --threads",
+    "pytest src/core/tests -q",
     "pytest src/data/tests -q",
+    "pytest src/market/tests -q",
+    "pytest src/strategy/tests -q",
+    "pytest src/backtest/tests -q",
+    "pytest src/risk/tests -q",
+    "pytest src/execution/tests -q",
     "pytest src/broker/tests -q",
+    "pytest src/remote/tests -q",
+    "pytest src/app/tests -q",
     "pytest tools/forensics/tests -q",
     "pytest tools/tests -q",
     *GOVERNANCE_COMMANDS,
-    "cargo test -p vayren-core --lib",
+    "cargo test --workspace --lib",
 ]
 
 # Python-only full baseline for incremental≡full comparison. Sound because a
@@ -666,14 +675,21 @@ def _relevant_files(command: str, graph: dict) -> list[str]:
         rust_files = [
             p.relative_to(ROOT).as_posix()
             for p in sorted((ROOT / "crates").rglob("*"))
-            if p.is_file() and p.suffix in (".rs", ".toml", ".lock")
+            if p.is_file() and p.suffix in (".rs", ".slint", ".toml", ".lock")
         ]
-        return rust_files
+        for root_cfg in ("Cargo.toml", "Cargo.lock", ".cargo/config.toml"):
+            if (ROOT / root_cfg).is_file():
+                rust_files.append(root_cfg)
+        return sorted(set(rust_files))
     if command.startswith(("ruff ", "pyright ")):
         targets = [p for p in parts[1:] if not p.startswith("-") and p != "--check"]
         if not targets or targets == ["."]:
             return ["MANIFEST_SHA"]
-        return sorted(t for t in targets if (ROOT / t).is_file()) + ["pyproject.toml"]
+        existing = [t for t in targets if (ROOT / t).is_file()]
+        if command.startswith("pyright "):
+            closure = _transitive_closure(existing, graph)
+            return sorted(closure | set(existing)) + ["pyproject.toml"]
+        return sorted(existing) + ["pyproject.toml"]
     if command.startswith(("python tools/", "python scripts/")):
         # Governance validators scan the whole tree: the whole-tree digest
         # (precomputed index manifest sha) is the relevant pin.
@@ -735,28 +751,50 @@ def _command_validator_files(command: str) -> list[str]:
     return []
 
 
-def _live_tree_digest() -> str:
-    """Whole-tree content digest over indexed sources (live bytes, no refresh needed).
+_LIVE_SHA_CACHE: dict[str, tuple[int, int, str]] = {}
 
-    Unlike the index manifest file (which lags the tree until refresh), this
-    reads current bytes, so source changes invalidate cache keys immediately.
-    """
+
+def _cached_sha(relpath: str) -> str:
+    path = ROOT / relpath
+    try:
+        st = path.stat()
+    except OSError:
+        _LIVE_SHA_CACHE.pop(relpath, None)
+        return "missing"
+    hit = _LIVE_SHA_CACHE.get(relpath)
+    if hit is not None and hit[0] == st.st_size and hit[1] == st.st_mtime_ns:
+        return hit[2]
+    sha = _sha_file(path) or "missing"
+    _LIVE_SHA_CACHE[relpath] = (st.st_size, st.st_mtime_ns, sha)
+    return sha
+
+
+def _live_tree_digest(graph: dict | None = None) -> str:
+    """Whole-tree content digest over indexed + new live files (stat-cached)."""
+    paths: set[str] = set()
     manifest = repo_index._read_json(repo_index.MANIFEST_FILE)
-    if not isinstance(manifest, dict) or not manifest:
+    if isinstance(manifest, dict) and manifest:
+        paths.update(manifest)
+    modules = [
+        m["id"] for m in (graph or {}).get("modules", []) if isinstance(m, dict) and "id" in m
+    ]
+    if modules:
+        paths.update(repo_index._manifest_paths(modules))
+    if not paths:
         try:
             return hashlib.sha256(repo_index.MANIFEST_FILE.read_bytes()).hexdigest()
         except OSError:
             return "missing"
     digest = hashlib.sha256()
-    for relpath in sorted(manifest):
-        digest.update(f"{relpath}={_sha_file(ROOT / relpath) or 'missing'};".encode())
+    for relpath in sorted(paths):
+        digest.update(f"{relpath}={_cached_sha(relpath)};".encode())
     return digest.hexdigest()
 
 
 def build_cache_key(command: str, scope: dict, graph: dict) -> dict:
     """Correctness-safe key material (no timestamps anywhere in the key)."""
     relevant = _relevant_files(command, graph)
-    tree_digest = _live_tree_digest()
+    tree_digest = _live_tree_digest(graph)
     digest = hashlib.sha256()
     for relpath in relevant:
         if relpath == "MANIFEST_SHA":

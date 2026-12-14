@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import uuid
 from collections.abc import Iterator
@@ -24,9 +26,13 @@ pytestmark = pytest.mark.skipif(
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import ast_cache  # noqa: E402
+import context_packet  # noqa: E402
 import execute_surface  # noqa: E402
+import patch_surface  # noqa: E402
 import repo_graph  # noqa: E402
 import repo_index  # noqa: E402
+import route  # noqa: E402
 import validate_scope  # noqa: E402
 from validate_scope import (  # noqa: E402
     analyze_impact,
@@ -38,26 +44,12 @@ from validate_scope import (  # noqa: E402
 )
 
 ROOT = SCRIPTS_DIR.parent
+_REAL_ROOT = ROOT
 BROKER_TASK = "add validation to broker registry"
 
 # FULL for incremental≡full comparison: L5 minus cargo (Python-only changes
 # cannot affect Rust; cargo equivalence explicitly unmeasured — see report).
-FULL_PY = [
-    "ruff check .",
-    "ruff format --check .",
-    "pyright",
-    "pytest src/data/tests -q",
-    "pytest src/broker/tests -q",
-    "pytest tools/forensics/tests -q",
-    "pytest tools/tests -q",
-    "python tools/validate_structure.py",
-    "python tools/validate_imports.py",
-    "python tools/validate_language_ownership.py",
-    "python tools/validate_architecture_gate.py",
-    "python tools/validate_authority.py",
-    "python tools/validate_routes.py",
-    "python tools/context_engine.py --check",
-]
+FULL_PY = list(validate_scope.FULL_PY)
 
 
 class TreeEdit:
@@ -65,19 +57,24 @@ class TreeEdit:
 
     def __init__(self) -> None:
         self.originals: dict[str, bytes] = {}
+        self.stats: dict[str, tuple[int, int]] = {}
         self.created: list[str] = []
+
+    def _snapshot(self, relpath: str, path: Path) -> None:
+        if relpath not in self.originals:
+            st = path.stat()
+            self.stats[relpath] = (st.st_atime_ns, st.st_mtime_ns)
+            self.originals[relpath] = path.read_bytes()
 
     def modify(self, relpath: str, new_text: str) -> None:
         path = ROOT / relpath
-        if relpath not in self.originals:
-            self.originals[relpath] = path.read_bytes()
+        self._snapshot(relpath, path)
         ending = "\r\n" if b"\r\n" in self.originals[relpath] else "\n"
         path.write_text(new_text.replace("\n", ending), encoding="utf-8", newline="")
 
     def append(self, relpath: str, extra: str) -> None:
         path = ROOT / relpath
-        if relpath not in self.originals:
-            self.originals[relpath] = path.read_bytes()
+        self._snapshot(relpath, path)
         ending = "\r\n" if b"\r\n" in self.originals[relpath] else "\n"
         with open(path, "a", encoding="utf-8", newline="") as handle:
             handle.write(extra.replace("\n", ending))
@@ -93,10 +90,83 @@ class TreeEdit:
             (ROOT / relpath).unlink(missing_ok=True)
         self.created.clear()
         for relpath, content in self.originals.items():
-            (ROOT / relpath).write_bytes(content)
+            target = ROOT / relpath
+            target.write_bytes(content)
+            times = self.stats.get(relpath)
+            if times is not None:
+                os.utime(target, ns=times)
         for relpath, content in self.originals.items():
             assert (ROOT / relpath).read_bytes() == content, relpath
         self.originals.clear()
+        self.stats.clear()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _sandbox_repo(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Run all scope and live-mutation checks against an isolated temp repo."""
+    sb = tmp_path_factory.mktemp("scope_sandbox")
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=_REAL_ROOT, text=True).splitlines()
+    for rel in tracked:
+        src = _REAL_ROOT / rel
+        if src.is_file():
+            dst = sb / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    subprocess.run(["git", "init", "-q"], cwd=sb, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=sb, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=sb, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=sb, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "sandbox init"], cwd=sb, check=True)
+
+    real_idx = _REAL_ROOT / ".repo_index"
+    sb_idx = sb / ".repo_index"
+    if real_idx.is_dir():
+        shutil.copytree(
+            real_idx,
+            sb_idx,
+            ignore=shutil.ignore_patterns("lock", "validations", "packets", "exec"),
+        )
+
+    orig_load_routes = route.load_routes
+    routes_path = sb / "docs" / "task_routes.json"
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setitem(globals(), "ROOT", sb)
+        mp.setattr(ast_cache, "ROOT", sb)
+        mp.setattr(patch_surface, "ROOT", sb)
+        mp.setattr(route, "ROOT", sb)
+        mp.setattr(route, "ROUTES_FILE", routes_path)
+        mp.setattr(route, "load_routes", lambda path=routes_path: orig_load_routes(path))
+        mp.setattr(patch_surface, "load_routes", lambda path=routes_path: orig_load_routes(path))
+        mp.setattr(repo_graph, "ROOT", sb)
+        mp.setattr(repo_graph, "TOOLS_DIR", sb / "tools")
+        mp.setattr(repo_graph, "SCRIPTS_DIR", sb / "tools")
+        mp.setattr(repo_graph, "GRAPH_PATH", sb / "docs" / "repo_graph.json")
+        mp.setattr(repo_graph, "POLICY_PATH", sb / "docs" / "ownership_policy.json")
+        mp.setattr(repo_graph, "RETENTION_PATH", sb / "docs" / "language_retention.json")
+        mp.setattr(repo_graph, "ROUTES_PATH", routes_path)
+        mp.setattr(repo_graph, "CONTRACTS_PATH", sb / "docs" / "module_contracts.md")
+        mp.setattr(repo_index, "ROOT", sb)
+        mp.setattr(repo_index, "TOOLS_DIR", sb / "tools")
+        mp.setattr(repo_index, "SCRIPTS_DIR", sb / "tools")
+        mp.setattr(repo_index, "INDEX_DIR", sb_idx)
+        mp.setattr(repo_index, "STATE_FILE", sb_idx / "state.json")
+        mp.setattr(repo_index, "MANIFEST_FILE", sb_idx / "manifest.json")
+        mp.setattr(repo_index, "FILEMETA_FILE", sb_idx / "filemeta.json")
+        mp.setattr(repo_index, "LOOKUP_FILE", sb_idx / "lookup.pkl")
+        mp.setattr(repo_index, "LOCK_DIR", sb_idx / "lock")
+        mp.setattr(context_packet, "ROOT", sb)
+        mp.setattr(context_packet, "PACKET_CACHE_DIR", sb_idx / "packets")
+        mp.setattr(execute_surface, "ROOT", sb)
+        mp.setattr(execute_surface, "EXEC_DIR", sb_idx / "exec")
+        mp.setattr(validate_scope, "ROOT", sb)
+        mp.setattr(validate_scope, "TOOLS_DIR", sb / "tools")
+        mp.setattr(validate_scope, "VALID_DIR", sb_idx / "validations")
+        validate_scope._LIVE_SHA_CACHE.clear()
+        repo_index._invalidate_memos()
+        yield sb
+    validate_scope._LIVE_SHA_CACHE.clear()
+    repo_index._invalidate_memos()
 
 
 @pytest.fixture()

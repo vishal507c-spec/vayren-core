@@ -162,7 +162,10 @@ def _warm_payload() -> dict:
         raise PatchError(f"stale index, refresh failed: {exc}") from exc
 
 
-def _file_owners(graph: dict) -> dict[str, str]:
+def _file_owners(graph: dict, maps: dict | None = None) -> dict[str, str]:
+    cached = (maps or {}).get("file_owner")
+    if isinstance(cached, dict):
+        return cached
     return {f["path"]: f["owner"] for f in graph.get("files", [])}
 
 
@@ -190,7 +193,7 @@ def resolve_symbol_targets(payload: dict, name: str) -> list[dict]:
     hits = repo_index.query_with_maps(payload, "symbol", name)
     if not isinstance(hits, list) or not hits:
         raise PatchError(f"symbol not found in index: {name}")
-    owners = _file_owners(payload["graph"])
+    owners = _file_owners(payload["graph"], payload.get("maps"))
     return [_symbol_evidence(symbol, owners) for symbol in hits]
 
 
@@ -198,14 +201,25 @@ def resolve_file_targets(
     payload: dict, path: str, route_listed: set[str] | None = None
 ) -> list[dict]:
     """Exact file target: record must exist in the graph, else UNKNOWN."""
-    record = repo_graph.query_file(payload["graph"], path)
+    maps = payload.get("maps", {})
+    record = (maps.get("file_by_path") or {}).get(path) or repo_graph.query_file(
+        payload["graph"], path
+    )
     if record is None:
         raise PatchError(f"file not in index: {path}")
-    owners = _file_owners(payload["graph"])
-    symbols = sorted(
-        (s for s in payload["graph"].get("symbols", []) if s["file"] == path),
-        key=lambda s: (s["line"], s["qualified"]),
-    )
+    owners = _file_owners(payload["graph"], maps)
+    by_file = maps.get("by_file")
+    by_qual = maps.get("by_qual")
+    if isinstance(by_file, dict) and isinstance(by_qual, dict):
+        symbols = sorted(
+            (by_qual[q] for q in by_file.get(path, []) if q in by_qual),
+            key=lambda s: (s["line"], s["qualified"]),
+        )
+    else:
+        symbols = sorted(
+            (s for s in payload["graph"].get("symbols", []) if s["file"] == path),
+            key=lambda s: (s["line"], s["qualified"]),
+        )
     return [
         {
             "file": path,
@@ -220,7 +234,10 @@ def resolve_file_targets(
 
 def resolve_module_targets(payload: dict, module_id: str) -> list[dict]:
     """Module target: every non-test file with its symbols (bounded, sorted)."""
-    module = repo_graph.query_module(payload["graph"], module_id)
+    maps = payload.get("maps", {})
+    module = (maps.get("module_by_id") or {}).get(module_id) or repo_graph.query_module(
+        payload["graph"], module_id
+    )
     if module is None:
         raise PatchError(f"module not in index: {module_id}")
     return [
@@ -272,28 +289,41 @@ def resolve_route_targets(payload: dict, route: dict) -> tuple[list[dict], list[
 def build_impact(payload: dict, targets: list[dict], route: dict | None) -> dict:
     """Callers, deps, dependents, affected modules/interfaces from graph edges."""
     graph = payload["graph"]
+    maps = payload.get("maps", {})
     target_files = sorted({t["file"] for t in targets})
     target_modules = sorted({t["module"] for t in targets})
     caller_quails = sorted({c for t in targets for s in t["symbols"] for c in s["callers"]})
-    by_qual = {s["qualified"]: s for s in graph.get("symbols", [])}
+    by_qual = maps.get("by_qual")
+    if not isinstance(by_qual, dict):
+        by_qual = {s["qualified"]: s for s in graph.get("symbols", [])}
     caller_files = sorted({by_qual[q]["file"] for q in caller_quails if q in by_qual})
     caller_modules = sorted({by_qual[q]["module"] for q in caller_quails if q in by_qual})
+    mod_by_id = maps.get("module_by_id")
+    actual_deps_map = maps.get("actual_dependents_by_mod")
     dependencies: dict[str, list[str]] = {}
     dependents: dict[str, list[str]] = {}
     dependents_actual: dict[str, list[str]] = {}
     for mid in target_modules:
-        module = repo_graph.query_module(graph, mid)
+        module = (
+            mod_by_id.get(mid)
+            if isinstance(mod_by_id, dict)
+            else repo_graph.query_module(graph, mid)
+        )
         if module is None:
             continue
         dependencies[mid] = sorted(
             set(module.get("depends_on_declared", [])) | set(module.get("depends_on_actual", []))
         )
         dependents[mid] = sorted(module.get("depended_on_by", []))
-    actual_edges = {
-        (e["from"], e["to"]) for e in graph.get("dependencies", []) if e["kind"] == "actual"
-    }
-    for mid in target_modules:
-        dependents_actual[mid] = sorted({src for (src, dst) in actual_edges if dst == mid})
+    if isinstance(actual_deps_map, dict):
+        for mid in target_modules:
+            dependents_actual[mid] = list(actual_deps_map.get(mid, []))
+    else:
+        actual_edges = {
+            (e["from"], e["to"]) for e in graph.get("dependencies", []) if e["kind"] == "actual"
+        }
+        for mid in target_modules:
+            dependents_actual[mid] = sorted({src for (src, dst) in actual_edges if dst == mid})
     affected_modules = sorted(
         set(target_modules)
         | set(caller_modules)
@@ -322,19 +352,28 @@ def build_impact(payload: dict, targets: list[dict], route: dict | None) -> dict
 def build_tests(payload: dict, targets: list[dict], route: dict | None) -> dict:
     """Test resolution priority: symbol > file > module > route > validators."""
     graph = payload["graph"]
+    maps = payload.get("maps", {})
     direct = sorted({t for target in targets for s in target["symbols"] for t in s["tests"]})
     target_files = {t["file"] for t in targets}
-    file_tests = sorted(
-        {
-            test["path"]
-            for test in graph.get("tests", [])
-            if target_files & set(test.get("targets", []))
-        }
-    )
+    tests_by_target = maps.get("tests_by_target")
+    if isinstance(tests_by_target, dict):
+        file_tests = sorted({t["path"] for f in target_files for t in tests_by_target.get(f, [])})
+    else:
+        file_tests = sorted(
+            {
+                test["path"]
+                for test in graph.get("tests", [])
+                if target_files & set(test.get("targets", []))
+            }
+        )
     module_names = sorted({t["module"] for t in targets})
-    module_tests = sorted(
-        {test["path"] for test in graph.get("tests", []) if test.get("module") in module_names}
-    )
+    tests_by_mod = maps.get("tests_by_module")
+    if isinstance(tests_by_mod, dict):
+        module_tests = sorted({p for m in module_names for p in tests_by_mod.get(m, [])})
+    else:
+        module_tests = sorted(
+            {test["path"] for test in graph.get("tests", []) if test.get("module") in module_names}
+        )
     route_tests: dict = {"files": [], "command": None, "note": None}
     if route is not None:
         tests = route.get("tests", {})

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +11,22 @@ import pytest
 
 from app.services.candle_sync_service import sync_candles
 from data.candle_store import latest_candle
+
+
+def _patch_caller_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Capture `time.sleep` calls on the test thread only; background daemons still sleep."""
+    slept: list[float] = []
+    caller_tid = threading.get_ident()
+    real_sleep = time.sleep
+
+    def _guarded_sleep(seconds: float) -> None:
+        if threading.get_ident() == caller_tid:
+            slept.append(seconds)
+        else:
+            real_sleep(seconds)
+
+    monkeypatch.setattr("time.sleep", _guarded_sleep)
+    return slept
 
 
 class FakeAdapter:
@@ -141,8 +159,7 @@ def test_selection_falls_back_to_the_configured_venue(tmp_path: Path, broker_id:
 
 
 def test_rate_limit_retry_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    slept: list[float] = []
-    monkeypatch.setattr("time.sleep", slept.append)
+    slept = _patch_caller_sleep(monkeypatch)
 
     class RateLimitedAdapter:
         def __init__(self) -> None:
@@ -175,8 +192,7 @@ def test_rate_limit_retry_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 
 def test_rate_limit_retry_exhausted_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    slept: list[float] = []
-    monkeypatch.setattr("time.sleep", slept.append)
+    slept = _patch_caller_sleep(monkeypatch)
 
     class PersistentRateLimitAdapter:
         def __init__(self) -> None:
@@ -208,8 +224,7 @@ def test_rate_limit_retry_exhausted_fails(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_pacing_between_symbols(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    slept: list[float] = []
-    monkeypatch.setattr("time.sleep", slept.append)
+    slept = _patch_caller_sleep(monkeypatch)
 
     adapter = FakeAdapter({"KAYNES": _rows(), "ZEEL": _rows()})
     report = sync_candles(

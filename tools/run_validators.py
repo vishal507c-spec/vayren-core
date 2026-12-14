@@ -63,6 +63,7 @@ def _run_shared_batch(
     cache: ast_cache.AstCache,
     *,
     fail_fast: bool = False,
+    files: list[str] | None = None,
 ) -> list[ValidatorResult]:
     """Execute AST/scan-sharing validators cleanly on one GIL-free worker sequence."""
     out: list[ValidatorResult] = []
@@ -71,9 +72,10 @@ def _run_shared_batch(
         if name == "structure":
             rc, output = validate_structure.run()
         elif name == "imports":
-            rc, output = validate_imports.run([], cache=cache)
+            import_argv = ["--files", *files] if files is not None else []
+            rc, output = validate_imports.run(import_argv, cache=cache)
         elif name == "ownership":
-            rc, output = validate_language_ownership.run(cache=cache)
+            rc, output = validate_language_ownership.run(cache=cache, files=files)
         elif name == "authority":
             rc, output = validate_authority.run([], cache=cache)
         elif name == "routes":
@@ -119,6 +121,7 @@ def _run_one(
 
 
 _SHARED_GROUP_ORDER = ("structure", "ownership", "authority", "imports")
+_FAST_SHARED_ORDER = ("structure", "ownership", "imports")
 
 
 def _run_one_batch(name: str, args: tuple[str, ...]) -> list[ValidatorResult]:
@@ -129,18 +132,37 @@ def run_all(
     *,
     skip_graph: bool = False,
     include_scope_stats: bool = False,
+    fast_only: bool = False,
     fail_fast: bool = False,
     workers: int | None = None,
     cache: ast_cache.AstCache | None = None,
+    files: list[str] | None = None,
 ) -> tuple[bool, list[ValidatorResult]]:
     """Run validators in parallel; share one live AstCache across AST validators."""
+    shared_cache = cache if cache is not None else ast_cache.AstCache()
+    if fast_only:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            arch_fut = pool.submit(
+                _run_one_batch, "architecture", ("tools/validate_architecture_gate.py",)
+            )
+            ast_fut = pool.submit(
+                _run_shared_batch,
+                list(_FAST_SHARED_ORDER),
+                shared_cache,
+                fail_fast=fail_fast,
+                files=files,
+            )
+            fast_results: list[ValidatorResult] = []
+            for fut in (ast_fut, arch_fut):
+                fast_results.extend(fut.result())
+            fast_ok = all(r.returncode == 0 for r in fast_results)
+            return fast_ok, sorted(fast_results, key=lambda r: r.name)
     specs: list[tuple[str, tuple[str, ...]]] = [
         (name, cmd) for name, cmd in VALIDATOR_COMMANDS if not (skip_graph and name == "repo_graph")
     ]
     if include_scope_stats:
         specs.append(("scope_stats", ("tools/validate_scope.py", "--stats")))
 
-    shared_cache = cache if cache is not None else ast_cache.AstCache()
     shared_set = set(_SHARED_GROUP_ORDER)
     in_proc_names = [name for name in _SHARED_GROUP_ORDER if any(s[0] == name for s in specs)]
     has_routes = any(s[0] == "routes" for s in specs)
@@ -191,6 +213,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Also run tools/validate_scope.py --stats (matches CI validators job).",
     )
     parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Run fast in-process governance subset (structure, ownership, imports, architecture).",
+    )
+    parser.add_argument(
+        "--files",
+        nargs="*",
+        default=None,
+        help="Scope --fast ownership/import checks to explicit files (O(changed) at 10M LOC).",
+    )
+    parser.add_argument(
         "--fail-fast",
         action="store_true",
         help="Stop early and surface the first validator failure.",
@@ -202,8 +235,10 @@ def main(argv: list[str] | None = None) -> int:
     ok, results = run_all(
         skip_graph=args.skip_graph,
         include_scope_stats=args.include_scope_stats,
+        fast_only=args.fast,
         fail_fast=args.fail_fast,
         workers=args.workers or None,
+        files=args.files,
     )
     wall = time.perf_counter() - t0
 

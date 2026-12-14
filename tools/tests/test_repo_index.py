@@ -248,9 +248,9 @@ def test_warm_lookup_matches_graph_queries(sb: Path) -> None:
         ("tests", "09_broker/broker"),
         ("contract", "05_strategy/strategy"),
     ]:
-        assert repo_index.query_with_maps(payload, kind, name) == repo_graph.run_query(
-            payload["graph"], kind, name
-        )
+        expected = repo_graph.run_query(payload["graph"], kind, name)
+        assert repo_index.query_with_maps(payload, kind, name) == expected
+        assert repo_index.query_sqlite(kind, name) == expected
     assert repo_index.query_with_maps(payload, "owner", "R_STRATEGY") is not None
     assert repo_index.query_with_maps(payload, "symbol", "BrokerRegistry") != []
 

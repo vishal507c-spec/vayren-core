@@ -41,6 +41,28 @@ incremental = true
 [profile.dev.build-override]
 opt-level = 2
 
+# Parallelize codegen of large Slint-generated UI crates during dev & test builds.
+[profile.dev.package.vayren-shell]
+codegen-units = 256
+
+[profile.dev.package.vayren-live-view]
+codegen-units = 256
+
+[profile.dev.package.vayren-market-view]
+codegen-units = 256
+
+[profile.dev.package.vayren-portfolio-view]
+codegen-units = 256
+
+[profile.dev.package.vayren-research-view]
+codegen-units = 256
+
+[profile.dev.package.vayren-strategy-lab-view]
+codegen-units = 256
+
+[profile.dev.package.vayren-system-view]
+codegen-units = 256
+
 [profile.test]
 debug = 0
 incremental = true
@@ -48,6 +70,27 @@ incremental = true
 # Build scripts (including Slint compiler) and proc macros run optimized in test
 [profile.test.build-override]
 opt-level = 2
+
+[profile.test.package.vayren-shell]
+codegen-units = 256
+
+[profile.test.package.vayren-live-view]
+codegen-units = 256
+
+[profile.test.package.vayren-market-view]
+codegen-units = 256
+
+[profile.test.package.vayren-portfolio-view]
+codegen-units = 256
+
+[profile.test.package.vayren-research-view]
+codegen-units = 256
+
+[profile.test.package.vayren-strategy-lab-view]
+codegen-units = 256
+
+[profile.test.package.vayren-system-view]
+codegen-units = 256
 
 [profile.release]
 opt-level = 3

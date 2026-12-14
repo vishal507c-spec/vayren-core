@@ -541,6 +541,234 @@ def execution_plan(packet: dict, modify: list[str]) -> dict:
     }
 
 
+def _brief_tail(path: Path, max_lines: int = 24) -> list[str]:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    start = max(0, len(lines) - max_lines)
+    return [f"{n + 1}: {lines[n]}" for n in range(start, len(lines))]
+
+
+def _ownership_verdict(paths: list[str], root: Path = ROOT) -> str:
+    """Resolve compact language/retention status directly from policy + retention JSON."""
+    try:
+        policy = json.loads((root / "docs" / "ownership_policy.json").read_text(encoding="utf-8"))
+        retention = json.loads(
+            (root / "docs" / "language_retention.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return "UNKNOWN (policy unreadable)"
+    rules = [r for r in policy.get("rules", []) if isinstance(r, dict)]
+    rfiles = retention.get("files", {}) if isinstance(retention, dict) else {}
+    verdicts: list[str] = []
+    for rel in paths[:3]:
+        lang = "UNMAPPED"
+        for rule in rules:
+            prefixes = rule.get("directory_prefixes", [])
+            excl = rule.get("excluded_subpaths", [])
+            if any(rel == p.rstrip("/") or rel.startswith(p) for p in prefixes) and not any(
+                rel == s.rstrip("/") or rel.startswith(s) for s in excl
+            ):
+                lang = str(rule.get("required_language") or rule.get("language", "?"))
+                break
+        state = (
+            rfiles.get(rel, {}).get("state", "NONE")
+            if isinstance(rfiles.get(rel), dict)
+            else "NONE"
+        )
+        verdicts.append(f"{rel}={lang}(retention:{state})")
+    return ", ".join(verdicts) or "OK"
+
+
+def _resolve_test_targets(route: dict, primary_files: list[str], root: Path = ROOT) -> list[str]:
+    """Return concrete test file paths for a route cleanly without discovery."""
+    found: list[str] = []
+    tests_meta = route.get("tests", {})
+    cmd = str(tests_meta.get("command", ""))
+    for token in cmd.split():
+        norm = token.replace("\\", "/").strip(",;")
+        if "test_" in norm and norm.endswith(".py") and (root / norm).is_file():
+            if norm not in found:
+                found.append(norm)
+        elif norm.endswith("/tests") and (root / norm).is_dir():
+            for p in sorted((root / norm).glob("test_*.py"))[:3]:
+                rel = p.relative_to(root).as_posix()
+                if rel not in found:
+                    found.append(rel)
+    if not found and primary_files:
+        parts = primary_files[0].split("/")
+        if len(parts) >= 2:
+            tdir = root / parts[0] / parts[1] / "tests"
+            if tdir.is_dir():
+                exact = tdir / f"test_{Path(primary_files[0]).stem}.py"
+                if exact.is_file():
+                    found.append(exact.relative_to(root).as_posix())
+                for p in sorted(tdir.glob("test_*.py")):
+                    rel = p.relative_to(root).as_posix()
+                    if rel not in found:
+                        found.append(rel)
+                    if len(found) >= 3:
+                        break
+    return found[:4]
+
+
+def _fallback_brief_route(task: str, routes: list[dict]) -> dict | None:
+    """Resolve normalized key/path or multi-token alias overlap for --brief only."""
+    norm_tokens = re.findall(r"[a-z0-9]+", task.lower())
+    if not norm_tokens:
+        return None
+    norm_key = "-".join(norm_tokens)
+    norm_space = " ".join(norm_tokens)
+    for route in routes:
+        if str(route.get("key", "")).lower() == norm_key:
+            return route
+        if any(
+            " ".join(re.findall(r"[a-z0-9]+", str(a).lower())) == norm_space
+            for a in route.get("aliases", [])
+        ):
+            return route
+    low_task = task.lower().replace("\\", "/")
+    for route in routes:
+        for rel in route.get("primary_files", []):
+            if str(rel).lower() in low_task:
+                return route
+    stop = {
+        "add",
+        "fix",
+        "update",
+        "the",
+        "a",
+        "an",
+        "in",
+        "for",
+        "to",
+        "of",
+        "on",
+        "with",
+        "helper",
+        "test",
+        "tests",
+    }
+    task_set = {t for t in norm_tokens if len(t) >= 3 and t not in stop}
+    if len(task_set) < 2:
+        return None
+    best: dict | None = None
+    best_score = (0, 0)
+    for idx, route in enumerate(routes):
+        bag_text = " ".join(
+            [
+                str(route.get("key", "")),
+                str(route.get("domain", "")),
+                str(route.get("owner_module", "")),
+            ]
+            + [str(a) for a in route.get("aliases", [])]
+        )
+        route_set = set(re.findall(r"[a-z0-9]+", bag_text.lower()))
+        overlap = len(task_set & route_set)
+        if overlap >= 2 and (overlap, -idx) > best_score:
+            best = route
+            best_score = (overlap, -idx)
+    return best
+
+
+_EXPLICIT_PATH_RE = re.compile(r"(?:src|crates|tools|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+")
+
+
+def _render_direct_path_brief(task: str, paths: list[str], root: Path = ROOT) -> str | None:
+    """Synthesize a single-command brief directly when explicit existing paths are named."""
+    valid = [p for p in dict.fromkeys(p.replace("\\", "/") for p in paths) if (root / p).is_file()]
+    if not valid:
+        return None
+    primary = [p for p in valid if "/tests/" not in p] or valid
+    explicit_tests = [p for p in valid if "/tests/" in p]
+    resolved_tests = explicit_tests + [
+        t for t in _resolve_test_targets({}, primary, root=root) if t not in explicit_tests
+    ]
+    lines = [
+        f"TASK: {task}",
+        f"ROUTE: direct-file ({primary[0]})",
+        f"OWNERSHIP: {_ownership_verdict(primary, root=root)}",
+        f"PRIMARY_FILES: {', '.join(primary)}",
+        f"TEST_FILES: {', '.join(resolved_tests[:4]) if resolved_tests else 'see VALIDATE'}",
+        "VALIDATE: python tools/benchmark.py impact --run",
+    ]
+    tail = _brief_tail(root / primary[0], max_lines=22)
+    if tail:
+        lines.append(f"--- TAIL {primary[0]} ---")
+        lines.extend(tail)
+    if resolved_tests:
+        tpath = root / resolved_tests[0]
+        try:
+            tlines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            tlines = []
+        if tlines:
+            lines.append(f"--- TEST HEAD+TAIL {resolved_tests[0]} ---")
+            lines.extend(f"{n + 1}: {tlines[n]}" for n in range(min(18, len(tlines))))
+            if len(tlines) > 18:
+                lines.append("...")
+                start = max(18, len(tlines) - 18)
+                lines.extend(f"{n + 1}: {tlines[n]}" for n in range(start, len(tlines)))
+    return "\n".join(lines)
+
+
+def render_brief(packet: dict, routes: list[dict] | None = None, root: Path = ROOT) -> str:
+    """Single-command brief (~0.3s): route, ownership, file tail slices, test slices, verify cmd."""
+    all_routes = load_routes() if routes is None else routes
+    if packet.get("status") == "UNKNOWN":
+        task_text = str(packet.get("task", ""))
+        fallback = _fallback_brief_route(task_text, all_routes)
+        if fallback is not None:
+            packet, _ = build_packet(
+                str(fallback.get("key", "")), all_routes, level="L1", use_cache=False
+            )
+        else:
+            explicit = _EXPLICIT_PATH_RE.findall(task_text.replace("\\", "/"))
+            direct = _render_direct_path_brief(task_text, explicit, root=root)
+            if direct is not None:
+                return direct
+    if packet.get("status") != "OK":
+        return render_handoff(packet)
+    route_obj = None
+    for r in all_routes:
+        if r.get("key") == packet.get("route"):
+            route_obj = r
+            break
+    primary = list(packet.get("primary_files", []))
+    test_files = _resolve_test_targets(route_obj or {}, primary, root=root)
+    lines = [
+        f"TASK: {packet.get('task')}",
+        f"ROUTE: {packet.get('route')} ({packet.get('owner')}, {packet.get('language')})",
+        f"OWNERSHIP: {_ownership_verdict(primary, root=root)}",
+        f"PRIMARY_FILES: {', '.join(primary)}",
+        f"TEST_FILES: {', '.join(test_files) if test_files else 'see VALIDATE'}",
+        "VALIDATE: python tools/benchmark.py impact --run",
+    ]
+    for name, info in list(packet.get("symbols", {}).items())[:6]:
+        if info.get("line"):
+            lines.append(f"SYMBOL: {info['file']}:{info['line']} ({name})")
+    if primary:
+        tail = _brief_tail(root / primary[0], max_lines=22)
+        if tail:
+            lines.append(f"--- TAIL {primary[0]} ---")
+            lines.extend(tail)
+    if test_files:
+        tpath = root / test_files[0]
+        try:
+            tlines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            tlines = []
+        if tlines:
+            lines.append(f"--- TEST HEAD+TAIL {test_files[0]} ---")
+            lines.extend(f"{n + 1}: {tlines[n]}" for n in range(min(18, len(tlines))))
+            if len(tlines) > 18:
+                lines.append("...")
+                start = max(18, len(tlines) - 18)
+                lines.extend(f"{n + 1}: {tlines[n]}" for n in range(start, len(tlines)))
+    return "\n".join(lines)
+
+
 def render_handoff(packet: dict) -> str:
     """Compact §13 handoff text."""
     if packet.get("status") == "UNKNOWN":
@@ -679,6 +907,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scope", default="internal", choices=list(SCOPES))
     parser.add_argument("--modify", default="", help="comma-separated planned files")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--brief",
+        action="store_true",
+        help="compact one-shot AI brief (route + ownership + target/test slices + verify cmd)",
+    )
     parser.add_argument("--plan", action="store_true")
     parser.add_argument("--explain", action="store_true")
     parser.add_argument("--check", action="store_true")
@@ -738,6 +971,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     packet["meta"] = {**packet.get("meta", {}), "cache": cache}
     if packet.get("status") == "UNKNOWN":
+        if args.brief and not args.json:
+            brief_text = render_brief(packet, routes)
+            print(brief_text)
+            return 2 if (brief_text.startswith("TASK\n") and "-> UNKNOWN" in brief_text) else 0
         print(render_handoff(packet) if not args.json else json.dumps(packet, indent=2))
         return 2
     if packet.get("status") != "OK":
@@ -782,6 +1019,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.plan:
         output = execution_plan(packet, modify)
         print(json.dumps(output, indent=2) if args.json else render_handoff(packet))
+        return 0
+    if args.brief and not args.json:
+        print(render_brief(packet, routes))
         return 0
     print(json.dumps(packet, indent=2) if args.json else render_handoff(packet))
     return 0

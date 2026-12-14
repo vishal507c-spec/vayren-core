@@ -23,8 +23,10 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -233,6 +235,42 @@ def _git_changed_all(ref: str) -> list[str]:
     return tracked + untracked
 
 
+_DEFAULT_GIT_CHANGED = _git_changed
+_DEFAULT_GIT_CHANGED_ALL = _git_changed_all
+
+
+def _git_status_porcelain() -> tuple[list[str], list[str], list[str]]:
+    """Single git subprocess returning (tracked_py, untracked_py, all_changed)."""
+    proc = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-uall"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git status failed: {proc.stderr.strip()}")
+    tracked_py: list[str] = []
+    untracked_py: list[str] = []
+    all_changed: list[str] = []
+    for raw in proc.stdout.splitlines():
+        if len(raw) < 4:
+            continue
+        code = raw[:2]
+        rel = raw[3:].strip().strip('"')
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip().strip('"')
+        if not rel:
+            continue
+        all_changed.append(rel)
+        if rel.endswith(".py"):
+            if code == "??":
+                untracked_py.append(rel)
+            else:
+                tracked_py.append(rel)
+    return tracked_py, untracked_py, all_changed
+
+
 def _working_tree(*, python_only: bool) -> list[str]:
     """Repo-relative paths in the working tree (degraded, git-less mode)."""
     import os
@@ -306,20 +344,17 @@ def _is_first_party_root(root: str, local_modules: set[str]) -> bool:
     )
 
 
-def check_changes(ref: str = "HEAD") -> GateReport:
+def check_changes(ref: str = "HEAD", *, cache: Any = None) -> GateReport:
     """Scan changed .py files for undeclared imports and unretained code."""
     report = GateReport()
     try:
         rules, retained = _load_policy()
         declared = _declared_distributions()
-        try:
-            dist_map = importlib.metadata.packages_distributions()
-        except Exception:  # noqa: BLE001
-            dist_map = {}
     except Exception as exc:  # noqa: BLE001
         report.verdict = "ERROR"
         report.details.append(str(exc))
         return report
+    dist_map: Mapping[str, list[str]] | None = None
     # Repo-local bare modules (tools tooling imported by path-insertion in
     # tests, e.g. `from validate_architecture_gate import ...`) are first-party,
     # not third-party: resolve them against files actually present in tools/.
@@ -337,8 +372,15 @@ def check_changes(ref: str = "HEAD") -> GateReport:
     all_changed: list[str] = []
     if has_git:
         try:
-            tracked, untracked = _git_changed(ref)
-            all_changed = _git_changed_all(ref)
+            if (
+                ref == "HEAD"
+                and _git_changed is _DEFAULT_GIT_CHANGED
+                and _git_changed_all is _DEFAULT_GIT_CHANGED_ALL
+            ):
+                tracked, untracked, all_changed = _git_status_porcelain()
+            else:
+                tracked, untracked = _git_changed(ref)
+                all_changed = _git_changed_all(ref)
         except Exception as exc:  # noqa: BLE001
             report.warnings.append(f"git diff unavailable ({exc}); scanning the working tree")
             has_git = False
@@ -368,48 +410,73 @@ def check_changes(ref: str = "HEAD") -> GateReport:
             continue
         report.files_checked += 1
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = (
+                cache.parse(path)
+                if cache is not None
+                else ast.parse(path.read_text(encoding="utf-8"))
+            )
         except (OSError, SyntaxError) as exc:
             report.verdict = "ERROR"
             report.details.append(f"{rel}: cannot parse ({exc})")
+            continue
+        if tree is None:
+            report.verdict = "ERROR"
+            report.details.append(f"{rel}: cannot parse")
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 if node.level:
                     continue  # relative import: first-party by construction
-                module = node.module or ""
+                modules_in_node = [node.module or ""]
             elif isinstance(node, ast.Import):
-                module = node.names[0].name if node.names else ""
+                modules_in_node = [alias.name for alias in node.names if alias.name]
             else:
                 continue
-            root = module.split(".")[0]
-            if _is_first_party_root(root, local_modules):
-                continue
-            providers = dist_map.get(root, [])
-            if any(d.lower().replace("_", "-") in declared for d in providers):
-                continue
-            if root in TEST_TOOLING:
+            violated = False
+            for module in modules_in_node:
+                root = module.split(".")[0]
+                if _is_first_party_root(root, local_modules):
+                    continue
+                norm_root = root.lower().replace("_", "-")
+                if norm_root in declared:
+                    continue
+                if dist_map is None:
+                    try:
+                        loaded_map: Mapping[str, list[str]] = (
+                            importlib.metadata.packages_distributions()
+                        )
+                    except Exception:  # noqa: BLE001
+                        loaded_map = {}
+                    dist_map = loaded_map
+                providers = dist_map.get(root, [])
+                if any(d.lower().replace("_", "-") in declared for d in providers):
+                    continue
+                if root in TEST_TOOLING:
+                    report.verdict = "FAIL"
+                    report.violations.append(
+                        Violation(
+                            file=rel,
+                            rule="undeclared-test-tooling",
+                            message=(
+                                f"test tooling '{root}' is not declared in pyproject "
+                                "dev-dependencies; add it to [project.optional-dependencies].dev"
+                            ),
+                        )
+                    )
+                    violated = True
+                    break
                 report.verdict = "FAIL"
                 report.violations.append(
                     Violation(
                         file=rel,
-                        rule="undeclared-test-tooling",
-                        message=(
-                            f"test tooling '{root}' is not declared in pyproject "
-                            "dev-dependencies; add it to [project.optional-dependencies].dev"
-                        ),
+                        rule="undeclared-third-party-import",
+                        message=f"third-party import not declared in pyproject: {module}",
                     )
                 )
+                violated = True
                 break
-            report.verdict = "FAIL"
-            report.violations.append(
-                Violation(
-                    file=rel,
-                    rule="undeclared-third-party-import",
-                    message=f"third-party import not declared in pyproject: {module}",
-                )
-            )
-            break
+            if violated:
+                break
         if not is_new or "/tests/" in rel.replace("\\", "/"):
             continue
         required = _required_language(rel.replace("\\", "/"), rules)

@@ -54,16 +54,14 @@ Boundaries (machine-enforced): allowed deps `tools/validate_imports.py`
 (`DOMAIN_DEPS`); SDK/network only in `src/data/provider/`, `src/broker/providers/`;
 bridges = marshal→delegate→return (`*/native_*.py` only may import `core.native`).
 
-## 3. Fast Speed Protocol (10x Developer Loop)
+## 3. Fast Speed Protocol (3–6 Turn Target)
 
 ```text
-1. Fast Route (1s): python tools/route.py --task "<task>" (yields exact files + contract section).
-2. Targeted Slice: Read only the relevant 50-100 lines; do not read entire files or repos.
-3. Language Check: Check AI_ENTRY.md §1 & docs/ownership_policy.json (Rust vs Python).
-4. Surgical Edit: Single contiguous block, 5-20 lines, zero whole-file rewrites.
-5. Fast Inner Loop (<1s): pytest <module>/tests -q (Python) or cargo check -p <crate> (Rust).
-6. Full Verification Gate: make check (run once at the end of task before finishing).
-7. Concise Memory: Append concise verified facts to docs/ai_memory.md (<150 lines total).
+1. One-Shot Context (5s): If files are already known, read ONLY target + test slices directly in Turn 1; otherwise run ONE `python tools/context_engine.py --task "<task>" --brief` (route, ownership verdict, snippets & tests in <0.4s — do NOT also read architecture/contracts/retention/Makefile for localized edits).
+2. Direct Surgical Edit (Turn 2): Apply source + test edits together in parallel (`docs/ai_memory.md` update is optional for trivial localized fixes; if updated, include it in the same edit batch BEFORE verification).
+3. Language & Safety: Obey §1 ownership (`docs/ownership_policy.json`). Skip manual `forensics`/`route`/duplicate `ruff`/`pyright`/`repo_graph` commands before verification.
+4. Single Verification Command: Run `python tools/benchmark.py impact --run` ONCE cleanly (auto-syncs drifted `docs/repo_graph.json` and runs ruff + scoped pyright + governance + DLL freshness + tests + safety escalation + Slint UI checks).
+5. Full Gate (ONLY when required): `make check` strictly for Level 4 (`full gate required: True`) config/build changes, cross-layer/public-API changes, release, deploy, or main merge (`verify_gate`). Ordinary localized tasks do NOT run full `make check`.
 ```
 
 ## 4. Binding rules (detail: `AGENTS.md`; ownership: AI_ENTRY.md §1; policy: `docs/*.json`)
@@ -87,9 +85,9 @@ File/type/model/event standards live in `AGENTS.md` only (not repeated here).
 ## 6. Validate (`make check` = rust + lint + format + typecheck + test + validators)
 
 ```text
-make check              # full gate (must pass before merge)
-pytest <module>/tests   # fast impact scope while iterating
-make fast               # automated impact runner (<2s)
+make fast               # localized task gate (impact --run + auto safety escalation)
+pytest <module>/tests   # fast inner loop while iterating
+make check              # full gate (Level 4 config/build, public API, release, deploy, merge to main)
 python tools/forensics/__main__.py report --name "..."   # LAST command of a task
 ```
 

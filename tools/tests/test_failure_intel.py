@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -23,9 +24,14 @@ import pytest
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+import context_packet  # noqa: E402
 import execute_surface  # noqa: E402
 import failure_intel  # noqa: E402
+import patch_surface  # noqa: E402
+import repo_graph  # noqa: E402
 import repo_index  # noqa: E402
+import route  # noqa: E402
+import validate_scope  # noqa: E402
 from failure_intel import (  # noqa: E402
     NEXT_ACTIONS,
     RecoveryChain,
@@ -44,6 +50,7 @@ from failure_intel import (  # noqa: E402
 )
 
 ROOT = SCRIPTS_DIR.parent
+_REAL_ROOT = ROOT
 FYERS_COMMAND = (
     "pytest src/broker/tests/test_fyers_provider.py::"
     "test_reload_credentials_falls_back_to_layered_loader -q"
@@ -78,10 +85,13 @@ class TreeEdit:
 
     def __init__(self) -> None:
         self.originals: dict[str, bytes] = {}
+        self.stats: dict[str, tuple[int, int]] = {}
 
     def append(self, relpath: str, extra: str) -> None:
         path = ROOT / relpath
         if relpath not in self.originals:
+            st = path.stat()
+            self.stats[relpath] = (st.st_atime_ns, st.st_mtime_ns)
             self.originals[relpath] = path.read_bytes()
         ending = "\r\n" if b"\r\n" in self.originals[relpath] else "\n"
         with open(path, "a", encoding="utf-8", newline="") as handle:
@@ -89,20 +99,83 @@ class TreeEdit:
 
     def restore(self) -> None:
         for relpath, content in self.originals.items():
-            (ROOT / relpath).write_bytes(content)
+            target = ROOT / relpath
+            target.write_bytes(content)
+            times = self.stats.get(relpath)
+            if times is not None:
+                os.utime(target, ns=times)
         for relpath, content in self.originals.items():
             assert (ROOT / relpath).read_bytes() == content, relpath
         self.originals.clear()
+        self.stats.clear()
 
 
 @pytest.fixture()
-def tree() -> Iterator[TreeEdit]:
+def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TreeEdit]:
+    """Run live TreeEdit mutations in an isolated copy so the workspace stays clean."""
+    sb = tmp_path / "repo"
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=_REAL_ROOT, text=True).splitlines()
+    for rel in tracked:
+        src = _REAL_ROOT / rel
+        if src.is_file():
+            dst = sb / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    real_idx = _REAL_ROOT / ".repo_index"
+    sb_idx = sb / ".repo_index"
+    if real_idx.is_dir():
+        shutil.copytree(
+            real_idx,
+            sb_idx,
+            ignore=shutil.ignore_patterns(
+                "lock", "validations", "packets", "exec", "failure_signatures"
+            ),
+        )
+
+    orig_load_routes = route.load_routes
+    routes_path = sb / "docs" / "task_routes.json"
+    monkeypatch.setitem(globals(), "ROOT", sb)
+    monkeypatch.setattr(patch_surface, "ROOT", sb)
+    monkeypatch.setattr(route, "ROOT", sb)
+    monkeypatch.setattr(route, "ROUTES_FILE", routes_path)
+    monkeypatch.setattr(route, "load_routes", lambda path=routes_path: orig_load_routes(path))
+    monkeypatch.setattr(
+        patch_surface, "load_routes", lambda path=routes_path: orig_load_routes(path)
+    )
+    monkeypatch.setattr(repo_graph, "ROOT", sb)
+    monkeypatch.setattr(repo_graph, "TOOLS_DIR", sb / "tools")
+    monkeypatch.setattr(repo_graph, "SCRIPTS_DIR", sb / "tools")
+    monkeypatch.setattr(repo_graph, "GRAPH_PATH", sb / "docs" / "repo_graph.json")
+    monkeypatch.setattr(repo_graph, "POLICY_PATH", sb / "docs" / "ownership_policy.json")
+    monkeypatch.setattr(repo_graph, "RETENTION_PATH", sb / "docs" / "language_retention.json")
+    monkeypatch.setattr(repo_graph, "ROUTES_PATH", routes_path)
+    monkeypatch.setattr(repo_graph, "CONTRACTS_PATH", sb / "docs" / "module_contracts.md")
+    monkeypatch.setattr(repo_index, "ROOT", sb)
+    monkeypatch.setattr(repo_index, "TOOLS_DIR", sb / "tools")
+    monkeypatch.setattr(repo_index, "SCRIPTS_DIR", sb / "tools")
+    monkeypatch.setattr(repo_index, "INDEX_DIR", sb_idx)
+    monkeypatch.setattr(repo_index, "STATE_FILE", sb_idx / "state.json")
+    monkeypatch.setattr(repo_index, "MANIFEST_FILE", sb_idx / "manifest.json")
+    monkeypatch.setattr(repo_index, "FILEMETA_FILE", sb_idx / "filemeta.json")
+    monkeypatch.setattr(repo_index, "LOOKUP_FILE", sb_idx / "lookup.pkl")
+    monkeypatch.setattr(repo_index, "LOCK_DIR", sb_idx / "lock")
+    monkeypatch.setattr(context_packet, "ROOT", sb)
+    monkeypatch.setattr(context_packet, "PACKET_CACHE_DIR", sb_idx / "packets")
+    monkeypatch.setattr(execute_surface, "ROOT", sb)
+    monkeypatch.setattr(execute_surface, "EXEC_DIR", sb_idx / "exec")
+    monkeypatch.setattr(validate_scope, "ROOT", sb)
+    monkeypatch.setattr(validate_scope, "TOOLS_DIR", sb / "tools")
+    monkeypatch.setattr(validate_scope, "VALID_DIR", sb_idx / "validations")
+    monkeypatch.setattr(failure_intel, "ROOT", sb)
+    monkeypatch.setattr(failure_intel, "SIG_DIR", sb_idx / "failure_signatures")
+    repo_index._invalidate_memos()
+
     edit = TreeEdit()
     try:
         yield edit
     finally:
         edit.restore()
-        repo_index.refresh()
+        repo_index._invalidate_memos()
 
 
 def _command(

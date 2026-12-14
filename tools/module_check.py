@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -52,6 +54,7 @@ from benchmark import (  # noqa: E402
     _changed_files,
     _domain_of,
     _is_runtime_noise,
+    _print_failure_diagnosis,
     _pytest_summary,
     requires_safety_escalation,
 )
@@ -63,7 +66,7 @@ from run_tests import native_fresh  # noqa: E402
 XDIST_DOMAINS = frozenset(
     {"core", "data", "market", "strategy", "backtest", "risk", "execution", "broker"}
 )
-SERIAL_DOMAINS = frozenset({"app", "remote"})
+SERIAL_DOMAINS = frozenset({"remote"})
 SAFETY_DOMAINS = frozenset({"strategy", "risk", "execution"})
 
 TEST_ORDER: tuple[str, ...] = (
@@ -88,15 +91,18 @@ STATEFUL_MUTATOR_TESTS: tuple[str, ...] = (
 RUST_MODULE_TESTS: dict[str, list[str]] = {
     "rust-core": ["cargo", "test", "-p", "vayren-core"],
     "rust-domain": ["cargo", "test", "-p", "vayren-domain"],
+    "rust-remote": ["cargo", "test", "-p", "vayren-remote-client"],
     "rust-ui": ["cargo", "test", "-p", "vayren-shell", "--all-targets"],
 }
 
 RUST_MODULE_ALIASES: dict[str, str] = {
     "vayren-core": "rust-core",
     "vayren-domain": "rust-domain",
+    "vayren-remote-client": "rust-remote",
     "vayren-shell": "rust-ui",
     "rust-core": "rust-core",
     "rust-domain": "rust-domain",
+    "rust-remote": "rust-remote",
     "rust-ui": "rust-ui",
 }
 
@@ -264,11 +270,23 @@ def _check_dll_lock_warning() -> str | None:
         return None
 
 
-def _run_step(label: str, cmd: list[str], *, is_pytest: bool = False) -> StepResult:
+def _step_env(cmd: list[str], extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+    if cmd and cmd[0] == "cargo" and "RUSTC_WRAPPER" not in env and shutil.which("sccache"):
+        env["RUSTC_WRAPPER"] = "sccache"
+    return env
+
+
+def _run_step(
+    label: str, cmd: list[str], *, is_pytest: bool = False, extra_env: dict[str, str] | None = None
+) -> StepResult:
     t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
         cwd=ROOT,
+        env=_step_env(cmd, extra_env),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -302,9 +320,7 @@ def _pytest_cmd_for_domain(domain: str, *, parallel: bool, fail_fast: bool) -> l
 
 
 def _step_ok(res: StepResult) -> bool:
-    if res.returncode == 0:
-        return True
-    return bool(res.passed_count and not res.failed_count)
+    return res.returncode == 0
 
 
 def _print_result(res: StepResult) -> bool:
@@ -320,6 +336,7 @@ def _print_result(res: StepResult) -> bool:
     if not ok and res.output:
         tail = res.output[-2000:] if len(res.output) > 2000 else res.output
         print(tail, flush=True)
+        _print_failure_diagnosis(" ".join(res.cmd), res.returncode, res.output)
     return ok
 
 
@@ -438,10 +455,18 @@ def run_module_check(
         stage3_jobs.append(("pytest tools (pure)", cmd, True))
 
     if stage3_jobs:
+        included = ",".join(f"src/{d}/tests" for d in plan.domains if d in DOMAIN_TESTS)
+        py_extra_env = {"VAYREN_INCLUDED_SUITES": included} if included else None
         workers = min(4, len(stage3_jobs)) if parallel else 1
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [
-                pool.submit(_run_step, label, cmd, is_pytest=is_py)
+                pool.submit(
+                    _run_step,
+                    label,
+                    cmd,
+                    is_pytest=is_py,
+                    extra_env=py_extra_env if is_py else None,
+                )
                 for label, cmd, is_py in stage3_jobs
             ]
             pending = set(futs)

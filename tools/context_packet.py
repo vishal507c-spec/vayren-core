@@ -141,7 +141,7 @@ class _FileSnapshotCache:
 
     def _manifest_sha(self, relpath: str) -> str | None:
         if not self._manifest_loaded:
-            data = repo_index._read_json(repo_index.MANIFEST_FILE)
+            data = repo_index._read_json_cached(repo_index.MANIFEST_FILE)
             self._manifest = data if isinstance(data, dict) else None
             self._manifest_loaded = True
         if not isinstance(self._manifest, dict):
@@ -666,7 +666,7 @@ def _hit_still_valid(cached: dict) -> bool:
     manifest entry) voids the hit. Graph-structure shifts outside packet
     files are caught downstream by manifest hashes + symbol re-queries.
     """
-    manifest = repo_index._read_json(repo_index.MANIFEST_FILE)
+    manifest = repo_index._read_json_cached(repo_index.MANIFEST_FILE)
     if not isinstance(manifest, dict):
         return False
     try:
@@ -710,18 +710,19 @@ def _cache_store(key: str, packet: dict) -> None:
     tmp.write_text(json.dumps(packet, sort_keys=True), encoding="utf-8", newline="\n")
     repo_index._atomic_replace(tmp, path)
     try:
-        files = sorted(
-            PACKET_CACHE_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
-        )
-        for stale in files[PACKET_CACHE_KEEP:]:
-            if not stale.name.startswith("*.tmp"):
-                stale.unlink(missing_ok=True)
+        if len(os.listdir(PACKET_CACHE_DIR)) > PACKET_CACHE_KEEP:
+            files = sorted(
+                PACKET_CACHE_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True
+            )
+            for stale in files[PACKET_CACHE_KEEP:]:
+                if not stale.name.startswith("*.tmp"):
+                    stale.unlink(missing_ok=True)
     except OSError:
         pass
 
 
 def _index_fingerprint() -> str | None:
-    state = repo_index._read_json(repo_index.STATE_FILE)
+    state = repo_index._read_json_cached(repo_index.STATE_FILE)
     if not isinstance(state, dict):
         return None
     return state.get("fingerprint")
@@ -874,16 +875,18 @@ def _assemble(
     key: str,
     fingerprint: str | None,
 ) -> dict:
-    try:
-        payload = repo_index.ensure_fresh()
-    except (
-        repo_index.IndexError,
-        repo_index.IndexLockedError,
-        repo_graph.GraphError,
-        OSError,
-        ValueError,
-    ) as exc:
-        return _stale_packet(task, f"index refresh failed during assembly: {exc}")
+    payload = repo_index._load_lookup()
+    if payload is None:
+        try:
+            payload = repo_index.ensure_fresh()
+        except (
+            repo_index.IndexError,
+            repo_index.IndexLockedError,
+            repo_graph.GraphError,
+            OSError,
+            ValueError,
+        ) as exc:
+            return _stale_packet(task, f"index refresh failed during assembly: {exc}")
     graph = payload["graph"]
     with_snippets = True
     # Route/intent tasks center on route-listed symbols; other file symbols

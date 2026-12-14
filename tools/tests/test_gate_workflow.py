@@ -488,3 +488,337 @@ def test_ast_cache_single_flight_under_concurrent_reads(
         results = list(pool.map(lambda _: cache.parse(sample), range(4)))
     assert reads == 1
     assert all(tree is not None for tree in results)
+
+
+def test_rust_remote_and_view_crates_covered_by_impact_plan() -> None:
+    remote_plan = benchmark.impact_plan(["crates/vayren-remote-client/src/lib.rs"])
+    assert remote_plan["level"] == 2
+    assert "cargo check -p vayren-remote-client --all-targets" in remote_plan["cargo_checks"]
+    assert "cargo test -p vayren-remote-client" in remote_plan["cargo"]
+
+    view_plan = benchmark.impact_plan(["crates/vayren-market-view/src/lib.rs"])
+    assert view_plan["level"] == 2
+    assert "cargo check -p vayren-shell --bins --lib" in view_plan["cargo_checks"]
+    assert "cargo check -p vayren-market-view --all-targets" in view_plan["cargo_checks"]
+    assert "cargo test -p vayren-market-view --lib" in view_plan["cargo"]
+
+
+def test_non_test_code_changes_include_governance_and_strict_rc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = benchmark.impact_plan(["src/broker/registry.py"])
+    assert any(
+        cmd.startswith("python tools/run_validators.py --fast")
+        for cmd in plan.get("extra_cmds", [])
+    )
+
+    # Non-zero pytest return code must NEVER pass even when summary shows passed>0 and failed=0.
+    bad_res = module_check.StepResult(
+        label="pytest",
+        cmd=("pytest",),
+        returncode=3,
+        elapsed_s=0.1,
+        output="1 passed in 0.05s",
+        passed_count=1,
+        failed_count=0,
+    )
+    assert module_check._step_ok(bad_res) is False
+
+    monkeypatch.setattr(
+        benchmark,
+        "_run_step",
+        lambda cmd: (0.01, 0, "") if cmd and cmd[0] == "ruff" else (0.05, 3, "1 passed in 0.05s\n"),
+    )
+    rc = benchmark.run_impact_plan(
+        {"level": 1, "reason": "test", "pytest": ["tools/tests/test_router.py"]},
+        ["tools/tests/test_router.py"],
+    )
+    assert rc == 1
+
+
+def test_autonomous_ui_checks_and_failure_diagnosis(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        benchmark.shutil, "which", lambda name: "slint-viewer" if name == "slint-viewer" else None
+    )
+    ui_plan = benchmark.impact_plan(["crates/vayren-market-view/ui/market_host.slint"])
+    assert any("slint-viewer --check" in c for c in ui_plan.get("extra_cmds", []))
+
+    benchmark._print_failure_diagnosis(
+        "ruff check .",
+        1,
+        "tools/example.py:1:1: F401 unused import",
+    )
+    out = capsys.readouterr().out
+    assert "[DIAGNOSIS]" in out
+
+    render_cmds = " ".join(" ".join(cmd) for _, cmd in benchmark.UI_RENDER_TESTS)
+    for required_suite in (
+        "render_market",
+        "crosshair_pointer",
+        "watchlist_keyboard",
+        "lab_select",
+        "lab_scroll",
+        "live_ui_defects_regression",
+    ):
+        assert required_suite in render_cmds
+
+
+def test_gate_guard_rejects_tampered_snapshot_and_concurrent_tree_change(
+    tmp_path: Path,
+) -> None:
+    import json as _json
+    import os as _os
+    import sys as _sys
+
+    _init_git_repo(tmp_path)
+    stamp = tmp_path / ".git" / "vayren_gate_stamp.json"
+    gate_guard.record_gate(duration_s=5.0, root=tmp_path, stamp_path=stamp)
+    data = _json.loads(stamp.read_text(encoding="utf-8"))
+    assert data["schema_version"] == 2
+    assert data["snapshot_digest"]
+
+    # Tampering with immutable snapshot fields must fail verification
+    _os.chmod(stamp, 0o644)
+    tampered = dict(data)
+    tampered["clean_at_pass"] = False
+    stamp.write_text(_json.dumps(tampered) + "\n", encoding="utf-8")
+    blocked = gate_guard.verify_gate(target="merge", root=tmp_path, stamp_path=stamp)
+    assert blocked.ok is False
+    assert "digest" in blocked.reason.lower()
+
+    # Concurrent source change during run_check must FAIL without recording stamp
+    stamp.unlink(missing_ok=True)
+    edit_code = "from pathlib import Path; Path('app.py').write_text('x = 99\\n', encoding='utf-8')"
+    rc = gate_guard.run_check(
+        [("mutate-mid-gate", [_sys.executable, "-c", edit_code])],
+        root=tmp_path,
+    )
+    assert rc == 1
+    assert not stamp.exists()
+    entries = _timings(tmp_path)
+    assert any(e.get("failed_stage") == "concurrent-tree-change" for e in entries)
+
+    # Concurrent change-AND-restore (even restoring mtime/utime!) must STILL fail closed
+    restore_script = (
+        "import os, time; from pathlib import Path; "
+        "p = Path('app.py'); orig = p.read_bytes(); st = p.stat(); "
+        "p.write_text('x = 777\\n', encoding='utf-8'); time.sleep(0.08); "
+        "p.write_bytes(orig); os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))"
+    )
+    rc2 = gate_guard.run_check(
+        [("change-and-restore", [_sys.executable, "-c", restore_script])],
+        root=tmp_path,
+    )
+    assert rc2 == 1
+    assert not stamp.exists()
+
+    for noise in (
+        ".repo_index/state.json",
+        "./.repo_index/exec/abc.json",
+        ".pytest_cache/v/cache/nodeids",
+        ".ruff_cache/0.1/cache",
+        "src/core/__pycache__/event.cpython-311.pyc",
+        "crates/target/debug/lib.d",
+    ):
+        assert gate_guard.is_runtime_noise(noise) is True, noise
+    for source_path in (".gitignore", "src/broker/registry.py", "tools/gate_guard.py"):
+        assert gate_guard.is_runtime_noise(source_path) is False, source_path
+
+
+def test_impact_concurrent_edit_dll_freshness_and_docs_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snapshots = iter(
+        [
+            (("tools/tests/test_router.py", "aaa", 1, 10),),
+            (("tools/tests/test_router.py", "bbb", 2, 10),),
+        ]
+    )
+    monkeypatch.setattr(benchmark, "_impact_inputs_snapshot", lambda _files: next(snapshots))
+    monkeypatch.setattr(benchmark, "_run_step", lambda _cmd: (0.01, 0, "1 passed in 0.01s\n"))
+    rc = benchmark.run_impact_plan(
+        {"level": 1, "reason": "test", "pytest": ["tools/tests/test_router.py"]},
+        ["tools/tests/test_router.py"],
+    )
+    assert rc == 1
+
+    # Change-and-restore mid-impact (same content + restored mtime) must FAIL via watcher
+    import os as _os
+    import time as _time
+
+    tdir = tmp_path / "tools" / "tests"
+    tdir.mkdir(parents=True)
+    target = tdir / "test_sample.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    rel = "tools/tests/test_sample.py"
+    orig = target.read_bytes()
+    orig_st = target.stat()
+    monkeypatch.setattr(benchmark, "ROOT", tmp_path)
+    monkeypatch.setattr(
+        benchmark,
+        "_impact_inputs_snapshot",
+        lambda _files: ((rel, "h", orig_st.st_mtime_ns, len(orig)),),
+    )
+
+    def _mutate_and_restore(_cmd: list[str]) -> tuple[float, int, str]:
+        target.write_text("x = 99999\n", encoding="utf-8")
+        _time.sleep(0.08)
+        target.write_bytes(orig)
+        _os.utime(target, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        return (0.08, 0, "1 passed in 0.01s\n")
+
+    monkeypatch.setattr(benchmark, "_run_step", _mutate_and_restore)
+    rc_cr = benchmark.run_impact_plan(
+        {"level": 1, "reason": "test", "pytest": [rel]},
+        [rel],
+    )
+    assert rc_cr == 1
+    monkeypatch.undo()
+
+    # Stale native DLL triggers build_rust.py --core-only before pytest
+    import run_tests
+
+    calls: list[list[str]] = []
+    states = iter([False, True])
+    monkeypatch.setattr(run_tests, "native_fresh", lambda **_kwargs: next(states))
+    monkeypatch.setattr(
+        benchmark,
+        "_run_step",
+        lambda cmd: calls.append(list(cmd)) or (0.02, 0, ""),
+    )
+    ok, _ = benchmark._ensure_native_core_for_pytest(
+        ["crates/vayren-core/src/lib.rs"], {"cargo": ["cargo test -p vayren-core --lib"]}
+    )
+    assert ok is True
+    assert any("build_rust.py" in " ".join(c) and "--core-only" in c for c in calls)
+
+    # Docs rules allow localized `impact --run` while preserving `make check` triggers
+    ai_entry = (benchmark.ROOT / "AI_ENTRY.md").read_text(encoding="utf-8")
+    agents_md = (benchmark.ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    assert "benchmark.py impact --run" in ai_entry
+    assert "do NOT run full `make check`" in ai_entry
+    assert "har localized task par `make check` mat chalao" in agents_md.lower()
+
+    # Single-command context_engine --brief provides ownership + files + verify command
+    import context_engine
+
+    routes = context_engine.load_routes()
+    pkt, _ = context_engine.build_packet(
+        "data download throttling settings",
+        routes,
+        level="L1",
+        use_cache=False,
+    )
+    brief = context_engine.render_brief(pkt, routes=routes)
+    assert "ROUTE: download-config" in brief
+    assert "OWNERSHIP:" in brief
+    assert "PRIMARY_FILES:" in brief
+    assert "python tools/benchmark.py impact --run" in brief
+    unk_pkt, _ = context_engine.build_packet("blargh xyzzy", routes, level="L1", use_cache=False)
+    assert "UNKNOWN" in context_engine.render_brief(unk_pkt, routes=routes)
+    # Explicit file path works via --brief CLI with exit 0 even when task_routes lacks an alias
+    assert (
+        context_engine.main(["--task", "Add format_frame_tag in src/remote/protocol.py", "--brief"])
+        == 0
+    )
+    assert context_engine.main(["--task", "blargh xyzzy", "--brief"]) == 2
+
+
+def test_ci_plan_preserves_full_gates_and_scopes_branch_workloads() -> None:
+    # Main, release tags, pull_request, Level-4 configs, and non-green parents force full mode.
+    for kw in (
+        {"event_name": "push", "ref": "refs/heads/main", "files_override": ["README.md"]},
+        {"event_name": "push", "ref": "refs/tags/v1.41.0", "files_override": ["README.md"]},
+        {
+            "event_name": "pull_request",
+            "ref": "refs/pull/99/merge",
+            "files_override": ["README.md"],
+        },
+        {
+            "event_name": "push",
+            "ref": "refs/heads/feat/x",
+            "before_green": True,
+            "files_override": [".github/workflows/ci.yml"],
+        },
+        {
+            "event_name": "push",
+            "ref": "refs/heads/feat/x",
+            "before_green": False,
+            "before_sha": "abc1234",
+            "files_override": None,
+        },
+    ):
+        plan = benchmark.ci_plan(**kw)  # type: ignore[arg-type]
+        assert plan["is_full_mode"] == "true", kw
+        assert plan["run_rust_views"] == "true"
+        assert plan["run_rust_shell"] == "true"
+        assert plan["run_build_test"] == "true"
+
+    # Docs-only branch push skips Rust & Python builds while still running gate.
+    docs = benchmark.ci_plan(
+        event_name="push",
+        ref="refs/heads/feat/x",
+        before_green=True,
+        files_override=["README.md"],
+    )
+    assert docs["is_full_mode"] == "false"
+    assert docs["mode_label"] == "docs-only"
+    assert docs["run_rust_core"] == "false"
+    assert docs["need_core_dll"] == "false"
+
+    # Python non-safety push runs core shard + cached DLL + file pyright; skips Rust builds.
+    py_only = benchmark.ci_plan(
+        event_name="push",
+        ref="refs/heads/feat/x",
+        before_green=True,
+        files_override=["src/core/ai/boundary.py"],
+    )
+    assert py_only["mode_label"] == "python-only"
+    assert py_only["run_quality"] == "true"
+    assert py_only["pyright_mode"] == "files"
+    assert py_only["run_py_strategy"] == "true"
+    assert py_only["run_rust_core"] == "false"
+    assert py_only["run_rust_views"] == "false"
+    assert py_only["run_rust_shell"] == "false"
+
+    # Safety-critical Python push runs mandatory risk/execution/strategy suites + vayren-core.
+    safety = benchmark.ci_plan(
+        event_name="push",
+        ref="refs/heads/feat/x",
+        before_green=True,
+        files_override=["src/broker/registry.py"],
+    )
+    assert safety["mode_label"] == "safety-critical"
+    assert safety["run_rust_core"] == "true"
+    assert "-p vayren-core" in safety["rust_core_pkgs"]
+    assert safety["run_py_execution"] == "true"
+    assert safety["run_py_broker_remote"] == "true"
+    assert safety["run_py_strategy"] == "true"
+
+    # Localized Slint change builds only touched view + shell lib/check without untouched views.
+    slint = benchmark.ci_plan(
+        event_name="push",
+        ref="refs/heads/feat/x",
+        before_green=True,
+        files_override=["crates/vayren-system-view/ui/system_host.slint"],
+    )
+    assert slint["mode_label"] == "slint-only"
+    assert slint["rust_views_args"] == "-p vayren-system-view --lib"
+    assert slint["run_rust_shell"] == "true"
+    assert slint["run_build_test"] == "false"
+
+    # Every --only partition emitted by ci_plan must be a valid run_tests.PARTS entry.
+    import run_tests
+
+    full = benchmark.ci_plan(event_name="push", ref="refs/heads/main", files_override=["README.md"])
+    for key in (
+        "build_test_only",
+        "py_strategy_only",
+        "py_execution_only",
+        "py_broker_remote_only",
+    ):
+        for part in full[key].split():
+            assert part in run_tests.PARTS, (key, part)
+    assert benchmark._PY_PARTS_SET.issubset(run_tests.PARTS)

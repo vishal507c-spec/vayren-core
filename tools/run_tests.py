@@ -69,12 +69,24 @@ PARTS = (
     "tools/tests",
 )
 
-# Partitions proven xdist-safe at 2 workers / loadfile (identical junit
-# outcomes vs serial, 2026-12-05). Everything not listed here stays serial.
+# Partitions proven xdist-safe at loadfile (app runs serially for daemon/latency
+# isolation; everything not listed here stays serial).
 SAFE_PARALLEL_PARTS = (
+    "src/strategy/tests",
     "src/execution/tests",
     "src/broker/tests",
 )
+
+# Latency-asserting app suites stay serial with clean CPU; remaining app tests run parallel.
+APP_LATENCY_FILES = (
+    "src/app/tests/test_historical_download_service.py",
+    "src/app/tests/test_live_dashboard_verification.py",
+    "src/app/tests/test_startup_nonblocking.py",
+    "src/app/tests/test_system_download_live_reliability_e2e.py",
+)
+
+# Timing/wall-latency remote regression stays serial with clean CPU; others run parallel.
+REMOTE_LATENCY_FILES = ("src/remote/tests/test_snapshot_wedge_repro.py",)
 
 # Read-only tools suites proven xdist-safe at 2 workers / loadfile (identical
 # junit outcomes vs serial, 2026-12-05). Mirrors the CI test-shard-pure file
@@ -99,7 +111,7 @@ PURE_TOOLS_FILES = (
     "tools/tests/test_shard_contract.py",
 )
 
-SAFE_PARALLEL_WORKERS = 2
+SAFE_PARALLEL_WORKERS = min(6, max(2, (os.cpu_count() or 4) // 2))
 
 
 def _expected_artifacts(*, lean: bool = False, core_only: bool = False) -> list[Path]:
@@ -166,6 +178,15 @@ def _input_files(root: Path | None = None) -> dict[str, str]:
         data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         manifest[path.relative_to(base_root).as_posix()] = hashlib.sha256(data).hexdigest()
     return manifest
+
+
+def _core_input_files(files: dict[str, str]) -> dict[str, str]:
+    """Subset of input files that can affect `vayren-core` cdylib compilation."""
+    return {
+        k: v
+        for k, v in files.items()
+        if k.startswith(("crates/vayren-core/", ".cargo/")) or "/" not in k
+    }
 
 
 def _aggregate_hash(files: dict[str, str], root: Path | None = None) -> str:
@@ -262,12 +283,14 @@ def _write_build_stamp(files: dict[str, str] | None = None) -> Path:
         if path.is_file():
             artifacts[path.name] = _artifact_sha(path)
     manifest = files if files is not None else _input_files()
+    core_manifest = _core_input_files(manifest)
     target = _stamp_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         json.dumps(
             {
                 "inputs_hash": _aggregate_hash(manifest),
+                "core_inputs_hash": _aggregate_hash(core_manifest),
                 "files": manifest,
                 "artifacts": artifacts,
             },
@@ -293,7 +316,11 @@ def native_fresh(*, lean: bool = False, core_only: bool = False) -> bool:
         if not stamp_file.is_file():
             return False
         stamp = json.loads(stamp_file.read_text(encoding="utf-8"))
-        if stamp.get("inputs_hash") != _inputs_hash():
+        if core_only and "core_inputs_hash" in stamp:
+            expected = _aggregate_hash(_core_input_files(_input_files()))
+            if stamp.get("core_inputs_hash") != expected:
+                return False
+        elif stamp.get("inputs_hash") != _inputs_hash():
             return False
         recorded = stamp.get("artifacts") or {}
         for path in _expected_artifacts(lean=lean, core_only=core_only):
@@ -436,6 +463,30 @@ def _build_steps(
     for part in parts:
         if safe_parallel and part in SAFE_PARALLEL_PARTS:
             steps.append((part, [part], parallel_args))
+        elif safe_parallel and part == "src/app/tests":
+            latency = [f for f in APP_LATENCY_FILES if (ROOT / f).is_file()]
+            latency_set = set(latency)
+            parallel_app = sorted(
+                f"src/app/tests/{p.name}"
+                for p in (ROOT / "src" / "app" / "tests").glob("test_*.py")
+                if f"src/app/tests/{p.name}" not in latency_set
+            )
+            if parallel_app:
+                steps.append(("src/app/tests (parallel)", parallel_app, parallel_args))
+            if latency:
+                steps.append(("src/app/tests (latency, serial)", latency, []))
+        elif safe_parallel and part == "src/remote/tests":
+            rem_lat = [f for f in REMOTE_LATENCY_FILES if (ROOT / f).is_file()]
+            rem_lat_set = set(rem_lat)
+            parallel_rem = sorted(
+                f"src/remote/tests/{p.name}"
+                for p in (ROOT / "src" / "remote" / "tests").glob("test_*.py")
+                if f"src/remote/tests/{p.name}" not in rem_lat_set
+            )
+            if parallel_rem:
+                steps.append(("src/remote/tests (parallel)", parallel_rem, parallel_args))
+            if rem_lat:
+                steps.append(("src/remote/tests (latency, serial)", rem_lat, []))
         elif safe_parallel and part == "tools/tests":
             pure = [f for f in PURE_TOOLS_FILES if (ROOT / f).is_file()]
             pure_set = set(pure)
@@ -472,12 +523,24 @@ def main(argv: list[str] | None = None) -> int:
         help="require only the kernel cdylib (for headless python tests that do not touch UI)",
     )
     parser.add_argument(
+        "--only",
+        nargs="*",
+        default=[],
+        choices=PARTS,
+        help="run only these partitions (used by parallel CI domain sharding)",
+    )
+    parser.add_argument(
         "--exclude",
         nargs="*",
         default=[],
         choices=PARTS,
         help="skip these partitions (used by CI sharding: scripts/tests runs "
         "in parallel shard jobs instead; local runs keep everything)",
+    )
+    parser.add_argument(
+        "--verify-core-only",
+        action="store_true",
+        help="verify cached/built kernel artifact stamp and ABI handshake without running pytest",
     )
     parser.add_argument(
         "--safe-parallel",
@@ -489,28 +552,38 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     env = os.environ.copy()
 
-    if ensure_native(env, args.skip_build, args.lean, args.core_only) != 0:
+    skip_build = args.skip_build or args.verify_core_only
+    core_only = args.core_only or args.verify_core_only
+    if ensure_native(env, skip_build, args.lean, core_only) != 0:
         return 1
 
-    freshness_error = _post_build_freshness_error(lean=args.lean, core_only=args.core_only)
+    freshness_error = _post_build_freshness_error(lean=args.lean, core_only=core_only)
     if freshness_error is not None:
         print(f"[        FAIL] freshness guard: {freshness_error}", flush=True)
         return 1
 
-    artifact_error = _verify_loaded_artifact(lean=args.lean, core_only=args.core_only)
+    artifact_error = _verify_loaded_artifact(lean=args.lean, core_only=core_only)
     if artifact_error is not None:
         print(f"[        FAIL] artifact guard: {artifact_error}", flush=True)
         return 1
 
-    parts = [part for part in PARTS if part not in args.exclude]
+    if args.verify_core_only:
+        return 0
+
+    parts = [
+        part for part in PARTS if (not args.only or part in args.only) and part not in args.exclude
+    ]
     if not parts:
         print("no partitions selected (everything excluded)")
         return 1
 
+    env["VAYREN_INCLUDED_SUITES"] = ",".join(parts)
     failed: list[str] = []
     total_start = time.perf_counter()
     steps = _build_steps(parts, safe_parallel=args.safe_parallel)
-    for label, paths, extra in steps:
+
+    def _run_one_step(step: tuple[str, list[str], list[str]]) -> tuple[str, int, float]:
+        label, paths, extra = step
         start = time.perf_counter()
         proc = subprocess.run(
             [
@@ -524,11 +597,57 @@ def main(argv: list[str] | None = None) -> int:
             ],
             env=env,
         )
-        elapsed = time.perf_counter() - start
-        status = "PASS" if proc.returncode == 0 else f"FAIL rc={proc.returncode}"
-        print(f"[{status:>12}] {label}  ({elapsed:.1f}s)", flush=True)
-        if proc.returncode != 0:
-            failed.append(label)
+        return label, proc.returncode, time.perf_counter() - start
+
+    if args.safe_parallel and len(steps) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Safe wave schedule across multi-core machines:
+        #   Wave 1: app + fast pure product partitions (clean CPU budget for latency guards)
+        #   Wave 2: strategy + execution + broker + remote
+        #   Wave 3: tools pure (parallel, index readers)
+        #   Wave 4: tools serial complement (live-tree mutators, strictly isolated)
+        wave1_names = {
+            "src/app/tests",
+            "src/app/tests (parallel)",
+            "src/core/tests",
+            "src/data/tests",
+            "src/market/tests",
+            "src/backtest/tests",
+            "src/risk/tests",
+            "tools/forensics/tests",
+        }
+        wave1 = [s for s in steps if s[0] in wave1_names]
+        wave1b = [s for s in steps if s[0] == "src/app/tests (latency, serial)"]
+        wave2b = [s for s in steps if s[0] == "src/remote/tests (latency, serial)"]
+        wave3 = [s for s in steps if s[0] == "tools/tests (pure, parallel)"]
+        wave4 = [s for s in steps if "serial complement" in s[0]]
+        assigned = {s[0] for s in wave1 + wave1b + wave2b + wave3 + wave4}
+        wave2 = [s for s in steps if s[0] not in assigned]
+
+        for wave in (wave1, wave1b, wave2, wave2b, wave3, wave4):
+            if not wave:
+                continue
+            if len(wave) == 1:
+                label, rc, elapsed = _run_one_step(wave[0])
+                status = "PASS" if rc == 0 else f"FAIL rc={rc}"
+                print(f"[{status:>12}] {label}  ({elapsed:.1f}s)", flush=True)
+                if rc != 0:
+                    failed.append(label)
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(wave))) as pool:
+                    for label, rc, elapsed in pool.map(_run_one_step, wave):
+                        status = "PASS" if rc == 0 else f"FAIL rc={rc}"
+                        print(f"[{status:>12}] {label}  ({elapsed:.1f}s)", flush=True)
+                        if rc != 0:
+                            failed.append(label)
+    else:
+        for step in steps:
+            label, rc, elapsed = _run_one_step(step)
+            status = "PASS" if rc == 0 else f"FAIL rc={rc}"
+            print(f"[{status:>12}] {label}  ({elapsed:.1f}s)", flush=True)
+            if rc != 0:
+                failed.append(label)
 
     total = time.perf_counter() - total_start
     print("")

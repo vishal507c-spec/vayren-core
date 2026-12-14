@@ -242,6 +242,18 @@ def live_server() -> Any:
     server.stop()
 
 
+def _recv_until(client: WsClient, expected_type: str, timeout: float = 5.0) -> dict[str, Any]:
+    """Drain concurrent snapshot/heartbeat push frames until expected response arrives."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        msg = client.recv_obj(timeout=max(0.2, deadline - time.monotonic()))
+        if msg is None:
+            break
+        if msg.get("type") == expected_type:
+            return msg
+    raise AssertionError(f"timed out waiting for {expected_type!r}")
+
+
 def authed_client(
     server: RemoteServer, token: str = TRADE_TOKEN
 ) -> tuple[WsClient, dict[str, Any], dict[str, Any]]:
@@ -401,17 +413,17 @@ def test_command_passthrough_and_duplicate_cached(live_server: Any) -> None:
     try:
         command = {"type": "command", "v": 1, "request_id": "req-42", "payload": {"action": "stop"}}
         client.send_obj(command)
-        accepted = client.recv_obj()
-        assert accepted is not None and accepted["type"] == "command_accepted"
-        first = client.recv_obj()
-        assert first is not None and first["type"] == "command_result"
+        accepted = _recv_until(client, "command_accepted")
+        assert accepted["type"] == "command_accepted"
+        first = _recv_until(client, "command_result")
+        assert first["type"] == "command_result"
         assert first["request_id"] == "req-42"
         assert first["payload"]["cached"] is False
         assert len(gateway.commands) == 1
         assert gateway.commands[0]["action"] == "stop"
         client.send_obj(command)
-        second = client.recv_obj()
-        assert second is not None and second["type"] == "command_result"
+        second = _recv_until(client, "command_result")
+        assert second["type"] == "command_result"
         assert second["payload"]["cached"] is True
         assert len(gateway.commands) == 1
     finally:
@@ -548,8 +560,8 @@ def test_sync_candles_reaches_the_backend(live_server: Any) -> None:
                 },
             }
         )
-        result = client.recv_obj()
-        assert result is not None and result["type"] == "command_result", result
+        result = _recv_until(client, "command_result")
+        assert result["type"] == "command_result", result
         assert result["request_id"] == "sync-1"
         assert gateway.commands == [{"action": "sync_candles", "days": 30, "timeframe": "30m"}]
         assert result["payload"]["ok"] is True
@@ -573,7 +585,7 @@ def test_sync_candles_ignores_a_client_supplied_universe(live_server: Any) -> No
                 },
             }
         )
-        client.recv_obj()
+        _recv_until(client, "command_result")
         command = gateway.commands[0]
         assert "symbols" not in command
         assert command == {"action": "sync_candles", "days": 5}
@@ -594,8 +606,8 @@ def test_refresh_capital_reaches_the_backend(live_server: Any) -> None:
                 "payload": {"action": "refresh_capital"},
             }
         )
-        result = client.recv_obj()
-        assert result is not None and result["type"] == "command_result", result
+        result = _recv_until(client, "command_result")
+        assert result["type"] == "command_result", result
         assert result["request_id"] == "cap-1"
         assert gateway.commands == [{"action": "refresh_capital"}]
         assert result["payload"]["ok"] is True
@@ -625,8 +637,8 @@ def test_refresh_capital_reports_the_real_failure(live_server: Any) -> None:
                 "payload": {"action": "refresh_capital"},
             }
         )
-        result = client.recv_obj()
-        assert result is not None and result["type"] == "command_result"
+        result = _recv_until(client, "command_result")
+        assert result["type"] == "command_result"
         assert result["payload"]["ok"] is False
         assert "unavailable" in result["payload"]["detail"]
     finally:

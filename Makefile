@@ -25,11 +25,13 @@ fast:
 
 check-fast:
 	ruff check .
+	cargo fmt --manifest-path Cargo.toml --all -- --check
 	cargo check --workspace --exclude vayren-shell
-	cargo check -p vayren-shell --lib
+	cargo check -p vayren-shell --bins --lib
 	python tools/validate_imports.py
 	python tools/validate_structure.py
 	python tools/validate_language_ownership.py
+	python tools/validate_architecture_gate.py
 
 # ── Quality ────────────────────────────────────────────────────
 
@@ -90,8 +92,8 @@ validate-scope:
 # ── Rust (AI_ENTRY.md §1: Rust owns core/perf kernels) ─────────
 
 rust:
-	python tools/build_rust.py --lean-test
 	cargo fmt --manifest-path Cargo.toml --all -- --check
+	python tools/build_rust.py --lean-test
 
 # ── Module Check (Level 2: affected modules, <120s) ───────────
 # Between `make fast` (Level 1, <5s) and `make check` (Level 3, full gate).

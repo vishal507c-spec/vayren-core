@@ -91,3 +91,8 @@ def test_build_without_request_stays_limited() -> None:
     assert "engineering_memory" not in context.sections
     full = ContextBuilder(system=SystemModel()).build(ContextRequest(sections=("events",)))
     assert set(full.sections) == {"events"}
+
+
+def test_context_request_rejects_unknown_sections() -> None:
+    with pytest.raises(ValueError, match="unknown context sections"):
+        ContextRequest(sections=("components", "nonexistent_section"))

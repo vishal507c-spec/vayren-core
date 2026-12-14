@@ -27,6 +27,7 @@ import json
 import os
 import pickle
 import shutil
+import sqlite3
 import sys
 import time
 from collections.abc import Iterator
@@ -81,6 +82,14 @@ def _sha_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _normalized_bytes(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def _normalized_file_sha(path: Path) -> str:
+    return _sha_bytes(_normalized_bytes(path.read_bytes()))
+
+
 def _sha_file(path: Path) -> str:
     return _sha_bytes(path.read_bytes())
 
@@ -89,12 +98,88 @@ def _rel_posix(path: Path) -> str:
     return path.relative_to(ROOT).as_posix()
 
 
+_SCANDIR_EXCLUDED = repo_graph.EXCLUDED_DIRS | {".repo_index", ".context_cache", ".forensics"}
+_SQLITE_MISS = object()
+_JSON_MEMO: dict[Path, tuple[int, int, dict | list]] = {}
+_LOOKUP_MEMO: dict[tuple[Path, Path], tuple[int, int, dict]] = {}
+
+
+def _sqlite_path() -> Path:
+    return LOOKUP_FILE.parent / "index.sqlite"
+
+
+def _invalidate_memos() -> None:
+    for path in (STATE_FILE, MANIFEST_FILE, FILEMETA_FILE):
+        _JSON_MEMO.pop(path, None)
+    _LOOKUP_MEMO.pop((LOOKUP_FILE, STATE_FILE), None)
+
+
+def _canonical_stats() -> dict[str, list[int]]:
+    out: dict[str, list[int]] = {}
+    for rel in _canonical_relpaths():
+        entry = _stat_entry(ROOT / rel)
+        if entry is not None:
+            out[rel] = [entry[0], entry[1]]
+    return out
+
+
+def _scan_module_stats(modules: list[str]) -> dict[str, tuple[int, int]]:
+    """Single-pass os.scandir over module roots, pruning excluded dirs before descending."""
+    stats: dict[str, tuple[int, int]] = {}
+    extensions = repo_graph.INDEX_EXTENSIONS
+    excluded = _SCANDIR_EXCLUDED
+    for mid in modules:
+        mod_dir = ROOT / mid
+        if not mod_dir.is_dir():
+            continue
+        stack = [mod_dir]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        name = entry.name
+                        if entry.is_dir(follow_symlinks=False):
+                            if name not in excluded and not name.startswith(".venv"):
+                                stack.append(Path(entry.path))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        _, dot, ext = name.rpartition(".")
+                        if not dot or f".{ext}" not in extensions:
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        rel = Path(entry.path).relative_to(ROOT).as_posix()
+                        stats[rel] = (st.st_size, st.st_mtime_ns)
+            except OSError:
+                continue
+    return stats
+
+
 def _read_json(path: Path) -> dict | list | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, (dict, list)) else None
+
+
+def _read_json_cached(path: Path) -> dict | list | None:
+    try:
+        st = path.stat()
+    except OSError:
+        _JSON_MEMO.pop(path, None)
+        return None
+    cached = _JSON_MEMO.get(path)
+    if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+        return cached[2]
+    data = _read_json(path)
+    if data is not None:
+        _JSON_MEMO[path] = (st.st_size, st.st_mtime_ns, data)
+    return data
 
 
 def _atomic_replace(src: Path, dst: Path, attempts: int = 80, delay: float = 0.025) -> None:
@@ -117,27 +202,45 @@ def _atomic_replace(src: Path, dst: Path, attempts: int = 80, delay: float = 0.0
         raise last
 
 
-def _write_json_atomic(path: Path, payload: dict | list) -> None:
-    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+def _write_json_atomic(path: Path, payload: dict | list, *, compact: bool = False) -> None:
+    if compact:
+        text = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+    else:
+        text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     tmp.write_text(text, encoding="utf-8", newline="\n")
     _atomic_replace(tmp, path)
+    _JSON_MEMO.pop(path, None)
 
 
 def _manifest_paths(modules: list[str]) -> list[str]:
     """Every hashed input: indexed sources + canonical files (sorted)."""
     paths: set[str] = set(_canonical_relpaths())
-    for mid in modules:
-        root = ROOT / mid
-        if not root.is_dir():
-            continue
-        for path in root.rglob("*"):
-            if not path.is_file() or path.suffix not in repo_graph.INDEX_EXTENSIONS:
-                continue
-            if repo_graph._is_excluded(path):
-                continue
-            paths.add(_rel_posix(path))
+    paths.update(_scan_module_stats(modules))
     return sorted(paths)
+
+
+def _fast_changed_from_stats(
+    manifest: dict[str, dict], module_stats: dict[str, tuple[int, int]]
+) -> list[str]:
+    """Stat-only change probe reusing scanned module stats (zero duplicate stat syscalls)."""
+    changed: list[str] = []
+    known = set(manifest)
+    all_stats = dict(module_stats)
+    for relpath in _canonical_relpaths():
+        entry = _stat_entry(ROOT / relpath)
+        if entry is not None:
+            all_stats[relpath] = entry
+        elif relpath in known:
+            changed.append(relpath)
+    for relpath, entry in all_stats.items():
+        old = manifest.get(relpath)
+        if old is None or old["size"] != entry[0] or old["mtime_ns"] != entry[1]:
+            changed.append(relpath)
+    for relpath in known:
+        if relpath not in all_stats:
+            changed.append(relpath)
+    return sorted(set(changed))
 
 
 def _stat_entry(path: Path) -> tuple[int, int] | None:
@@ -301,7 +404,7 @@ def build_filemeta(manifest: dict[str, dict], modules: list[str]) -> dict[str, d
 
 
 def build_maps(graph: dict) -> dict:
-    """O(1) secondary indexes with the exact query shapes of run_query."""
+    """O(1) secondary indexes with the exact query shapes of run_query (zero sets)."""
     by_qual: dict[str, dict] = {}
     by_name: dict[str, list[str]] = {}
     by_file: dict[str, list[str]] = {}
@@ -315,54 +418,337 @@ def build_maps(graph: dict) -> dict:
     for quals in list(by_name.values()) + list(by_file.values()) + list(by_module.values()):
         quals.sort()
     tests_by_module: dict[str, list[str]] = {}
+    tests_by_target: dict[str, list[dict]] = {}
     for test in graph.get("tests", []):
         tests_by_module.setdefault(test["module"], []).append(test["path"])
+        for target in test.get("targets", []):
+            tests_by_target.setdefault(target, []).append(test)
+        tests_by_target.setdefault(test["path"], []).append(test)
     for paths in tests_by_module.values():
         paths.sort()
+    for rows in tests_by_target.values():
+        rows.sort(key=lambda t: t["path"])
+    module_by_id = {m["id"]: m for m in graph.get("modules", [])}
+    file_by_path: dict[str, dict] = {}
+    file_owner: dict[str, str] = {}
+    files_by_owner: dict[str, list[str]] = {}
+    for f in graph.get("files", []):
+        path = f["path"]
+        file_by_path[path] = f
+        owner = f["owner"]
+        file_owner[path] = owner
+        files_by_owner.setdefault(owner, []).append(path)
+    for paths in files_by_owner.values():
+        paths.sort()
+    owner_by_id = {o["id"]: o for o in graph.get("owners", [])}
+    modules_by_owner: dict[str, list[str]] = {}
+    for m in graph.get("modules", []):
+        modules_by_owner.setdefault(m["owner"], []).append(m["id"])
+    for mids in modules_by_owner.values():
+        mids.sort()
+    actual_deps_tmp: dict[str, list[str]] = {}
+    for edge in graph.get("dependencies", []):
+        if edge.get("kind") == "actual":
+            actual_deps_tmp.setdefault(edge["to"], []).append(edge["from"])
+    actual_dependents_by_mod = {k: sorted(set(v)) for k, v in actual_deps_tmp.items()}
     return {
         "by_qual": by_qual,
         "by_name": by_name,
         "by_file": by_file,
         "by_module": by_module,
         "tests_by_module": tests_by_module,
+        "tests_by_target": tests_by_target,
+        "module_by_id": module_by_id,
+        "file_by_path": file_by_path,
+        "file_owner": file_owner,
+        "owner_by_id": owner_by_id,
+        "modules_by_owner": modules_by_owner,
+        "files_by_owner": files_by_owner,
+        "actual_dependents_by_mod": actual_dependents_by_mod,
     }
 
 
 def query_with_maps(payload: dict, kind: str, name: str) -> dict | list | None:
-    """Map-accelerated lookups; output shapes identical to repo_graph.run_query."""
+    """O(1) map-accelerated lookups; output shapes identical to repo_graph.run_query."""
     graph = payload["graph"]
     maps = payload["maps"]
+    module_by_id = maps.get("module_by_id")
+    if kind == "module":
+        if isinstance(module_by_id, dict):
+            return module_by_id.get(name)
+        return repo_graph.query_module(graph, name)
+    if kind == "file":
+        file_by_path = maps.get("file_by_path")
+        if isinstance(file_by_path, dict):
+            return file_by_path.get(name)
+        return repo_graph.query_file(graph, name)
     if kind == "symbol":
         by_qual = maps["by_qual"]
         if name in by_qual:
             return [by_qual[name]]
         return [by_qual[q] for q in maps["by_name"].get(name, [])]
+    if kind == "owner":
+        owner_by_id = maps.get("owner_by_id")
+        if isinstance(owner_by_id, dict):
+            owner = owner_by_id.get(name)
+            if owner is None:
+                return None
+            return {
+                **owner,
+                "modules": maps.get("modules_by_owner", {}).get(name, []),
+                "files": maps.get("files_by_owner", {}).get(name, []),
+            }
+        return repo_graph.query_owner(graph, name)
+    if kind == "deps":
+        module = (
+            module_by_id.get(name)
+            if isinstance(module_by_id, dict)
+            else repo_graph.query_module(graph, name)
+        )
+        if module is None:
+            return None
+        return {
+            "module": name,
+            "declared": module["depends_on_declared"],
+            "actual": module["depends_on_actual"],
+        }
+    if kind == "dependents":
+        module = (
+            module_by_id.get(name)
+            if isinstance(module_by_id, dict)
+            else repo_graph.query_module(graph, name)
+        )
+        if module is None:
+            return None
+        return {"module": name, "depended_on_by": module["depended_on_by"]}
+    if kind == "contract":
+        module = (
+            module_by_id.get(name)
+            if isinstance(module_by_id, dict)
+            else repo_graph.query_module(graph, name)
+        )
+        if module is None:
+            return None
+        return {"module": name, "contract": module["contract"], "routes": module["route_keys"]}
     if kind == "tests":
-        module = repo_graph.query_module(graph, name)
+        module = (
+            module_by_id.get(name)
+            if isinstance(module_by_id, dict)
+            else repo_graph.query_module(graph, name)
+        )
         if module is None:
             hits = query_with_maps(payload, "symbol", name)
             assert isinstance(hits, list)
             if hits:
                 direct = sorted({t for s in hits for t in s["tests"]})
-                inherited = sorted(
-                    {
-                        t["path"]
-                        for s in hits
-                        for t in graph.get("tests", [])
-                        if t["module"] == s["module"]
-                    }
-                )
+                tests_by_mod = maps["tests_by_module"]
+                inherited = sorted({p for s in hits for p in tests_by_mod.get(s["module"], [])})
                 return {"symbol": name, "tests": direct, "module_tests": inherited}
-            record = repo_graph.query_file(graph, name)
+            file_by_path = maps.get("file_by_path")
+            record = (
+                file_by_path.get(name)
+                if isinstance(file_by_path, dict)
+                else repo_graph.query_file(graph, name)
+            )
             if record is None:
                 return None
-            hits = [t for t in graph.get("tests", []) if t["path"] == name or name in t["targets"]]
-            return {"file": name, "tests": hits}
+            tests_by_target = maps.get("tests_by_target")
+            if isinstance(tests_by_target, dict):
+                seen_t: dict[str, dict] = {}
+                for t in tests_by_target.get(name, []):
+                    seen_t[t["path"]] = t
+                hits_t = [seen_t[k] for k in sorted(seen_t)]
+            else:
+                hits_t = [
+                    t for t in graph.get("tests", []) if t["path"] == name or name in t["targets"]
+                ]
+            return {"file": name, "tests": hits_t}
         return {
             "module": name,
             "tests": [t for t in graph.get("tests", []) if t["module"] == name],
         }
     return repo_graph.run_query(graph, kind, name)
+
+
+def _write_sqlite_atomic(graph: dict, fingerprint: str, sqlite_path: Path) -> None:
+    """Publish indexed SQLite tables atomically for O(log N) 10M-LOC queries."""
+    tmp = sqlite_path.with_name(f"{sqlite_path.name}.tmp-{os.getpid()}")
+    with contextlib.suppress(OSError):
+        tmp.unlink()
+    conn = sqlite3.connect(str(tmp))
+    try:
+        conn.executescript(
+            """
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
+            CREATE TABLE meta (key TEXT PRIMARY KEY, val TEXT);
+            CREATE TABLE owners (id TEXT PRIMARY KEY, data TEXT);
+            CREATE TABLE modules (id TEXT PRIMARY KEY, owner TEXT, data TEXT);
+            CREATE TABLE files (path TEXT PRIMARY KEY, module TEXT, owner TEXT, data TEXT);
+            CREATE TABLE symbols (
+                qualified TEXT PRIMARY KEY,
+                name TEXT,
+                file TEXT,
+                module TEXT,
+                data TEXT
+            );
+            CREATE TABLE tests (path TEXT PRIMARY KEY, module TEXT, data TEXT);
+            CREATE TABLE test_targets (target TEXT, test_path TEXT);
+            CREATE INDEX idx_mod_owner ON modules(owner);
+            CREATE INDEX idx_files_mod ON files(module);
+            CREATE INDEX idx_files_owner ON files(owner);
+            CREATE INDEX idx_sym_name ON symbols(name);
+            CREATE INDEX idx_sym_file ON symbols(file);
+            CREATE INDEX idx_sym_mod ON symbols(module);
+            CREATE INDEX idx_tests_mod ON tests(module);
+            CREATE INDEX idx_tt_target ON test_targets(target);
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES (?, ?)", ("fingerprint", fingerprint))
+        conn.executemany(
+            "INSERT INTO owners VALUES (?, ?)",
+            ((o["id"], json.dumps(o, separators=(",", ":"))) for o in graph.get("owners", [])),
+        )
+        conn.executemany(
+            "INSERT INTO modules VALUES (?, ?, ?)",
+            (
+                (m["id"], m["owner"], json.dumps(m, separators=(",", ":")))
+                for m in graph.get("modules", [])
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO files VALUES (?, ?, ?, ?)",
+            (
+                (f["path"], f["module"], f["owner"], json.dumps(f, separators=(",", ":")))
+                for f in graph.get("files", [])
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO symbols VALUES (?, ?, ?, ?, ?)",
+            (
+                (
+                    s["qualified"],
+                    s["name"],
+                    s["file"],
+                    s["module"],
+                    json.dumps(s, separators=(",", ":")),
+                )
+                for s in graph.get("symbols", [])
+            ),
+        )
+        test_rows = []
+        tt_rows = []
+        for t in graph.get("tests", []):
+            raw = json.dumps(t, separators=(",", ":"))
+            test_rows.append((t["path"], t["module"], raw))
+            tt_rows.append((t["path"], t["path"]))
+            for tgt in t.get("targets", []):
+                if tgt != t["path"]:
+                    tt_rows.append((tgt, t["path"]))
+        conn.executemany("INSERT INTO tests VALUES (?, ?, ?)", test_rows)
+        conn.executemany("INSERT INTO test_targets VALUES (?, ?)", tt_rows)
+        conn.commit()
+    finally:
+        conn.close()
+    _atomic_replace(tmp, sqlite_path)
+
+
+def query_sqlite(kind: str, name: str) -> object:
+    """O(log N) query via `.repo_index/index.sqlite` when verified fresh, else `_SQLITE_MISS`."""
+    sqlite_path = _sqlite_path()
+    if not sqlite_path.is_file():
+        return _SQLITE_MISS
+    probe = freshness()
+    if probe.get("status") != "READY":
+        return _SQLITE_MISS
+    fp = probe.get("fingerprint")
+    try:
+        conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return _SQLITE_MISS
+    try:
+        row = conn.execute("SELECT val FROM meta WHERE key = 'fingerprint'").fetchone()
+        if not row or row[0] != fp:
+            return _SQLITE_MISS
+        if kind == "module":
+            r = conn.execute("SELECT data FROM modules WHERE id = ?", (name,)).fetchone()
+            return json.loads(r[0]) if r else None
+        if kind == "file":
+            r = conn.execute("SELECT data FROM files WHERE path = ?", (name,)).fetchone()
+            return json.loads(r[0]) if r else None
+        if kind == "symbol":
+            r = conn.execute("SELECT data FROM symbols WHERE qualified = ?", (name,)).fetchone()
+            if r:
+                return [json.loads(r[0])]
+            rows = conn.execute(
+                "SELECT data FROM symbols WHERE name = ? ORDER BY qualified", (name,)
+            ).fetchall()
+            return [json.loads(row_i[0]) for row_i in rows]
+        if kind == "owner":
+            r = conn.execute("SELECT data FROM owners WHERE id = ?", (name,)).fetchone()
+            if not r:
+                return None
+            owner = json.loads(r[0])
+            mods = [
+                x[0]
+                for x in conn.execute("SELECT id FROM modules WHERE owner = ? ORDER BY id", (name,))
+            ]
+            fls = [
+                x[0]
+                for x in conn.execute(
+                    "SELECT path FROM files WHERE owner = ? ORDER BY path", (name,)
+                )
+            ]
+            return {**owner, "modules": mods, "files": fls}
+        if kind in ("deps", "dependents", "contract"):
+            r = conn.execute("SELECT data FROM modules WHERE id = ?", (name,)).fetchone()
+            if not r:
+                return None
+            m = json.loads(r[0])
+            if kind == "deps":
+                return {
+                    "module": name,
+                    "declared": m["depends_on_declared"],
+                    "actual": m["depends_on_actual"],
+                }
+            if kind == "dependents":
+                return {"module": name, "depended_on_by": m["depended_on_by"]}
+            return {"module": name, "contract": m["contract"], "routes": m["route_keys"]}
+        if kind == "tests":
+            mr = conn.execute("SELECT id FROM modules WHERE id = ?", (name,)).fetchone()
+            if mr is not None:
+                rows = conn.execute(
+                    "SELECT data FROM tests WHERE module = ? ORDER BY path", (name,)
+                ).fetchall()
+                return {"module": name, "tests": [json.loads(r[0]) for r in rows]}
+            sym_rows = query_sqlite("symbol", name)
+            if sym_rows is _SQLITE_MISS:
+                return _SQLITE_MISS
+            if isinstance(sym_rows, list) and sym_rows:
+                direct = sorted({t for s in sym_rows for t in s["tests"]})
+                mods = sorted({s["module"] for s in sym_rows})
+                placeholders = ",".join("?" for _ in mods)
+                sql_mod = (
+                    "SELECT DISTINCT path FROM tests "
+                    f"WHERE module IN ({placeholders}) ORDER BY path"
+                )
+                inherited = [x[0] for x in conn.execute(sql_mod, mods)]
+                return {"symbol": name, "tests": direct, "module_tests": inherited}
+            fr = conn.execute("SELECT path FROM files WHERE path = ?", (name,)).fetchone()
+            if fr is None:
+                return None
+            rows = conn.execute(
+                "SELECT DISTINCT t.path, t.data FROM tests t "
+                "JOIN test_targets tt ON tt.test_path = t.path "
+                "WHERE tt.target = ? ORDER BY t.path",
+                (name,),
+            ).fetchall()
+            return {"file": name, "tests": [json.loads(r[1]) for r in rows]}
+        return _SQLITE_MISS
+    except (sqlite3.Error, ValueError):
+        return _SQLITE_MISS
+    finally:
+        conn.close()
 
 
 def _expected_roots(modules: list[str]) -> list[str]:
@@ -394,13 +780,25 @@ def _save_lookup(payload: dict) -> None:
 
 
 def _load_lookup() -> dict | None:
+    cache_key = (LOOKUP_FILE, STATE_FILE)
+    try:
+        st = LOOKUP_FILE.stat()
+    except OSError:
+        _LOOKUP_MEMO.pop(cache_key, None)
+        return None
+    cached = _LOOKUP_MEMO.get(cache_key)
+    if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+        return cached[2]
     try:
         with open(LOOKUP_FILE, "rb") as handle:
             payload = pickle.load(handle)  # noqa: S301 - own regenerable cache file
     except (OSError, ValueError, EOFError, pickle.UnpicklingError):
+        _LOOKUP_MEMO.pop(cache_key, None)
         return None
     if not isinstance(payload, dict) or "graph" not in payload or "maps" not in payload:
+        _LOOKUP_MEMO.pop(cache_key, None)
         return None
+    _LOOKUP_MEMO[cache_key] = (st.st_size, st.st_mtime_ns, payload)
     return payload
 
 
@@ -414,9 +812,56 @@ def _stored_fingerprint(state: dict | list | None) -> str | None:
     return state.get("fingerprint") if isinstance(state, dict) else None
 
 
-def _publish(graph: dict, manifest: dict, filemeta: dict, mode: str) -> dict:
-    """Validate then atomically publish graph + warm index. Raises IndexError."""
-    errors = validate_graph(graph, ROOT)
+def _validate_incremental_slice(graph: dict, touched: list[str], disk_root: Path) -> list[str]:
+    """O(changed) consistency proof for incremental updates (touched files + ids)."""
+    errors: list[str] = []
+    if graph.get("schema_version") != repo_graph.SCHEMA_VERSION:
+        errors.append("schema_version mismatch")
+    mod_ids = {m["id"] for m in graph.get("modules", [])}
+    file_paths = {f["path"] for f in graph.get("files", [])}
+    sym_quals = {s["qualified"] for s in graph.get("symbols", [])}
+    if len(mod_ids) != len(graph.get("modules", [])):
+        errors.append("duplicate module id")
+    if len(file_paths) != len(graph.get("files", [])):
+        errors.append("duplicate file path")
+    if len(sym_quals) != len(graph.get("symbols", [])):
+        errors.append("duplicate symbol qualified id")
+    touched_set = set(touched)
+    file_lines: dict[str, list[str]] = {}
+    for rel in touched_set:
+        p = disk_root / rel
+        if not p.is_file():
+            errors.append(f"touched file missing on disk: {rel}")
+            continue
+        try:
+            file_lines[rel] = p.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            errors.append(f"cannot read touched file: {rel}")
+    for sym in graph.get("symbols", []):
+        f = sym.get("file", "")
+        if f in file_lines:
+            lines = file_lines[f]
+            ln = sym.get("line", 0)
+            if not isinstance(ln, int) or ln < 1 or ln > len(lines):
+                errors.append(f"broken line {ln!r} in {f}")
+            elif sym.get("name", "") not in lines[ln - 1]:
+                errors.append(f"symbol {sym.get('qualified')!r} missing on {f}:{ln}")
+    return errors
+
+
+def _publish(
+    graph: dict,
+    manifest: dict,
+    filemeta: dict,
+    mode: str,
+    *,
+    touched: list[str] | None = None,
+) -> dict:
+    """Validate then atomically publish graph + warm index + sqlite. Raises IndexError."""
+    if mode == "incremental" and touched is not None:
+        errors = _validate_incremental_slice(graph, touched, ROOT)
+    else:
+        errors = validate_graph(graph, ROOT)
     if errors:
         raise IndexError(f"patched graph invalid: {errors[0]} ({len(errors)} total)")
     maps = build_maps(graph)
@@ -426,6 +871,18 @@ def _publish(graph: dict, manifest: dict, filemeta: dict, mode: str) -> dict:
 
     pid = os.getpid()
     graph_text = json.dumps(graph, indent=2, sort_keys=True) + "\n"
+    graph_lf_bytes = graph_text.encode("utf-8")
+    write_graph_needed = True
+    graph_newline = "\n"
+    if repo_graph.GRAPH_PATH.is_file():
+        try:
+            existing_raw = repo_graph.GRAPH_PATH.read_bytes()
+            if _normalized_bytes(existing_raw) == graph_lf_bytes:
+                write_graph_needed = False
+            elif b"\r\n" in existing_raw:
+                graph_newline = "\r\n"
+        except OSError:
+            pass
     graph_tmp = repo_graph.GRAPH_PATH.with_name(f"{repo_graph.GRAPH_PATH.name}.tmp-{pid}")
     manifest_tmp = MANIFEST_FILE.with_name(f"{MANIFEST_FILE.name}.tmp-{pid}")
     filemeta_tmp = FILEMETA_FILE.with_name(f"{FILEMETA_FILE.name}.tmp-{pid}")
@@ -433,22 +890,41 @@ def _publish(graph: dict, manifest: dict, filemeta: dict, mode: str) -> dict:
     state_tmp = STATE_FILE.with_name(f"{STATE_FILE.name}.tmp-{pid}")
     tmps = (graph_tmp, manifest_tmp, filemeta_tmp, lookup_tmp, state_tmp)
     try:
-        graph_tmp.write_text(graph_text, encoding="utf-8", newline="\n")
+        if write_graph_needed:
+            graph_tmp.write_text(graph_text, encoding="utf-8", newline=graph_newline)
         manifest_tmp.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+            json.dumps(manifest, separators=(",", ":"), sort_keys=True),
+            encoding="utf-8",
+            newline="\n",
         )
         filemeta_tmp.write_text(
-            json.dumps(filemeta, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+            json.dumps(filemeta, separators=(",", ":"), sort_keys=True),
+            encoding="utf-8",
+            newline="\n",
         )
         with open(lookup_tmp, "wb") as handle:
             pickle.dump(payload, handle, protocol=PICKLE_PROTOCOL)
+        modules = [m["id"] for m in graph.get("modules", [])]
+        # Promote graph + lookup first so their final stat() identities enter state.json
+        if write_graph_needed:
+            _atomic_replace(graph_tmp, repo_graph.GRAPH_PATH)
+        _atomic_replace(manifest_tmp, MANIFEST_FILE)
+        _atomic_replace(filemeta_tmp, FILEMETA_FILE)
+        _atomic_replace(lookup_tmp, LOOKUP_FILE)
+        g_entry = _stat_entry(repo_graph.GRAPH_PATH)
+        l_entry = _stat_entry(LOOKUP_FILE)
         state = {
             "index_version": INDEX_VERSION,
             "schema_version": repo_graph.SCHEMA_VERSION,
             "generator_sha": _sha_file(TOOLS_DIR / "repo_graph.py"),
             "inputs_hash": graph["inputs_hash"],
             "manifest_sha": _sha_bytes(json.dumps(manifest, sort_keys=True).encode("utf-8")),
-            "graph_sha": _sha_bytes(graph_text.encode("utf-8")),
+            "graph_sha": _sha_bytes(graph_lf_bytes),
+            "modules": modules,
+            "roots": _expected_roots(modules),
+            "canonical_stats": _canonical_stats(),
+            "graph_stat": [g_entry[0], g_entry[1]] if g_entry else None,
+            "lookup_stat": [l_entry[0], l_entry[1]] if l_entry else None,
             "mode": mode,
             "status": "READY",
         }
@@ -456,12 +932,9 @@ def _publish(graph: dict, manifest: dict, filemeta: dict, mode: str) -> dict:
         state_tmp.write_text(
             json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
         )
-        # Promote only after every staged file is complete and valid.
-        _atomic_replace(graph_tmp, repo_graph.GRAPH_PATH)
-        _atomic_replace(manifest_tmp, MANIFEST_FILE)
-        _atomic_replace(filemeta_tmp, FILEMETA_FILE)
-        _atomic_replace(lookup_tmp, LOOKUP_FILE)
         _atomic_replace(state_tmp, STATE_FILE)
+        _write_sqlite_atomic(graph, state["fingerprint"], _sqlite_path())
+        _invalidate_memos()
         reread = _read_json(STATE_FILE)
         if not isinstance(reread, dict) or _state_fingerprint(reread) != state["fingerprint"]:
             raise IndexError("post-publish state verification failed")
@@ -474,11 +947,10 @@ def _publish(graph: dict, manifest: dict, filemeta: dict, mode: str) -> dict:
 
 
 def _full_rebuild(modules_hint: list[str]) -> tuple[dict, dict, dict, str]:
-    graph, _timing = repo_graph.build_graph()
+    graph, filemeta, _timing = repo_graph.build_graph_with_filemeta()
     modules = [m["id"] for m in graph["modules"]]
     _ = modules_hint
     manifest = _build_manifest(_manifest_paths(modules))
-    filemeta = build_filemeta(manifest, modules)
     return graph, manifest, filemeta, "full"
 
 
@@ -825,12 +1297,22 @@ def refresh(*, full: bool = False) -> dict:
         if not full and have_index and graph is not None:
             assert isinstance(manifest, dict) and isinstance(filemeta, dict)
             modules = [m["id"] for m in graph["modules"]]
-            paths = _manifest_paths(modules)
             if repo_graph.discover_module_roots() != _expected_roots(modules):
                 full = True
             else:
-                candidates = _fast_changed(manifest, paths)
-                if not candidates:
+                try:
+                    graph_sha = _normalized_file_sha(repo_graph.GRAPH_PATH)
+                except OSError:
+                    graph_sha = None
+                state_ok = (
+                    isinstance(state, dict)
+                    and _state_fingerprint(state) == state.get("fingerprint")
+                    and graph.get("inputs_hash") == state.get("inputs_hash")
+                    and graph_sha == state.get("graph_sha")
+                )
+                mod_stats = _scan_module_stats(modules)
+                candidates = _fast_changed_from_stats(manifest, mod_stats)
+                if not candidates and state_ok:
                     payload = _load_lookup()
                     if payload is not None:
                         return {
@@ -840,14 +1322,20 @@ def refresh(*, full: bool = False) -> dict:
                         }
                     graph, manifest, filemeta, mode = _full_rebuild(modules)
                     return _publish(graph, manifest, filemeta, "recover")
+                if not candidates:
+                    graph, manifest, filemeta, mode = _full_rebuild(modules)
+                    return _publish(graph, manifest, filemeta, "recover")
                 changed, refreshed_manifest = _confirm_changed(manifest, candidates)
-                if not changed:
-                    _write_json_atomic(MANIFEST_FILE, refreshed_manifest)
+                if not changed and state_ok:
+                    _write_json_atomic(MANIFEST_FILE, refreshed_manifest, compact=True)
                     return {
                         "status": "READY",
                         "mode": "stat-only",
                         "fingerprint": _stored_fingerprint(state),
                     }
+                if not changed:
+                    graph, manifest, filemeta, mode = _full_rebuild(modules)
+                    return _publish(graph, manifest, filemeta, "recover")
                 try:
                     graph, manifest, filemeta, mode = _patch_incremental(
                         graph, refreshed_manifest, filemeta, changed
@@ -855,7 +1343,9 @@ def refresh(*, full: bool = False) -> dict:
                 except _NeedsFullError as needs:
                     graph, manifest, filemeta, mode = _full_rebuild(modules)
                     mode = f"full ({needs})"
-                return _publish(graph, manifest, filemeta, mode)
+                    return _publish(graph, manifest, filemeta, mode)
+                touched_files = sorted(p for p in changed if (ROOT / p).is_file())
+                return _publish(graph, manifest, filemeta, mode, touched=touched_files)
         modules_hint = [m["id"] for m in graph["modules"]] if graph else []
         graph, manifest, filemeta, mode = _full_rebuild(modules_hint)
         return _publish(graph, manifest, filemeta, mode if full else "initial")
@@ -863,8 +1353,8 @@ def refresh(*, full: bool = False) -> dict:
 
 def freshness() -> dict:
     """Read-only freshness probe (never mutates): READY/STALE/REBUILD_REQUIRED/INVALID."""
-    state = _read_json(STATE_FILE)
-    manifest = _read_json(MANIFEST_FILE)
+    state = _read_json_cached(STATE_FILE)
+    manifest = _read_json_cached(MANIFEST_FILE)
     if (
         not isinstance(state, dict)
         or not isinstance(manifest, dict)
@@ -874,16 +1364,52 @@ def freshness() -> dict:
         return {"status": "INVALID", "reason": "index files missing"}
     if _state_fingerprint(state) != state.get("fingerprint"):
         return {"status": "INVALID", "reason": "state fingerprint mismatch"}
+    modules = state.get("modules")
+    roots = state.get("roots")
+    if isinstance(modules, list) and isinstance(roots, list):
+        if state.get("canonical_stats") != _canonical_stats():
+            try:
+                cur_inputs = repo_graph._canonical_inputs_hash()
+            except OSError:
+                return {"status": "REBUILD_REQUIRED", "reason": "canonical input unreadable"}
+            if cur_inputs != state.get("inputs_hash"):
+                return {"status": "REBUILD_REQUIRED", "reason": "graph/inputs_hash drift"}
+        g_entry = _stat_entry(repo_graph.GRAPH_PATH)
+        g_list = [g_entry[0], g_entry[1]] if g_entry else None
+        if g_list != state.get("graph_stat"):
+            try:
+                graph_sha = _normalized_file_sha(repo_graph.GRAPH_PATH)
+            except OSError:
+                return {"status": "INVALID", "reason": "graph unreadable"}
+            if graph_sha != state.get("graph_sha"):
+                return {"status": "INVALID", "reason": "graph file changed under index"}
+        if repo_graph.discover_module_roots() != roots:
+            return {"status": "REBUILD_REQUIRED", "reason": "module roots changed"}
+        l_entry = _stat_entry(LOOKUP_FILE)
+        l_list = [l_entry[0], l_entry[1]] if l_entry else None
+        if l_list != state.get("lookup_stat"):
+            return {"status": "INVALID", "reason": "warm lookup payload corrupt"}
+        candidates = _fast_changed_from_stats(manifest, _scan_module_stats(modules))
+        if candidates:
+            canonical_hit = [c for c in candidates if c in _canonical_relpaths()]
+            if canonical_hit:
+                return {
+                    "status": "REBUILD_REQUIRED",
+                    "reason": f"canonical inputs changed: {canonical_hit[:3]}",
+                }
+            return {"status": "STALE", "reason": f"{len(candidates)} source file(s) changed"}
+        return {"status": "READY", "fingerprint": state.get("fingerprint")}
+
     try:
         graph = repo_graph.load_graph()
     except (OSError, ValueError, repo_graph.GraphError):
         return {"status": "INVALID", "reason": "graph unreadable"}
     if graph.get("inputs_hash") != state.get("inputs_hash"):
         return {"status": "REBUILD_REQUIRED", "reason": "graph/inputs_hash drift"}
-    modules = [m["id"] for m in graph.get("modules", [])]
-    if repo_graph.discover_module_roots() != _expected_roots(modules):
+    modules_list = [m["id"] for m in graph.get("modules", [])]
+    if repo_graph.discover_module_roots() != _expected_roots(modules_list):
         return {"status": "REBUILD_REQUIRED", "reason": "module roots changed"}
-    candidates = _fast_changed(manifest, _manifest_paths(modules))
+    candidates = _fast_changed(manifest, _manifest_paths(modules_list))
     if candidates:
         canonical_hit = [c for c in candidates if c in _canonical_relpaths()]
         if canonical_hit:
@@ -896,7 +1422,7 @@ def freshness() -> dict:
     if payload is None:
         return {"status": "INVALID", "reason": "warm lookup payload corrupt"}
     try:
-        graph_sha = _sha_file(repo_graph.GRAPH_PATH)
+        graph_sha = _normalized_file_sha(repo_graph.GRAPH_PATH)
     except OSError:
         return {"status": "INVALID", "reason": "graph unreadable"}
     if graph_sha != state.get("graph_sha"):

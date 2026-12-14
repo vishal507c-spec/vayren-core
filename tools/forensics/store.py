@@ -12,6 +12,8 @@ from pathlib import Path
 REPO_SKIP_DIRS = {
     ".git",
     ".forensics",
+    ".repo_index",
+    ".context_cache",
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -22,10 +24,12 @@ REPO_SKIP_DIRS = {
     "node_modules",
     ".venv",
     "venv",
+    "target",
     "dist",
     "build",
     "htmlcov",
     "logs",
+    "live",
 }
 
 DATA_ROOT = ".forensics"

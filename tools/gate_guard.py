@@ -20,6 +20,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import hashlib
 import json
@@ -27,6 +28,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -44,11 +46,14 @@ IGNORED_RUNTIME_PREFIXES = (
     ".forensics/",
     ".context_cache/",
     ".repo_index/",
+    ".pytest_cache/",
+    ".ruff_cache/",
     "src/data/logs/",
     "htmlcov/",
     "dist/",
     "build/",
     "target/",
+    "crates/target/",
 )
 
 
@@ -202,10 +207,14 @@ def _sweep_incomplete_starts(root: Path, *, exclude: Path | None = None) -> list
 
 def is_runtime_noise(relpath: str) -> bool:
     """True for runtime/cache/log files that should never invalidate a code check."""
-    posix = relpath.replace("\\", "/").lstrip("./")
+    posix = relpath.replace("\\", "/")
+    while posix.startswith("./"):
+        posix = posix[2:]
     if posix.startswith(IGNORED_RUNTIME_PREFIXES):
         return True
-    return posix.endswith((".log", ".tmp", ".sqlite", ".db"))
+    if posix == "__pycache__" or "/__pycache__/" in f"/{posix}":
+        return True
+    return posix.endswith((".log", ".tmp", ".sqlite", ".db", ".pyc", ".pyo"))
 
 
 def _filtered_status_lines(root: Path = ROOT) -> list[str]:
@@ -263,6 +272,26 @@ def tree_fingerprint(root: Path = ROOT) -> tuple[str, str, str, list[str]]:
     return hasher.hexdigest(), head, branch, dirty
 
 
+def _stamp_snapshot_digest(payload: dict[str, object]) -> str:
+    """Compute tamper-evident SHA-256 over immutable gate stamp fields."""
+    canonical = json.dumps(
+        {
+            "schema_version": payload.get("schema_version"),
+            "gate": payload.get("gate"),
+            "fingerprint": payload.get("fingerprint"),
+            "head": payload.get("head"),
+            "branch": payload.get("branch"),
+            "dirty_entries_at_pass": payload.get("dirty_entries_at_pass"),
+            "clean_at_pass": payload.get("clean_at_pass"),
+            "steps": payload.get("steps"),
+            "recorded_at": payload.get("recorded_at"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def record_gate(
     *,
     duration_s: float = 0.0,
@@ -272,9 +301,14 @@ def record_gate(
     stamp_path: Path | None = None,
     run_id: str | None = None,
     log_path: str | None = None,
+    expected_fingerprint: str | None = None,
 ) -> Path:
-    """Persist a verified Level 3 full-gate stamp for the current worktree state."""
+    """Persist a verified, tamper-evident Level 3 stamp for the worktree state."""
     fp, head, branch, dirty = tree_fingerprint(root)
+    if expected_fingerprint is not None and fp != expected_fingerprint:
+        raise ValueError(
+            "Worktree changed during gate execution; refusing to record stale validation stamp."
+        )
     target = stamp_path or _stamp_path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
     measured = (
@@ -282,8 +316,8 @@ def record_gate(
         if started_monotonic is not None
         else float(duration_s)
     )
-    payload = {
-        "schema_version": 1,
+    payload: dict[str, object] = {
+        "schema_version": 2,
         "gate": "level-3-make-check",
         "fingerprint": fp,
         "head": head,
@@ -294,7 +328,15 @@ def record_gate(
         "steps": steps or [],
         "recorded_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
     }
-    target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    payload["snapshot_digest"] = _stamp_snapshot_digest(payload)
+    if target.exists():
+        with contextlib.suppress(OSError):
+            os.chmod(target, 0o644)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    with contextlib.suppress(OSError):
+        os.chmod(target, 0o444)
     _append_timing(
         root=root,
         fingerprint=fp,
@@ -350,6 +392,31 @@ def verify_gate(
         return GateStatus(
             ok=False,
             reason=f"Blocked {target}: corrupt gate stamp ({exc}). Re-run `make check`.",
+            fingerprint=fp,
+            head=head,
+            branch=branch,
+            stamp_path=str(resolved_stamp),
+        )
+
+    if not isinstance(data, dict):
+        return GateStatus(
+            ok=False,
+            reason=f"Blocked {target}: corrupt gate stamp structure. Re-run `make check`.",
+            fingerprint=fp,
+            head=head,
+            branch=branch,
+            stamp_path=str(resolved_stamp),
+        )
+
+    if (data.get("schema_version", 1) >= 2 or "snapshot_digest" in data) and data.get(
+        "snapshot_digest"
+    ) != _stamp_snapshot_digest(data):
+        return GateStatus(
+            ok=False,
+            reason=(
+                f"Blocked {target}: gate snapshot digest mismatch (tampered stamp). "
+                "Re-run `make check`."
+            ),
             fingerprint=fp,
             head=head,
             branch=branch,
@@ -439,6 +506,177 @@ def _make_executable() -> str | None:
     return os.environ.get("MAKE") or shutil.which("make")
 
 
+def _run_static_wave(root: Path, log: object) -> tuple[str | None, int, bool]:
+    """Run clean-tree static checks concurrently (fail-fast on first non-zero)."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    static_jobs: list[tuple[str, list[str]]] = [
+        (
+            "validators",
+            [sys.executable, "tools/run_validators.py", "--include-scope-stats", "--fail-fast"],
+        ),
+        ("lint-check", ["ruff", "check", "."]),
+        ("lint-format", ["ruff", "format", "--check", "."]),
+        ("rust-fmt", ["cargo", "fmt", "--manifest-path", "Cargo.toml", "--all", "--", "--check"]),
+        ("typecheck", ["pyright", "--threads"]),
+    ]
+
+    import threading
+
+    active_lock = threading.Lock()
+    active_procs: list[subprocess.Popen[str]] = []
+
+    def _run_job(name: str, argv: list[str]) -> tuple[str, int, float, str]:
+        t0 = time.monotonic()
+        proc = subprocess.Popen(
+            argv,
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        with active_lock:
+            active_procs.append(proc)
+        try:
+            out, _ = proc.communicate()
+            rc = proc.returncode
+        finally:
+            with active_lock:
+                if proc in active_procs:
+                    active_procs.remove(proc)
+        return name, rc, time.monotonic() - t0, out or ""
+
+    def _kill_active() -> None:
+        with active_lock:
+            procs = list(active_procs)
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+
+    header = "\n=== GATE WAVE static-parallel: validators + lint + rust-fmt + typecheck ===\n"
+    sys.stdout.write(header)
+    log.write(header)  # type: ignore[attr-defined]
+    log.flush()  # type: ignore[attr-defined]
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(static_jobs)) as pool:
+            futs = {pool.submit(_run_job, n, argv): n for n, argv in static_jobs}
+            pending = set(futs)
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    name, rc, elapsed, out = fut.result()
+                    msg = f"[gate] {name}: rc={rc} in {elapsed:.1f}s\n"
+                    sys.stdout.write(msg)
+                    log.write(f"=== STAGE {name} rc={rc} in {elapsed:.1f}s ===\n")  # type: ignore[attr-defined]
+                    if out:
+                        log.write(out)  # type: ignore[attr-defined]
+                        if not out.endswith("\n"):
+                            log.write("\n")  # type: ignore[attr-defined]
+                    log.flush()  # type: ignore[attr-defined]
+                    if rc != 0:
+                        if out:
+                            sys.stdout.write(out[-2000:] + ("\n" if not out.endswith("\n") else ""))
+                        _kill_active()
+                        for rem in pending:
+                            rem.cancel()
+                        return name, rc, False
+    except KeyboardInterrupt:
+        _kill_active()
+        return "static-parallel", 130, True
+    return None, 0, False
+
+
+def _scan_watch_stats(root: Path, files: list[str] | None = None) -> dict[str, tuple[int, int]]:
+    """Lightweight stat snapshot (`mtime_ns, size`) to detect mid-run change-and-restore."""
+    out: dict[str, tuple[int, int]] = {}
+    if files is not None:
+        for rel in files:
+            target = root / rel
+            try:
+                st = target.stat(follow_symlinks=False)
+                out[rel] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                out[rel] = (-1, -1)
+        return out
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == ".git":
+                        continue
+                    try:
+                        rel = Path(entry.path).relative_to(root).as_posix()
+                    except ValueError:
+                        continue
+                    if is_runtime_noise(rel):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if not is_runtime_noise(rel + "/"):
+                            stack.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            out[rel] = (st.st_mtime_ns, st.st_size)
+                        except OSError:
+                            out[rel] = (-1, -1)
+        except OSError:
+            continue
+    return out
+
+
+class _TreeMutationWatcher:
+    """Background poller catching concurrent edits including change-and-restore."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        files: list[str] | None = None,
+        interval_s: float = 0.03,
+    ) -> None:
+        self.root = root
+        self.files = files
+        self.interval_s = interval_s
+        self._baseline = _scan_watch_stats(root, files)
+        self._stop = threading.Event()
+        self.mutated = False
+        self.mutated_paths: list[str] = []
+        self._thread = threading.Thread(
+            target=self._loop, name="gate-mutation-watcher", daemon=True
+        )
+
+    def start(self) -> _TreeMutationWatcher:
+        self._thread.start()
+        return self
+
+    def _check_once(self) -> None:
+        cur = _scan_watch_stats(self.root, self.files)
+        if cur != self._baseline:
+            self.mutated = True
+            diff = sorted(set(cur) ^ set(self._baseline))
+            for k in sorted(set(cur) & set(self._baseline)):
+                if cur[k] != self._baseline[k]:
+                    diff.append(k)
+            if diff and not self.mutated_paths:
+                self.mutated_paths = diff[:5]
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval_s):
+            self._check_once()
+
+    def stop(self) -> bool:
+        self._check_once()
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+        return self.mutated
+
+
 def run_check(
     stages: list[tuple[str, list[str]]] | None = None,
     *,
@@ -472,71 +710,76 @@ def run_check(
         encoding="utf-8",
     )
     fp, head, branch, _dirty = tree_fingerprint(root)
+    use_default_waves = stages is None
     if stages is None:
-        make_exe = _make_executable()
-        if make_exe is None:
-            _append_timing(
-                root=root,
-                fingerprint=fp,
-                head=head,
-                branch=branch,
-                duration_s=time.monotonic() - started,
-                status="fail",
-                run_id=run_id,
-                failed_stage="runner",
-                exit_code=2,
-                log_path=str(log_path),
-            )
-            start_path.unlink(missing_ok=True)
-            print("GATE FAIL: `make` not found on PATH (set MAKE)", flush=True)
-            return 2
-        stages = [(target, [make_exe, target]) for target in CHECK_STAGES]
+        stages = [
+            ("rust", [sys.executable, "tools/build_rust.py", "--lean-test"]),
+            (
+                "test",
+                [sys.executable, "tools/run_tests.py", "--skip-build", "--lean", "--safe-parallel"],
+            ),
+        ]
 
     failed_stage: str | None = None
     current_stage = ""
     failed_rc = 0
     interrupted = False
-    with log_path.open("w", encoding="utf-8") as log:
-        for name, argv in stages:
-            current_stage = name
-            header = f"\n=== GATE STAGE {name}: {' '.join(argv)} ===\n"
-            sys.stdout.write(header)
-            log.write(header)
-            log.flush()
-            stage_start = time.monotonic()
-            proc: subprocess.Popen[str] | None = None
-            try:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=root,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    bufsize=1,
-                )
-                assert proc.stdout is not None
-                for line in proc.stdout:
-                    sys.stdout.write(line)
-                    log.write(line)
-                rc = proc.wait()
-            except KeyboardInterrupt:
-                interrupted = True
-                if proc is not None:
-                    proc.terminate()
+    watcher = _TreeMutationWatcher(root).start()
+    try:
+        with log_path.open("w", encoding="utf-8") as log:
+            if use_default_waves:
+                current_stage = "static-parallel"
+                st_fail, st_rc, st_int = _run_static_wave(root, log)
+                if st_int:
+                    interrupted = True
+                elif st_fail is not None:
+                    failed_stage = st_fail
+                    failed_rc = st_rc
+            if not interrupted and failed_stage is None:
+                for name, argv in stages:
+                    current_stage = name
+                    header = f"\n=== GATE STAGE {name}: {' '.join(argv)} ===\n"
+                    sys.stdout.write(header)
+                    log.write(header)
+                    log.flush()
+                    stage_start = time.monotonic()
+                    proc: subprocess.Popen[str] | None = None
                     try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-                break
-            elapsed = time.monotonic() - stage_start
-            log.write(f"=== STAGE {name} rc={rc} in {elapsed:.1f}s ===\n")
-            log.flush()
-            print(f"[gate] {name}: rc={rc} in {elapsed:.1f}s", flush=True)
-            if rc != 0:
-                failed_stage = name
-                failed_rc = rc
-                break
+                        proc = subprocess.Popen(
+                            argv,
+                            cwd=root,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            bufsize=1,
+                        )
+                        assert proc.stdout is not None
+                        for line in proc.stdout:
+                            sys.stdout.write(line)
+                            log.write(line)
+                        rc = proc.wait()
+                    except KeyboardInterrupt:
+                        interrupted = True
+                        if proc is not None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                        break
+                    elapsed = time.monotonic() - stage_start
+                    log.write(f"=== STAGE {name} rc={rc} in {elapsed:.1f}s ===\n")
+                    log.flush()
+                    print(f"[gate] {name}: rc={rc} in {elapsed:.1f}s", flush=True)
+                    if rc != 0:
+                        failed_stage = name
+                        failed_rc = rc
+                        break
+    finally:
+        tree_mutated_mid_run = watcher.stop()
 
     duration = time.monotonic() - started
     start_path.unlink(missing_ok=True)
@@ -570,12 +813,39 @@ def run_check(
         )
         print(f"GATE FAIL at {failed_stage}: rc={failed_rc} (recorded, run {run_id})", flush=True)
         return failed_rc
+    post_fp, post_head, post_branch, _ = tree_fingerprint(root)
+    if post_fp != fp or tree_mutated_mid_run:
+        _append_timing(
+            root=root,
+            fingerprint=post_fp,
+            head=post_head,
+            branch=post_branch,
+            duration_s=duration,
+            status="fail",
+            run_id=run_id,
+            failed_stage="concurrent-tree-change",
+            exit_code=1,
+            log_path=str(log_path),
+        )
+        sample = ", ".join(watcher.mutated_paths)
+        detail = f" [{sample}]" if sample else ""
+        print(
+            f"GATE FAIL: tree changed concurrently during gate run (run {run_id}){detail}",
+            flush=True,
+        )
+        return 1
+    recorded_steps = (
+        ["validators", "lint-check", "lint-format", "rust-fmt", "typecheck", "rust", "test"]
+        if use_default_waves
+        else [name for name, _argv in stages]
+    )
     record_gate(
         started_monotonic=started,
-        steps=[name for name, _argv in stages],
+        steps=recorded_steps,
         root=root,
         run_id=run_id,
         log_path=str(log_path),
+        expected_fingerprint=fp,
     )
     print(f"GATE PASS in {duration:.1f}s (run {run_id})", flush=True)
     return 0

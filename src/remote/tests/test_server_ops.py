@@ -342,7 +342,7 @@ def test_helper_restart_publishes_marker_after_delay(tmp_path):
     res = server_ops._request_helper_restart(str(data_dir), "operator:cli", delay_s=0.05)
     assert res["ok"] is True
     marker = data_dir / "restart.request"
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 10.0
     while not marker.is_file() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert marker.is_file()

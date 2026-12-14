@@ -61,6 +61,7 @@ DOMAIN_DEPS: dict[str, set[str]] = {
     "risk": {"core"},
     "execution": {"core", "market", "strategy", "risk", "broker"},
     "broker": set(),
+    "remote": {"app", "broker", "data"},
 }
 
 
@@ -164,9 +165,15 @@ def _has_unicode_alpha(source: str) -> bool:
 def run(argv: list[str] | None = None, *, cache: Any = None) -> tuple[int, str]:
     parser = argparse.ArgumentParser(description="Validate import rules across the repository")
     parser.add_argument("--json", action="store_true", help="print a JSON summary instead of text")
+    parser.add_argument(
+        "--files", nargs="*", default=None, help="restrict check to explicit repo-relative paths"
+    )
     args = parser.parse_args(argv)
     errors: list[str] = []
-    py_files = cache.py_files(ROOT) if cache is not None else _collect_py_files()
+    if args.files is not None:
+        py_files = [ROOT / f for f in args.files if f.endswith(".py") and (ROOT / f).is_file()]
+    else:
+        py_files = cache.py_files(ROOT) if cache is not None else _collect_py_files()
     for pyfile in py_files:
         is_test = "test" in pyfile.name or pyfile.parent.name == "tests"
         if is_test:

@@ -6,6 +6,7 @@ Subcommands:
   record      append one task-execution sample to the runs log
   record-action  append one bracket-timed action to the runs log
   impact      print the impact-first validation plan for changed files
+  ui          run Slint UI check, 1440x900 headless screenshots, and render tests
   replay      re-run a recorded task's validation commands (no reset, no edits)
   phases      backfill agent-work breakdown for an already-recorded task
   scoreboard  regenerate scripts/benchmark_scoreboard.md from the runs log
@@ -24,14 +25,21 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import math
+import os
 import platform
 import re
+import shutil
 import statistics
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,7 +50,7 @@ CARGO = "crates"
 GATE_STEPS: tuple[tuple[str, list[str]], ...] = (
     # make rust
     ("rust-build-test", [sys.executable, "tools/build_rust.py", "--lean-test"]),
-    ("rust-fmt-check", ["cargo", "fmt", "--manifest-path", "Cargo.toml", "--", "--check"]),
+    ("rust-fmt-check", ["cargo", "fmt", "--manifest-path", "Cargo.toml", "--all", "--", "--check"]),
     # make lint
     ("ruff-check", ["ruff", "check", "."]),
     ("ruff-format-check", ["ruff", "format", "--check", "."]),
@@ -58,6 +66,7 @@ GATE_STEPS: tuple[tuple[str, list[str]], ...] = (
     ("validate-authority", [sys.executable, "tools/validate_authority.py"]),
     ("validate-routes", [sys.executable, "tools/validate_routes.py"]),
     ("validate-repo-graph", [sys.executable, "tools/validate_repo_graph.py"]),
+    ("validate-scope", [sys.executable, "tools/validate_scope.py", "--stats"]),
     # make context-check
     ("context-check", [sys.executable, "tools/context_engine.py", "--check"]),
 )
@@ -89,10 +98,33 @@ def _stats(samples: list[float]) -> dict[str, float]:
 
 
 def _run_step(cmd: list[str]) -> tuple[float, int, str]:
+    run_env = None
+    if (
+        cmd
+        and cmd[0] == "cargo"
+        and "RUSTC_WRAPPER" not in os.environ
+        and shutil.which("sccache") is not None
+    ):
+        run_env = {**os.environ, "RUSTC_WRAPPER": "sccache"}
     start = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=ROOT, env=run_env, capture_output=True, text=True)
     elapsed = time.perf_counter() - start
     return elapsed, proc.returncode, proc.stdout + proc.stderr
+
+
+def _run_step_with_env(cmd: list[str], extra_env: dict[str, str] | None) -> tuple[float, int, str]:
+    if not extra_env:
+        return _run_step(cmd)
+    prev = {k: os.environ.get(k) for k in extra_env}
+    try:
+        os.environ.update(extra_env)
+        return _run_step(cmd)
+    finally:
+        for k, v in prev.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def _pytest_summary(output: str) -> tuple[int | None, int | None]:
@@ -246,22 +278,157 @@ DOMAIN_TESTS: dict[str, str] = {
 RUST_DEPS: dict[str, tuple[str, ...]] = {
     "rust-core": ("rust-core", "rust-domain"),
     "rust-domain": ("rust-domain",),
+    "rust-remote": ("rust-remote",),
     "rust-ui": ("rust-ui",),
 }
 
 RUST_CHECKS: dict[str, str] = {
     "rust-core": "cargo check -p vayren-core",
     "rust-domain": "cargo check -p vayren-domain",
-    "rust-ui": "cargo check -p vayren-shell --lib",
+    "rust-remote": "cargo check -p vayren-remote-client --all-targets",
+    "rust-ui": "cargo check -p vayren-shell --bins --lib",
 }
 
 RUST_TESTS: dict[str, str] = {
     "rust-core": "cargo test -p vayren-core --lib",
     "rust-domain": "cargo test -p vayren-domain --lib",
+    "rust-remote": "cargo test -p vayren-remote-client",
     "rust-ui": "cargo test -p vayren-shell --lib",
 }
 
-RUST_ORDER = ("rust-core", "rust-domain", "rust-ui")
+RUST_ORDER = ("rust-core", "rust-domain", "rust-remote", "rust-ui")
+
+SLINT_SCREENS: dict[str, str] = {
+    "shell": "crates/vayren-shell/ui/app.slint",
+    "live": "crates/vayren-live-view/ui/live_host.slint",
+    "market": "crates/vayren-market-view/ui/market_host.slint",
+    "portfolio": "crates/vayren-portfolio-view/ui/portfolio_host.slint",
+    "research": "crates/vayren-research-view/ui/research_host.slint",
+    "lab": "crates/vayren-strategy-lab-view/ui/lab_host.slint",
+    "system": "crates/vayren-system-view/ui/system_host.slint",
+}
+
+UI_RENDER_TESTS: tuple[tuple[str, list[str]], ...] = (
+    (
+        "vayren-market-view",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "vayren-market-view",
+            "--test",
+            "render_market",
+            "--test",
+            "crosshair_pointer",
+            "--test",
+            "watchlist_keyboard",
+        ],
+    ),
+    ("vayren-system-view", ["cargo", "test", "-p", "vayren-system-view", "--test", "shot"]),
+    (
+        "vayren-shell",
+        [
+            "cargo",
+            "test",
+            "-p",
+            "vayren-shell",
+            "--lib",
+            "--test",
+            "render_app",
+            "--test",
+            "live_render_snapshot",
+            "--test",
+            "market_watchlist_render",
+            "--test",
+            "system_render_snapshot",
+            "--test",
+            "lab_config_render",
+            "--test",
+            "lab_select",
+            "--test",
+            "lab_scroll",
+            "--test",
+            "live_ui_defects_regression",
+            "--test",
+            "start_stop_optimization",
+            "--test",
+            "window_geometry",
+        ],
+    ),
+)
+
+_CARGO_PASS_RE = re.compile(r"test result: ok\.\s+(\d+)\s+passed;")
+
+_DIAG_LOC_RE = re.compile(
+    r"(?:^|-->\s*|File \")([^\s\"':()]+\.(?:py|rs|slint)):(\d+)(?::(\d+))?",
+    re.MULTILINE,
+)
+_PYTEST_FAIL_RE = re.compile(r"^FAILED\s+([^\s]+)", re.MULTILINE)
+_RUST_ERR_RE = re.compile(r"^error(?:\[[^\]]+\])?:\s*(.+)$", re.MULTILINE)
+
+
+def _slint_checks_for(files: list[str]) -> list[str]:
+    """Return `slint-viewer --check` commands for changed `.slint` files when installed."""
+    if shutil.which("slint-viewer") is None:
+        return []
+    entries: list[str] = []
+    for path in files:
+        norm = _normalize_path(path)
+        if not norm.endswith(".slint"):
+            continue
+        if norm.startswith("crates/vayren-shell/ui/"):
+            target = (
+                norm
+                if norm.endswith(("app.slint", "_preview.slint", "_harness.slint"))
+                else SLINT_SCREENS["shell"]
+            )
+        else:
+            target = norm
+        if (ROOT / target).is_file() or target == norm:
+            cmd = f"slint-viewer --check {target}"
+            if cmd not in entries:
+                entries.append(cmd)
+    return entries
+
+
+def _print_failure_diagnosis(command: str, rc: int, output: str) -> None:
+    """Emit concise root-cause location and repair hint on step failure."""
+    category = "FAILURE"
+    hint = "Inspect failing output above and re-run targeted check."
+    lower_cmd = command.lower()
+    if "ruff" in lower_cmd:
+        category = "LINT_FORMAT"
+        hint = "Run `ruff check --fix <file>` / `ruff format <file>`."
+    elif "pyright" in lower_cmd:
+        category = "TYPE_ERROR"
+        hint = "Fix annotated types/imports at the reported location."
+    elif "slint-viewer" in lower_cmd or ".slint" in output:
+        category = "UI_SLINT_ERROR"
+        hint = "Fix Slint syntax/property binding at the reported `.slint` line."
+    elif "cargo" in lower_cmd or "error[E" in output:
+        category = "RUST_ERROR"
+        hint = "Fix Rust compile/test failure; run `cargo check -p <crate>`."
+    elif "pytest" in lower_cmd or _PYTEST_FAIL_RE.search(output):
+        category = "TEST_FAILURE"
+        hint = "Re-run the single failing nodeid with `pytest -k <name> -vv`."
+    elif "validate" in lower_cmd or "governance" in lower_cmd:
+        category = "GOVERNANCE_FAILURE"
+        hint = "Fix domain boundary/ownership/graph rule; rebuild `docs/repo_graph.json`."
+
+    loc_match = _DIAG_LOC_RE.search(output)
+    fail_match = _PYTEST_FAIL_RE.search(output)
+    err_match = _RUST_ERR_RE.search(output)
+    detail_parts: list[str] = []
+    if fail_match:
+        detail_parts.append(f"test={fail_match.group(1)}")
+    if loc_match:
+        col = f":{loc_match.group(3)}" if loc_match.group(3) else ""
+        detail_parts.append(f"at={loc_match.group(1)}:{loc_match.group(2)}{col}")
+    if err_match and not fail_match:
+        detail_parts.append(f"msg={err_match.group(1)[:120]}")
+    detail = f" ({', '.join(detail_parts)})" if detail_parts else f" (rc={rc})"
+    print(f"  [DIAGNOSIS] {category}{detail} -> {hint}")
+
 
 # Safety-critical paths where Level 1 / Level 2 MUST also execute full
 # risk / stop-loss / execution integration verification (never skipped).
@@ -325,7 +492,6 @@ ACTIVE_DOC_FILES = frozenset(
         *STRUCTURE_DOC_FILES,
         "tools/README.md",
         "tools/forensics/README.md",
-        "tools/speed/README.md",
     }
 )
 _ACTIVE_DOCS_CHECK_CMD = (
@@ -466,7 +632,7 @@ def _domain_of(path: str) -> str | None:
 
 
 def _rust_domain_of(path: str) -> str | None:
-    """Rust/Slint change domain: kernels vs domain vs shell/views/UI files."""
+    """Rust/Slint change domain: kernels vs domain vs remote client vs shell/views/UI files."""
     if path.endswith(".slint"):
         return "rust-ui"
     part = path.split("/")
@@ -475,9 +641,21 @@ def _rust_domain_of(path: str) -> str | None:
             return "rust-core"
         if part[1] == "vayren-domain":
             return "rust-domain"
+        if part[1] == "vayren-remote-client":
+            return "rust-remote"
         if part[1] == "vayren-shell" or part[1].endswith("-view"):
             return "rust-ui"
     return None
+
+
+def _touched_view_crates(files: list[str]) -> list[str]:
+    """Return specific `vayren-*-view` crate names touched in `files`."""
+    crates: set[str] = set()
+    for path in files:
+        parts = _normalize_path(path).split("/")
+        if len(parts) >= 2 and parts[0] in ("crates", "rust") and parts[1].endswith("-view"):
+            crates.add(parts[1])
+    return sorted(crates)
 
 
 def _is_runtime_noise(path: str) -> bool:
@@ -720,11 +898,7 @@ def impact_plan(files: list[str]) -> dict:
 
     if all(f.startswith(("tools/", "scripts/")) for f in code_files):
         extra = [
-            "python tools/validate_structure.py",
-            "python tools/validate_imports.py",
-            "python tools/validate_routes.py",
-            "python tools/validate_repo_graph.py",
-            "python tools/validate_language_ownership.py",
+            "python tools/run_validators.py --include-scope-stats",
         ]
         plan = {
             "level": 3,
@@ -759,6 +933,14 @@ def impact_plan(files: list[str]) -> dict:
         expanded_rust.update(RUST_DEPS[rd])
     cargo_checks = [RUST_CHECKS[d] for d in RUST_ORDER if d in expanded_rust]
     cargo_cmds = [RUST_TESTS[d] for d in RUST_ORDER if d in expanded_rust]
+    for view_crate in _touched_view_crates(code_files):
+        view_has_rs = any(
+            f.startswith((f"crates/{view_crate}/", f"rust/{view_crate}/")) and f.endswith(".rs")
+            for f in code_files
+        )
+        chk_flag = "--all-targets" if view_has_rs else "--lib"
+        _append_unique(cargo_checks, [f"cargo check -p {view_crate} {chk_flag}"])
+        _append_unique(cargo_cmds, [f"cargo test -p {view_crate} --lib"])
     pyright_scope = "files" if py_domains else "none"
 
     def _with_safety_tests(paths: list[str]) -> list[str]:
@@ -778,6 +960,16 @@ def impact_plan(files: list[str]) -> dict:
         cargo_cmds.insert(0, RUST_TESTS["rust-core"])
 
     extra_cmds: list[str] = []
+    if any("/tests/" not in f for f in code_files):
+        gov_files = [f for f in code_files if "/tests/" not in f and (ROOT / f).is_file()]
+        if gov_files:
+            _append_unique(
+                extra_cmds,
+                [f"python tools/run_validators.py --fast --files {' '.join(gov_files)}"],
+            )
+        else:
+            _append_unique(extra_cmds, ["python tools/run_validators.py --fast"])
+        _append_unique(extra_cmds, _slint_checks_for(code_files))
     affected_deletes = (moved_or_deleted & set(code_files)) | set(deleted_code)
     if affected_deletes:
         _append_unique(
@@ -924,10 +1116,118 @@ def _merge_non_code(code_plan: dict, non_code_plan: dict | None) -> dict:
     return merged
 
 
+def _impact_inputs_snapshot(files: list[str]) -> tuple[tuple[str, str, int, int], ...]:
+    """Capture SHA-256 + mtime + size of target files and active git changes."""
+    paths: set[str] = {_normalize_path(f) for f in files if f}
+    if (ROOT / ".git").exists() and shutil.which("git") is not None:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            for raw in proc.stdout.splitlines():
+                if len(raw) < 4:
+                    continue
+                item = raw[3:].strip().strip('"')
+                if " -> " in item:
+                    item = item.split(" -> ")[-1].strip()
+                norm = _normalize_path(item)
+                if norm and not _is_runtime_noise(norm):
+                    paths.add(norm)
+    entries: list[tuple[str, str, int, int]] = []
+    for rel in sorted(paths):
+        target = ROOT / rel
+        if target.is_file():
+            try:
+                st = target.stat(follow_symlinks=False)
+                digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                entries.append((rel, digest, st.st_mtime_ns, st.st_size))
+            except OSError:
+                entries.append((rel, "<unreadable>", -1, -1))
+        else:
+            entries.append((rel, "<missing>", -1, -1))
+    return tuple(entries)
+
+
+def _auto_sync_repo_graph_if_drifted(files: list[str]) -> bool:
+    """Automatically rebuild `docs/repo_graph.json` when edited code files shifted symbols."""
+    code_changed = [
+        _normalize_path(f)
+        for f in files
+        if f.endswith((".py", ".rs", ".slint")) and (ROOT / f).is_file()
+    ]
+    if not code_changed:
+        return False
+    graph_path = ROOT / "docs" / "repo_graph.json"
+    if not graph_path.is_file():
+        return False
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    import repo_graph
+    import repo_index
+    import validate_repo_graph
+
+    try:
+        graph = json.loads(graph_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(graph, dict):
+        return False
+    errors = validate_repo_graph.validate_graph(graph, root=ROOT)
+    if not errors:
+        return False
+    t0 = time.perf_counter()
+    rebuilt, _ = repo_graph.build_graph()
+    repo_graph.write_graph(rebuilt)
+    repo_index.refresh()
+    dt = time.perf_counter() - t0
+    print(f"[SYNC] Auto-rebuilt drifted docs/repo_graph.json ({len(errors)} drift, {dt:.2f}s)")
+    return True
+
+
+def _ensure_native_core_for_pytest(files: list[str], plan: dict) -> tuple[bool, float]:
+    """Ensure release `vayren_core` cdylib is rebuilt if Rust core inputs or mtimes are stale."""
+    py_targets = [str(p) for p in plan.get("pytest", [])]
+    touches_core = (
+        any(_normalize_path(f).startswith("crates/vayren-core/") for f in files)
+        or any(
+            "vayren-core" in c or "rust-core" in c
+            for c in plan.get("cargo_checks", []) + plan.get("cargo", [])
+        )
+        or any("execution" in p for p in py_targets)
+    )
+    if not touches_core:
+        return True, 0.0
+    lib_rs = ROOT / "crates" / "vayren-core" / "src" / "lib.rs"
+    if not (ROOT / "crates" / "vayren-core" / "Cargo.toml").is_file():
+        return True, 0.0
+    if str(ROOT / "tools") not in sys.path:
+        sys.path.insert(0, str(ROOT / "tools"))
+    import run_tests
+
+    ext = "dll" if os.name == "nt" else ("dylib" if sys.platform == "darwin" else "so")
+    prefix = "" if os.name == "nt" else "lib"
+    dll = ROOT / "target" / "release" / f"{prefix}vayren_core.{ext}"
+    mtime_stale = (
+        dll.is_file() and lib_rs.is_file() and dll.stat().st_mtime < lib_rs.stat().st_mtime
+    )
+    if run_tests.native_fresh(core_only=True) and not mtime_stale:
+        return True, 0.0
+    print("  * build_rust --core-only (refreshing stale native cdylib)...", end=" ", flush=True)
+    el, rc, out = _run_step([sys.executable, "tools/build_rust.py", "--core-only"])
+    if rc == 0 and run_tests.native_fresh(core_only=True):
+        print(f"PASS ({el:.2f}s)")
+        return True, el
+    print(f"FAIL ({el:.2f}s)\n{out[-1500:]}")
+    _print_failure_diagnosis("python tools/build_rust.py --core-only", rc or 1, out)
+    return False, el
+
+
 def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) -> int:
     """Execute the computed impact validation plan failure-first (fast inner loop)."""
-    import importlib.util
-
     if plan["level"] == 0 and not files:
         print("\n[OK] No changed files. Nothing to validate.")
         return 0
@@ -935,12 +1235,55 @@ def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) ->
     reason = plan["reason"]
     print(f"\n[IMPACT] Executing Validation (Level {plan['level']}: {reason})...")
     start = time.perf_counter()
+    pre_snapshot = _impact_inputs_snapshot(files)
     overall_ok = True
 
     def _abort_on_fail() -> int:
         total_s = time.perf_counter() - start
         print(f"[ERROR] Impact validation FAIL-FAST aborted in {total_s:.2f}s.\n")
         return 1
+
+    watcher: object | None = None
+    watch_files = [entry[0] for entry in pre_snapshot if (ROOT / entry[0]).exists()]
+    if watch_files:
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        import gate_guard
+
+        watcher = gate_guard._TreeMutationWatcher(ROOT, files=watch_files, interval_s=0.03).start()
+
+    try:
+        return _execute_impact_body(
+            plan,
+            files,
+            fail_fast=fail_fast,
+            start=start,
+            _abort_on_fail=_abort_on_fail,
+            pre_snapshot=pre_snapshot,
+            overall_ok=overall_ok,
+            watcher=watcher,
+        )
+    except KeyboardInterrupt:
+        total_s = time.perf_counter() - start
+        print(f"\n[ERROR] Impact validation INTERRUPTED after {total_s:.2f}s.\n")
+        return 130
+    finally:
+        if watcher is not None:
+            watcher.stop()  # type: ignore[attr-defined]
+
+
+def _execute_impact_body(
+    plan: dict,
+    files: list[str],
+    *,
+    fail_fast: bool,
+    start: float,
+    _abort_on_fail: Callable[[], int],
+    pre_snapshot: tuple[tuple[str, str, int, int], ...],
+    overall_ok: bool,
+    watcher: object | None = None,
+) -> int:
+    import importlib.util
 
     # 1. Failure-first lint + format on changed Python files (sub-second)
     py_files = [f for f in files if f.endswith(".py") and (ROOT / f).is_file()]
@@ -958,96 +1301,254 @@ def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) ->
             print(f"PASS ({elapsed:.2f}s)")
         else:
             print(f"FAIL ({elapsed:.2f}s)\n{out}")
+            _print_failure_diagnosis("ruff", rc, out)
             overall_ok = False
             if fail_fast:
                 return _abort_on_fail()
 
-    # 2. Failure-first cargo check before heavier test/type steps
+    # 2. Failure-first parallel preflight: cargo check + pyright + fast governance
+    preflight_jobs: list[tuple[str, str, list[str]]] = []
     for check_str in plan.get("cargo_checks", []):
-        cmd = check_str.split()
-        print(f"  * {check_str}...", end=" ", flush=True)
-        elapsed, rc, out = _run_step(cmd)
-        if rc == 0:
-            print(f"PASS ({elapsed:.2f}s)")
-        else:
-            print(f"FAIL ({elapsed:.2f}s)\n{out}")
-            overall_ok = False
-            if fail_fast:
-                return _abort_on_fail()
-
-    # 3. Scoped typecheck on changed Python files (or full when public)
+        preflight_jobs.append(("cargo_check", check_str, check_str.split()))
     pyright_mode = plan.get("pyright", "none")
     if pyright_mode == "full" or (pyright_mode == "files" and py_files):
         cmd = ["pyright", "--threads"] if pyright_mode == "full" else ["pyright", *py_files]
         label = "pyright --threads" if pyright_mode == "full" else f"pyright ({len(py_files)} file)"
-        print(f"  * {label}...", end=" ", flush=True)
-        elapsed, rc, out = _run_step(cmd)
-        if rc == 0:
-            print(f"PASS ({elapsed:.2f}s)")
-        else:
-            print(f"FAIL ({elapsed:.2f}s)\n{out[-1500:]}")
-            overall_ok = False
-            if fail_fast:
-                return _abort_on_fail()
+        preflight_jobs.append(("pyright", label, cmd))
+    for extra in plan.get("extra_cmds", []):
+        preflight_jobs.append(("extra", extra, extra.split()))
 
-    # 4. Targeted pytest commands (use xdist loadfile when safe and beneficial)
+    if preflight_jobs:
+        if len(preflight_jobs) == 1:
+            _kind, label, cmd = preflight_jobs[0]
+            print(f"  * {label}...", end=" ", flush=True)
+            elapsed, rc, out = _run_step(cmd)
+            if rc == 0:
+                print(f"PASS ({elapsed:.2f}s)")
+            else:
+                snippet = out[-1500:] if _kind == "pyright" else out
+                print(f"FAIL ({elapsed:.2f}s)\n{snippet}")
+                _print_failure_diagnosis(label, rc, out)
+                overall_ok = False
+                if fail_fast:
+                    return _abort_on_fail()
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(preflight_jobs))) as pool:
+                futs = {
+                    pool.submit(_run_step, cmd): (_kind, label)
+                    for _kind, label, cmd in preflight_jobs
+                }
+                pending = set(futs)
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        _kind, label = futs[fut]
+                        elapsed, rc, out = fut.result()
+                        if rc == 0:
+                            print(f"  * {label}... PASS ({elapsed:.2f}s)")
+                        else:
+                            snippet = out[-1500:] if _kind == "pyright" else out
+                            print(f"  * {label}... FAIL ({elapsed:.2f}s)\n{snippet}")
+                            _print_failure_diagnosis(label, rc, out)
+                            overall_ok = False
+                            if fail_fast:
+                                for rem in pending:
+                                    rem.cancel()
+                                return _abort_on_fail()
+
+    # 3. Targeted pytest + cargo unit tests (concurrently when both exist)
+    pytest_cmds: list[list[str]] = []
+    pytest_env: dict[str, str] | None = None
     if plan.get("pytest"):
         paths = plan["pytest"]
         if paths == ["full suite"]:
-            cmd = [sys.executable, "-m", "pytest", "-q", "--no-header"]
+            pytest_cmds.append([sys.executable, "-m", "pytest", "-q", "--no-header"])
+            pytest_env = {
+                **os.environ,
+                "VAYREN_INCLUDED_SUITES": (
+                    "src/strategy/tests,src/app/tests,src/execution/tests,src/risk/tests"
+                ),
+            }
         else:
             expanded_paths: list[str] = []
             for p in paths:
                 expanded_paths.extend(p.split())
-            cmd = [sys.executable, "-m", "pytest", *expanded_paths, "-q", "--no-header"]
             has_mutators = any("tools/tests" in p for p in expanded_paths)
-            heavy = any(
-                k in p for p in expanded_paths for k in ("broker", "execution", "strategy", "risk")
+            xdist_ok = importlib.util.find_spec("xdist") is not None
+            ser_paths: list[str] = []
+            par_paths: list[str] = []
+            app_latency_files: list[str] = []
+            app_latency_set: set[str] = set()
+            rem_latency_files: list[str] = []
+            rem_latency_set: set[str] = set()
+            if any(
+                "/app/" in p
+                or p.startswith("src/app")
+                or "/remote/" in p
+                or p.startswith("src/remote")
+                for p in expanded_paths
+            ):
+                if str(ROOT / "tools") not in sys.path:
+                    sys.path.insert(0, str(ROOT / "tools"))
+                import run_tests
+
+                app_latency_files = [f for f in run_tests.APP_LATENCY_FILES if (ROOT / f).is_file()]
+                app_latency_set = set(app_latency_files)
+                rem_latency_files = [
+                    f for f in run_tests.REMOTE_LATENCY_FILES if (ROOT / f).is_file()
+                ]
+                rem_latency_set = set(rem_latency_files)
+            for p in expanded_paths:
+                if p == "src/app/tests" and xdist_ok and not has_mutators:
+                    app_par = sorted(
+                        f"src/app/tests/{fp.name}"
+                        for fp in (ROOT / "src" / "app" / "tests").glob("test_*.py")
+                        if f"src/app/tests/{fp.name}" not in app_latency_set
+                    )
+                    par_paths.extend(app_par)
+                    ser_paths.extend(app_latency_files)
+                elif p == "src/remote/tests" and xdist_ok and not has_mutators:
+                    rem_par = sorted(
+                        f"src/remote/tests/{fp.name}"
+                        for fp in (ROOT / "src" / "remote" / "tests").glob("test_*.py")
+                        if f"src/remote/tests/{fp.name}" not in rem_latency_set
+                    )
+                    par_paths.extend(rem_par)
+                    ser_paths.extend(rem_latency_files)
+                elif "/app/" in p or p.startswith("src/app") or "remote" in p:
+                    ser_paths.append(p)
+                else:
+                    par_paths.append(p)
+            par_heavy = any(
+                k in p
+                for p in par_paths
+                for k in ("broker", "execution", "strategy", "risk", "app", "remote")
             )
-            if heavy and not has_mutators and importlib.util.find_spec("xdist") is not None:
-                cmd.extend(["-n", "auto", "--dist", "loadfile"])
+            if par_paths and ser_paths and par_heavy and not has_mutators and xdist_ok:
+                workers = min(8, max(2, os.cpu_count() or 4))
+                pytest_cmds.append(
+                    [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        *par_paths,
+                        "-q",
+                        "--no-header",
+                        "-n",
+                        str(workers),
+                        "--dist",
+                        "worksteal",
+                    ]
+                )
+                pytest_cmds.append(
+                    [sys.executable, "-m", "pytest", *ser_paths, "-q", "--no-header"]
+                )
+            else:
+                cmd = [sys.executable, "-m", "pytest", *expanded_paths, "-q", "--no-header"]
+                heavy = any(
+                    k in p
+                    for p in expanded_paths
+                    for k in ("broker", "execution", "strategy", "risk")
+                )
+                if heavy and not has_mutators and not ser_paths and xdist_ok:
+                    workers = min(8, max(2, os.cpu_count() or 4))
+                    cmd.extend(["-n", str(workers), "--dist", "worksteal"])
+                pytest_cmds.append(cmd)
+            pytest_env = {**os.environ, "VAYREN_INCLUDED_SUITES": ",".join(expanded_paths)}
         if fail_fast:
-            cmd.append("-x")
-        print(f"  * pytest {' '.join(cmd[3:])}...", end=" ", flush=True)
-        elapsed, rc, out = _run_step(cmd)
-        passed, failed = _pytest_summary(out)
-        if rc == 0 or (passed and not failed):
-            count_note = f"{passed} passed in " if passed is not None else "in "
-            print(f"PASS ({count_note}{elapsed:.2f}s)")
-        else:
-            print(f"FAIL ({elapsed:.2f}s)\n{out}")
+            for c in pytest_cmds:
+                c.append("-x")
+
+    if pytest_cmds:
+        dll_ok, _dll_el = _ensure_native_core_for_pytest(files, plan)
+        if not dll_ok:
             overall_ok = False
             if fail_fast:
                 return _abort_on_fail()
 
-    # 5. Targeted cargo unit tests
-    for cargo_cmd_str in plan.get("cargo", []):
-        cmd = cargo_cmd_str.split()
-        print(f"  * {cargo_cmd_str}...", end=" ", flush=True)
-        elapsed, rc, out = _run_step(cmd)
-        if rc == 0:
-            print(f"PASS ({elapsed:.2f}s)")
-        else:
-            print(f"FAIL ({elapsed:.2f}s)\n{out}")
-            overall_ok = False
-            if fail_fast:
-                return _abort_on_fail()
+    cargo_cmds = [c.split() for c in plan.get("cargo", [])]
+    if pytest_cmds and cargo_cmds:
 
-    # 6. Extra validator commands
-    for extra in plan.get("extra_cmds", []):
-        cmd = extra.split()
-        print(f"  * {extra}...", end=" ", flush=True)
-        elapsed, rc, out = _run_step(cmd)
-        if rc == 0:
-            print(f"PASS ({elapsed:.2f}s)")
-        else:
-            print(f"FAIL ({elapsed:.2f}s)\n{out}")
-            overall_ok = False
-            if fail_fast:
+        def _run_pytest_pair() -> list[tuple[str, float, int, str]]:
+            out_list: list[tuple[str, float, int, str]] = []
+            for pcmd in pytest_cmds:
+                el, rcode, txt = _run_step_with_env(pcmd, pytest_env)
+                out_list.append((" ".join(pcmd[3:]), el, rcode, txt))
+                if rcode != 0 and fail_fast:
+                    break
+            return out_list
+
+        def _run_cargo_seq() -> list[tuple[str, float, int, str]]:
+            out_list: list[tuple[str, float, int, str]] = []
+            for c in cargo_cmds:
+                el, rcode, txt = _run_step(c)
+                out_list.append((" ".join(c), el, rcode, txt))
+                if rcode != 0 and fail_fast:
+                    break
+            return out_list
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            py_fut = pool.submit(_run_pytest_pair)
+            cg_fut = pool.submit(_run_cargo_seq)
+            for py_label, py_el, py_rc, py_out in py_fut.result():
+                passed, failed = _pytest_summary(py_out)
+                if py_rc == 0:
+                    count_note = f"{passed} passed in " if passed is not None else "in "
+                    print(f"  * pytest {py_label}... PASS ({count_note}{py_el:.2f}s)")
+                else:
+                    print(f"  * pytest {py_label}... FAIL ({py_el:.2f}s)\n{py_out}")
+                    _print_failure_diagnosis("pytest", py_rc, py_out)
+                    overall_ok = False
+            for label, c_el, c_rc, c_out in cg_fut.result():
+                if c_rc == 0:
+                    print(f"  * {label}... PASS ({c_el:.2f}s)")
+                else:
+                    print(f"  * {label}... FAIL ({c_el:.2f}s)\n{c_out}")
+                    _print_failure_diagnosis(label, c_rc, c_out)
+                    overall_ok = False
+            if not overall_ok and fail_fast:
                 return _abort_on_fail()
+    elif pytest_cmds:
+        for pcmd in pytest_cmds:
+            py_label = " ".join(pcmd[3:])
+            print(f"  * pytest {py_label}...", end=" ", flush=True)
+            elapsed, rc, out = _run_step_with_env(pcmd, pytest_env)
+            passed, failed = _pytest_summary(out)
+            if rc == 0:
+                count_note = f"{passed} passed in " if passed is not None else "in "
+                print(f"PASS ({count_note}{elapsed:.2f}s)")
+            else:
+                print(f"FAIL ({elapsed:.2f}s)\n{out}")
+                _print_failure_diagnosis("pytest", rc, out)
+                overall_ok = False
+                if fail_fast:
+                    return _abort_on_fail()
+    else:
+        for cmd in cargo_cmds:
+            cargo_cmd_str = " ".join(cmd)
+            print(f"  * {cargo_cmd_str}...", end=" ", flush=True)
+            elapsed, rc, out = _run_step(cmd)
+            if rc == 0:
+                print(f"PASS ({elapsed:.2f}s)")
+            else:
+                print(f"FAIL ({elapsed:.2f}s)\n{out}")
+                _print_failure_diagnosis(cargo_cmd_str, rc, out)
+                overall_ok = False
+                if fail_fast:
+                    return _abort_on_fail()
 
     if plan.get("safety_escalated"):
         print("  [SAFETY GATE] Strategy/risk/stop-loss safety & integration checks verified.")
+
+    mutated_mid_run = bool(watcher.stop()) if watcher is not None else False  # type: ignore[attr-defined]
+    post_snapshot = _impact_inputs_snapshot(files)
+    if post_snapshot != pre_snapshot or mutated_mid_run:
+        total_s = time.perf_counter() - start
+        print(
+            f"[ERROR] Sources changed concurrently during validation after {total_s:.2f}s; "
+            "re-run required.\n"
+        )
+        return 1
 
     total_s = time.perf_counter() - start
     if overall_ok:
@@ -1063,6 +1564,17 @@ def cmd_impact(args: argparse.Namespace) -> int:
         staged=getattr(args, "staged", False),
         base=getattr(args, "base", None),
     )
+    if (
+        getattr(args, "run", False)
+        and not getattr(args, "no_sync", False)
+        and _auto_sync_repo_graph_if_drifted(files)
+        and not args.files
+    ):
+        files = _changed_files(
+            None,
+            staged=getattr(args, "staged", False),
+            base=getattr(args, "base", None),
+        )
     plan = impact_plan(args.files if args.files else files)
     print(
         f"# impact plan for {len(files)} changed file(s) - level {plan['level']}: {plan['reason']}"
@@ -1264,30 +1776,8 @@ def _cell(value: object, suffix: str = "") -> str:
 
 
 def _speed_section() -> list[str]:
-    """Phase-18 speed dashboard, rendered by the speed package in isolation.
-
-    Subprocess isolation keeps this harness decoupled from the speed
-    modules (no shared imports, no behavior change to existing sections).
-    """
-    try:
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "tools" / "speed" / "__main__.py"),
-                "dashboard",
-                "--format",
-                "md",
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    except Exception as exc:
-        return ["", "## Speed dashboard", "", f"NOT MEASURED (dashboard error: {exc}).", ""]
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return ["", "## Speed dashboard", "", "NOT MEASURED (no speed records yet).", ""]
-    return [""] + proc.stdout.strip().splitlines() + [""]
+    """Legacy speed dashboard section removed cleanly with tools/speed/."""
+    return ["", "## Speed dashboard", "", "NOT MEASURED (legacy dashboard removed).", ""]
 
 
 def cmd_scoreboard() -> int:
@@ -1560,6 +2050,564 @@ def _add_phase_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--method", default=None)
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    """Validate Slint screens, capture headless 1440x900 PNGs, and run software render tests."""
+    selected = list(SLINT_SCREENS) if args.screen == "all" else [args.screen]
+    viewer = shutil.which("slint-viewer")
+    if viewer is None:
+        print("[ERROR] slint-viewer not found on PATH; cannot check or screenshot Slint UI.")
+        return 1
+
+    start = time.perf_counter()
+    ok = True
+    out_dir = Path(args.out_dir)
+    if not out_dir.is_absolute():
+        out_dir = ROOT / out_dir
+    if args.screenshot:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _run_screen(name: str) -> tuple[str, float, int, str, Path | None]:
+        rel = SLINT_SCREENS[name]
+        if args.screenshot:
+            png = out_dir / f"{name}_1440x900.png"
+            el, rc, out = _run_step([viewer, "--screenshot", str(png), "--size", "1440x900", rel])
+            return name, el, rc, out, png
+        el, rc, out = _run_step([viewer, "--check", rel])
+        return name, el, rc, out, None
+
+    print(f"[UI] Checking {len(selected)} Slint screen(s) (screenshot={args.screenshot})...")
+    with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
+        for name, el, rc, out, png in pool.map(_run_screen, selected):
+            if rc == 0 and (png is None or (png.is_file() and png.stat().st_size > 0)):
+                size_note = f" -> {png.relative_to(ROOT)} ({png.stat().st_size} B)" if png else ""
+                print(f"  * {name} ({SLINT_SCREENS[name]}){size_note}... PASS ({el:.2f}s)")
+            else:
+                print(f"  * {name} ({SLINT_SCREENS[name]})... FAIL ({el:.2f}s)\n{out}")
+                _print_failure_diagnosis(f"slint-viewer {SLINT_SCREENS[name]}", rc or 1, out)
+                ok = False
+
+    if args.render:
+        render_targets = UI_RENDER_TESTS
+        if args.screen != "all":
+            crate_hint = {
+                "shell": "vayren-shell",
+                "market": "vayren-market-view",
+                "system": "vayren-system-view",
+            }.get(args.screen)
+            if crate_hint:
+                render_targets = tuple(t for t in UI_RENDER_TESTS if t[0] == crate_hint)
+        print(
+            f"[UI] Running {len(render_targets)} interactive callback & software render suite(s)..."
+        )
+        for crate, cmd in render_targets:
+            el, rc, out = _run_step(cmd)
+            passed_tests = sum(int(m) for m in _CARGO_PASS_RE.findall(out))
+            if rc == 0 and passed_tests > 0:
+                print(f"  * render+interact {crate} ({passed_tests} passed)... PASS ({el:.2f}s)")
+            else:
+                reason = "0 tests executed" if (rc == 0 and passed_tests == 0) else f"rc={rc}"
+                print(f"  * render+interact {crate} ({reason})... FAIL ({el:.2f}s)\n{out[-1500:]}")
+                _print_failure_diagnosis(" ".join(cmd), rc or 1, out)
+                ok = False
+
+    total = time.perf_counter() - start
+    print(f"[UI] {'PASS' if ok else 'FAIL'} in {total:.2f}s total")
+    return 0 if ok else 1
+
+
+def _has_sha_syntax(value: str) -> bool:
+    return bool(re.fullmatch(r"[0-9a-fA-F]{7,40}", value.strip()))
+
+
+def _is_zero_sha(value: str) -> bool:
+    stripped = value.strip()
+    return not stripped or set(stripped) == {"0"}
+
+
+def _github_check_green(repo: str, sha: str, token: str) -> bool:
+    """True iff `CI gate` completed with success on `sha` via GitHub REST API."""
+    if not repo or not token or _is_zero_sha(sha) or not _has_sha_syntax(sha):
+        return False
+    url = f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs?check_name=CI%20gate&per_page=20"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
+    runs = data.get("check_runs", []) if isinstance(data, dict) else []
+    return any(
+        isinstance(r, dict)
+        and r.get("name") == "CI gate"
+        and r.get("status") == "completed"
+        and r.get("conclusion") == "success"
+        for r in runs
+    )
+
+
+def _git_diff_entries(base_rev: str, head_rev: str) -> list[str] | None:
+    """Return changed/renamed/deleted entries between `base_rev` and `head_rev`, or None."""
+    if _is_zero_sha(base_rev):
+        return None
+    anc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", base_rev, head_rev],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if anc.returncode != 0:
+        return None
+    proc = subprocess.run(
+        ["git", "diff", "--name-status", f"{base_rev}..{head_rev}"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return _parse_name_status(proc.stdout)
+
+
+def _hash_paths(relpaths: list[str]) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(relpaths):
+        path = ROOT / rel
+        if not path.is_file():
+            continue
+        data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(hashlib.sha256(data).digest())
+    return h.hexdigest()[:20]
+
+
+def _ci_hashes() -> dict[str, str]:
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import run_tests
+
+    all_inputs = run_tests._input_files(ROOT)
+    core_inputs = run_tests._core_input_files(all_inputs)
+    lock_inputs = {k: v for k, v in all_inputs.items() if "/" not in k or k.startswith(".cargo/")}
+    non_ui_inputs = {
+        k: v
+        for k, v in all_inputs.items()
+        if k.startswith(
+            (
+                "crates/vayren-core/",
+                "crates/vayren-domain/",
+                "crates/vayren-remote-client/",
+                ".cargo/",
+            )
+        )
+        or "/" not in k
+    }
+
+    def _digest_map(mapping: dict[str, str]) -> str:
+        h = hashlib.sha256()
+        for rel in sorted(mapping):
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(bytes.fromhex(mapping[rel]))
+        return h.hexdigest()[:20]
+
+    return {
+        "py_deps_hash": _hash_paths(["pyproject.toml"]),
+        "core_inputs_hash": _digest_map(core_inputs),
+        "rust_lock_hash": _digest_map(lock_inputs),
+        "rust_non_ui_hash": _digest_map(non_ui_inputs),
+        "rust_src_hash": _digest_map(all_inputs),
+    }
+
+
+def _safe_arg_join(items: list[str]) -> str:
+    cleaned = [x.strip() for x in items if x and re.fullmatch(r"[A-Za-z0-9_./\-:*=]+", x.strip())]
+    return " ".join(cleaned)
+
+
+def ci_plan(
+    *,
+    event_name: str = "push",
+    ref: str = "",
+    before_sha: str = "",
+    head_sha: str = "HEAD",
+    force_full: bool = False,
+    before_green: bool | None = None,
+    files_override: list[str] | None = None,
+) -> dict[str, str]:
+    """Compute dependency-aware GitHub CI job flags and cache hashes using `impact_plan`."""
+    hashes = _ci_hashes()
+    ci_full_triggers = FULL_GATE_FILES + (
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo/config.toml",
+        "tools/build_rust.py",
+        "tools/run_tests.py",
+        "tools/gate_guard.py",
+        "tools/benchmark.py",
+        "tools/run_validators.py",
+    )
+    pure_tools_set = {
+        f"tools/tests/{p.name}"
+        for p in sorted((ROOT / "tools" / "tests").glob("test_*.py"))
+        if p.name not in {"test_validate_scope.py", "test_failure_intel.py", "test_desktop.py"}
+    }
+    full_views = (
+        "-p vayren-portfolio-view -p vayren-live-view -p vayren-system-view "
+        "-p vayren-strategy-lab-view -p vayren-research-view -p vayren-market-view"
+    )
+    full_core_pkgs = "-p vayren-core -p vayren-domain -p vayren-remote-client"
+
+    def _full_payload(reason: str, mode_label: str = "full") -> dict[str, str]:
+        return {
+            **hashes,
+            "is_full_mode": "true",
+            "mode_label": mode_label,
+            "plan_reason": reason,
+            "run_quality": "true",
+            "pyright_mode": "full",
+            "ruff_targets": ".",
+            "pyright_targets": "ALL",
+            "run_validators": "true",
+            "validators_mode": "full",
+            "validators_files": "",
+            "need_core_dll": "true",
+            "run_build_core": "true",
+            "run_rust_core": "true",
+            "rust_core_pkgs": full_core_pkgs,
+            "run_rust_views": "true",
+            "rust_views_args": full_views,
+            "run_rust_shell": "true",
+            "rust_shell_mode": "all",
+            "run_desktop_test": "true",
+            "run_build_test": "true",
+            "build_test_only": "src/app/tests tools/forensics/tests",
+            "build_test_pytest": "",
+            "run_py_strategy": "true",
+            "py_strategy_only": "src/core/tests src/data/tests src/market/tests src/strategy/tests",
+            "py_strategy_pytest": "",
+            "run_py_execution": "true",
+            "py_execution_only": "src/backtest/tests src/risk/tests src/execution/tests",
+            "py_execution_pytest": "",
+            "run_py_broker_remote": "true",
+            "py_broker_remote_only": "src/broker/tests src/remote/tests",
+            "py_broker_remote_pytest": "",
+            "run_stateful_tools": "true",
+            "stateful_pytest_args": "ALL",
+            "run_pure_tools": "true",
+            "pure_pytest_args": "ALL",
+        }
+
+    is_main_or_release = (
+        force_full
+        or ref == "refs/heads/main"
+        or ref.startswith("refs/tags/")
+        or event_name in ("pull_request", "workflow_dispatch")
+    )
+    if files_override is None and is_main_or_release:
+        return _full_payload(f"mandatory full gate ({event_name} {ref or head_sha})")
+
+    files = list(files_override) if files_override is not None else None
+    if files is None:
+        green = before_green
+        if green is None:
+            green = _github_check_green(
+                os.environ.get("GITHUB_REPOSITORY", ""),
+                before_sha,
+                os.environ.get("GITHUB_TOKEN", ""),
+            )
+        if not green:
+            return _full_payload("parent commit not verified green — running full suite")
+        files = _git_diff_entries(before_sha, head_sha or "HEAD")
+        if files is None:
+            return _full_payload("diff base unreachable — fail closed to full suite")
+    elif is_main_or_release:
+        return _full_payload(f"mandatory full gate ({event_name} {ref or head_sha})")
+
+    flat, moved_or_deleted = _expand_entries(files)
+    if not flat:
+        out = _full_payload("no tracked file changes", "no-change")
+        for k in (
+            "run_quality",
+            "run_validators",
+            "need_core_dll",
+            "run_build_core",
+            "run_rust_core",
+            "run_rust_views",
+            "run_rust_shell",
+            "run_desktop_test",
+            "run_build_test",
+            "run_py_strategy",
+            "run_py_execution",
+            "run_py_broker_remote",
+            "run_stateful_tools",
+            "run_pure_tools",
+        ):
+            out[k] = "false"
+        out["is_full_mode"] = "false"
+        out["pyright_mode"] = "none"
+        out["validators_mode"] = "none"
+        out["rust_shell_mode"] = "none"
+        return out
+
+    if any(f.endswith(ci_full_triggers) or f.startswith((".github/", ".cargo/")) for f in flat):
+        return _full_payload("CI/build/runner config modified — running full verification")
+
+    plan = impact_plan(files)
+    if plan.get("full_gate"):
+        return _full_payload(str(plan.get("reason", "level 4 full gate")))
+
+    # Scoped feature-branch execution backed by verified green parent commit
+    out = _full_payload(str(plan.get("reason", "scoped")), "scoped")
+    out["is_full_mode"] = "false"
+    for k in (
+        "run_quality",
+        "run_validators",
+        "need_core_dll",
+        "run_build_core",
+        "run_rust_core",
+        "run_rust_views",
+        "run_rust_shell",
+        "run_desktop_test",
+        "run_build_test",
+        "run_py_strategy",
+        "run_py_execution",
+        "run_py_broker_remote",
+        "run_stateful_tools",
+        "run_pure_tools",
+    ):
+        out[k] = "false"
+    out["pyright_mode"] = "none"
+    out["validators_mode"] = "none"
+    out["rust_core_pkgs"] = ""
+    out["rust_views_args"] = ""
+    out["rust_shell_mode"] = "none"
+    out["build_test_only"] = ""
+    out["py_strategy_only"] = ""
+    out["py_execution_only"] = ""
+    out["py_broker_remote_only"] = ""
+    out["pure_pytest_args"] = ""
+    out["stateful_pytest_args"] = ""
+
+    py_existing = [f for f in flat if f.endswith(".py") and (ROOT / f).is_file()]
+    py_deleted = any(f.endswith(".py") for f in moved_or_deleted)
+    py_mode = str(plan.get("pyright", "none"))
+    if py_mode == "full" or py_deleted:
+        out["run_quality"] = "true"
+        out["pyright_mode"] = "full"
+        out["ruff_targets"] = "."
+        out["pyright_targets"] = "ALL"
+    elif py_existing:
+        out["run_quality"] = "true"
+        out["pyright_mode"] = "files" if py_mode == "files" else "none"
+        out["ruff_targets"] = _safe_arg_join(py_existing)
+        out["pyright_targets"] = _safe_arg_join(py_existing)
+
+    extra_cmds = list(plan.get("extra_cmds", []) or [])
+    if extra_cmds:
+        out["run_validators"] = "true"
+        if any("--fast" in c for c in extra_cmds) and not any(
+            c in extra_cmds
+            for c in (
+                "python tools/run_validators.py",
+                "python tools/validate_structure.py",
+                "python tools/validate_imports.py",
+            )
+        ):
+            out["validators_mode"] = "fast"
+            gov = [
+                f
+                for f in flat
+                if "/tests/" not in f
+                and f.endswith((".py", ".rs", ".slint"))
+                and (ROOT / f).is_file()
+            ]
+            out["validators_files"] = _safe_arg_join(gov)
+        else:
+            out["validators_mode"] = "full"
+
+    if "docs/ai_memory.md" in flat:
+        out["run_pure_tools"] = "true"
+        out["pure_pytest_args"] = "tools/tests/test_ai_memory_budget.py"
+
+    # Map Rust/Slint checks cleanly onto core / views / shell jobs
+    cargo_all = list(plan.get("cargo_checks", []) or []) + list(plan.get("cargo", []) or [])
+    core_pkgs: list[str] = []
+    for pkg in ("vayren-core", "vayren-domain", "vayren-remote-client"):
+        if any(f"-p {pkg}" in cmd for cmd in cargo_all):
+            core_pkgs.append(f"-p {pkg}")
+    if core_pkgs:
+        out["run_rust_core"] = "true"
+        out["rust_core_pkgs"] = " ".join(core_pkgs)
+
+    view_crates: list[str] = []
+    view_has_rs = False
+    for vc in _touched_view_crates(flat):
+        view_crates.append(f"-p {vc}")
+        if any(f.startswith((f"crates/{vc}/", f"rust/{vc}/")) and f.endswith(".rs") for f in flat):
+            view_has_rs = True
+    if view_crates:
+        out["run_rust_views"] = "true"
+        out["rust_views_args"] = " ".join(view_crates) + ("" if view_has_rs else " --lib")
+
+    if any("crates/vayren-shell/" in f for f in flat) or "crates/vayren-remote-client/" in "".join(
+        flat
+    ):
+        out["run_rust_shell"] = "true"
+        out["rust_shell_mode"] = "all"
+        out["run_desktop_test"] = "true"
+    elif any("vayren-shell" in cmd for cmd in cargo_all):
+        out["run_rust_shell"] = "true"
+        out["rust_shell_mode"] = (
+            "lib" if any("cargo test -p vayren-shell" in c for c in cargo_all) else "check"
+        )
+
+    # Map pytest targets into existing balanced shards
+    app_list: list[str] = []
+    strat_list: list[str] = []
+    exec_list: list[str] = []
+    broker_rem_list: list[str] = []
+    pure_tools: list[str] = []
+    stateful_tools: list[str] = []
+
+    for target in plan.get("pytest", []) or []:
+        t = _normalize_path(str(target))
+        if t.startswith(("src/app/tests", "tools/forensics/tests")):
+            app_list.append(t)
+        elif t.startswith(
+            ("src/core/tests", "src/data/tests", "src/market/tests", "src/strategy/")
+        ):
+            if t == "src/strategy/research/tests" and not any((ROOT / t).rglob("test_*.py")):
+                continue
+            strat_list.append(t)
+        elif t.startswith(("src/backtest/tests", "src/risk/tests", "src/execution/")):
+            exec_list.append(t)
+        elif t.startswith(("src/broker/", "src/remote/")):
+            broker_rem_list.append(t)
+        elif t == "tools/tests":
+            out["run_pure_tools"] = "true"
+            out["pure_pytest_args"] = "ALL"
+            out["run_stateful_tools"] = "true"
+            out["stateful_pytest_args"] = "ALL"
+            out["run_desktop_test"] = "true"
+            if out["rust_shell_mode"] == "none":
+                out["rust_shell_mode"] = "check"
+                out["run_rust_shell"] = "true"
+        elif t == "tools/tests/test_desktop.py":
+            out["run_desktop_test"] = "true"
+            if out["rust_shell_mode"] == "none":
+                out["rust_shell_mode"] = "check"
+                out["run_rust_shell"] = "true"
+        elif t in ("tools/tests/test_validate_scope.py", "tools/tests/test_failure_intel.py"):
+            stateful_tools.append(t)
+        elif t in pure_tools_set or t.startswith("tools/tests/"):
+            pure_tools.append(t)
+
+    def _assign_shard(targets: list[str], flag_key: str, only_key: str, pytest_key: str) -> None:
+        if not targets:
+            return
+        uniq = list(dict.fromkeys(targets))
+        out[flag_key] = "true"
+        if all(x in _PY_PARTS_SET for x in uniq):
+            out[only_key] = " ".join(uniq)
+            out[pytest_key] = ""
+        else:
+            out[only_key] = ""
+            out[pytest_key] = _safe_arg_join(uniq)
+
+    _assign_shard(app_list, "run_build_test", "build_test_only", "build_test_pytest")
+    _assign_shard(strat_list, "run_py_strategy", "py_strategy_only", "py_strategy_pytest")
+    _assign_shard(exec_list, "run_py_execution", "py_execution_only", "py_execution_pytest")
+    _assign_shard(
+        broker_rem_list, "run_py_broker_remote", "py_broker_remote_only", "py_broker_remote_pytest"
+    )
+    if stateful_tools:
+        out["run_stateful_tools"] = "true"
+        out["stateful_pytest_args"] = _safe_arg_join(list(dict.fromkeys(stateful_tools)))
+    if pure_tools and out["pure_pytest_args"] != "ALL":
+        existing_pure = out["pure_pytest_args"].split() if out["pure_pytest_args"] else []
+        out["run_pure_tools"] = "true"
+        out["pure_pytest_args"] = _safe_arg_join(list(dict.fromkeys([*existing_pure, *pure_tools])))
+
+    any_py_test = any(
+        out[k] == "true"
+        for k in (
+            "run_build_test",
+            "run_py_strategy",
+            "run_py_execution",
+            "run_py_broker_remote",
+            "run_stateful_tools",
+            "run_pure_tools",
+        )
+    )
+    if any_py_test or out["run_rust_core"] == "true":
+        out["need_core_dll"] = "true"
+        out["run_build_core"] = "true"
+
+    if plan.get("safety_escalated"):
+        out["mode_label"] = "safety-critical"
+    elif out["run_rust_views"] == "true" or (out["run_rust_shell"] == "true" and not any_py_test):
+        out["mode_label"] = "slint-only"
+    elif out["run_rust_core"] == "true" and not any_py_test:
+        out["mode_label"] = "rust-core"
+    elif any(f.startswith("tools/") for f in flat) and out["run_stateful_tools"] == "true":
+        out["mode_label"] = "tooling"
+    elif py_existing and out["run_rust_views"] == "false" and out["run_rust_shell"] == "false":
+        out["mode_label"] = "python-only"
+    elif not any(f.endswith((".py", ".rs", ".slint")) for f in flat):
+        out["mode_label"] = "docs-only"
+
+    return out
+
+
+_PY_PARTS_SET: frozenset[str] = frozenset(
+    {
+        "src/app/tests",
+        "src/core/tests",
+        "src/data/tests",
+        "src/market/tests",
+        "src/strategy/tests",
+        "src/backtest/tests",
+        "src/risk/tests",
+        "src/execution/tests",
+        "src/broker/tests",
+        "src/remote/tests",
+        "tools/forensics/tests",
+        "tools/tests",
+    }
+)
+
+
+def cmd_ci_plan(args: argparse.Namespace) -> int:
+    result = ci_plan(
+        event_name=args.event_name,
+        ref=args.ref,
+        before_sha=args.before,
+        head_sha=args.after,
+        force_full=str(args.force_full).lower() == "true",
+        files_override=args.files,
+    )
+    if args.github_output:
+        lines = [f"{k}={v}" for k, v in sorted(result.items())]
+        with Path(args.github_output).open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AEOS benchmark harness (stdlib only)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1598,6 +2646,16 @@ def main() -> int:
         action="store_true",
         help="stop immediately on first lint/type/check/test failure",
     )
+    p_impact.add_argument(
+        "--no-sync",
+        action="store_true",
+        help="skip automatic `docs/repo_graph.json` rebuild before executing impact plan",
+    )
+    p_ui = sub.add_parser("ui", help="validate Slint UI, capture screenshots, run render suites")
+    p_ui.add_argument("--screen", choices=("all", *SLINT_SCREENS.keys()), default="all")
+    p_ui.add_argument("--screenshot", action="store_true", help="render 1440x900 PNG snapshots")
+    p_ui.add_argument("--render", action="store_true", help="run headless Rust render suites")
+    p_ui.add_argument("--out-dir", default="target/ui_snapshots", help="PNG snapshot output dir")
     p_replay = sub.add_parser("replay", help="re-run a recorded task's validation")
     p_replay.add_argument("--task", required=True)
     p_act = sub.add_parser("record-action", help="append one bracket-timed action")
@@ -1611,6 +2669,14 @@ def main() -> int:
     p_phases.add_argument("--task", required=True)
     _add_phase_args(p_phases)
     sub.add_parser("scoreboard", help="regenerate the scoreboard md from the log")
+    p_ci = sub.add_parser("ci-plan", help="compute GitHub Actions dependency-aware job plan")
+    p_ci.add_argument("--event-name", default="push")
+    p_ci.add_argument("--ref", default="")
+    p_ci.add_argument("--before", default="")
+    p_ci.add_argument("--after", default="HEAD")
+    p_ci.add_argument("--force-full", default="false")
+    p_ci.add_argument("--files", nargs="*", default=None)
+    p_ci.add_argument("--github-output", default=None)
     args = parser.parse_args()
     if args.cmd == "gate":
         return cmd_gate(max(1, args.samples))
@@ -1620,12 +2686,16 @@ def main() -> int:
         return cmd_record(args)
     if args.cmd == "impact":
         return cmd_impact(args)
+    if args.cmd == "ui":
+        return cmd_ui(args)
     if args.cmd == "replay":
         return cmd_replay(args)
     if args.cmd == "record-action":
         return cmd_record_action(args)
     if args.cmd == "phases":
         return cmd_phases(args)
+    if args.cmd == "ci-plan":
+        return cmd_ci_plan(args)
     return cmd_scoreboard()
 
 

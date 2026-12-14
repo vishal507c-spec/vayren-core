@@ -1,333 +1,659 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches:
+      - main
+      - "hypervelocity/**"
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_full:
+        description: "Force full verification regardless of commit diff"
+        required: false
+        type: boolean
+        default: false
 
-# Superseded runs waste runner-minutes: cancel them, but never cancel main.
+permissions:
+  contents: read
+
+# Cancel superseded runs only on non-main/non-release branches, keeping PR and push groups separate.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
-# Job map (every original check preserved — see per-job comments):
-#   quality    = ruff check + ruff format + pyright            (~1 min)
-#   validators = all repo validators + context engine          (~1 min)
-#   build-test = cargo fmt + lean Rust build/test + pytest     (~13 min)
-#   test-shard-stateful = live-mutator suites, serial          (~9 min)
-#   test-shard-pure     = isolated/reader suites, serial       (~8 min)
-#   test-shard-rust-shell = shell `cargo test` (parallel shell suites)
-#   gate       = aggregate "ALL REQUIRED CHECKS PASSED" signal
-# Native fast path: Rust/Slint steps self-skip on Python-only branch pushes
-# (main always full) — Python-only pipeline ~2-3min, native-change pipeline
-# unchanged (Slint compilation is the floor on 4-vCPU runners).
-# quality/validators run parallel to build-test: cheap failures surface in
-# ~1 minute and every domain reports independently. build-test stays ONE job
-# on purpose: the pytest suites need the just-built workspace (same target/
-# dir), so splitting build from test would force a second full compilation
-# (measured: +40m on a cold cache) or a fragile artifact handoff. No check
-# is skipped anywhere; a failure in any job fails the gate.
-# tools/tests is sharded by dependency evidence (Day-6 intel: the two
-# live-tree mutators must stay serial vs index readers; same-checkout
-# parallel pytest is race-proven unsafe): mutators run serially in
-# test-shard-stateful, readers serially in test-shard-pure, on isolated
-# runners. test_desktop.py runs in build-test beside its shell binary.
-# Coverage contract: tools/tests/test_shard_contract.py pins that every
-# test file runs in exactly one CI site (no omission, no duplication).
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      is_full_mode: ${{ steps.ci.outputs.is_full_mode }}
+      mode_label: ${{ steps.ci.outputs.mode_label }}
+      plan_reason: ${{ steps.ci.outputs.plan_reason }}
+      py_deps_hash: ${{ steps.ci.outputs.py_deps_hash }}
+      core_inputs_hash: ${{ steps.ci.outputs.core_inputs_hash }}
+      rust_lock_hash: ${{ steps.ci.outputs.rust_lock_hash }}
+      rust_non_ui_hash: ${{ steps.ci.outputs.rust_non_ui_hash }}
+      rust_src_hash: ${{ steps.ci.outputs.rust_src_hash }}
+      run_quality: ${{ steps.ci.outputs.run_quality }}
+      pyright_mode: ${{ steps.ci.outputs.pyright_mode }}
+      ruff_targets: ${{ steps.ci.outputs.ruff_targets }}
+      pyright_targets: ${{ steps.ci.outputs.pyright_targets }}
+      run_validators: ${{ steps.ci.outputs.run_validators }}
+      validators_mode: ${{ steps.ci.outputs.validators_mode }}
+      validators_files: ${{ steps.ci.outputs.validators_files }}
+      need_core_dll: ${{ steps.ci.outputs.need_core_dll }}
+      run_build_core: ${{ steps.ci.outputs.run_build_core }}
+      run_rust_core: ${{ steps.ci.outputs.run_rust_core }}
+      rust_core_pkgs: ${{ steps.ci.outputs.rust_core_pkgs }}
+      run_rust_views: ${{ steps.ci.outputs.run_rust_views }}
+      rust_views_args: ${{ steps.ci.outputs.rust_views_args }}
+      run_rust_shell: ${{ steps.ci.outputs.run_rust_shell }}
+      rust_shell_mode: ${{ steps.ci.outputs.rust_shell_mode }}
+      run_desktop_test: ${{ steps.ci.outputs.run_desktop_test }}
+      run_build_test: ${{ steps.ci.outputs.run_build_test }}
+      build_test_only: ${{ steps.ci.outputs.build_test_only }}
+      build_test_pytest: ${{ steps.ci.outputs.build_test_pytest }}
+      run_py_strategy: ${{ steps.ci.outputs.run_py_strategy }}
+      py_strategy_only: ${{ steps.ci.outputs.py_strategy_only }}
+      py_strategy_pytest: ${{ steps.ci.outputs.py_strategy_pytest }}
+      run_py_execution: ${{ steps.ci.outputs.run_py_execution }}
+      py_execution_only: ${{ steps.ci.outputs.py_execution_only }}
+      py_execution_pytest: ${{ steps.ci.outputs.py_execution_pytest }}
+      run_py_broker_remote: ${{ steps.ci.outputs.run_py_broker_remote }}
+      py_broker_remote_only: ${{ steps.ci.outputs.py_broker_remote_only }}
+      py_broker_remote_pytest: ${{ steps.ci.outputs.py_broker_remote_pytest }}
+      run_stateful_tools: ${{ steps.ci.outputs.run_stateful_tools }}
+      stateful_pytest_args: ${{ steps.ci.outputs.stateful_pytest_args }}
+      run_pure_tools: ${{ steps.ci.outputs.run_pure_tools }}
+      pure_pytest_args: ${{ steps.ci.outputs.pure_pytest_args }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - id: ci
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          python tools/benchmark.py ci-plan
+          --event-name "${{ github.event_name }}"
+          --ref "${{ github.ref }}"
+          --before "${{ github.event.before }}"
+          --after "${{ github.sha }}"
+          --force-full "${{ inputs.force_full || 'false' }}"
+          --github-output "$GITHUB_OUTPUT"
+
   quality:
+    needs: [plan]
+    if: needs.plan.outputs.run_quality == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[dev,data,ui]"
-      - run: ruff check .
-      - run: ruff format --check .
-      - run: pyright --threads
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-ui
+        with:
+          path: .venv
+          key: venv-ui-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-ui.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev,data,ui]"
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - run: |
+          set -euo pipefail
+          RUFF_TARGETS="${{ needs.plan.outputs.ruff_targets }}"
+          ruff check $RUFF_TARGETS
+          ruff format --check $RUFF_TARGETS
+      - run: |
+          set -euo pipefail
+          MODE="${{ needs.plan.outputs.pyright_mode }}"
+          if [ "$MODE" = "full" ]; then
+            pyright --threads
+          elif [ "$MODE" = "files" ] && [ -n "${{ needs.plan.outputs.pyright_targets }}" ]; then
+            pyright ${{ needs.plan.outputs.pyright_targets }}
+          fi
 
   validators:
+    needs: [plan]
+    if: needs.plan.outputs.run_validators == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[dev,data]"
-      - run: python tools/validate_structure.py
-      - run: python tools/validate_imports.py
-      - run: python tools/validate_language_ownership.py
-      - run: python tools/validate_architecture_gate.py
-      - run: python tools/validate_authority.py
-      - run: python tools/validate_routes.py
-      # Derived graph must agree with its canonical sources (same check
-      # `make check` runs) — a stale artifact is a governance failure, not a
-      # warning.
-      - run: python tools/validate_repo_graph.py
-      - run: python tools/validate_scope.py --stats
-      - run: python tools/context_engine.py --check
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-dev
+        with:
+          path: .venv
+          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-dev.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - run: |
+          set -euo pipefail
+          if [ "${{ needs.plan.outputs.validators_mode }}" = "full" ]; then
+            python tools/validate_structure.py
+            python tools/validate_imports.py
+            python tools/validate_language_ownership.py
+            python tools/validate_architecture_gate.py
+            python tools/validate_authority.py
+            python tools/validate_routes.py
+            python tools/validate_repo_graph.py
+            python tools/validate_scope.py --stats
+            python tools/context_engine.py --check
+          elif [ -n "${{ needs.plan.outputs.validators_files }}" ]; then
+            python tools/run_validators.py --fast --files ${{ needs.plan.outputs.validators_files }}
+          else
+            python tools/run_validators.py --fast
+          fi
+
+  build-core:
+    needs: [plan]
+    if: needs.plan.outputs.run_build_core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - id: rust-ver
+        run: echo "rustc=$(rustc --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: core-bin
+        with:
+          path: |
+            target/release/libvayren_core.so
+            target/release/vayren_build_stamp.json
+          key: core-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.core_inputs_hash }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.core-bin.outputs.cache-hit != 'true'
+        with:
+          path: target
+          key: target-core-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-${{ needs.plan.outputs.core_inputs_hash }}
+          restore-keys: |
+            target-core-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: steps.core-bin.outputs.cache-hit != 'true'
+        with:
+          python-version: "3.12"
+      - name: Build release kernel cdylib
+        if: steps.core-bin.outputs.cache-hit != 'true'
+        run: python tools/build_rust.py --core-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: core-cdylib
+          path: |
+            target/release/libvayren_core.so
+            target/release/vayren_build_stamp.json
+          if-no-files-found: error
+          retention-days: 1
+
+  rust-core:
+    needs: [plan]
+    if: needs.plan.outputs.run_rust_core == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - id: rust-ver
+        run: echo "rustc=$(rustc --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/.crates.toml
+          key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: target
+          key: target-rcore-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-${{ needs.plan.outputs.rust_non_ui_hash }}
+          restore-keys: |
+            target-rcore-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-
+      - run: cargo fmt --manifest-path Cargo.toml --all -- --check
+      - run: cargo test ${{ needs.plan.outputs.rust_core_pkgs }} --manifest-path Cargo.toml
+
+  rust-views:
+    needs: [plan]
+    if: needs.plan.outputs.run_rust_views == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev lld
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - id: rust-ver
+        run: echo "rustc=$(rustc --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/.crates.toml
+          key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: target
+          key: target-rviews-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-${{ needs.plan.outputs.rust_src_hash }}
+          restore-keys: |
+            target-rviews-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-
+      - run: cargo test ${{ needs.plan.outputs.rust_views_args }} --manifest-path Cargo.toml
 
   build-test:
+    needs: [plan, build-core]
+    if: needs.plan.outputs.run_build_test == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      CARGO_BUILD_JOBS: "4"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-    # Cache SAVE needs write; checkout still needs read (a permissions
-    # block replaces defaults, so contents:read must stay explicit).
-    permissions:
-      contents: read
-      actions: write
     steps:
-      - uses: actions/checkout@v4
-      # Native fast path: Rust/Slint compilation is ~8min of the ~10min
-      # pipeline. Python-only branch pushes skip it — `main` always runs
-      # full, and run_tests.py --skip-build self-heals via its freshness
-      # gate if the cache ever misses, so coverage can never silently gap.
-      - uses: dorny/paths-filter@v3
-        id: native
-        with:
-          filters: |
-            changed:
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - '.cargo/**'
-              - 'crates/**'
-              - 'tools/build_rust.py'
-      # The Slint workspace emits multi-GB release+debug+test artifacts and
-      # exhausts the runner disk (linker SIGBUS / ENOSPC archives). Reclaim
-      # space from preinstalled toolchains this build never uses.
-      - name: Check disk space
-        run: df -h /
-      # Native build prerequisites (Slint font stack links fontconfig via
-      # pkg-config; without the dev package yeslogic-fontconfig-sys fails).
-      # lld linker provides 4x faster Rust linking on multi-crate workspaces.
-      - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev lld
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[dev,data]"
-      - uses: dtolnay/rust-toolchain@stable
-      # Dependency and workspace cache: cache-all-crates caches target/ outputs
-      # across runs to prevent redundant workspace crate rebuilds.
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-dev
         with:
-          workspaces: ". -> target"
-          shared-key: "vayren-rust"
-          cache-all-crates: "true"
-      # Formatting first: a 2s style failure must not wait behind a 38min build.
-      - run: cargo fmt --manifest-path Cargo.toml --all -- --check
-      # CI measurement (Day-3 intelligence: wall-clock + cache effectiveness).
-      # Behavior-preserving: same commands, only observed (`time` + snapshots
-      # in the log). No CI improvement is claimed until runs prove it.
-      - name: Pre-build cache snapshot
+          path: .venv
+          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          date -u +%FT%TZ
-          du -sh ~/.cargo/registry ~/.cargo/git target 2>/dev/null || true
-          df -h /
-      # Lean test path (verified Day-4/5: `cargo test --workspace` is
-      # self-contained; only the kernel cdylib + shell binary are required
-      # downstream; the six view release DLLs have no consumer on this path
-      # and are skipped — same tests, same coverage, smaller build).
-      # Full build + workspace tests, then the pytest suites against the SAME
-      # workspace: --skip-build reuses the just-built artifacts only when the
-      # fail-closed freshness gate proves them newer than every Rust source
-      # (otherwise it rebuilds) — hence one job, no duplicate full chain.
-      # tools/tests runs in the shard jobs below (--exclude here);
-      # test_desktop.py runs in test-shard-rust-shell beside its shell binary.
-      # Skipped on Python-only branch pushes (see filter above); the pytest
-      # steps below still run and rebuild via the freshness gate when stale.
-      # Workspace tests run split: everything except the shell here, shell
-      # tests in test-shard-rust-shell (same coverage, parallel wall-clock).
-      - name: Build Rust kernel
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || steps.native.outputs.changed == 'true'
-        run: time python tools/build_rust.py --core-only
-      - name: Test workspace except shell
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || steps.native.outputs.changed == 'true'
-        run: time cargo test --workspace --exclude vayren-shell --manifest-path Cargo.toml
-      - run: time python tools/run_tests.py --skip-build --core-only --exclude tools/tests
-      - name: Report disk usage
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: core-cdylib
+          path: target/release
+      - run: |
+          set -euo pipefail
+          if [ -n "${{ needs.plan.outputs.build_test_only }}" ]; then
+            python tools/run_tests.py --skip-build --core-only --safe-parallel --only ${{ needs.plan.outputs.build_test_only }}
+          else
+            python tools/run_tests.py --verify-core-only
+            python -m pytest ${{ needs.plan.outputs.build_test_pytest }} -q --no-header
+          fi
+
+  py-shard-core-strategy:
+    needs: [plan, build-core]
+    if: needs.plan.outputs.run_py_strategy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-dev
+        with:
+          path: .venv
+          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          date -u +%FT%TZ
-          du -sh target ~/.cargo/registry ~/.cargo/git 2>/dev/null || true
-          df -h /
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: core-cdylib
+          path: target/release
+      - run: |
+          set -euo pipefail
+          if [ -n "${{ needs.plan.outputs.py_strategy_only }}" ]; then
+            python tools/run_tests.py --skip-build --core-only --safe-parallel --only ${{ needs.plan.outputs.py_strategy_only }}
+          else
+            python tools/run_tests.py --verify-core-only
+            python -m pytest ${{ needs.plan.outputs.py_strategy_pytest }} -q --no-header
+          fi
+
+  py-shard-execution:
+    needs: [plan, build-core]
+    if: needs.plan.outputs.run_py_execution == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-dev
+        with:
+          path: .venv
+          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-dev.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: core-cdylib
+          path: target/release
+      - run: |
+          set -euo pipefail
+          if [ -n "${{ needs.plan.outputs.py_execution_only }}" ]; then
+            python tools/run_tests.py --skip-build --core-only --safe-parallel --only ${{ needs.plan.outputs.py_execution_only }}
+          else
+            python tools/run_tests.py --verify-core-only
+            python -m pytest ${{ needs.plan.outputs.py_execution_pytest }} -q --no-header
+          fi
+
+  py-shard-broker-remote:
+    needs: [plan, build-core]
+    if: needs.plan.outputs.run_py_broker_remote == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-dev
+        with:
+          path: .venv
+          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-dev.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: core-cdylib
+          path: target/release
+      - run: |
+          set -euo pipefail
+          if [ -n "${{ needs.plan.outputs.py_broker_remote_only }}" ]; then
+            python tools/run_tests.py --skip-build --core-only --safe-parallel --only ${{ needs.plan.outputs.py_broker_remote_only }}
+          else
+            python tools/run_tests.py --verify-core-only
+            python -m pytest ${{ needs.plan.outputs.py_broker_remote_pytest }} -q --no-header
+          fi
 
   # Shard 1/2 — live-mutators, serial within the job, isolated runner.
-  # test_validate_scope.py + test_failure_intel.py mutate the live tree
-  # (TreeEdit + restore); same-checkout parallel pytest is race-proven
-  # unsafe (Day-6 intel), so mutators never share a runner with readers.
-  # Needs the kernel cdylib (scope-bench executes pytest partitions) plus
-  # the debug shell (nested full-scripts baseline includes test_desktop).
   test-shard-stateful:
+    needs: [plan, build-core]
+    if: needs.plan.outputs.run_stateful_tools == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      CARGO_BUILD_JOBS: "4"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-    permissions:
-      contents: read
-      actions: write
     steps:
-      - uses: actions/checkout@v4
-      # Native fast path (same contract as build-test): Python-only branch
-      # pushes skip the cargo steps below; `main` always runs full.
-      - uses: dorny/paths-filter@v3
-        id: native
-        with:
-          filters: |
-            changed:
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - '.cargo/**'
-              - 'crates/**'
-              - 'tools/build_rust.py'
-      # Same native prerequisites as build-test: the Slint font stack
-      # links fontconfig/freetype at final link time (linker fails
-      # without the dev packages — Day-6 CI proof).
-      - name: Install Linux build dependencies
-      # lld linker provides 4x faster Rust linking on multi-crate workspaces.
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev lld
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[dev,data]"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-dev
         with:
-          workspaces: ". -> target"
-          shared-key: "vayren-rust"
-          cache-all-crates: "true"
-      # The kernel cdylib is REQUIRED by the scope-bench pytest partitions
-      # below (they execute real module suites needing load_vayren_core),
-      # so it is always built: skipping it on Python-only pushes starves
-      # the bench and fails the test_validate_scope bench tests.
-      - run: cargo build --release -p vayren-core --manifest-path Cargo.toml
-      # Core-only warmup: the shell test binaries are compiled + run in
-      # test-shard-rust-shell (same coverage, no duplication); the shard's
-      # pytest files drive any cargo invocation they need through the
-      # shared cache themselves. Saves ~3min of duplicate Slint codegen.
-      - run: cargo test -p vayren-core --lib --no-run --manifest-path Cargo.toml
-      - run: python -m pytest tools/tests/test_validate_scope.py tools/tests/test_failure_intel.py -q --no-header
+          path: .venv
+          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-dev.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: core-cdylib
+          path: target/release
+      - run: |
+          set -euo pipefail
+          python tools/run_tests.py --verify-core-only
+          STATEFUL_DEFAULT="tools/tests/test_validate_scope.py tools/tests/test_failure_intel.py"
+          TARGETS="${{ needs.plan.outputs.stateful_pytest_args }}"
+          if [ -z "$TARGETS" ] || [ "$TARGETS" = "ALL" ]; then TARGETS="$STATEFUL_DEFAULT"; fi
+          python -m pytest $TARGETS -q --no-header
 
-  # Shard 2/2 — isolated readers, serial within the job, isolated runner.
-  # Every file here is tmp/sandbox/mock-scoped or read-only (Day-6 intel);
-  # test_desktop.py runs in build-test beside its shell binary instead.
+  # Shard 2/2 — isolated readers, parallelized via pytest-xdist.
   test-shard-pure:
+    needs: [plan, build-core]
+    if: needs.plan.outputs.run_pure_tools == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
-      CARGO_BUILD_JOBS: "4"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-    permissions:
-      contents: read
-      actions: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: pip install -e ".[dev,data]"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-dev
         with:
-          workspaces: ". -> target"
-          shared-key: "vayren-rust"
-          cache-all-crates: "true"
-      # Native fast path (same contract as build-test): Python-only branch
-      # pushes skip the cargo build below; `main` always runs full.
-      - uses: dorny/paths-filter@v3
-        id: native
+          path: .venv
+          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-dev.outputs.cache-hit != 'true'
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          filters: |
-            changed:
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - '.cargo/**'
-              - 'crates/**'
-              - 'tools/build_rust.py'
-      - run: cargo build --release -p vayren-core --manifest-path Cargo.toml
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || steps.native.outputs.changed == 'true'
-      - run: >-
-          python -m pytest tools/tests/test_ai_memory_budget.py
-          tools/tests/test_authority.py
-          tools/tests/test_build_rust.py tools/tests/test_context.py
-          tools/tests/test_context_packet.py tools/tests/test_execute_surface.py
-          tools/tests/test_gate_coverage.py tools/tests/test_gate_workflow.py
-          tools/tests/test_language_governance.py
-          tools/tests/test_patch_surface.py tools/tests/test_repo_graph.py
-          tools/tests/test_repo_index.py tools/tests/test_router.py
-          tools/tests/test_run_tests.py
-          tools/tests/test_shard_contract.py -q --no-header
+          name: core-cdylib
+          path: target/release
+      - run: |
+          set -euo pipefail
+          python tools/run_tests.py --verify-core-only
+          PURE_DEFAULT="tools/tests/test_ai_memory_budget.py tools/tests/test_authority.py tools/tests/test_build_rust.py tools/tests/test_context.py tools/tests/test_context_packet.py tools/tests/test_execute_surface.py tools/tests/test_gate_coverage.py tools/tests/test_gate_workflow.py tools/tests/test_language_governance.py tools/tests/test_patch_surface.py tools/tests/test_repo_graph.py tools/tests/test_repo_index.py tools/tests/test_router.py tools/tests/test_run_tests.py tools/tests/test_shard_contract.py"
+          TARGETS="${{ needs.plan.outputs.pure_pytest_args }}"
+          if [ -z "$TARGETS" ] || [ "$TARGETS" = "ALL" ]; then TARGETS="$PURE_DEFAULT"; fi
+          python -m pytest $TARGETS -q --no-header -n 2 --dist loadfile
 
-  # Shard 3/3 — shell Rust tests, isolated runner. The shell test binaries
-  # (Slint software-renderer suites) are the single most expensive compile
-  # unit; running them here in parallel with build-test cuts wall-clock
-  # while the union of this job + build-test's --exclude run keeps the exact
-  # `cargo test --workspace` coverage. Pure Rust: no Python/pip needed.
+  # Shard 3/3 — shell Rust tests + desktop smoke test.
   test-shard-rust-shell:
+    needs: [plan]
+    if: needs.plan.outputs.run_rust_shell == 'true' || needs.plan.outputs.run_desktop_test == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-    permissions:
-      contents: read
-      actions: write
     steps:
-      - uses: actions/checkout@v4
-      # Native fast path (same contract as build-test): Python-only branch
-      # pushes skip the cargo run below; `main` always runs full.
-      - uses: dorny/paths-filter@v3
-        id: native
-        with:
-          filters: |
-            changed:
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - '.cargo/**'
-              - 'crates/**'
-              - 'tools/build_rust.py'
-      # Same native prerequisites as build-test: the Slint font stack
-      # links fontconfig/freetype at final link time (linker fails
-      # without the dev packages — Day-6 CI proof).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Linux build dependencies
+        if: needs.plan.outputs.run_rust_shell == 'true'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev lld
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: needs.plan.outputs.run_rust_shell == 'true'
+      - id: rust-ver
+        if: needs.plan.outputs.run_rust_shell == 'true'
+        run: echo "rustc=$(rustc --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: needs.plan.outputs.run_rust_shell == 'true'
         with:
-          workspaces: ". -> target"
-          shared-key: "vayren-rust"
-          cache-all-crates: "true"
-      - name: Test shell crate
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || steps.native.outputs.changed == 'true'
-        run: time cargo test -p vayren-shell --all-targets --manifest-path Cargo.toml
-      - name: Install pytest for desktop test
-        run: pip install --no-cache-dir pytest
-      - run: python -m pytest tools/tests/test_desktop.py -q --no-header
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/.crates.toml
+          key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: needs.plan.outputs.run_rust_shell == 'true'
+        with:
+          path: target
+          key: target-rshell-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-${{ needs.plan.outputs.rust_src_hash }}
+          restore-keys: |
+            target-rshell-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-
+      - name: Run shell crate verification
+        if: needs.plan.outputs.run_rust_shell == 'true'
+        run: |
+          set -euo pipefail
+          MODE="${{ needs.plan.outputs.rust_shell_mode }}"
+          if [ "$MODE" = "all" ]; then
+            cargo test -p vayren-shell --all-targets --manifest-path Cargo.toml
+          elif [ "$MODE" = "lib" ]; then
+            cargo test -p vayren-shell --lib --manifest-path Cargo.toml
+            cargo check -p vayren-shell --bins --manifest-path Cargo.toml
+          elif [ "$MODE" = "check" ]; then
+            cargo check -p vayren-shell --bins --lib --manifest-path Cargo.toml
+          fi
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: needs.plan.outputs.run_desktop_test == 'true'
+        with:
+          python-version: "3.12"
+      - run: |
+          set -euo pipefail
+          if [ "${{ needs.plan.outputs.run_desktop_test }}" = "true" ]; then
+            pip install --no-cache-dir pytest
+            python -m pytest tools/tests/test_desktop.py -q --no-header
+          fi
 
   gate:
     name: CI gate
-    needs: [quality, validators, build-test, test-shard-stateful, test-shard-pure, test-shard-rust-shell]
+    needs: [plan, quality, validators, build-core, rust-core, rust-views, build-test, py-shard-core-strategy, py-shard-execution, py-shard-broker-remote, test-shard-stateful, test-shard-pure, test-shard-rust-shell]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      PLAN_RESULT: ${{ needs.plan.result }}
+      MODE_LABEL: ${{ needs.plan.outputs.mode_label }}
+      IS_FULL_MODE: ${{ needs.plan.outputs.is_full_mode }}
+      PLAN_REASON: ${{ needs.plan.outputs.plan_reason }}
+      REQ_QUALITY: ${{ needs.plan.outputs.run_quality }}
+      RES_QUALITY: ${{ needs.quality.result }}
+      REQ_VALIDATORS: ${{ needs.plan.outputs.run_validators }}
+      RES_VALIDATORS: ${{ needs.validators.result }}
+      REQ_BUILD_CORE: ${{ needs.plan.outputs.run_build_core }}
+      RES_BUILD_CORE: ${{ needs.build-core.result }}
+      REQ_RUST_CORE: ${{ needs.plan.outputs.run_rust_core }}
+      RES_RUST_CORE: ${{ needs.rust-core.result }}
+      REQ_RUST_VIEWS: ${{ needs.plan.outputs.run_rust_views }}
+      RES_RUST_VIEWS: ${{ needs.rust-views.result }}
+      REQ_BUILD_TEST: ${{ needs.plan.outputs.run_build_test }}
+      RES_BUILD_TEST: ${{ needs.build-test.result }}
+      REQ_PY_STRATEGY: ${{ needs.plan.outputs.run_py_strategy }}
+      RES_PY_STRATEGY: ${{ needs.py-shard-core-strategy.result }}
+      REQ_PY_EXECUTION: ${{ needs.plan.outputs.run_py_execution }}
+      RES_PY_EXECUTION: ${{ needs.py-shard-execution.result }}
+      REQ_PY_BROKER: ${{ needs.plan.outputs.run_py_broker_remote }}
+      RES_PY_BROKER: ${{ needs.py-shard-broker-remote.result }}
+      REQ_STATEFUL: ${{ needs.plan.outputs.run_stateful_tools }}
+      RES_STATEFUL: ${{ needs.test-shard-stateful.result }}
+      REQ_PURE: ${{ needs.plan.outputs.run_pure_tools }}
+      RES_PURE: ${{ needs.test-shard-pure.result }}
+      REQ_SHELL_RUN: ${{ needs.plan.outputs.run_rust_shell }}
+      REQ_DESKTOP: ${{ needs.plan.outputs.run_desktop_test }}
+      RES_SHELL: ${{ needs.test-shard-rust-shell.result }}
     steps:
-      - run: echo "ALL REQUIRED CHECKS PASSED (quality, validators, build-test, test-shard-stateful, test-shard-pure)"
+      - run: |
+          python3 - <<'PY'
+          import os, sys
+
+          if os.environ.get("PLAN_RESULT") != "success":
+              print(f"FAIL: plan job status={os.environ.get('PLAN_RESULT')}")
+              sys.exit(1)
+
+          shell_needed = "true" if (os.environ.get("REQ_SHELL_RUN") == "true" or os.environ.get("REQ_DESKTOP") == "true") else "false"
+          checks = [
+              ("quality", os.environ.get("REQ_QUALITY"), os.environ.get("RES_QUALITY")),
+              ("validators", os.environ.get("REQ_VALIDATORS"), os.environ.get("RES_VALIDATORS")),
+              ("build-core", os.environ.get("REQ_BUILD_CORE"), os.environ.get("RES_BUILD_CORE")),
+              ("rust-core", os.environ.get("REQ_RUST_CORE"), os.environ.get("RES_RUST_CORE")),
+              ("rust-views", os.environ.get("REQ_RUST_VIEWS"), os.environ.get("RES_RUST_VIEWS")),
+              ("build-test", os.environ.get("REQ_BUILD_TEST"), os.environ.get("RES_BUILD_TEST")),
+              ("py-shard-core-strategy", os.environ.get("REQ_PY_STRATEGY"), os.environ.get("RES_PY_STRATEGY")),
+              ("py-shard-execution", os.environ.get("REQ_PY_EXECUTION"), os.environ.get("RES_PY_EXECUTION")),
+              ("py-shard-broker-remote", os.environ.get("REQ_PY_BROKER"), os.environ.get("RES_PY_BROKER")),
+              ("test-shard-stateful", os.environ.get("REQ_STATEFUL"), os.environ.get("RES_STATEFUL")),
+              ("test-shard-pure", os.environ.get("REQ_PURE"), os.environ.get("RES_PURE")),
+              ("test-shard-rust-shell", shell_needed, os.environ.get("RES_SHELL")),
+          ]
+          bad = []
+          for name, req, res in checks:
+              if os.environ.get("IS_FULL_MODE") == "true" and req != "true":
+                  bad.append(f"{name}: full mode requires flag=true (got {req!r})")
+              if req == "true" and res != "success":
+                  bad.append(f"{name}: required check did not succeed (result={res!r})")
+              elif req != "true" and res not in ("skipped", "success"):
+                  bad.append(f"{name}: non-required check failed/cancelled (result={res!r})")
+              print(f"  {name:24s} required={req:5s} result={res}")
+          print(f"MODE={os.environ.get('MODE_LABEL')} FULL={os.environ.get('IS_FULL_MODE')} REASON={os.environ.get('PLAN_REASON')}")
+          if bad:
+              for line in bad:
+                  print("FAIL:", line)
+              sys.exit(1)
+          print("ALL REQUIRED CHECKS PASSED")
+          PY

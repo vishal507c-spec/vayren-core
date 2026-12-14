@@ -319,3 +319,37 @@ def test_validate_imports_immediate_violation_on_edit(tmp_path: Path, monkeypatc
     mod.write_text("# → invalid\nif True:\n    import execution\n", encoding="utf-8")
     rc2, out2 = validate_imports.run([], cache=ast_cache.AstCache())
     assert rc2 == 1 and "execution" in out2
+
+
+def test_validate_architecture_gate_checks_all_aliases_in_import(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import validate_architecture_gate as gate
+
+    (tmp_path / "tools").mkdir(parents=True, exist_ok=True)
+    bad = tmp_path / "src" / "strategy" / "multi_alias.py"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_text("import os, definitely_missing_pkg_xyz\n", encoding="utf-8")
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    monkeypatch.setattr(gate, "_load_policy", lambda: ([], set()))
+    monkeypatch.setattr(gate, "_declared_distributions", lambda: set())
+    monkeypatch.setattr(gate, "_git_available", lambda: True)
+    monkeypatch.setattr(
+        gate, "_git_changed", lambda _ref="HEAD": ([], ["src/strategy/multi_alias.py"])
+    )
+    monkeypatch.setattr(gate, "_git_changed_all", lambda _ref="HEAD": [])
+    report = check_changes()
+    assert report.verdict == "FAIL"
+    assert any("definitely_missing_pkg_xyz" in v.message for v in report.violations)
+
+
+def test_validate_imports_enforces_remote_boundary(tmp_path: Path, monkeypatch) -> None:
+    import ast_cache
+    import validate_imports
+
+    mod = tmp_path / "src" / "remote" / "leak.py"
+    mod.parent.mkdir(parents=True)
+    mod.write_text("import strategy\n", encoding="utf-8")
+    monkeypatch.setattr(validate_imports, "ROOT", tmp_path)
+    rc, out = validate_imports.run([], cache=ast_cache.AstCache())
+    assert rc == 1 and "strategy" in out

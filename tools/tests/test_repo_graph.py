@@ -211,7 +211,7 @@ def test_committed_artifact_matches_fresh_build() -> None:
     if os.environ.get("VAYREN_SCOPE_BENCH_NESTED") == "1":
         pytest.skip("nested scope benchmark mutates tree during run")
     committed = load_graph()
-    fresh, _ = build_graph()
+    fresh = _graph()
     assert committed["inputs_hash"] == fresh["inputs_hash"], (
         "docs/repo_graph.json inputs_hash is stale. "
         "Run 'python tools/repo_graph.py --build' (or 'make format') to synchronize."
@@ -334,7 +334,10 @@ def test_graph_has_no_canonical_prose() -> None:
     # 2026-12-11: +~4 KB across 8,254 entities / 21,569 relationships for the
     # daily auto-start preference semantics (same-day STOP marker), LIVE Auto
     # indicator plumbing, and their regression suites (~643 B/entity < 700).
-    assert size < 5_320_000, f"graph artifact grew past the cap: {size} B"
+    # 2026-12-13: +~6 KB across 8,280+ entities for Phase 1-6 hypervelocity
+    # validation hardening, SQLite B-tree index queries, scandir/memo
+    # optimization, autonomous UI checks, and tests (~643 B/entity < 700).
+    assert size < 5_450_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0

@@ -309,23 +309,25 @@ def test_expired_auth_updates_system_and_live_readiness(tmp_path) -> None:
 def test_stale_connected_snapshot_queues_one_check_and_degrades(tmp_path) -> None:
     adapter = _FakeAdapter()
     manager = _manager_with_adapter(tmp_path, adapter)
+    now = max(time.monotonic(), manager.VERIFICATION_STALE_AFTER_S + 100.0)
     manager._unified["fyers"]["last_verified"] = "old"
     manager._unified["fyers"]["last_verified_epoch"] = (
-        time.monotonic() - manager.VERIFICATION_STALE_AFTER_S - 5.0
+        now - manager.VERIFICATION_STALE_AFTER_S - 5.0
     )
     submitted: list[tuple[str, str]] = []
     manager._worker.submit = lambda kind, broker_id: submitted.append((kind, broker_id))  # type: ignore[method-assign]
     try:
-        first = manager.get_session_snapshot("fyers")
-        assert first["verification_stale"] is True
-        assert first["state"] == "CHECKING"
-        assert first["auth_valid"] is False
-        assert submitted == [("health-check", "fyers")]
+        with patch.object(time, "monotonic", return_value=now):
+            first = manager.get_session_snapshot("fyers")
+            assert first["verification_stale"] is True
+            assert first["state"] == "CHECKING"
+            assert first["auth_valid"] is False
+            assert submitted == [("health-check", "fyers")]
 
-        # A second snapshot inside the window must not enqueue another job.
-        second = manager.get_session_snapshot("fyers")
-        assert second["verification_stale"] is True
-        assert submitted == [("health-check", "fyers")]
+            # A second snapshot inside the window must not enqueue another job.
+            second = manager.get_session_snapshot("fyers")
+            assert second["verification_stale"] is True
+            assert submitted == [("health-check", "fyers")]
     finally:
         manager.stop_worker()
 
@@ -333,23 +335,25 @@ def test_stale_connected_snapshot_queues_one_check_and_degrades(tmp_path) -> Non
 def test_queued_health_check_propagates_expired_token(tmp_path) -> None:
     adapter = _ExpiredAdapter()
     manager = _manager_with_adapter(tmp_path, adapter)
+    now = max(time.monotonic(), manager.VERIFICATION_STALE_AFTER_S + 100.0)
     manager._unified["fyers"]["last_verified"] = "old"
     manager._unified["fyers"]["last_verified_epoch"] = (
-        time.monotonic() - manager.VERIFICATION_STALE_AFTER_S - 5.0
+        now - manager.VERIFICATION_STALE_AFTER_S - 5.0
     )
     submitted: list[tuple[str, str]] = []
     manager._worker.submit = lambda kind, broker_id: submitted.append((kind, broker_id))  # type: ignore[method-assign]
     try:
-        assert manager.get_session_snapshot("fyers")["state"] == "CHECKING"
-        manager._job_health(SimpleNamespace(broker_id="fyers"))  # type: ignore[arg-type]
-        snap = manager.get_session_snapshot("fyers")
-        assert snap["state"] == "LOGIN_REQUIRED"
-        assert snap["auth_valid"] is False
-        assert manager.is_connected("fyers") is False
-        # A terminal auth verdict must not keep hammering the venue each
-        # freshness window; recovery is an explicit CONNECT/restart.
-        manager._health_requested["fyers"] = 0.0
-        manager.get_session_snapshot("fyers")
-        assert submitted == [("health-check", "fyers")]
+        with patch.object(time, "monotonic", return_value=now):
+            assert manager.get_session_snapshot("fyers")["state"] == "CHECKING"
+            manager._job_health(SimpleNamespace(broker_id="fyers"))  # type: ignore[arg-type]
+            snap = manager.get_session_snapshot("fyers")
+            assert snap["state"] == "LOGIN_REQUIRED"
+            assert snap["auth_valid"] is False
+            assert manager.is_connected("fyers") is False
+            # A terminal auth verdict must not keep hammering the venue each
+            # freshness window; recovery is an explicit CONNECT/restart.
+            manager._health_requested["fyers"] = 0.0
+            manager.get_session_snapshot("fyers")
+            assert submitted == [("health-check", "fyers")]
     finally:
         manager.stop_worker()

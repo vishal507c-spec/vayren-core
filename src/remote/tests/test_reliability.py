@@ -71,6 +71,16 @@ def test_slow_broker_call_does_not_block_ping_or_heartbeat() -> None:
         server.stop()
 
 
+def _recv_until(client: Any, expected: tuple[str, ...], timeout_s: float = 5.0) -> dict[str, Any]:
+    """Read frames until one matches `expected`, ignoring async resync/heartbeat noise."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        frame = client.recv_obj(timeout=max(0.1, min(1.0, deadline - time.monotonic())))
+        if frame is not None and frame.get("type") in expected:
+            return frame
+    raise AssertionError(f"timed out waiting for frame in {expected}")
+
+
 def test_deferred_command_reports_progress_and_latency() -> None:
     gateway = FakeGateway()
     server, _ = start_server(gateway)
@@ -98,8 +108,7 @@ def test_deferred_command_reports_progress_and_latency() -> None:
         assert kinds[-1] == "command_result", kinds
         assert frames[-1]["request_id"] == "op-1"
         client.send_obj({"type": "ping", "v": 1, "payload": {}})
-        pong = client.recv_obj(timeout=2.0)
-        assert pong is not None
+        pong = _recv_until(client, ("pong",), timeout_s=5.0)
         health = pong["payload"]["health"]
         assert "p50_ms" in health["commands"]["server_op"]
         assert health["commands"]["server_op"]["count"] >= 1
@@ -124,15 +133,14 @@ def test_circuit_opens_on_repeated_backend_failure() -> None:
             },
         }
         client.send_obj(command)
-        first = client.recv_obj(timeout=2.0)
-        assert first is not None and first["type"] == "error", first
+        first = _recv_until(client, ("error",), timeout_s=5.0)
+        assert first["type"] == "error", first
         client.send_obj({**command, "request_id": "fail-2"})
-        second = client.recv_obj(timeout=2.0)
-        assert second is not None and second["type"] == "error", second
+        second = _recv_until(client, ("error",), timeout_s=5.0)
+        assert second["type"] == "error", second
         assert second["payload"]["code"] == "CIRCUIT_OPEN", second
         client.send_obj({"type": "ping", "v": 1, "payload": {}})
-        pong = client.recv_obj(timeout=2.0)
-        assert pong is not None
+        pong = _recv_until(client, ("pong",), timeout_s=5.0)
         assert pong["payload"]["health"]["circuits"]["broker_status"] == "OPEN"
     finally:
         client.close()

@@ -56,7 +56,7 @@ fn workspace_shot_fyers_ready() {
         1
     );
     std::fs::write(
-        r"C:\Users\visha\AppData\Local\Temp\opencode\conn_1440x900.rgb",
+        std::env::temp_dir().join("vayren_shot_conn_1440x900.rgb"),
         &buf,
     )
     .unwrap();
