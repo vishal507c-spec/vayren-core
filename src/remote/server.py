@@ -183,6 +183,16 @@ EVENT_CHANNELS = (
     "pnl",
     "server_code",
     "safe_disconnect",
+    "daily_auto_start",
+    "today_session_date",
+    "orders_submitted",
+    "orders_pending",
+    "orders_filled",
+    "orders_rejected",
+    "orders_cancelled",
+    "orders_today_count",
+    "fills_today_count",
+    "orders_session_scope",
     "as_of",
 )
 
@@ -1547,7 +1557,7 @@ class RemoteServer:
                     raw_syms = args.get("symbols") or []
                     if isinstance(raw_syms, list):
                         out_buf["symbols"] = [
-                            str(s).strip().upper() for s in raw_syms[:2000] if str(s).strip()
+                            str(s).strip().upper() for s in raw_syms if str(s).strip()
                         ]
                     if args.get("expected_version") is not None:
                         out_buf["expected_version"] = int(args["expected_version"])
@@ -1557,7 +1567,7 @@ class RemoteServer:
                     raw_syms = args.get("symbols")
                     if isinstance(raw_syms, list):
                         out_buf["symbols"] = [
-                            str(s).strip().upper() for s in raw_syms[:2000] if str(s).strip()
+                            str(s).strip().upper() for s in raw_syms if str(s).strip()
                         ]
                     since_raw = args.get("since_by_symbol")
                     if isinstance(since_raw, dict):

@@ -19,6 +19,7 @@ import contextlib
 import json
 import logging
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -46,6 +47,13 @@ from app.services.ec2_candle_buffer_service import (
     atomic_write_json,
     normalize_selected_symbols,
     validate_and_partition_15m_candles,
+)
+from app.services.live_universe_authority import (
+    STATE_CORRUPT_CONFIG,
+    STATE_MISSING_CONFIG,
+    STATE_OVER_CAPACITY,
+    LiveUniverseResolution,
+    resolve_live_universe,
 )
 from data.candle_policy import VENUE_TZ
 from data.candle_store import (
@@ -235,26 +243,18 @@ def _extract_universe_tokens(items: Sequence[Any]) -> list[str]:
     return out
 
 
+def load_live_universe_resolution(
+    data_dir: str | Path,
+    *,
+    max_capacity: int | None = None,
+) -> LiveUniverseResolution:
+    """Resolve validated unique union across all configured LIVE strategies."""
+    return resolve_live_universe(data_dir, max_capacity=max_capacity)
+
+
 def load_preview_strategy_symbols(data_dir: str | Path) -> tuple[str, ...]:
-    """Read configured strategy universe symbols read-only without activating collector."""
-    uni = Path(data_dir) / "live" / "strategy_universes.json"
-    if not uni.is_file():
-        return ()
-    with contextlib.suppress(OSError, ValueError):
-        raw = json.loads(uni.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return ()
-        universes = raw.get("universes")
-        if isinstance(universes, dict):
-            target = universes.get("obr-c1c4") or next(iter(universes.values()), None)
-            if isinstance(target, dict) and isinstance(target.get("instruments"), list):
-                return tuple(sorted(set(_extract_universe_tokens(target["instruments"]))))
-        strats = raw.get("strategies") if isinstance(raw.get("strategies"), dict) else raw
-        if isinstance(strats, dict):
-            vals = strats.get("OBR C1C4") or next(iter(strats.values()), [])
-            if isinstance(vals, list):
-                return tuple(sorted(set(_extract_universe_tokens(vals))))
-    return ()
+    """Read authoritative union of configured LIVE strategy symbols read-only."""
+    return resolve_live_universe(data_dir).symbols
 
 
 def _save_selection_to(
@@ -433,6 +433,50 @@ class CandleCollectorSyncService:
         self._quarantined_total = 0
         self._quarantine_samples: list[dict[str, Any]] = []
         self._last_error = ""
+        self._bg_lock = threading.Lock()
+        self._bg_stop = threading.Event()
+        self._bg_thread: threading.Thread | None = None
+
+    def start_background_sync(self, *, interval_s: float = 30.0) -> None:
+        """Start app-owned incremental EC2->local sync ONLY while the desktop app runs."""
+        with self._bg_lock:
+            if self._bg_thread is not None and self._bg_thread.is_alive():
+                return
+            self._bg_stop.clear()
+            poll_s = max(5.0, float(interval_s))
+
+            def _loop() -> None:
+                # Non-blocking startup: short yield so UI initial viewport settles first.
+                if self._bg_stop.wait(timeout=1.0):
+                    return
+                while not self._bg_stop.is_set():
+                    try:
+                        self.sync_once()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("App background candle sync transient failure: %s", exc)
+                    if self._bg_stop.wait(timeout=poll_s):
+                        break
+
+            thread = threading.Thread(
+                target=_loop,
+                name="vayren-app-candle-sync",
+                daemon=True,
+            )
+            self._bg_thread = thread
+            thread.start()
+
+    def stop_background_sync(self, *, timeout_s: float = 3.0) -> None:
+        """Stop the app-owned incremental sync loop cleanly on desktop app shutdown."""
+        self._bg_stop.set()
+        with self._bg_lock:
+            thread = self._bg_thread
+            self._bg_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout_s)
+        close_fn = getattr(self._buffer_client, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
 
     def read_status(self) -> dict[str, Any]:
         """Load persisted status snapshot or return honest idle state."""
@@ -841,23 +885,45 @@ class CandleCollectorSyncService:
         return inserted_total, mismatches_all, retry_count, ""
 
     def sync_once(self, *, now_ist: datetime | None = None) -> dict[str, Any]:
-        """Synchronize the LIVE-universe subscription, drain EC2 buffer, verify, ACK.
+        """Synchronize local SQLite from EC2 buffer using authoritative LIVE universe.
 
-        The authoritative collector subscription is the configured LIVE
-        strategy universe (``load_preview_strategy_symbols``); the persisted
-        collector selection file is only a fallback for hosts without a
-        saved universe. The Historical Download Engine writes a fully
-        separate selection file and can never redirect this subscription.
+        EC2 owns its authoritative subscription directly from its LIVE
+        ``strategy_universes.json`` union. The desktop client NEVER falls back to
+        ``collector_selection.json``, downloader selections, watchlists, or
+        all-NSE master lists, and NEVER pushes ``local-pc-collector`` overwrites
+        onto EC2.
         """
-        sel = load_collector_selection(self._dir)
-        universe = load_preview_strategy_symbols(self._dir)
-        selected = universe if universe else (sel.symbols if sel is not None else ())
+        res = resolve_live_universe(self._dir)
+        if res.state in (STATE_CORRUPT_CONFIG, STATE_OVER_CAPACITY):
+            return self._run_sync_for_symbols(
+                (),
+                selection=None,
+                sync_subscription=False,
+                write_status_file=True,
+                now_ist=now_ist,
+                universe_resolution=res,
+            )
+        selected = res.symbols
+        # On a fresh laptop without local strategy_universes.json, discover EC2's
+        # authoritative LIVE symbols from buffer status (never overwrite EC2).
+        if not selected and res.state == STATE_MISSING_CONFIG and self._buffer_client is not None:
+            with contextlib.suppress(Exception):
+                raw_st = self._buffer_client.status()
+                if isinstance(raw_st, dict):
+                    raw_inner = raw_st.get("status")
+                    st_inner = raw_inner if isinstance(raw_inner, dict) else raw_st
+                    remote_syms = (
+                        st_inner.get("subscribed_symbols") if isinstance(st_inner, dict) else ()
+                    ) or ()
+                    if isinstance(remote_syms, list) and remote_syms:
+                        selected = normalize_selected_symbols([str(s) for s in remote_syms])
         return self._run_sync_for_symbols(
             selected,
-            selection=sel,
-            sync_subscription=True,
+            selection=None,
+            sync_subscription=False,
             write_status_file=True,
             now_ist=now_ist,
+            universe_resolution=res,
         )
 
     def recover_symbols(
@@ -881,17 +947,27 @@ class CandleCollectorSyncService:
         sync_subscription: bool,
         write_status_file: bool,
         now_ist: datetime | None,
+        universe_resolution: LiveUniverseResolution | None = None,
     ) -> dict[str, Any]:
         now_naive = _to_naive_ist(now_ist)
         sel = selection
         rec_state = load_recovery_state(self._dir)
         if not selected:
+            blocked_state = (
+                universe_resolution.state
+                if universe_resolution is not None
+                and universe_resolution.state in (STATE_CORRUPT_CONFIG, STATE_OVER_CAPACITY)
+                else "IDLE"
+            )
+            blocked_err = universe_resolution.error if universe_resolution is not None else ""
             snap = {
                 "kind": "vayren.candle_collector_status",
                 "version": 1,
+                "ok": not bool(blocked_err),
                 "complete": False,
                 "data_dir": str(self._dir),
-                "collector_health": "IDLE",
+                "collector_health": blocked_state,
+                "universe_state": universe_resolution.state if universe_resolution else "EMPTY",
                 "selected_symbols": [],
                 "subscription_version": 0,
                 "broker_available": False,
@@ -905,7 +981,7 @@ class CandleCollectorSyncService:
                 "ohlcv_mismatch_count": 0,
                 "quarantined_count": self._quarantined_total,
                 "quarantined_samples": list(self._quarantine_samples),
-                "last_error": "",
+                "last_error": blocked_err,
                 "last_cycle_at": now_naive.isoformat(),
             }
             if write_status_file:
@@ -1601,6 +1677,9 @@ def build_recovery_health_snapshot(
         if universe_syms
         else (len(sel.symbols) if sel is not None else 0),
         "next_retry_seconds": int(float(api_usage_src.get("cooldown_remaining_s") or 0)),
+        "invalid_symbols_422_count": int(ec2.get("invalid_symbols_422_count") or 0),
+        "ws_status": str(ec2.get("ws_status") or ""),
+        "ec2_sha": str(ec2.get("server_sha") or ""),
         "overall_state": overall_state,
         "overall_tone": overall_tone,
         "complete": overall_state == "HEALTHY" and miss_total == 0 and mismatch_cnt == 0,
@@ -1634,6 +1713,7 @@ __all__ = [
     "load_api_usage_summary",
     "load_collector_selection",
     "load_download_selection",
+    "load_live_universe_resolution",
     "load_preview_strategy_symbols",
     "load_recovery_state",
     "record_tick_checkpoint",

@@ -1155,6 +1155,24 @@ pub fn apply_remote_sections(state: &mut LiveState, sections: &serde_json::Value
     if let Some(sc) = sections.get("server_code") {
         translated.insert("server_code".to_string(), sc.clone());
     }
+    if let Some(da) = sections.get("daily_auto_start") {
+        translated.insert("daily_auto_start".to_string(), da.clone());
+    }
+    for key in [
+        "today_session_date",
+        "orders_submitted",
+        "orders_pending",
+        "orders_filled",
+        "orders_rejected",
+        "orders_cancelled",
+        "orders_today_count",
+        "fills_today_count",
+        "orders_session_scope",
+    ] {
+        if let Some(val) = sections.get(key) {
+            translated.insert(key.to_string(), val.clone());
+        }
+    }
 
     state.apply_snapshot(&serde_json::Value::Object(translated));
     if matches!(

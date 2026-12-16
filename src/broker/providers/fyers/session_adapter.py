@@ -14,6 +14,7 @@ import importlib
 import io
 import json
 import logging
+import os
 import queue
 import re
 import threading
@@ -303,6 +304,8 @@ class FyersSessionAdapter:
         enable_order_ws: bool = True,
         account_snapshot_cache_s: float = ACCOUNT_SNAPSHOT_CACHE_SECONDS,
         account_snapshot_wait_s: float = ACCOUNT_SNAPSHOT_WAIT_SECONDS,
+        usage_path: str | os.PathLike[str] | None = None,
+        governor: APIGovernor | None = None,
     ) -> None:
         self._app_id = str(app_id or "")
         self._token = str(access_token or "")
@@ -310,7 +313,9 @@ class FyersSessionAdapter:
         # One authenticated adapter is shared by every per-symbol LiveSession.
         # Its governor, token bucket, circuit, historical cache and in-flight
         # coordination are therefore shared by the whole symbol fleet too.
-        self._governor = APIGovernor(log=logger)
+        self._governor = (
+            governor if governor is not None else APIGovernor(log=logger, usage_path=usage_path)
+        )
         self._gateway = BrokerGateway(self._governor)
         self._connected = False
         self._poll_interval_s = max(0.0, float(poll_interval_s))
@@ -1243,7 +1248,13 @@ class FyersSessionAdapter:
                 ]
             }
             try:
-                resp = self._post("multiorder/margin", payload, call_class=CallClass.READ)
+                resp = self._post(
+                    "multiorder/margin",
+                    payload,
+                    call_class=CallClass.READ,
+                    category="txn",
+                    priority=PRIORITY_ESSENTIAL,
+                )
                 if isinstance(resp, dict):
                     data = resp.get("data")
                     if isinstance(data, dict):
@@ -1284,7 +1295,12 @@ class FyersSessionAdapter:
 
     def trades(self, *, bypass_circuit: bool = False) -> list[dict[str, Any]]:
         """Normalized executed fills from FYERS `/tradebook` (empty when none)."""
-        body = self._get("tradebook", bypass_circuit=bypass_circuit)
+        body = self._get(
+            "tradebook",
+            bypass_circuit=bypass_circuit,
+            category="txn",
+            priority=PRIORITY_ESSENTIAL,
+        )
         status_flag = body.get("s")
         if status_flag not in ("ok", "no_data"):
             raise BrokerError(
@@ -2813,9 +2829,19 @@ class FyersSessionAdapter:
         payload: dict[str, Any],
         *,
         call_class: CallClass = CallClass.ENTRY,
+        category: str = "",
+        priority: int = PRIORITY_ESSENTIAL,
     ) -> dict[str, Any]:
         metric_name = f"POST {path}"
-        return self._gateway.call(metric_name, self._raw_post, path, payload, call_class=call_class)
+        return self._gateway.call(
+            metric_name,
+            self._raw_post,
+            path,
+            payload,
+            call_class=call_class,
+            category=category,
+            priority=priority,
+        )
 
     def _raw_post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = self._http.post_json(f"{API_BASE}/{path}", payload=payload, headers=self._headers())
@@ -2890,6 +2916,10 @@ class FyersSessionAdapter:
         message = str(body.get("message") or "venue rejected the request")
         lowered = message.lower()
         code = body.get("code")
+        if code == 429 or any(
+            token in lowered for token in ("429", "rate limit", "too many requests")
+        ):
+            raise AuthError(f"{context}: {message}", code="RATE_LIMITED", http_status=429)
         if code in _AUTH_ERROR_CODES or any(
             token in lowered
             for token in (

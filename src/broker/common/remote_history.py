@@ -107,6 +107,9 @@ class _WsConn:
     def __exit__(self, *_exc: object) -> None:
         self.abort_close()
 
+    def close(self) -> None:
+        self.abort_close()
+
     def abort_close(self) -> None:
         """Close the socket from any thread so blocked recv/send unblocks at once."""
         with contextlib.suppress(OSError):
@@ -420,6 +423,146 @@ def configure_remote_env_from_keyring(*, url: str | None = None) -> bool:
     return True
 
 
+class _ActionSocketPool:
+    """Thread-safe persistent WSS session pool for EC2 buffer/broker RPCs.
+
+    Reuses one authenticated ``_WsConn`` per (url, token, socket-class) across
+    multiple calls instead of opening a fresh TLS/WebSocket connection and full
+    hello handshake for every single symbol or pull batch.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._conns: dict[tuple[str, str, int], tuple[threading.Lock, _WsConn | None]] = {}
+
+    def _slot(self, key: tuple[str, str, int]) -> tuple[threading.Lock, _WsConn | None]:
+        with self._guard:
+            entry = self._conns.get(key)
+            if entry is None:
+                entry = (threading.Lock(), None)
+                self._conns[key] = entry
+            return entry
+
+    def _set_conn(
+        self, key: tuple[str, str, int], call_lock: threading.Lock, ws: _WsConn | None
+    ) -> None:
+        with self._guard:
+            self._conns[key] = (call_lock, ws)
+
+    def close_all(self) -> None:
+        with self._guard:
+            items = list(self._conns.values())
+            self._conns.clear()
+        for _lk, ws in items:
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    ws.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close_all()
+
+    def rpc(self, url: str, token: str, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        key = (url, token, id(_WsConn))
+        call_lock, _ = self._slot(key)
+        with call_lock:
+            for attempt in range(2):
+                _, ws = self._slot(key)
+                reused = ws is not None
+                if ws is None:
+                    ws = _WsConn(url, open_timeout=10)
+                    try:
+                        ws.send(
+                            json.dumps(
+                                {
+                                    "type": "hello",
+                                    "v": 1,
+                                    "ts": datetime.now(UTC).isoformat(),
+                                    "payload": {"token": token, "client": "vayren-local-sync"},
+                                }
+                            )
+                        )
+                        welcome = json.loads(ws.recv(timeout=10))
+                        if welcome.get("type") == "error":
+                            raise RuntimeError(
+                                _error_text(welcome.get("payload") or {}, "auth failed")
+                            )
+                        self._set_conn(key, call_lock, ws)
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            ws.close()
+                        self._set_conn(key, call_lock, None)
+                        raise
+
+                req_id = f"rc-{uuid.uuid4().hex[:12]}"
+                ctrl = current_abort_controller()
+                closer_tok = ctrl.register_closer(ws.abort_close) if ctrl is not None else -1
+                try:
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "command",
+                                "v": 1,
+                                "ts": datetime.now(UTC).isoformat(),
+                                "request_id": req_id,
+                                "payload": {
+                                    "action": action,
+                                    "params": dict(params),
+                                },
+                            }
+                        )
+                    )
+                    deadline = time.monotonic() + 45.0
+                    while time.monotonic() < deadline:
+                        if is_current_aborted():
+                            raise InterruptedError("Cancelled by user")
+                        raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
+                        msg = json.loads(raw)
+                        mtype = msg.get("type")
+                        payload = msg.get("payload") or {}
+                        msg_req_id = msg.get("request_id") or payload.get("request_id")
+                        if mtype == "command_result" and msg_req_id == req_id:
+                            nested = payload.get(action)
+                            if isinstance(nested, dict):
+                                return nested
+                            return dict(payload) if isinstance(payload, dict) else {"ok": False}
+                        if mtype == "error" and msg_req_id in (req_id, None):
+                            code = str(payload.get("code") or "")
+                            message = _error_text(payload, "remote command error")
+                            if action == "broker_history" and code == "UNKNOWN_COMMAND":
+                                op_name = str(params.get("op") or "")
+                                if op_name != "status":
+                                    return _ssh_broker_history(**params)
+                            raise RemoteBrokerError(message, http_status=payload.get("http_status"))
+                    raise TimeoutError(
+                        f"Timed out waiting for remote {action} ({params.get('op', '')})"
+                    )
+                except (OSError, TimeoutError, ValueError, ConnectionError):
+                    with contextlib.suppress(Exception):
+                        ws.close()
+                    self._set_conn(key, call_lock, None)
+                    if reused and attempt == 0 and not is_current_aborted():
+                        continue
+                    raise
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        ws.close()
+                    self._set_conn(key, call_lock, None)
+                    raise
+                finally:
+                    if ctrl is not None:
+                        ctrl.unregister_closer(closer_tok)
+        raise TimeoutError(f"Timed out waiting for remote {action} ({params.get('op', '')})")
+
+
+_ACTION_SOCKET_POOL = _ActionSocketPool()
+
+
+def close_remote_sync_connections() -> None:
+    """Close persistent pooled WebSocket RPC connections (called on app exit)."""
+    _ACTION_SOCKET_POOL.close_all()
+
+
 def _remote_action_rpc(action: str, **params: Any) -> dict[str, Any]:
     if is_current_aborted():
         raise InterruptedError("Cancelled by user")
@@ -427,65 +570,7 @@ def _remote_action_rpc(action: str, **params: Any) -> dict[str, Any]:
     if creds is None:
         raise RuntimeError("Remote broker URL/token not configured")
     url, token = creds
-    req_id = f"rc-{uuid.uuid4().hex[:12]}"
-    ts = datetime.now(UTC).isoformat()
-    ctrl = current_abort_controller()
-    with _WsConn(url, open_timeout=10) as ws:
-        closer_tok = ctrl.register_closer(ws.abort_close) if ctrl is not None else -1
-        try:
-            ws.send(
-                json.dumps(
-                    {
-                        "type": "hello",
-                        "v": 1,
-                        "ts": ts,
-                        "payload": {"token": token, "client": "vayren-local-sync"},
-                    }
-                )
-            )
-            welcome = json.loads(ws.recv(timeout=10))
-            if welcome.get("type") == "error":
-                raise RuntimeError(_error_text(welcome.get("payload") or {}, "auth failed"))
-            ws.send(
-                json.dumps(
-                    {
-                        "type": "command",
-                        "v": 1,
-                        "ts": datetime.now(UTC).isoformat(),
-                        "request_id": req_id,
-                        "payload": {
-                            "action": action,
-                            "params": dict(params),
-                        },
-                    }
-                )
-            )
-            deadline = time.monotonic() + 45.0
-            while time.monotonic() < deadline:
-                if is_current_aborted():
-                    raise InterruptedError("Cancelled by user")
-                raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
-                msg = json.loads(raw)
-                mtype = msg.get("type")
-                payload = msg.get("payload") or {}
-                msg_req_id = msg.get("request_id") or payload.get("request_id")
-                if mtype == "command_result" and msg_req_id == req_id:
-                    nested = payload.get(action)
-                    if isinstance(nested, dict):
-                        return nested
-                    return dict(payload) if isinstance(payload, dict) else {"ok": False}
-                if mtype == "error" and msg_req_id in (req_id, None):
-                    code = str(payload.get("code") or "")
-                    message = _error_text(payload, "remote command error")
-                    if action == "broker_history" and code == "UNKNOWN_COMMAND":
-                        op_name = str(params.get("op") or "")
-                        if op_name != "status":
-                            return _ssh_broker_history(**params)
-                    raise RemoteBrokerError(message, http_status=payload.get("http_status"))
-        finally:
-            if ctrl is not None:
-                ctrl.unregister_closer(closer_tok)
-    raise TimeoutError(f"Timed out waiting for remote {action} ({params.get('op', '')})")
+    return _ACTION_SOCKET_POOL.rpc(url, token, action, dict(params))
 
 
 def _remote_rpc(op: str, **params: Any) -> dict[str, Any]:
@@ -699,7 +784,10 @@ class RemoteBrokerHistoryAdapter:
 
 
 class RemoteCandleBufferClient:
-    """WSS client for EC2's temporary closed-15m candle buffer."""
+    """WSS client for EC2's temporary closed-15m candle buffer (reuses pooled socket)."""
+
+    def close(self) -> None:
+        close_remote_sync_connections()
 
     def status(self) -> dict[str, Any]:
         return _remote_action_rpc("candle_buffer", op="status")
@@ -1023,6 +1111,7 @@ __all__ = [
     "RemoteBrokerHistoryAdapter",
     "RemoteCandleBufferClient",
     "RemoteMarketStreamClient",
+    "close_remote_sync_connections",
     "configure_remote_env_from_keyring",
     "remote_broker_status",
 ]

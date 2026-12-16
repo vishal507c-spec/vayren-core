@@ -52,7 +52,7 @@ def _ok() -> str:
 # -- Governor: budget caps, priority shedding, 429 cooldown -------------------
 
 
-def test_governor_minute_cap_sheds_background_but_not_session_prep() -> None:
+def test_governor_minute_cap_sheds_background_and_enforces_hard_cap() -> None:
     gov = APIGovernor()
     gov.data_per_min = 3
     for _ in range(3):
@@ -61,9 +61,11 @@ def test_governor_minute_cap_sheds_background_but_not_session_prep() -> None:
         gov.call("hist", _ok, category="data", priority=PRIORITY_MANUAL_DOWNLOAD)
     with pytest.raises(ApiBudgetShedError):
         gov.call("hist", _ok, category="data", priority=PRIORITY_RECOVERY)
-    # Session preparation (P1) and collector (P2) still pass over the soft cap.
-    assert gov.call("hist", _ok, category="data", priority=PRIORITY_SESSION_PREP) == "ok"
-    assert gov.call("hist", _ok, category="data", priority=PRIORITY_COLLECTOR) == "ok"
+    # Hard minute limit applies to P1/P2 too (zero minute bypass).
+    with pytest.raises(ApiBudgetShedError):
+        gov.call("hist", _ok, category="data", priority=PRIORITY_SESSION_PREP)
+    with pytest.raises(ApiBudgetShedError):
+        gov.call("hist", _ok, category="data", priority=PRIORITY_COLLECTOR)
 
 
 def test_governor_day_cap_and_persistence(tmp_path: Path) -> None:
@@ -74,14 +76,16 @@ def test_governor_day_cap_and_persistence(tmp_path: Path) -> None:
     gov.call("hist", _ok, category="data", priority=PRIORITY_SESSION_PREP)
     with pytest.raises(ApiBudgetShedError):
         gov.call("hist", _ok, category="data", priority=PRIORITY_COLLECTOR)
-    assert gov.call("hist", _ok, category="data", priority=PRIORITY_SESSION_PREP) == "ok"
-    # Usage persisted to disk and reloaded by a fresh governor (same day).
+    with pytest.raises(ApiBudgetShedError):
+        gov.call("hist", _ok, category="data", priority=PRIORITY_SESSION_PREP)
+    # Usage persisted to disk and reloaded by a fresh governor (same IST day).
     gov._save_usage_locked()
     fresh = APIGovernor(usage_path=usage)
-    assert fresh.usage_summary()["day_used"] == 3
+    assert fresh.usage_summary()["day_used"] == 2
+    assert fresh.usage_summary()["local_blocks"] >= 2
 
 
-def test_governor_429_cooldown_sheds_background_only() -> None:
+def test_governor_429_cooldown_sheds_all_data_priorities_but_not_txn() -> None:
     gov = APIGovernor()
 
     def _raise429() -> None:
@@ -89,11 +93,13 @@ def test_governor_429_cooldown_sheds_background_only() -> None:
 
     with pytest.raises(_RateLimitedError):
         gov.call("hist", _raise429, category="data", priority=PRIORITY_RECOVERY)
-    # Background recovery/download shed during the cooldown without calling.
+    # All Data-API priorities shed during 429 cooldown (no P1/P2 bypass).
     with pytest.raises(ApiBudgetShedError):
         gov.call("hist", _ok, category="data", priority=PRIORITY_MANUAL_DOWNLOAD)
-    # Session preparation still attempts (venue may accept again).
-    assert gov.call("hist", _ok, category="data", priority=PRIORITY_SESSION_PREP) == "ok"
+    with pytest.raises(ApiBudgetShedError):
+        gov.call("hist", _ok, category="data", priority=PRIORITY_SESSION_PREP)
+    # Txn reads (profile/positions/orders) stay isolated from Data-API 429s.
+    assert gov.call("positions", _ok, category="txn", priority=0) == "ok"
 
 
 def test_governor_txn_category_unaffected_by_data_caps() -> None:
@@ -203,7 +209,8 @@ def test_sync_uses_live_universe_not_download_selection(tmp_path: Path) -> None:
     client = _RecordingBufferClient()
     svc = CandleCollectorSyncService(tmp_path, buffer_client=client, backfill_lookback_days=1)
     rep = svc.sync_once(now_ist=datetime(2026, 12, 4, 15, 35, 0))
-    assert client.pushed_subscription == ["KEC", "ZEEL"]
+    # Desktop sync never pushes local-pc-collector subscription overwrites to EC2.
+    assert client.pushed_subscription is None
     assert rep["selected_symbols"] == ["KEC", "ZEEL"]
 
 

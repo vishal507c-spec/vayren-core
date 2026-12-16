@@ -121,12 +121,8 @@ def test_selection_persists_across_app_and_ec2_restarts(tmp_path: Path) -> None:
     assert dl2.snapshot()["selected"] == ["KEC", "ZEEL"]
     assert load_collector_selection(pc_dir) is None
 
-    # Configure Automatic Candle Collector selection explicitly & sync to EC2.
-    save_collector_selection(pc_dir, ["KEC", "ZEEL"], source="test")
-    saved = load_collector_selection(pc_dir)
-    assert saved is not None and saved.symbols == ("KEC", "ZEEL")
-
-    # Sync selection to EC2, restart EC2 instance, and confirm only KEC & ZEEL collect.
+    # Under the authoritative LIVE-universe architecture, EC2 owns the subscription
+    # directly (legacy collector_selection pushes are never accepted from clients).
     requested_symbols: list[str] = []
 
     def _history_fn(sym: str, _iv: str, _s: datetime, _e: datetime) -> list[dict[str, Any]]:
@@ -140,15 +136,21 @@ def test_selection_persists_across_app_and_ec2_restarts(tmp_path: Path) -> None:
             broker_status_fn=lambda: (True, "fyers"),
         )
     ]
+    sub_res = ec2_ref[0].set_subscription(["KEC", "ZEEL"], source="live_universe_authority")
+    assert sub_res["ok"] is True
+
+    # Client sync discovers EC2 subscription cleanly even without local config.
     client = _InProcessBufferClient(lambda: ec2_ref[0])
     pc_sync = CandleCollectorSyncService(pc_dir, buffer_client=client, backfill_lookback_days=7)
     res_sync = pc_sync.sync_once(now_ist=datetime(2026, 12, 4, 15, 35, 0))
     assert res_sync["ok"] is True
 
-    # Explicit version-conflict protection rejects stale expected_version edits.
+    # Explicit version-conflict and non-authoritative client-overwrite protections hold.
     conflict = ec2_ref[0].set_subscription(["KEC"], expected_version=999, source="stale-client")
     assert conflict["ok"] is False
     assert conflict["version_conflict"] is True
+    rejected = ec2_ref[0].set_subscription(["KEC"], source="local-pc-collector")
+    assert rejected["ok"] is False
 
     # Simulate EC2 restart cleanly reloading persisted subscription + state.
     ec2_ref[0] = EC2CandleBufferService(

@@ -119,7 +119,9 @@ def fyers_management_spec() -> BrokerSpec:
         secret_field="secret",
         redirect_uri_field="redirect_uri",
         config_key_map={"api_key": "app_id", "api_secret": "secret"},
-        build_adapter=lambda app_id, token: FyersSessionAdapter(app_id=app_id, access_token=token),
+        build_adapter=lambda app_id, token, **kw: FyersSessionAdapter(
+            app_id=app_id, access_token=token, **kw
+        ),
         build_market_data=lambda app_id, token: FyersLiveMarketData(
             app_id=app_id, access_token=token, market_hours_checker=is_nse_market_open
         ),

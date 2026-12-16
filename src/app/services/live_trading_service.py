@@ -3621,13 +3621,27 @@ class LiveTradingService:
             if str(o.get("status", "")).upper()
             in ("OPEN", "PENDING", "WORKING", "SUBMITTED", "ACCEPTED")
         )
+        today_str = _ist_session_date()
         orders_filled = sum(
             1 for o in orders if str(o.get("status", "")).upper() in ("FILLED", "COMPLETE")
         )
         orders_rejected = sum(
+            1 for o in orders if str(o.get("status", "")).upper() in ("REJECTED", "DENIED")
+        )
+        orders_cancelled = sum(
+            1 for o in orders if str(o.get("status", "")).upper() in ("CANCELLED", "EXPIRED")
+        )
+        orders_today_count = sum(
+            1 for o in orders if str(o.get("session_date") or "").strip() == today_str
+        )
+        fills_today_count = sum(
             1
             for o in orders
-            if str(o.get("status", "")).upper() in ("REJECTED", "CANCELLED", "EXPIRED", "DENIED")
+            if str(o.get("session_date") or "").strip() == today_str
+            and str(o.get("status", "")).upper() in ("FILLED", "COMPLETE")
+        )
+        orders_session_scope = (
+            "All sessions (cumulative)" if len(orders) > orders_today_count else "Today"
         )
 
         from broker.providers.fyers.live_market_data import (
@@ -3958,6 +3972,10 @@ class LiveTradingService:
             "orders_pending": orders_pending,
             "orders_filled": orders_filled,
             "orders_rejected": orders_rejected,
+            "orders_cancelled": orders_cancelled,
+            "orders_today_count": orders_today_count,
+            "fills_today_count": fills_today_count,
+            "orders_session_scope": orders_session_scope,
         }
         # 7 Authoritative State Dimensions
         eng_dim = (
@@ -4177,36 +4195,56 @@ class LiveTradingService:
                     fetch_and_validate_session_candles,
                 )
 
-                def _fetch_sym(sym: str) -> tuple[str, tuple[Bar, ...]]:
-                    bars, _ = fetch_and_validate_session_candles(
-                        trading_face,
-                        sym,
-                        self._config.timeframe,
-                        data_dir=self._data_dir,
-                        fail_fast=True,
-                    )
-                    return sym, bars
+                def _fetch_sym(sym: str) -> tuple[str, tuple[Bar, ...], str]:
+                    try:
+                        bars, rep = fetch_and_validate_session_candles(
+                            trading_face,
+                            sym,
+                            self._config.timeframe,
+                            data_dir=self._data_dir,
+                            fail_fast=False,
+                        )
+                        if rep.status == "FAILED":
+                            return sym, (), str(rep.detail or f"{sym} missing session candles")
+                        return sym, bars, ""
+                    except HistoricalRecoveryError as exc:
+                        return sym, (), str(exc)
+                    except Exception as exc:  # noqa: BLE001
+                        return sym, (), str(exc)
 
                 syms_list = list(self._config.symbols)
-                max_w = min(8, len(syms_list)) if syms_list else 1
+                # Bounded concurrency (max 2) avoids 8-way REST bursts on FYERS rate limits.
+                max_w = min(2, len(syms_list)) if syms_list else 1
                 self._emit_progress(
                     progress_cb, "history", "fetching session history", 0, len(syms_list)
                 )
-                try:
-                    with ThreadPoolExecutor(max_workers=max_w) as pool:
-                        for history_done, (sym, bars) in enumerate(
-                            pool.map(_fetch_sym, syms_list), start=1
-                        ):
+                recovery_failures: dict[str, str] = {}
+                with ThreadPoolExecutor(max_workers=max_w) as pool:
+                    for history_done, (sym, bars, err_msg) in enumerate(
+                        pool.map(_fetch_sym, syms_list), start=1
+                    ):
+                        if err_msg:
+                            recovery_failures[sym] = err_msg
+                        else:
                             session_bars_by_symbol[sym] = bars
-                            self._emit_progress(
-                                progress_cb,
-                                "history",
-                                f"history {sym}",
-                                history_done,
-                                len(syms_list),
-                            )
-                except HistoricalRecoveryError as exc:
-                    raise LiveConfigError(str(exc)) from exc
+                        self._emit_progress(
+                            progress_cb,
+                            "history",
+                            f"history {sym}",
+                            history_done,
+                            len(syms_list),
+                        )
+                if recovery_failures:
+                    failed_syms = list(recovery_failures.keys())
+                    first_sym = failed_syms[0]
+                    first_reason = recovery_failures[first_sym]
+                    preview = ", ".join(failed_syms[:5])
+                    if len(failed_syms) > 5:
+                        preview += f", +{len(failed_syms) - 5} more"
+                    raise LiveConfigError(
+                        f"Session recovery blocked for {len(failed_syms)}/{len(syms_list)} "
+                        f"symbols ({preview}): {first_reason}"
+                    )
                 if gen is not None and self._lifecycle_cancelled(cancel_event, gen):
                     raise LiveConfigError("cancelled by STOP")
 

@@ -20,6 +20,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,6 +28,15 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from app.services.live_universe_authority import (
+    NON_AUTHORITATIVE_CLIENT_SOURCES,
+    STATE_AUTHORITATIVE,
+    STATE_CORRUPT_CONFIG,
+    STATE_OVER_CAPACITY,
+    STATE_VALID_EMPTY,
+    max_live_universe_capacity,
+    resolve_live_universe,
+)
 from data.candle_policy import VENUE_TZ, is_excluded
 from data.candle_store import (
     BASE_STORE_INTERVAL,
@@ -349,6 +359,25 @@ def _coalesce_missing_slots(missing_slots: Sequence[str]) -> list[tuple[datetime
     return ranges
 
 
+_INVALID_422_BACKOFF_TIERS_S = (900, 3600, 14400, 86400)
+
+
+def _is_invalid_symbol_422(err_text: str) -> bool:
+    """True when error specifically reflects an invalid/unprocessable symbol (HTTP 422)."""
+    lowered = str(err_text or "").lower()
+    if any(
+        tok in lowered
+        for tok in ("429", "rate limit", "too many requests", "budget shed", "circuit open")
+    ):
+        return False
+    return (
+        "422" in lowered
+        or "invalid symbol" in lowered
+        or "unprocessable" in lowered
+        or "invalid input" in lowered
+    )
+
+
 class EC2CandleBufferService:
     """Temporary bounded closed-15m candle buffer and ACK tracker for EC2."""
 
@@ -375,6 +404,9 @@ class EC2CandleBufferService:
         self._status_path = self._dir / "candle_buffer_status.json"
         self._alerts_path = self._dir / "candle_buffer_alerts.json"
         self._quarantine_path = self._dir / "candle_buffer_quarantine.jsonl"
+        self._invalid_422_path = self._dir / "invalid_symbols_422.json"
+        self._collector_lock_path = self._dir / "collector.lock"
+        self._collect_mutex = threading.Lock()
         self._history_fn = history_fn
         self._broker_status_fn = broker_status_fn
         self._disk_usage_fn = disk_usage_fn
@@ -388,6 +420,11 @@ class EC2CandleBufferService:
         self._retry_delay_s = max(0.0, float(retry_delay_s))
         self._last_error = ""
         self._last_successful_collect_at = ""
+        self._last_ws_tick_at = ""
+        self._last_ws_bar_at = ""
+        self._ws_status = "IDLE"
+        self._ws_bars_inserted = 0
+        self._ws_ticks_seen = 0
         self._quarantined_total = 0
         self._quarantine_samples: list[dict[str, Any]] = []
         self._ensure_db()
@@ -454,6 +491,30 @@ class EC2CandleBufferService:
             source=str(raw.get("source") or ""),
         )
 
+    def _record_universe_alert(
+        self, code: str, message: str, *, now_ist: datetime | None = None
+    ) -> None:
+        """Persist a universe/capacity alert without breaking buffer status."""
+        store = self._load_alert_store()
+        recs = store.setdefault("records", {})
+        key = f"{code}:LIVE_UNIVERSE"
+        now_s = _to_naive_ist_dt(now_ist).isoformat()
+        prev = recs.get(key) if isinstance(recs.get(key), dict) else {}
+        recs[key] = {
+            "key": key,
+            "source": "EC2",
+            "code": code,
+            "severity": "CRITICAL",
+            "symbol": "",
+            "active": True,
+            "first_seen_at": str(prev.get("first_seen_at") or now_s),
+            "last_seen_at": now_s,
+            "occurrences": int(prev.get("occurrences") or 0) + 1,
+            "evidence": str(message),
+            "next_action": "Fix LIVE strategy_universes.json and avoid silent broad lists.",
+        }
+        atomic_write_json(self._alerts_path, store)
+
     def set_subscription(
         self,
         symbols: Sequence[str],
@@ -461,9 +522,23 @@ class EC2CandleBufferService:
         expected_version: int | None = None,
         source: str = "local-pc",
         now_ist: datetime | None = None,
+        max_capacity: int | None = None,
     ) -> dict[str, Any]:
-        """Persist subscribed symbols atomically with versioned ACK."""
+        """Persist subscribed symbols atomically with authority and capacity checks."""
+        src_norm = str(source or "local-pc").strip().lower()
         current = self.get_subscription()
+        if src_norm in NON_AUTHORITATIVE_CLIENT_SOURCES:
+            return {
+                "ok": False,
+                "ack": False,
+                "rejected": True,
+                "error": (
+                    f"non-authoritative client overwrite rejected (source={source}); "
+                    "EC2 derives its LIVE universe from strategy_universes.json"
+                ),
+                "subscription_version": current.version,
+                "symbols": list(current.symbols),
+            }
         if expected_version is not None and int(expected_version) != current.version:
             return {
                 "ok": False,
@@ -486,6 +561,24 @@ class EC2CandleBufferService:
                 "subscription_version": current.version,
                 "symbols": list(current.symbols),
             }
+        cap = max_live_universe_capacity(max_capacity)
+        if len(normalized) > cap:
+            self._record_universe_alert(
+                "UNIVERSE_OVER_CAPACITY",
+                f"refused subscription of {len(normalized)} symbols (limit={cap}, source={source})",
+                now_ist=now_ist,
+            )
+            return {
+                "ok": False,
+                "ack": False,
+                "over_capacity": True,
+                "error": (
+                    f"universe size ({len(normalized)}) exceeds safe capacity limit ({cap}); "
+                    "refusing silent truncation"
+                ),
+                "subscription_version": current.version,
+                "symbols": list(current.symbols),
+            }
         if normalized == current.symbols and current.version > 0:
             return {
                 "ok": True,
@@ -503,7 +596,7 @@ class EC2CandleBufferService:
             "version": next_ver,
             "interval": BASE_STORE_INTERVAL,
             "symbols": list(normalized),
-            "source": str(source or "local-pc"),
+            "source": str(source or "ec2-live-authority"),
             "updated_at": now_str,
         }
         atomic_write_json(self._sub_path, payload)
@@ -516,6 +609,33 @@ class EC2CandleBufferService:
             "interval": BASE_STORE_INTERVAL,
             "updated_at": now_str,
         }
+
+    def sync_authoritative_universe(
+        self,
+        data_dir: str | Path,
+        *,
+        max_capacity: int | None = None,
+        now_ist: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Synchronize subscription strictly from EC2's LIVE strategy universe union."""
+        res = resolve_live_universe(data_dir, max_capacity=max_capacity)
+        if res.state in (STATE_CORRUPT_CONFIG, STATE_OVER_CAPACITY):
+            self._record_universe_alert("LIVE_UNIVERSE_BLOCKED", res.error, now_ist=now_ist)
+            return {**res.to_dict(), "subscription_ok": False}
+        if res.state in (STATE_AUTHORITATIVE, STATE_VALID_EMPTY):
+            sub_ack = self.set_subscription(
+                res.symbols,
+                source="ec2-live-authority",
+                now_ist=now_ist,
+                max_capacity=max_capacity,
+            )
+            return {
+                **res.to_dict(),
+                "subscription_ok": bool(sub_ack.get("ok")),
+                "subscription": sub_ack,
+            }
+        # MISSING_CONFIG: do not fabricate NSE-master universe; preserve empty/idle state.
+        return {**res.to_dict(), "subscription_ok": False}
 
     def _recovery_plan(self, *, now_ist: datetime, oldest_unacked: str | None) -> dict[str, Any]:
         """Compute FYERS 366-day recoverability boundary vs unacked buffer age."""
@@ -569,8 +689,6 @@ class EC2CandleBufferService:
                         "DELETE FROM candle_buffer WHERE ack_at IS NOT NULL"
                     ).rowcount
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                if pruned_acked > 0:
-                    con.execute("VACUUM")
             finally:
                 con.close()
             buf_bytes = self._buffer_files_bytes()
@@ -644,6 +762,149 @@ class EC2CandleBufferService:
             "recovery_plan": self._recovery_plan(now_ist=now_ist, oldest_unacked=oldest_unacked),
         }
 
+    def _load_invalid_422_map(self) -> dict[str, dict[str, Any]]:
+        if not self._invalid_422_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._invalid_422_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        symbols = raw.get("symbols") if "symbols" in raw else raw
+        if not isinstance(symbols, dict):
+            return {}
+        return {str(k).upper(): dict(v) for k, v in symbols.items() if isinstance(v, dict)}
+
+    def _save_invalid_422_map(self, mapping: Mapping[str, Mapping[str, Any]]) -> None:
+        atomic_write_json(
+            self._invalid_422_path,
+            {"kind": "vayren.ec2_invalid_symbols_422", "symbols": dict(mapping)},
+        )
+
+    @contextlib.contextmanager
+    def _single_collector_guard(self) -> Any:
+        """Process-wide single collector lock to prevent duplicate EC2 collectors."""
+        with self._collect_mutex:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            with open(self._collector_lock_path, "a+b") as fh:  # noqa: PTH123
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(Exception):
+                        if os.name == "nt":
+                            import msvcrt
+
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def note_ws_tick(
+        self,
+        *,
+        now_ist: datetime | None = None,
+        status: str = "STREAMING",
+        tick_count: int = 1,
+    ) -> None:
+        """Record WebSocket tick collector heartbeat without touching REST endpoints."""
+        now_str = _to_naive_ist_dt(now_ist).isoformat()
+        self._last_ws_tick_at = now_str
+        self._ws_status = str(status or "STREAMING")
+        self._ws_ticks_seen += max(0, int(tick_count))
+
+    def ingest_closed_15m_bars(
+        self,
+        symbol: str,
+        rows: Sequence[Any],
+        *,
+        now_ist: datetime | None = None,
+        provisional: bool = False,
+        volume_unverified: bool = False,
+    ) -> dict[str, Any]:
+        """Validate and buffer closed 15m WebSocket bars in EC2 ``candle_buffer.db``.
+
+        Partial/provisional or volume-unverified stream bars are NEVER persisted
+        as closed/verified buffer rows.
+        """
+        norm_sym = normalize_store_symbol(symbol)
+        now_naive = _to_naive_ist_dt(now_ist)
+        if provisional or volume_unverified:
+            return {
+                "ok": True,
+                "symbol": norm_sym,
+                "inserted": 0,
+                "skipped_unverified": len(rows),
+            }
+        batch = validate_and_partition_15m_candles(
+            norm_sym,
+            rows,
+            now_ist=now_naive,
+            security_category=self._security_category,
+            provider="FYERS_WS",
+        )
+        if batch.quarantined:
+            append_quarantine_records(self._quarantine_path, batch.quarantined)
+            self._quarantined_total += len(batch.quarantined)
+        if not batch.valid_rows:
+            return {
+                "ok": True,
+                "symbol": norm_sym,
+                "inserted": 0,
+                "quarantined": len(batch.quarantined),
+            }
+        collected_at = now_naive.isoformat()
+        con_w = self._connect()
+        inserted = 0
+        try:
+            with con_w:
+                before = con_w.total_changes
+                con_w.executemany(
+                    "INSERT OR IGNORE INTO candle_buffer "
+                    "(symbol, candle_time, interval, open, high, low, close, "
+                    "volume, source, collected_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        (
+                            norm_sym,
+                            r.candle_time,
+                            BASE_STORE_INTERVAL,
+                            r.open,
+                            r.high,
+                            r.low,
+                            r.close,
+                            r.volume,
+                            "fyers_ws",
+                            collected_at,
+                        )
+                        for r in batch.valid_rows
+                    ],
+                )
+                inserted = con_w.total_changes - before
+        finally:
+            con_w.close()
+        if inserted > 0:
+            self._ws_bars_inserted += inserted
+            self._last_ws_bar_at = max(r.candle_time for r in batch.valid_rows)
+            self._last_successful_collect_at = collected_at
+            self._ws_status = "STREAMING"
+        return {
+            "ok": True,
+            "symbol": norm_sym,
+            "inserted": inserted,
+            "quarantined": len(batch.quarantined),
+        }
+
     def status(
         self, *, now_ist: datetime | None = None, _guard: dict[str, Any] | None = None
     ) -> dict[str, Any]:
@@ -713,6 +974,15 @@ class EC2CandleBufferService:
             "quarantined_samples": list(self._quarantine_samples[-MAX_QUARANTINE_SAMPLES:]),
             "last_error": self._last_error,
             "estimated_days_remaining": est_days_headroom,
+            "invalid_symbols_422": self._load_invalid_422_map(),
+            "invalid_symbols_422_count": len(self._load_invalid_422_map()),
+            "ws_status": self._ws_status,
+            "last_tick_at": self._last_ws_tick_at,
+            "last_ws_bar_at": self._last_ws_bar_at,
+            "ws_bars_inserted": self._ws_bars_inserted,
+            "ws_ticks_seen": self._ws_ticks_seen,
+            "single_collector_owner": True,
+            "server_sha": os.environ.get("VAYREN_SERVER_SHA", ""),
             **guard,
         }
         alerts, sync_lag_s, last_ack_at = self._evaluate_durable_alerts(
@@ -985,8 +1255,27 @@ class EC2CandleBufferService:
         lookback_days: int = 7,
         max_retries: int = 3,
         retry_delay_s: float | None = None,
+        verify_ws: bool = False,
     ) -> dict[str, Any]:
         """Run one guarded EC2 closed-15m collection cycle for subscribed symbols."""
+        with self._single_collector_guard():
+            return self._collect_once_locked(
+                now_ist=now_ist,
+                lookback_days=lookback_days,
+                max_retries=max_retries,
+                retry_delay_s=retry_delay_s,
+                verify_ws=verify_ws,
+            )
+
+    def _collect_once_locked(
+        self,
+        *,
+        now_ist: datetime | None = None,
+        lookback_days: int = 7,
+        max_retries: int = 3,
+        retry_delay_s: float | None = None,
+        verify_ws: bool = False,
+    ) -> dict[str, Any]:
         now_naive = _to_naive_ist_dt(now_ist)
         delay_s = self._retry_delay_s if retry_delay_s is None else max(0.0, float(retry_delay_s))
         sub = self.get_subscription()
@@ -1035,14 +1324,16 @@ class EC2CandleBufferService:
         had_fetch_error = False
         total_retry_attempts = 0
         quarantined_this_cycle: list[QuarantinedCandle] = []
+        invalid_422_map = self._load_invalid_422_map()
+        invalid_422_dirty = False
 
         for sym in sub.symbols:
             con_ro = self._connect(readonly=True)
             try:
-                stored_set = {
-                    str(r[0])
+                stored_sources = {
+                    str(r[0]): str(r[1] or "fyers")
                     for r in con_ro.execute(
-                        "SELECT candle_time FROM candle_buffer "
+                        "SELECT candle_time, source FROM candle_buffer "
                         "WHERE symbol = ? AND candle_time >= ?",
                         (sym, f"{scan_from_day.isoformat()} 00:00:00"),
                     ).fetchall()
@@ -1068,11 +1359,14 @@ class EC2CandleBufferService:
                         security_category=self._security_category,
                     )
                     for slot in slots:
-                        if slot not in stored_set:
-                            missing_slots.append(slot)
+                        existing_src = stored_sources.get(slot)
+                        needs_verify = verify_ws and existing_src == "fyers_ws"
+                        if existing_src is None or needs_verify:
+                            if existing_src is None:
+                                missing_slots.append(slot)
                             if cur_day >= fyers_floor_day:
                                 recoverable_slots.append(slot)
-                            else:
+                            elif existing_src is None:
                                 unrecoverable_slots.append(slot)
                 cur_day += timedelta(days=1)
 
@@ -1082,9 +1376,32 @@ class EC2CandleBufferService:
                     "unverified_special_days": uncertain_days,
                 }
 
+            # Per-symbol HTTP 422 quarantine check: skip until backoff expires so
+            # invalid symbols do not burn shared daily budget or stall valid symbols.
+            sym_422 = invalid_422_map.get(sym)
+            if recoverable_slots and isinstance(sym_422, dict):
+                next_retry_str = str(sym_422.get("next_retry_at") or "")
+                if next_retry_str and next_retry_str > now_naive.isoformat():
+                    pending_gaps[sym] = {
+                        "missing_count": len(missing_slots),
+                        "recoverable_count": len(recoverable_slots),
+                        "potentially_unrecoverable_count": len(unrecoverable_slots),
+                        "first_missing": missing_slots[0] if missing_slots else "",
+                        "last_missing": missing_slots[-1] if missing_slots else "",
+                        "unverified_special_days": uncertain_days,
+                        "invalid_symbol_422_backoff": True,
+                        "next_retry_at": next_retry_str,
+                        "error": str(sym_422.get("error") or "invalid symbol (422 backoff)"),
+                    }
+                    continue
+
+            # Coalesce consecutive gaps cleanly into <= SAFE_CHUNK_SPAN_DAYS chunks,
+            # then order newest-first so current session intervals execute before backlog.
             fetch_ranges = _coalesce_missing_slots(recoverable_slots)
+            fetch_ranges.sort(key=lambda pair: pair[1], reverse=True)
             sym_err = ""
             conflict_count = 0
+            fetched_any_valid = False
             for req_start, req_end in fetch_ranges:
                 raw, attempts, fetch_err = self._fetch_range_bounded(
                     sym,
@@ -1096,9 +1413,23 @@ class EC2CandleBufferService:
                 total_retry_attempts += attempts
                 if fetch_err and not raw:
                     sym_err = fetch_err
+                    if _is_invalid_symbol_422(sym_err):
+                        prev_count = int((invalid_422_map.get(sym) or {}).get("count") or 0)
+                        tier_idx = min(len(_INVALID_422_BACKOFF_TIERS_S) - 1, prev_count)
+                        backoff_s = _INVALID_422_BACKOFF_TIERS_S[tier_idx]
+                        invalid_422_map[sym] = {
+                            "count": prev_count + 1,
+                            "backoff_s": backoff_s,
+                            "error": sym_err[:240],
+                            "last_seen_at": now_naive.isoformat(),
+                            "next_retry_at": (now_naive + timedelta(seconds=backoff_s)).isoformat(),
+                        }
+                        invalid_422_dirty = True
+                        break
                     had_fetch_error = True
                     self._last_error = f"{sym}: {sym_err}"
                     break
+                fetched_any_valid = True
                 batch = validate_and_partition_15m_candles(
                     sym,
                     raw,
@@ -1116,12 +1447,12 @@ class EC2CandleBufferService:
                     con_w = self._connect()
                     try:
                         stamps_check = [r.candle_time for r in batch.valid_rows]
-                        existing_ohlcv: dict[str, tuple[float, float, float, float, int]] = {}
+                        existing_ohlcv: dict[str, tuple[float, float, float, float, int, str]] = {}
                         for idx_s in range(0, len(stamps_check), 300):
                             chunk_st = stamps_check[idx_s : idx_s + 300]
                             ph = ",".join("?" for _ in chunk_st)
-                            for ex_ts, ex_o, ex_h, ex_l, ex_c, ex_v in con_w.execute(
-                                f"SELECT candle_time, open, high, low, close, volume "
+                            for ex_ts, ex_o, ex_h, ex_l, ex_c, ex_v, ex_src in con_w.execute(
+                                f"SELECT candle_time, open, high, low, close, volume, source "
                                 f"FROM candle_buffer WHERE symbol = ? AND candle_time IN ({ph})",
                                 [sym, *chunk_st],
                             ).fetchall():
@@ -1131,8 +1462,10 @@ class EC2CandleBufferService:
                                     float(ex_l),
                                     float(ex_c),
                                     int(ex_v),
+                                    str(ex_src or "fyers"),
                                 )
                         clean_to_insert: list[Validated15mRow] = []
+                        upgrade_ws_rows: list[tuple[str, str]] = []
                         for row in batch.valid_rows:
                             prev = existing_ohlcv.get(row.candle_time)
                             if prev is None:
@@ -1145,6 +1478,8 @@ class EC2CandleBufferService:
                                 and abs(prev[3] - row.close) <= 1e-6
                                 and prev[4] == row.volume
                             ):
+                                if prev[5] == "fyers_ws":
+                                    upgrade_ws_rows.append((sym, row.candle_time))
                                 continue
                             conflict_count += 1
                             quarantined_this_cycle.append(
@@ -1174,32 +1509,45 @@ class EC2CandleBufferService:
                                     },
                                 )
                             )
-                        if clean_to_insert:
+                        if clean_to_insert or upgrade_ws_rows:
                             with con_w:
-                                before = con_w.total_changes
-                                con_w.executemany(
-                                    "INSERT OR IGNORE INTO candle_buffer "
-                                    "(symbol, candle_time, interval, open, high, low, close, "
-                                    "volume, source, collected_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                                    [
-                                        (
-                                            sym,
-                                            row.candle_time,
-                                            BASE_STORE_INTERVAL,
-                                            row.open,
-                                            row.high,
-                                            row.low,
-                                            row.close,
-                                            row.volume,
-                                            "fyers",
-                                            collected_at,
-                                        )
-                                        for row in clean_to_insert
-                                    ],
-                                )
-                                inserted_total += con_w.total_changes - before
+                                if clean_to_insert:
+                                    before = con_w.total_changes
+                                    con_w.executemany(
+                                        "INSERT OR IGNORE INTO candle_buffer "
+                                        "(symbol, candle_time, interval, open, high, low, close, "
+                                        "volume, source, collected_at) "
+                                        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                        [
+                                            (
+                                                sym,
+                                                row.candle_time,
+                                                BASE_STORE_INTERVAL,
+                                                row.open,
+                                                row.high,
+                                                row.low,
+                                                row.close,
+                                                row.volume,
+                                                "fyers",
+                                                collected_at,
+                                            )
+                                            for row in clean_to_insert
+                                        ],
+                                    )
+                                    inserted_total += con_w.total_changes - before
+                                if upgrade_ws_rows:
+                                    con_w.executemany(
+                                        "UPDATE candle_buffer SET source = 'fyers' "
+                                        "WHERE symbol = ? AND candle_time = ? "
+                                        "AND source = 'fyers_ws'",
+                                        upgrade_ws_rows,
+                                    )
                     finally:
                         con_w.close()
+
+            if fetched_any_valid and sym in invalid_422_map:
+                invalid_422_map.pop(sym, None)
+                invalid_422_dirty = True
 
             # Truthful post-write gap check (never hide partial broker responses or conflicts)
             con_ro2 = self._connect(readonly=True)
@@ -1229,14 +1577,16 @@ class EC2CandleBufferService:
                     "error": sym_err,
                 }
             # Venue rate limiting stops this cycle immediately: continuing to
-            # the next symbol would only re-hit the same 429/circuit wall
-            # hundreds of times (the 15 Dec 08:40 subscription-blast failure).
-            # Remaining symbols keep their gaps and retry next cycle.
+            # the next symbol would only re-hit the same 429/circuit wall.
+            # Per-symbol 422 errors stay isolated and do NOT break the cycle.
             if sym_err and any(
                 tok in sym_err.lower()
                 for tok in ("429", "rate limit", "circuit open", "too many requests", "budget shed")
             ):
                 break
+
+        if invalid_422_dirty:
+            self._save_invalid_422_map(invalid_422_map)
 
         if quarantined_this_cycle:
             append_quarantine_records(self._quarantine_path, quarantined_this_cycle)
@@ -1263,7 +1613,7 @@ class EC2CandleBufferService:
             not guard_after["storage_blocked"] and not pending_gaps and not had_fetch_error
         )
         result = {
-            "ok": True,
+            "ok": not guard_after["storage_blocked"],
             "complete": is_complete,
             "state": state,
             "inserted_this_cycle": inserted_total,
@@ -1276,6 +1626,15 @@ class EC2CandleBufferService:
             "last_successful_collect_at": self._last_successful_collect_at,
             "fyers_chunk_span_days": SAFE_CHUNK_SPAN_DAYS,
             "pending_gaps": pending_gaps,
+            "invalid_symbols_422": invalid_422_map,
+            "invalid_symbols_422_count": len(invalid_422_map),
+            "ws_status": self._ws_status,
+            "last_tick_at": self._last_ws_tick_at,
+            "last_ws_bar_at": self._last_ws_bar_at,
+            "ws_bars_inserted": self._ws_bars_inserted,
+            "ws_ticks_seen": self._ws_ticks_seen,
+            "single_collector_owner": True,
+            "server_sha": os.environ.get("VAYREN_SERVER_SHA", ""),
             "quarantined_count": self._quarantined_total,
             "quarantined_samples": list(self._quarantine_samples),
             "last_error": self._last_error or guard_after["alert_message"],

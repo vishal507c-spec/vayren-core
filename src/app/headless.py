@@ -3797,6 +3797,24 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     )
     candle_health_service = CandleDataHealthService(data_dir)
     candle_backup_service = CandleBackupService(data_dir)
+    app_candle_sync = None
+    if os.environ.get("VAYREN_DISABLE_APP_CANDLE_SYNC", "").strip() != "1" and (
+        os.environ.get("VAYREN_REMOTE_URL", "").strip()
+        or os.environ.get("VAYREN_ENABLE_APP_SYNC", "").strip() == "1"
+    ):
+        with suppress(Exception):
+            from app.services.candle_sync_client_service import CandleCollectorSyncService
+            from broker.common.remote_history import (
+                RemoteCandleBufferClient,
+                configure_remote_env_from_keyring,
+            )
+
+            configure_remote_env_from_keyring()
+            app_candle_sync = CandleCollectorSyncService(
+                data_dir,
+                buffer_client=RemoteCandleBufferClient(),
+                direct_history_fn=None,
+            )
 
     # Ready signal
     response = {
@@ -3812,6 +3830,8 @@ def run_headless_backend(args: argparse.Namespace) -> int:
         if broker_manager is not None:
             broker_manager.stop_worker()
         return 1
+    if app_candle_sync is not None:
+        app_candle_sync.start_background_sync(interval_s=30.0)
 
     # Command loop — the shared inbox is the only stdin reader.
     _ensure_stdin_reader()
@@ -4300,6 +4320,9 @@ def run_headless_backend(args: argparse.Namespace) -> int:
         heavy_pool.shutdown(wait=False)
         return 130
     finally:
+        if app_candle_sync is not None:
+            with suppress(Exception):
+                app_candle_sync.stop_background_sync(timeout_s=2.0)
         if _DOWNLOAD_SERVICE is not None and hasattr(_DOWNLOAD_SERVICE, "shutdown"):
             with suppress(Exception):
                 _DOWNLOAD_SERVICE.shutdown(timeout_s=1.5)

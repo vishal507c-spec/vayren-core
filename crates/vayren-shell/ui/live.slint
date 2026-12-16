@@ -1598,7 +1598,7 @@ property <string> expanded-order-id: "";
                     border-width: 1px;
                     border-color: root.setup.daily-auto-status == 2 ? VayrenPalette.pos : root.setup.daily-auto-status == 3 ? VayrenPalette.amber : root.setup.daily-auto-status == 1 ? VayrenPalette.live-teal : VayrenPalette.muted;
                     Text {
-                        text: "⏰ Auto " + (root.setup.daily-auto-status == 2 ? "Started" : root.setup.daily-auto-status == 3 ? "Blocked" : root.setup.daily-auto-status == 1 ? "Enabled" : "Disabled");
+                        text: "⏰ Auto " + (root.setup.daily-auto-status == 2 ? "Started" : root.setup.daily-auto-status == 3 ? "Blocked (On)" : root.setup.daily-auto-status == 1 ? "Enabled" : "Disabled");
                         color: root.setup.daily-auto-status == 2 ? VayrenPalette.pos : root.setup.daily-auto-status == 3 ? VayrenPalette.amber : root.setup.daily-auto-status == 1 ? VayrenPalette.live-teal : VayrenPalette.muted;
                         font-size: 11px;
                         font-weight: 700;
@@ -1793,7 +1793,7 @@ property <string> expanded-order-id: "";
                         border-width: 1px;
                         border-color: root.setup.daily-auto-status == 2 ? VayrenPalette.pos : root.setup.daily-auto-status == 3 ? VayrenPalette.amber : root.setup.daily-auto-status == 1 ? VayrenPalette.live-teal : VayrenPalette.muted;
                         Text {
-                            text: "⏰ Auto " + (root.setup.daily-auto-status == 2 ? "Started" : root.setup.daily-auto-status == 3 ? "Blocked" : root.setup.daily-auto-status == 1 ? "Enabled" : "Disabled");
+                            text: "⏰ Auto " + (root.setup.daily-auto-status == 2 ? "Started" : root.setup.daily-auto-status == 3 ? "Blocked (On)" : root.setup.daily-auto-status == 1 ? "Enabled" : "Disabled");
                             color: root.setup.daily-auto-status == 2 ? VayrenPalette.pos : root.setup.daily-auto-status == 3 ? VayrenPalette.amber : root.setup.daily-auto-status == 1 ? VayrenPalette.live-teal : VayrenPalette.muted;
                             font-size: 11px;
                             font-weight: 700;

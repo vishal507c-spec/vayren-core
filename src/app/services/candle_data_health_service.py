@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
@@ -709,10 +710,36 @@ class CandleDataHealthService:
         ]
 
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        api_usage = (
+            dict(ec2.get("api_usage") or {})
+            if isinstance(ec2.get("api_usage"), dict) and ec2.get("api_usage")
+            else (
+                dict(c_stat.get("api_usage") or {})
+                if isinstance(c_stat.get("api_usage"), dict)
+                else {}
+            )
+        )
+        ws_status = str(ec2.get("ws_status") or ("CONNECTED" if broker_avail else "OFFLINE"))
+        last_tick_at = str(ec2.get("last_tick_at") or "")
+        invalid_422_cnt = int(ec2.get("invalid_symbols_422_count") or 0)
+        api_day_used = int(api_usage.get("day_used") or 0)
+        api_per_day = int(api_usage.get("per_day") or 4500)
+        api_rem = int(api_usage.get("day_remaining") or max(0, api_per_day - api_day_used))
+        cooldown_rem_s = float(api_usage.get("cooldown_remaining_s") or 0.0)
+        ec2_sha = str(ec2.get("server_sha") or os.environ.get("VAYREN_SERVER_SHA", "") or "")
         ec2_buf_summary = (
             f"{_fmt_bytes(ec2_used)} / {_fmt_bytes(ec2_limit)} "
-            f"(Free: {_fmt_bytes(ec2_free) if ec2_free else 'N/A'}, Unacked: {ec2_unacked})"
+            f"(Free: {_fmt_bytes(ec2_free) if ec2_free else 'N/A'}, Unacked: {ec2_unacked}, "
+            f"WS: {ws_status}, 422: {invalid_422_cnt})"
         )
+        api_label = f"API {api_day_used}/{api_per_day} (rem {api_rem}" + (
+            f", cd {int(cooldown_rem_s)}s)" if cooldown_rem_s > 0 else ")"
+        )
+        broker_feed_rich = f"{broker_status_label} | {api_label}"
+        if last_tick_at:
+            broker_feed_rich += f" | Tick: {last_tick_at}"
+        if ec2_sha:
+            broker_feed_rich += f" | EC2: {ec2_sha[:7]}"
         return {
             "ok": True,
             "domain": "CANDLE_DATA_MONITORING",
@@ -723,6 +750,12 @@ class CandleDataHealthService:
             "zero_gaps_verified": zero_gaps_verified,
             "collector_selection_active": sel is not None and bool(sel.symbols),
             "selection_source": sel_source,
+            "collector_status": str(ec2.get("state") or ("IDLE" if not targets else overall_state)),
+            "ws_status": ws_status,
+            "last_tick_at": last_tick_at,
+            "invalid_symbols_422_count": invalid_422_cnt,
+            "api_usage": api_usage,
+            "ec2_sha": ec2_sha,
             "data_dir": str(self._dir),
             "scanned_db_count": len(targets),
             "selected_count": len(targets),
@@ -744,7 +777,7 @@ class CandleDataHealthService:
             "oldest_unacked": oldest_unacked,
             "sync_lag_label": sync_lag_label,
             "broker_available": broker_avail,
-            "broker_feed_label": broker_status_label,
+            "broker_feed_label": broker_feed_rich,
             "last_successful_sync_at": last_sync_at,
             "last_error": last_error,
             "scan_duration_ms": elapsed_ms,

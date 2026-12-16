@@ -449,6 +449,20 @@ def build_snapshot(live: dict[str, Any]) -> dict[str, Any]:
         "server_code": scrub(server_code),
         "safe_disconnect": scrub(live.get("safe_disconnect", {})),
     }
+    if "daily_auto_start" in live and isinstance(live.get("daily_auto_start"), dict):
+        snapshot["daily_auto_start"] = scrub(live["daily_auto_start"])
+    for order_stat_key in (
+        "orders_submitted",
+        "orders_pending",
+        "orders_filled",
+        "orders_rejected",
+        "orders_cancelled",
+        "orders_today_count",
+        "fills_today_count",
+        "orders_session_scope",
+    ):
+        if order_stat_key in live:
+            snapshot[order_stat_key] = scrub(live[order_stat_key])
     return scrub(snapshot)
 
 

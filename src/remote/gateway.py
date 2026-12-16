@@ -130,6 +130,10 @@ class HeadlessGateway(BackendGateway):
         self._market_stream_symbol: str = ""
         self._market_stream_last_poll: float = 0.0
         self._market_stream_consumer: str = "market_chart"
+        self._ec2_ws_consumer: str = "ec2_candle_buffer"
+        self._ec2_ws_subscribed: tuple[str, ...] = ()
+        self._ec2_ws_engine: Any | None = None
+        self._ec2_ws_was_connected: bool = False
         self._daily_tick_last: float = 0.0
 
     def daily_startup_tick(self) -> dict[str, Any]:
@@ -447,28 +451,140 @@ class HeadlessGateway(BackendGateway):
                 )
             return self._candle_buffer_service
 
+    def _get_ec2_ws_engine(self) -> Any:
+        """Lazy multi-symbol WS -> 15m candle engine writing directly to EC2 buffer."""
+        if self._ec2_ws_engine is None:
+            from app.services.live_market_candle_service import LiveMarketCandleService
+
+            svc = self._get_candle_buffer_service()
+
+            def _on_closed_bar(
+                sym: str, bar: tuple[str, float, float, float, float, int, bool]
+            ) -> None:
+                stamp, op, hi, lo, cl, vol, vol_unverified = bar
+                svc.ingest_closed_15m_bars(
+                    sym,
+                    [(stamp, op, hi, lo, cl, vol)],
+                    volume_unverified=bool(vol_unverified),
+                )
+
+            self._ec2_ws_engine = LiveMarketCandleService(
+                Path(self._data_dir) / "candle_buffer" / "ws_engine",
+                on_closed_bar=_on_closed_bar,
+                skip_local_persist=True,
+            )
+        return self._ec2_ws_engine
+
+    def _step_ec2_ws_collector(self, svc: Any) -> bool:
+        """Drive independent EC2 WebSocket tick collection + 15m bar building."""
+        from datetime import datetime
+
+        from data.candle_policy import VENUE_TZ
+
+        sync_res = svc.sync_authoritative_universe(self._data_dir)
+        sub = svc.get_subscription()
+        target_syms = tuple(sub.symbols)
+        if not target_syms and sync_res.get("symbols"):
+            target_syms = tuple(str(s) for s in sync_res["symbols"])
+
+        md, detail, connected = self._active_market_data_face()
+        if md is None or not connected:
+            if self._ec2_ws_was_connected:
+                self._ec2_ws_was_connected = False
+            svc.note_ws_tick(
+                status=f"DISCONNECTED ({detail})" if detail else "DISCONNECTED",
+                tick_count=0,
+            )
+            return False
+
+        reconnected = not self._ec2_ws_was_connected
+        self._ec2_ws_was_connected = True
+        engine = self._get_ec2_ws_engine()
+        engine.set_formation_symbols(target_syms)
+
+        if hasattr(md, "register_consumer"):
+            with contextlib.suppress(Exception):
+                md.register_consumer(self._ec2_ws_consumer)
+
+        if target_syms != self._ec2_ws_subscribed and target_syms:
+            venue_syms = tuple(v for v in (self._venue_symbol_for_nse(s) for s in target_syms) if v)
+            if venue_syms and hasattr(md, "subscribe"):
+                with contextlib.suppress(Exception):
+                    md.subscribe(venue_syms)
+            self._ec2_ws_subscribed = target_syms
+
+        if not target_syms:
+            svc.note_ws_tick(status="IDLE_EMPTY", tick_count=0)
+            return False
+
+        try:
+            raw_quotes = md.poll(consumer_id=self._ec2_ws_consumer) if hasattr(md, "poll") else ()
+        except TypeError:
+            raw_quotes = md.poll() if hasattr(md, "poll") else ()
+        except Exception:
+            raw_quotes = ()
+
+        now_naive = datetime.now(VENUE_TZ).replace(tzinfo=None)
+        ticks: list[dict[str, Any]] = []
+        for q in raw_quotes or ():
+            raw_sym = str(getattr(q, "symbol", "") or "")
+            bare = self._normalize_bare_symbol(raw_sym)
+            if not bare:
+                continue
+            ts_epoch = getattr(q, "timestamp", None)
+            if ts_epoch is None:
+                ts_epoch = getattr(q, "epoch", None)
+            ts_str = (
+                datetime.fromtimestamp(float(ts_epoch), VENUE_TZ).replace(tzinfo=None).isoformat()
+                if isinstance(ts_epoch, (int, float)) and float(ts_epoch) > 0
+                else now_naive.isoformat()
+            )
+            ltp = getattr(q, "last_price", None)
+            if ltp is None:
+                ltp = getattr(q, "ltp", 0.0)
+            ticks.append(
+                {
+                    "symbol": bare,
+                    "price": float(ltp or 0.0),
+                    "timestamp": ts_str,
+                    "volume": getattr(q, "volume", None),
+                }
+            )
+        if ticks:
+            engine.ingest_ticks(ticks, now_ist=now_naive)
+            svc.note_ws_tick(now_ist=now_naive, status="STREAMING", tick_count=len(ticks))
+        else:
+            svc.note_ws_tick(now_ist=now_naive, status="AWAITING_TICKS", tick_count=0)
+        engine.flush_closed(now_ist=now_naive)
+        return reconnected
+
     def start_candle_buffer_loop(self, *, interval_s: float = 60.0) -> None:
-        """Start the bounded background 15m candle buffer collector loop on EC2."""
+        """Start the independent EC2 WS+REST 15m candle collector loop."""
         with self._candle_buffer_lock:
             if self._buffer_thread is not None and self._buffer_thread.is_alive():
                 return
             self._buffer_stop.clear()
             poll_s = max(5.0, float(interval_s))
+            ws_tick_interval_s = min(2.0, poll_s)
 
             def _loop() -> None:
                 # Short delay lets the gateway broker manager finish warming up.
-                if self._buffer_stop.wait(timeout=2.0):
+                if self._buffer_stop.wait(timeout=1.5):
                     return
+                next_rest_at = 0.0
                 while not self._buffer_stop.is_set():
                     try:
                         svc = self._get_candle_buffer_service()
-                        svc.collect_once()
+                        reconnected = self._step_ec2_ws_collector(svc)
+                        now_mono = time.monotonic()
+                        if reconnected or now_mono >= next_rest_at:
+                            svc.collect_once()
+                            wait_rest = min(poll_s, _seconds_to_next_bar_close() + 2.0)
+                            next_rest_at = time.monotonic() + max(5.0, wait_rest)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("ec2 candle buffer cycle failed: %s", exc)
-                    # Flush right after each 15m close instead of waiting
-                    # out a fixed 60s cadence (capped at poll_s either way).
-                    wait_s = min(poll_s, _seconds_to_next_bar_close() + 2.0)
-                    if self._buffer_stop.wait(timeout=wait_s):
+                        next_rest_at = time.monotonic() + poll_s
+                    if self._buffer_stop.wait(timeout=ws_tick_interval_s):
                         break
 
             thread = threading.Thread(
@@ -486,6 +602,10 @@ class HeadlessGateway(BackendGateway):
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=3.0)
         self._buffer_thread = None
+        md, _bid, _ok = self._active_market_data_face()
+        if md is not None and hasattr(md, "unregister_consumer"):
+            with contextlib.suppress(Exception):
+                md.unregister_consumer(self._ec2_ws_consumer)
 
     def _apply_candle_buffer(self, action: dict[str, Any]) -> dict[str, Any]:
         """Execute one bounded EC2 closed-15m candle buffer RPC operation."""
@@ -497,26 +617,47 @@ class HeadlessGateway(BackendGateway):
             if op == "status":
                 status = svc.status()
                 # Attach the account-level FYERS budget consumption from the
-                # connected adapter's governor so PC health surfaces show
-                # real usage instead of guessing.
+                # manager/governor so PC health surfaces show real persisted usage.
                 with contextlib.suppress(Exception):
-                    from data.download_broker_adapter import _selected_broker
-
                     manager = self._ensure_manager()
-                    adapter = (
-                        manager.read_only_adapter(_selected_broker(manager))
-                        if manager is not None
-                        else None
-                    )
-                    summary_fn = getattr(adapter, "api_usage_summary", None)
-                    if callable(summary_fn):
-                        status["api_usage"] = summary_fn()
+                    if manager is not None and hasattr(manager, "api_usage_summary"):
+                        status["api_usage"] = manager.api_usage_summary("fyers")
+                    elif manager is not None:
+                        from data.download_broker_adapter import _selected_broker
+
+                        adapter = manager.read_only_adapter(_selected_broker(manager))
+                        summary_fn = getattr(adapter, "api_usage_summary", None)
+                        if callable(summary_fn):
+                            status["api_usage"] = summary_fn()
                 return {"ok": True, "status": status}
             if op == "set_subscription":
+                from app.services.live_universe_authority import NON_AUTHORITATIVE_CLIENT_SOURCES
+
                 raw_syms = action.get("symbols") or []
                 symbols = [str(s).strip().upper() for s in raw_syms if str(s).strip()]
                 exp_ver = action.get("expected_version")
                 src = str(action.get("source") or "local-pc").strip() or "local-pc"
+                src_lower = src.lower()
+                if src_lower in NON_AUTHORITATIVE_CLIENT_SOURCES:
+                    return {
+                        "ok": False,
+                        "ack": False,
+                        "rejected": True,
+                        "error": f"non-authoritative client overwrite rejected (source={src})",
+                    }
+                has_authoritative_file = (
+                    Path(self._data_dir) / "live" / "strategy_universes.json"
+                ).exists()
+                if has_authoritative_file and src_lower != "ec2-live-authority":
+                    return {
+                        "ok": False,
+                        "ack": False,
+                        "rejected": True,
+                        "error": (
+                            "EC2 owns authoritative LIVE strategy_universes.json; "
+                            f"refused client overwrite (source={src})"
+                        ),
+                    }
                 return svc.set_subscription(
                     symbols,
                     expected_version=int(exp_ver) if exp_ver is not None else None,

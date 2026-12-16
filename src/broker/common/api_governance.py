@@ -46,15 +46,38 @@ import inspect
 import json
 import logging
 import os
+import random
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_today_str() -> str:
+    """Return current FYERS trading-day date string in IST."""
+    return datetime.now(_IST).date().isoformat()
+
+
+def _priority_bucket_name(priority: int) -> str:
+    """Map integer admission priority to a human-readable usage counter bucket."""
+    if priority <= 0:
+        return "P0_essential"
+    if priority == 1:
+        return "P1_session_prep"
+    if priority == 2:
+        return "P2_collector"
+    if priority == 3:
+        return "P3_recovery"
+    if priority == 4:
+        return "P4_manual_download"
+    return "P5_background"
+
 
 _T = TypeVar("_T")
 
@@ -122,11 +145,15 @@ def _usage_file_lock(path: str) -> Any:
     sharing the FYERS account increments the same persistent counters
     atomically instead of each keeping a private, under-counted tally.
     """
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     lock_path = f"{path}.lock"
     with open(lock_path, "a+b") as fh:  # noqa: PTH123
         if os.name == "nt":
             import msvcrt
 
+            fh.seek(0)
             msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
         else:
             import fcntl
@@ -605,6 +632,15 @@ class APIGovernor:
         self._data_day = ""
         self._data_day_count = 0
         self._data_cooldown_until = 0.0
+        self._consecutive_429 = 0
+        self._last_429_at = 0.0
+        self._last_429_reason = ""
+        self._local_blocks = 0
+        self._data_429_count = 0
+        self._data_422_count = 0
+        self._caller_counts: dict[str, int] = defaultdict(int)
+        self._usage_corrupt = False
+        self._usage_error = ""
         self._usage_since_save = 0
         self._load_usage()
         self._log = log
@@ -631,36 +667,126 @@ class APIGovernor:
     # -- FYERS Data-API budget accounting (per-minute / per-day caps) --
 
     def _roll_data_windows(self, now_ts: float) -> None:
-        """Reset minute/day counters when their windows have rolled over."""
+        """Reset minute/day counters when their IST windows have rolled over."""
         if now_ts - self._data_minute_start >= 60.0:
             self._data_minute_start = now_ts
             self._data_minute_count = 0
-        today = datetime.now(UTC).date().isoformat()
+        today = _ist_today_str()
         if today != self._data_day:
             self._data_day = today
             self._data_day_count = 0
+            self._consecutive_429 = 0
+            self._local_blocks = 0
+            self._data_429_count = 0
+            self._data_422_count = 0
+            self._caller_counts.clear()
+
+    def _apply_usage_payload_locked(self, raw: object, *, merge: bool) -> None:
+        """Validate and hydrate/merge persisted Data-API usage state."""
+        if not isinstance(raw, dict):
+            raise ValueError("usage JSON root must be an object")
+        raw_day = str(raw.get("day") or "")
+        day_count = int(raw.get("day_count") or 0)
+        minute_start = float(raw.get("minute_start") or 0.0)
+        minute_count = int(raw.get("minute_count") or 0)
+        cooldown_until = float(raw.get("cooldown_until") or 0.0)
+        if day_count < 0 or minute_count < 0 or cooldown_until < 0.0:
+            raise ValueError("negative usage counter")
+
+        if cooldown_until > time.time():
+            self._data_cooldown_until = (
+                max(self._data_cooldown_until, cooldown_until) if merge else cooldown_until
+            )
+
+        today = _ist_today_str()
+        if raw_day == today:
+            if not merge:
+                self._data_day = raw_day
+                self._data_day_count = day_count
+                self._data_minute_start = minute_start
+                self._data_minute_count = minute_count
+                self._consecutive_429 = max(0, int(raw.get("consecutive_429") or 0))
+                self._last_429_at = max(0.0, float(raw.get("last_429_at") or 0.0))
+                self._last_429_reason = str(raw.get("last_429_reason") or "")
+                self._local_blocks = max(0, int(raw.get("local_blocks") or 0))
+                self._data_429_count = max(0, int(raw.get("data_429_count") or 0))
+                self._data_422_count = max(0, int(raw.get("data_422_count") or 0))
+                counts = raw.get("caller_counts")
+                if isinstance(counts, dict):
+                    self._caller_counts = defaultdict(
+                        int,
+                        {str(k): max(0, int(v)) for k, v in counts.items()},
+                    )
+            else:
+                self._data_day_count = max(self._data_day_count, day_count)
+                if minute_start > self._data_minute_start:
+                    self._data_minute_start = minute_start
+                    self._data_minute_count = minute_count
+                elif minute_start == self._data_minute_start:
+                    self._data_minute_count = max(self._data_minute_count, minute_count)
+                self._consecutive_429 = max(
+                    self._consecutive_429, max(0, int(raw.get("consecutive_429") or 0))
+                )
+                self._last_429_at = max(
+                    self._last_429_at, max(0.0, float(raw.get("last_429_at") or 0.0))
+                )
+                self._local_blocks = max(
+                    self._local_blocks, max(0, int(raw.get("local_blocks") or 0))
+                )
+                self._data_429_count = max(
+                    self._data_429_count, max(0, int(raw.get("data_429_count") or 0))
+                )
+                self._data_422_count = max(
+                    self._data_422_count, max(0, int(raw.get("data_422_count") or 0))
+                )
+                counts = raw.get("caller_counts")
+                if isinstance(counts, dict):
+                    for k, v in counts.items():
+                        self._caller_counts[str(k)] = max(
+                            self._caller_counts[str(k)], max(0, int(v))
+                        )
 
     def _load_usage(self) -> None:
-        if not self._usage_path:
+        if not self._usage_path or not os.path.exists(self._usage_path):
             return
-        with contextlib.suppress(OSError, ValueError):
+        try:
             with open(self._usage_path, encoding="utf-8") as fh:
                 raw = json.load(fh)
-            if (
-                isinstance(raw, dict)
-                and str(raw.get("day") or "") == datetime.now(UTC).date().isoformat()
-            ):
-                self._data_day = str(raw.get("day") or "")
-                self._data_day_count = max(0, int(raw.get("day_count") or 0))
+            with self._usage_lock:
+                self._apply_usage_payload_locked(raw, merge=False)
+                self._usage_corrupt = False
+                self._usage_error = ""
+        except (OSError, ValueError, TypeError) as exc:
+            # Fail closed on corrupt existing file: never silently reset counter to 0.
+            self._usage_corrupt = True
+            self._usage_error = str(exc)
+            logger.error(
+                "API_GOVERNOR_USAGE_CORRUPT path=%s err=%s",
+                self._usage_path,
+                exc,
+            )
 
     def _save_usage_locked(self) -> None:
-        if not self._usage_path:
+        if not self._usage_path or self._usage_corrupt:
             return
+        parent = os.path.dirname(os.path.abspath(self._usage_path))
+        if parent:
+            with contextlib.suppress(OSError):
+                os.makedirs(parent, exist_ok=True)
         payload = {
+            "version": 2,
             "day": self._data_day,
             "day_count": self._data_day_count,
             "minute_start": self._data_minute_start,
             "minute_count": self._data_minute_count,
+            "cooldown_until": self._data_cooldown_until,
+            "consecutive_429": self._consecutive_429,
+            "last_429_at": self._last_429_at,
+            "last_429_reason": self._last_429_reason,
+            "local_blocks": self._local_blocks,
+            "data_429_count": self._data_429_count,
+            "data_422_count": self._data_422_count,
+            "caller_counts": dict(self._caller_counts),
             "per_min": self.data_per_min,
             "per_day": self.data_per_day,
             "per_sec": self.data_per_sec,
@@ -670,6 +796,9 @@ class APIGovernor:
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh)
+                fh.flush()
+                with contextlib.suppress(OSError):
+                    os.fsync(fh.fileno())
             os.replace(tmp, self._usage_path)
         except OSError:
             with contextlib.suppress(OSError):
@@ -679,6 +808,11 @@ class APIGovernor:
         """Current Data-API budget consumption for health surfaces."""
         with self._usage_lock:
             self._roll_data_windows(time.time())
+            now_ts = time.time()
+            cooldown_rem = max(0.0, self._data_cooldown_until - now_ts)
+            day_remaining = (
+                0 if self._usage_corrupt else max(0, self.data_per_day - self._data_day_count)
+            )
             return {
                 "category": "data",
                 "per_sec": self.data_per_sec,
@@ -686,8 +820,20 @@ class APIGovernor:
                 "per_day": self.data_per_day,
                 "minute_used": self._data_minute_count,
                 "day_used": self._data_day_count,
+                "day_remaining": day_remaining,
                 "day": self._data_day,
-                "cooldown_remaining_s": max(0.0, self._data_cooldown_until - time.time()),
+                "cooldown_remaining_s": cooldown_rem,
+                "cooldown_until": self._data_cooldown_until if cooldown_rem > 0 else 0.0,
+                "consecutive_429": self._consecutive_429,
+                "last_429_at": self._last_429_at,
+                "last_429_reason": self._last_429_reason,
+                "local_blocks": self._local_blocks,
+                "data_429_count": self._data_429_count,
+                "data_422_count": self._data_422_count,
+                "caller_counts": dict(self._caller_counts),
+                "usage_corrupt": self._usage_corrupt,
+                "usage_error": self._usage_error,
+                "usage_path": self._usage_path,
             }
 
     def _admit_data_call(self, method_name: str, priority: int) -> None:
@@ -697,102 +843,128 @@ class APIGovernor:
 
     def _admit_data_call_locked(self, method_name: str, priority: int) -> None:
         """Admission decision; caller must hold ``_usage_lock``."""
-        self._roll_data_windows(time.time())
+        now_ts = time.time()
+        self._roll_data_windows(now_ts)
+        if self._usage_corrupt:
+            raise ApiBudgetShedError(
+                method_name,
+                priority=priority,
+                category="data",
+                retry_after_s=60.0,
+            )
         minute_used = self._data_minute_count
         day_used = self._data_day_count
-        cooldown_remaining = self._data_cooldown_until - time.time()
-        if priority >= PRIORITY_RECOVERY and cooldown_remaining > 0:
+        cooldown_remaining = self._data_cooldown_until - now_ts
+        # Venue 429 cooldown blocks ALL Data-API callers uniformly (zero P1/P2 bypass).
+        if cooldown_remaining > 0:
             raise ApiBudgetShedError(
                 method_name,
                 priority=priority,
                 category="data",
                 retry_after_s=max(1.0, cooldown_remaining),
             )
-        if day_used >= self.data_per_day + 1000:
+        # Hard daily cap applies to EVERY Data-API priority (never exceed venue plan limit).
+        if day_used >= self.data_per_day:
             raise ApiBudgetShedError(
                 method_name,
                 priority=priority,
                 category="data",
                 retry_after_s=60.0,
             )
-        if day_used >= self.data_per_day and priority >= PRIORITY_COLLECTOR:
+        # Reserve the last 10% of daily Data-API budget for P1/P2 essentials inside the hard cap.
+        reserve_day_cap = (
+            max(1, int(self.data_per_day * 0.90))
+            if self.data_per_day >= 10
+            else (self.data_per_day - 1 if self.data_per_day > 1 else 1)
+        )
+        if day_used >= reserve_day_cap and priority >= PRIORITY_RECOVERY:
             raise ApiBudgetShedError(
                 method_name,
                 priority=priority,
                 category="data",
                 retry_after_s=60.0,
             )
+        # Hard per-minute cap applies to EVERY Data-API priority.
+        minute_retry = max(1.0, 60.0 - (now_ts - self._data_minute_start))
         if minute_used >= self.data_per_min:
-            if priority >= PRIORITY_RECOVERY:
-                raise ApiBudgetShedError(
-                    method_name,
-                    priority=priority,
-                    category="data",
-                    retry_after_s=max(1.0, 60.0 - (time.time() - self._data_minute_start)),
-                )
-            if priority == PRIORITY_COLLECTOR and minute_used >= self.data_per_min + 10:
-                raise ApiBudgetShedError(
-                    method_name,
-                    priority=priority,
-                    category="data",
-                    retry_after_s=max(1.0, 60.0 - (time.time() - self._data_minute_start)),
-                )
+            raise ApiBudgetShedError(
+                method_name,
+                priority=priority,
+                category="data",
+                retry_after_s=minute_retry,
+            )
+        # Shed bulk downloads/background research early at 80% per-minute utilization.
+        reserve_min_cap = (
+            max(1, int(self.data_per_min * 0.80)) if self.data_per_min >= 5 else self.data_per_min
+        )
+        if minute_used >= reserve_min_cap and priority >= PRIORITY_MANUAL_DOWNLOAD:
+            raise ApiBudgetShedError(
+                method_name,
+                priority=priority,
+                category="data",
+                retry_after_s=minute_retry,
+            )
 
-    def _record_data_call(self) -> None:
+    def _record_data_call(self, priority: int = PRIORITY_COLLECTOR) -> None:
         with self._usage_lock:
-            self._increment_data_counters_locked()
+            self._increment_data_counters_locked(priority)
             self._usage_since_save += 1
             if self._usage_since_save >= 20:
                 self._usage_since_save = 0
                 self._save_usage_locked()
 
-    def _increment_data_counters_locked(self) -> None:
-        self._roll_data_windows(time.time())
+    def _increment_data_counters_locked(self, priority: int = PRIORITY_COLLECTOR) -> None:
+        now_ts = time.time()
+        self._roll_data_windows(now_ts)
         if self._data_minute_start == 0.0:
-            self._data_minute_start = time.time()
+            self._data_minute_start = now_ts
         self._data_minute_count += 1
         self._data_day_count += 1
+        self._caller_counts[_priority_bucket_name(priority)] += 1
 
     def _merge_usage_from_file(self) -> None:
-        """Fold another process's persisted counters into ours (max-merge)."""
-        if not self._usage_path:
+        """Fold another process's persisted counters into ours (fail-closed on corrupt file)."""
+        if not self._usage_path or not os.path.exists(self._usage_path):
             return
-        with contextlib.suppress(OSError, ValueError):
+        try:
             with open(self._usage_path, encoding="utf-8") as fh:
                 raw = json.load(fh)
-            if not isinstance(raw, dict):
-                return
-            today = datetime.now(UTC).date().isoformat()
-            if str(raw.get("day") or "") != today:
-                return
-            self._data_day_count = max(self._data_day_count, int(raw.get("day_count") or 0))
-            file_start = float(raw.get("minute_start") or 0.0)
-            file_count = int(raw.get("minute_count") or 0)
-            if file_start > self._data_minute_start:
-                self._data_minute_start = file_start
-                self._data_minute_count = file_count
-            elif file_start == self._data_minute_start:
-                self._data_minute_count = max(self._data_minute_count, file_count)
+            with self._usage_lock:
+                self._apply_usage_payload_locked(raw, merge=True)
+                self._usage_corrupt = False
+                self._usage_error = ""
+        except (OSError, ValueError, TypeError) as exc:
+            with self._usage_lock:
+                self._usage_corrupt = True
+                self._usage_error = str(exc)
+            logger.error(
+                "API_GOVERNOR_USAGE_CORRUPT path=%s err=%s",
+                self._usage_path,
+                exc,
+            )
 
     def _admit_and_count_data(self, method_name: str, priority: int) -> None:
-        """Atomic cross-process admission: merge counters, decide, count, persist.
-
-        With a shared usage file the whole read-modify-write runs under an
-        advisory file lock + the in-process lock, so two governor instances
-        on this host cannot both spend the last budget slot. Without a
-        path the same critical section runs in-process only.
-        """
+        """Atomic cross-process admission: merge counters, decide, count, persist."""
         if self._usage_path:
             with _usage_file_lock(self._usage_path):
                 self._merge_usage_from_file()
                 with self._usage_lock:
-                    self._admit_data_call_locked(method_name, priority)
-                    self._increment_data_counters_locked()
-                self._save_usage_locked()
+                    try:
+                        self._admit_data_call_locked(method_name, priority)
+                    except ApiBudgetShedError:
+                        self._local_blocks += 1
+                        self._save_usage_locked()
+                        raise
+                    self._increment_data_counters_locked(priority)
+                    self._save_usage_locked()
             return
         with self._usage_lock:
-            self._admit_data_call_locked(method_name, priority)
-            self._increment_data_counters_locked()
+            try:
+                self._admit_data_call_locked(method_name, priority)
+            except ApiBudgetShedError:
+                self._local_blocks += 1
+                raise
+            self._increment_data_counters_locked(priority)
 
     def is_blocked(self, call_class: CallClass) -> bool:
         """True when a call of this class must not reach the venue."""
@@ -844,6 +1016,8 @@ class APIGovernor:
         """
         if not bypass_circuit and self.is_blocked(call_class):
             self.metrics.record_error(method_name)
+            with self._usage_lock:
+                self._local_blocks += 1
             retry_after_s, retry_at = self._blocked_retry_window(call_class)
             raise CircuitOpenError(
                 method_name,
@@ -864,29 +1038,86 @@ class APIGovernor:
         try:
             result = func(*args, **kwargs)
             self._record_success(call_class)
+            if cat == "data":
+                self._record_data_success_reset()
             return result
         except Exception as exc:
             if cat == "data" and getattr(exc, "http_status", None) == 429:
-                # Venue rate limit: arm a Data-API cooldown for background
-                # priorities (recovery/download/research) so they stop
-                # hammering during the window. Essentials (P0/P1) and the
-                # collector (P2) keep the established threshold-circuit
-                # semantics: five consecutive failures open the read circuit.
+                # Venue 429 applies exponential backoff + bounded jitter and persists
+                # cooldown across restarts so all Data-API workers stop hammering.
                 retry_after = getattr(exc, "retry_after_s", None)
-                cooldown = (
+                venue_s = (
                     float(retry_after)
                     if isinstance(retry_after, (int, float)) and retry_after > 0
-                    else 30.0
+                    else 0.0
                 )
-                with self._usage_lock:
-                    self._data_cooldown_until = time.time() + max(15.0, min(300.0, cooldown))
+                self._record_data_429(venue_s, str(exc)[:200])
                 self._record_failure(call_class)
-            elif not self.is_validation_error(exc):
+            elif self.is_validation_error(exc):
+                if cat == "data" and (
+                    getattr(exc, "http_status", None) == 422
+                    or getattr(exc, "status_code", None) == 422
+                    or "422" in str(exc)
+                ):
+                    self._record_data_422()
+            else:
                 self._record_failure(call_class)
             self.metrics.record_error(method_name)
             raise
         finally:
             self.metrics.record_call(method_name, time.time() - started)
+
+    def _record_data_success_reset(self) -> None:
+        """Clear consecutive-429 streak after a successful Data-API call."""
+        with self._usage_lock:
+            changed = self._consecutive_429 > 0 or self._data_cooldown_until > 0.0
+            if not changed:
+                return
+            self._consecutive_429 = 0
+            self._data_cooldown_until = 0.0
+            if not self._usage_path:
+                return
+        with _usage_file_lock(self._usage_path), self._usage_lock:
+            self._consecutive_429 = 0
+            self._data_cooldown_until = 0.0
+            self._save_usage_locked()
+
+    def _record_data_429(self, venue_retry_after_s: float, reason: str) -> None:
+        """Arm persistent cooldown + exponential backoff with bounded jitter."""
+        now_ts = time.time()
+        if self._usage_path:
+            with _usage_file_lock(self._usage_path):
+                self._merge_usage_from_file()
+                with self._usage_lock:
+                    self._consecutive_429 += 1
+                    self._data_429_count += 1
+                    self._last_429_at = now_ts
+                    self._last_429_reason = reason
+                    exp_s = 30.0 * (2 ** min(4, max(0, self._consecutive_429 - 1)))
+                    jitter_s = random.uniform(0.5, 3.0)
+                    cooldown = min(900.0, max(15.0, venue_retry_after_s, exp_s)) + jitter_s
+                    self._data_cooldown_until = max(self._data_cooldown_until, now_ts + cooldown)
+                    self._save_usage_locked()
+            return
+        with self._usage_lock:
+            self._consecutive_429 += 1
+            self._data_429_count += 1
+            self._last_429_at = now_ts
+            self._last_429_reason = reason
+            exp_s = 30.0 * (2 ** min(4, max(0, self._consecutive_429 - 1)))
+            jitter_s = random.uniform(0.5, 3.0)
+            cooldown = min(900.0, max(15.0, venue_retry_after_s, exp_s)) + jitter_s
+            self._data_cooldown_until = max(self._data_cooldown_until, now_ts + cooldown)
+
+    def _record_data_422(self) -> None:
+        """Count validation/invalid-symbol 422 without opening circuit or global cooldown."""
+        if self._usage_path:
+            with _usage_file_lock(self._usage_path), self._usage_lock:
+                self._data_422_count += 1
+                self._save_usage_locked()
+            return
+        with self._usage_lock:
+            self._data_422_count += 1
 
     def _record_success(self, call_class: CallClass) -> None:
         if call_class is CallClass.READ:

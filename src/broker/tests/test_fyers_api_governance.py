@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from broker.common.api_governance import CircuitOpenError
+from broker.common.api_governance import ApiBudgetShedError, CircuitOpenError
 from broker.providers.fyers.live_auth import AuthError
 from broker.providers.fyers.session_adapter import FyersSessionAdapter
 from broker.vocab import BrokerError
@@ -243,9 +243,11 @@ def test_history_rate_limit_is_raised_and_not_cached() -> None:
     assert excinfo.value.http_status == 429
     assert adapter.governor.hist_cache.size() == 0
 
-    with pytest.raises(AuthError):
+    # P1/P2 cooldown barrier: a repeat history call during 429 cooldown is shed locally.
+    with pytest.raises(ApiBudgetShedError) as shed_exc:
         adapter.history("NSE:SBIN", "1", 100, 200)
-    assert transport.history_calls == 2
+    assert shed_exc.value.http_status == 429
+    assert transport.history_calls == 1
 
 
 def test_order_mutation_and_ws_event_invalidate_shared_snapshot() -> None:

@@ -34,6 +34,7 @@ spec; nothing here changes.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
 import logging
 import re
@@ -50,6 +51,7 @@ from typing import Any, cast
 from app.observable import Signal, WorkerThread
 from broker import BrokerStatus
 from broker.audit import SessionAudit
+from broker.common.api_governance import APIGovernor
 from broker.error_taxonomy import backoff_with_jitter, classify_exception, redact
 from broker.management import BrokerSpec
 from broker.session_state import build_snapshot as build_unified_snapshot
@@ -166,6 +168,8 @@ class BrokerManager:
         #: Serializes venue I/O (worker jobs + START-time verification) so a
         #: health read can never mutate the adapter while START is proving it.
         self._io_locks: dict[str, threading.RLock] = {}
+        #: Account-scoped persistent governors shared across live and read-only adapters.
+        self._governors: dict[str, APIGovernor] = {}
         #: Last time a freshness check was QUEUED (not executed).
         self._health_requested: dict[str, float] = {}
         #: Bounded order-stream recovery scheduling (one attempt per window).
@@ -2105,6 +2109,33 @@ class BrokerManager:
             uni["retry_until"] = 0.0
             uni["rate_limit_failures"] = 0
 
+    def _governor_for(self, broker_id: str, account_key: str) -> tuple[str, APIGovernor]:
+        """Return persistent account-scoped usage path + shared governor."""
+        tag = hashlib.sha256(f"{broker_id}:{account_key or 'default'}".encode()).hexdigest()[:12]
+        usage_path = str(self._data_dir / "live" / f"api_usage_{broker_id}_{tag}.json")
+        with self._lock:
+            gov = self._governors.get(usage_path)
+            if gov is None:
+                gov = APIGovernor(usage_path=usage_path)
+                self._governors[usage_path] = gov
+            return usage_path, gov
+
+    def api_usage_summary(self, broker_id: str = "fyers") -> dict[str, Any]:
+        """Expose current account Data-API usage summary without hitting the venue."""
+        with self._lock:
+            existing = self._states.get(broker_id, {}).get("adapter")
+        if existing is not None:
+            gov = getattr(existing, "governor", None) or getattr(existing, "_governor", None)
+            if gov is not None and hasattr(gov, "usage_summary"):
+                return dict(gov.usage_summary())
+        spec = self._specs.get(broker_id)
+        key = ""
+        if spec is not None:
+            config = self._config_values(spec) or {}
+            key = str(config.get(spec.key_field, "") or "")
+        _, gov = self._governor_for(broker_id, key)
+        return dict(gov.usage_summary())
+
     def market_data_face(self, broker_id: str) -> Any | None:
         """Return the active venue market-data stream adapter for ``broker_id``, if any."""
         with self._lock:
@@ -2140,11 +2171,21 @@ class BrokerManager:
         # per venue, so it is invoked through a widened type rather than a
         # guessed parameter list: the flag is offered, and a hook that does
         # not take it still gets a working read-only adapter.
+        usage_path, governor = self._governor_for(spec.broker_id, key)
         build: Any = spec.build_adapter
         try:
-            return build(key, token, enable_order_ws=False)
+            return build(
+                key,
+                token,
+                enable_order_ws=False,
+                usage_path=usage_path,
+                governor=governor,
+            )
         except TypeError:
-            return build(key, token)
+            try:
+                return build(key, token, enable_order_ws=False)
+            except TypeError:
+                return build(key, token)
 
     def _adapter_verified(self, broker_id: str) -> bool:
         with self._lock:
@@ -2184,7 +2225,17 @@ class BrokerManager:
         assert spec.build_adapter is not None
         self._set_status(spec.broker_id, BrokerStatus.CONFIGURING, "verifying account…")
         try:
-            adapter = spec.build_adapter(config[spec.key_field], token)
+            usage_path, governor = self._governor_for(spec.broker_id, config[spec.key_field])
+            build_live: Any = spec.build_adapter
+            try:
+                adapter = build_live(
+                    config[spec.key_field],
+                    token,
+                    usage_path=usage_path,
+                    governor=governor,
+                )
+            except TypeError:
+                adapter = build_live(config[spec.key_field], token)
             adapter.connect()
         except Exception as exc:
             kind, safe = classify_exception(exc)

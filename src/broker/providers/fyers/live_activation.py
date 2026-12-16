@@ -8,8 +8,10 @@ Supports both:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import threading
+from pathlib import Path
 
 from broker.capabilities import CapabilitySet, Domain
 from broker.faces import FactoryPlugin, StaticPlugin
@@ -64,6 +66,17 @@ _shared_adapter: FyersSessionAdapter | None = None
 _shared_market_data: FyersLiveMarketData | None = None
 
 
+def _default_usage_path(app_id: str) -> str | None:
+    explicit = os.environ.get("VAYREN_API_USAGE_PATH", "").strip()
+    if explicit:
+        return explicit
+    data_dir = os.environ.get("VAYREN_DATA_DIR", "").strip()
+    if not data_dir:
+        return None
+    tag = hashlib.sha256(f"fyers:{app_id}".encode()).hexdigest()[:12]
+    return str(Path(data_dir) / "live" / f"api_usage_fyers_{tag}.json")
+
+
 def _get_shared_trading_face(app_id: str, access_token: str) -> FyersSessionAdapter:
     global _shared_adapter
     with _shared_lock:
@@ -75,7 +88,11 @@ def _get_shared_trading_face(app_id: str, access_token: str) -> FyersSessionAdap
             if _shared_adapter is not None:
                 with contextlib.suppress(Exception):
                     _shared_adapter.disconnect()
-            _shared_adapter = FyersSessionAdapter(app_id=app_id, access_token=access_token)
+            _shared_adapter = FyersSessionAdapter(
+                app_id=app_id,
+                access_token=access_token,
+                usage_path=_default_usage_path(app_id),
+            )
         return _shared_adapter
 
 

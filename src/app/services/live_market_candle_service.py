@@ -234,6 +234,9 @@ class LiveMarketCandleService:
         security_category: str | None = None,
         revision_policy: str = "accept_broker_on_live_bar",
         conflict_policy: ConflictResolutionPolicy | None = None,
+        on_closed_bar: Callable[[str, tuple[str, float, float, float, float, int, bool]], None]
+        | None = None,
+        skip_local_persist: bool = False,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._data_dir.mkdir(parents=True, exist_ok=True)
@@ -241,6 +244,8 @@ class LiveMarketCandleService:
         self._security_category = security_category
         self._revision_policy = revision_policy
         self._conflict_policy = conflict_policy or ConflictResolutionPolicy()
+        self._on_closed_bar = on_closed_bar
+        self._skip_local_persist = bool(skip_local_persist)
         self._lock = threading.RLock()
         self._anchor_s = int(native_aggregate.session_anchor_seconds(_SESSION_ANCHOR))
         self._active_symbol: str = ""
@@ -676,6 +681,15 @@ class LiveMarketCandleService:
             if rt.pending_persist:
                 self._retry_pending_persist_locked(rt)
 
+    def flush_closed(self, *, now_ist: datetime | None = None) -> int:
+        """Finalize any open 15m buckets whose close boundary has passed."""
+        now_naive = _now_naive_ist(now_ist)
+        with self._lock:
+            before = sum(len(rt.pending_persist) for rt in self._runtimes.values())
+            self._flush_closed_buckets_locked(now_naive)
+            after = sum(len(rt.pending_persist) for rt in self._runtimes.values())
+            return max(0, after - before)
+
     def _finalize_bucket_locked(
         self, rt: _SymbolRuntime, bucket: _Live15mBucket, *, now_naive: datetime
     ) -> None:
@@ -705,17 +719,22 @@ class LiveMarketCandleService:
             rt.last_closed_stamp = max(rt.last_closed_stamp, bucket.candle_time)
             return
 
-        rt.pending_persist.append(
-            (
-                bucket.candle_time,
-                bucket.open,
-                bucket.high,
-                bucket.low,
-                bucket.close,
-                int(bucket.volume),
-                bucket.volume_unverified,
-            )
+        bar_tuple = (
+            bucket.candle_time,
+            bucket.open,
+            bucket.high,
+            bucket.low,
+            bucket.close,
+            int(bucket.volume),
+            bucket.volume_unverified,
         )
+        if self._on_closed_bar is not None:
+            with contextlib.suppress(Exception):
+                self._on_closed_bar(rt.symbol, bar_tuple)
+        if self._skip_local_persist:
+            rt.last_closed_stamp = max(rt.last_closed_stamp, bucket.candle_time)
+            return
+        rt.pending_persist.append(bar_tuple)
         self._retry_pending_persist_locked(rt)
 
     def _retry_pending_persist_locked(self, rt: _SymbolRuntime) -> None:

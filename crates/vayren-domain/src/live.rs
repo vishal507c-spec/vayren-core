@@ -738,6 +738,10 @@ pub struct LiveState {
     pub orders_pending: usize,
     pub orders_filled: usize,
     pub orders_rejected: usize,
+    pub orders_cancelled: usize,
+    pub orders_today_count: Option<usize>,
+    pub fills_today_count: Option<usize>,
+    pub orders_session_scope: String,
     /// Secondary-panel (inspector) drawer state for narrow recomposition.
     pub inspector_open: bool,
     /// Last action feedback note (arm/halt/mode refusals); never fabricated.
@@ -771,6 +775,8 @@ pub struct LiveState {
     /// by the 09:00 schedule, 3 blocked today. Backend facts only — never
     /// inferred from the local session state.
     pub daily_auto_status: i32,
+    /// In-flight debounce guard so repeated rapid Auto clicks don't spam RPCs.
+    pub daily_auto_pending_at: Option<std::time::Instant>,
 }
 
 impl Default for LiveState {
@@ -860,6 +866,10 @@ impl Default for LiveState {
             orders_pending: 0,
             orders_filled: 0,
             orders_rejected: 0,
+            orders_cancelled: 0,
+            orders_today_count: None,
+            fills_today_count: None,
+            orders_session_scope: String::new(),
             // The inspector (session setup + LIVE readiness) is the most
             // important panel on an execution workstation, so it starts
             // open; the responsive layer collapses it to a drawer when the
@@ -878,6 +888,7 @@ impl Default for LiveState {
             snapshot_stale_reason: String::new(),
             unreconciled_commands: Vec::new(),
             daily_auto_status: 0,
+            daily_auto_pending_at: None,
         }
     }
 }
@@ -1534,7 +1545,15 @@ impl LiveState {
     /// STOP never touches this preference. The indicator state itself only
     /// changes when the next backend snapshot confirms it.
     pub fn toggle_daily_auto_start(&mut self) {
+        if self
+            .daily_auto_pending_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2500))
+        {
+            self.action_note = Some("daily auto-start toggle already in flight…".into());
+            return;
+        }
         let currently_on = self.daily_auto_status != 0;
+        self.daily_auto_pending_at = Some(std::time::Instant::now());
         self.action_note = Some(if currently_on {
             "daily auto-start DISABLED — no scheduled 09:00 STARTs".into()
         } else {
@@ -2029,6 +2048,7 @@ impl LiveState {
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false);
             self.daily_auto_status = daily_auto_status_code(state_word, pref_enabled);
+            self.daily_auto_pending_at = None;
         }
         if let Some(k) = v.get("kill") {
             if let Some(h) = k.get("halted").and_then(|h| h.as_bool()) {
@@ -2103,6 +2123,18 @@ impl LiveState {
         }
         if let Some(or) = v.get("orders_rejected").and_then(|n| n.as_u64()) {
             self.orders_rejected = or as usize;
+        }
+        if let Some(oc) = v.get("orders_cancelled").and_then(|n| n.as_u64()) {
+            self.orders_cancelled = oc as usize;
+        }
+        if let Some(ot) = v.get("orders_today_count").and_then(|n| n.as_u64()) {
+            self.orders_today_count = Some(ot as usize);
+        }
+        if let Some(ft) = v.get("fills_today_count").and_then(|n| n.as_u64()) {
+            self.fills_today_count = Some(ft as usize);
+        }
+        if let Some(scope) = v.get("orders_session_scope").and_then(|s| s.as_str()) {
+            self.orders_session_scope = scope.to_string();
         }
 
         if let Some(strat) = v.get("strategy").and_then(|s| s.as_object()) {
@@ -5416,10 +5448,15 @@ pub fn project(state: &LiveState) -> LiveView {
         .iter()
         .filter(|o| {
             let s = o.status.to_ascii_uppercase();
-            s.contains("REJECT")
-                || s.contains("CANCEL")
-                || s.contains("EXPIRE")
-                || s.contains("DENIED")
+            s.contains("REJECT") || s.contains("DENIED")
+        })
+        .count();
+    let derived_cancelled = state
+        .orders
+        .iter()
+        .filter(|o| {
+            let s = o.status.to_ascii_uppercase();
+            s.contains("CANCEL") || s.contains("EXPIRE")
         })
         .count();
     let derived_pending = if let Some(open) = state.open_order_count {
@@ -5454,6 +5491,11 @@ pub fn project(state: &LiveState) -> LiveView {
     } else {
         derived_rejected
     };
+    let orders_cancelled = if state.orders_cancelled > 0 {
+        state.orders_cancelled
+    } else {
+        derived_cancelled
+    };
     let orders_pending = if state.orders_pending > 0 {
         state.orders_pending
     } else {
@@ -5462,10 +5504,26 @@ pub fn project(state: &LiveState) -> LiveView {
 
     let orders_sent = orders_submitted;
     let fills_count = orders_filled;
-    let orders_detail = format!(
+    let mut orders_detail = format!(
         "{} submitted · {} filled · {} rejected · {} pending",
         orders_submitted, orders_filled, orders_rejected, orders_pending,
     );
+    if orders_cancelled > 0 {
+        orders_detail.push_str(&format!(" · {} cancelled", orders_cancelled));
+    }
+    let orders_today_label = if let Some(today_orders) = state.orders_today_count {
+        if orders_sent > today_orders {
+            let today_fills = state.fills_today_count.unwrap_or(0);
+            format!(
+                "{} today ({} fills) · {} all-session ({} filled)",
+                today_orders, today_fills, orders_sent, fills_count
+            )
+        } else {
+            format!("{} sent ({} filled)", orders_sent, fills_count)
+        }
+    } else {
+        format!("{} sent ({} filled)", orders_sent, fills_count)
+    };
     // One wall-clock reading per projection: the engine uptime clock and the
     // running duration must agree and reset together — and both derive from
     // the backend's authoritative start epoch, never from render time.
@@ -5533,7 +5591,7 @@ pub fn project(state: &LiveState) -> LiveView {
             signals_today.to_string()
         },
         current_position: state.positions.len().to_string(),
-        orders_today: format!("{} sent ({} filled)", orders_sent, fills_count),
+        orders_today: orders_today_label,
         orders_detail,
         strategy_logic: state
             .strategy_facts
@@ -10089,5 +10147,47 @@ mod tests {
 
         st.unreconciled_commands.clear();
         assert!(st.start_clickable());
+    }
+
+    #[test]
+    fn daily_auto_start_debounce_and_cancelled_vs_rejected_orders_p5_p10() {
+        let mut st = LiveState::default();
+        st.host_mode = true;
+        st.toggle_daily_auto_start();
+        st.toggle_daily_auto_start();
+        st.toggle_daily_auto_start();
+        assert_eq!(
+            st.host_actions.len(),
+            1,
+            "Rapid auto-toggle presses while inflight must emit at most one command"
+        );
+
+        let snap = serde_json::json!({
+            "today_session_date": "2026-12-16",
+            "daily_auto_start": {"preference_enabled": true, "state": "blocked"},
+            "orders_submitted": 41,
+            "orders_filled": 31,
+            "orders_rejected": 3,
+            "orders_cancelled": 7,
+            "orders_pending": 0,
+            "orders_today_count": 0,
+            "fills_today_count": 0,
+            "orders_session_scope": "All sessions (cumulative)"
+        });
+        st.apply_snapshot(&snap);
+        assert_eq!(st.daily_auto_status, 3);
+        let view = project(&st);
+        assert_eq!(
+            view.active_strat.orders_today,
+            "0 today (0 fills) · 41 all-session (31 filled)"
+        );
+        assert_eq!(
+            view.active_strat.orders_detail,
+            "41 submitted · 31 filled · 3 rejected · 0 pending · 7 cancelled"
+        );
+
+        // Snapshot confirmed -> debounce cleared, next toggle sends cleanly.
+        st.toggle_daily_auto_start();
+        assert_eq!(st.host_actions.len(), 2);
     }
 }

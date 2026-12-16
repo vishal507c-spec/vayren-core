@@ -339,6 +339,7 @@ def fetch_and_validate_session_candles(
     fail_fast: bool = True,
     security_category: str | None = None,
     provider: str = "FYERS",
+    buffer_db_path: Path | str | None = None,
 ) -> tuple[tuple[Bar, ...], HistoricalRecoveryReport]:
     """Fetch and validate completed session candles from the broker Historical API.
 
@@ -434,7 +435,11 @@ def fetch_and_validate_session_candles(
             required_base_stamps.append(_format_stamp(cur))
             cur += timedelta(seconds=BASE_STORE_SECONDS)
 
-    # Fast local 15m cache check: only read from an unambiguous VERIFIED_15M store.
+    # Fast local 15m cache check: read unambiguous VERIFIED_15M local store,
+    # then check EC2/local candle_buffer.db before hitting broker REST.
+    local_map: dict[str, tuple[float, float, float, float, int]] = {}
+    local_only_count = 0
+    buffer_contributed = 0
     if data_dir is not None and required_base_stamps:
         try:
             if detect_symbol_ambiguity(data_dir, symbol) is None:
@@ -448,7 +453,6 @@ def fetch_and_validate_session_candles(
                             f"FROM ohlcv WHERE candle_time IN ({placeholders})"
                         )
                         rows = con.execute(query, tuple(required_base_stamps)).fetchall()
-                        local_map: dict[str, tuple[float, float, float, float, int]] = {}
                         for r in rows:
                             if len(r) < 6 or any(isinstance(x, bool) for x in r[1:6]):
                                 continue
@@ -482,32 +486,102 @@ def fetch_and_validate_session_candles(
                             ):
                                 continue
                             local_map[str(r[0])] = (lo_o, lo_h, lo_l, lo_c, int(lo_v_num))
-                        if all(st in local_map for st in required_base_stamps):
-                            cached_bars = _derive_session_bars(
-                                symbol,
-                                timeframe,
-                                tf_sec,
-                                expected,
-                                local_map,
-                                source="local_store",
-                            )
-                            report = HistoricalRecoveryReport(
-                                symbol=symbol,
-                                status="SUCCESS",
-                                expected_candles_count=len(expected_stamps),
-                                recovered_candles_count=len(cached_bars),
-                                bars=cached_bars,
-                                missing_intervals=(),
-                                detail=(
-                                    f"Recovered {len(cached_bars)} {timeframe} candles "
-                                    "from 15m local store"
-                                ),
-                            )
-                            return cached_bars, report
+                        local_only_count = len(local_map)
                     finally:
                         con.close()
         except Exception as loc_exc:
             logger.debug("Local candle pre-check failed for %s: %s", symbol, loc_exc)
+
+    buf_db = (
+        Path(buffer_db_path)
+        if buffer_db_path is not None
+        else (
+            Path(data_dir) / "candle_buffer" / "candle_buffer.db" if data_dir is not None else None
+        )
+    )
+    if buf_db is not None and buf_db.is_file() and required_base_stamps:
+        missing_for_buf = [st for st in required_base_stamps if st not in local_map]
+        if missing_for_buf:
+            try:
+                con_b = sqlite3.connect(f"file:{buf_db}?mode=ro", uri=True, timeout=5.0)
+                try:
+                    ph_b = ",".join("?" for _ in missing_for_buf)
+                    q_buf = (
+                        "SELECT candle_time, open, high, low, close, volume "
+                        "FROM candle_buffer "
+                        "WHERE symbol = ? AND source IN ('fyers', 'fyers_ws') "
+                        f"AND candle_time IN ({ph_b})"
+                    )
+                    rows_b = con_b.execute(q_buf, [store_key, *missing_for_buf]).fetchall()
+                    for r in rows_b:
+                        if len(r) < 6 or any(isinstance(x, bool) for x in r[1:6]):
+                            continue
+                        try:
+                            bo, bh, bl, bc = float(r[1]), float(r[2]), float(r[3]), float(r[4])
+                            bv_num = float(r[5])
+                        except (TypeError, ValueError):
+                            continue
+                        if not (
+                            math.isfinite(bo)
+                            and math.isfinite(bh)
+                            and math.isfinite(bl)
+                            and math.isfinite(bc)
+                            and math.isfinite(bv_num)
+                        ):
+                            continue
+                        if (
+                            bo <= 0
+                            or bh <= 0
+                            or bl <= 0
+                            or bc <= 0
+                            or bv_num < 0
+                            or bv_num != int(bv_num)
+                            or bh < max(bo, bc, bl)
+                            or bl > min(bo, bc, bh)
+                        ):
+                            continue
+                        st_b = str(r[0])
+                        if st_b not in local_map:
+                            local_map[st_b] = (bo, bh, bl, bc, int(bv_num))
+                            buffer_contributed += 1
+                finally:
+                    con_b.close()
+            except Exception as buf_exc:
+                logger.debug("Candle buffer pre-check skipped for %s: %s", symbol, buf_exc)
+
+    if required_base_stamps and all(st in local_map for st in required_base_stamps):
+        src_label = (
+            "candle_buffer" if buffer_contributed > 0 and local_only_count == 0 else "local_store"
+        )
+        cached_bars = _derive_session_bars(
+            symbol,
+            timeframe,
+            tf_sec,
+            expected,
+            local_map,
+            source=src_label,
+        )
+        if data_dir is not None and buffer_contributed > 0:
+            try:
+                buf_rows = []
+                for stamp in sorted(local_map):
+                    bo, bh, bl, bc, bv = local_map[stamp]
+                    dt_val = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=VENUE_TZ)
+                    buf_rows.append((int(dt_val.timestamp()), bo, bh, bl, bc, bv))
+                write_candles(data_dir, store_key, buf_rows, interval=BASE_STORE_INTERVAL)
+            except Exception as exc:
+                logger.debug("Optional buffer->local persist skipped for %s: %s", symbol, exc)
+        detail_label = "EC2 candle_buffer" if buffer_contributed > 0 else "15m local store"
+        report = HistoricalRecoveryReport(
+            symbol=symbol,
+            status="SUCCESS",
+            expected_candles_count=len(expected_stamps),
+            recovered_candles_count=len(cached_bars),
+            bars=cached_bars,
+            missing_intervals=(),
+            detail=f"Recovered {len(cached_bars)} {timeframe} candles from {detail_label}",
+        )
+        return cached_bars, report
 
     if adapter is None or not hasattr(adapter, "history"):
         err = f"Broker adapter has no historical data capability for {symbol}"
@@ -523,9 +597,15 @@ def fetch_and_validate_session_candles(
             detail=err,
         )
 
-    # Always fetch 15m base resolution ("15") from broker and derive target timeframe in memory.
+    # Always fetch 15m base resolution ("15") for ONLY truly missing slots.
     base_resolution = RESOLUTION_BY_TIMEFRAME[BASE_STORE_INTERVAL]
-    start_dt = expected[0][0]
+    missing_req_stamps = [st for st in required_base_stamps if st not in local_map]
+    if missing_req_stamps:
+        start_dt = datetime.strptime(min(missing_req_stamps), "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=VENUE_TZ
+        )
+    else:
+        start_dt = expected[0][0]
     end_bound_dt = max(win_end for _ws, win_end in expected)
     start_epoch = int(start_dt.timestamp())
     now_epoch = int(now.timestamp())
@@ -554,8 +634,8 @@ def fetch_and_validate_session_candles(
             detail=err,
         )
 
-    # Parse and filter 15m base rows (never accept forming 15m bar or excluded day)
-    by_stamp: dict[str, tuple[float, float, float, float, int]] = {}
+    # Parse and filter 15m base rows (merge on top of local/buffer hits; never accept forming bars).
+    by_stamp: dict[str, tuple[float, float, float, float, int]] = dict(local_map)
 
     for row in raw_rows if isinstance(raw_rows, (list, tuple)) else []:
         if not isinstance(row, (list, tuple)) or len(row) < 6:

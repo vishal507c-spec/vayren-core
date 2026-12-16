@@ -334,15 +334,16 @@ def build_collector_service(
     *,
     backfill_lookback_days: int = DEFAULT_BACKFILL_DAYS,
     configure_keyring: bool = True,
+    enable_direct_backfill: bool = False,
 ) -> CandleCollectorSyncService:
-    """Create a configured sync service bound to EC2's buffer + history proxy."""
+    """Create a sync service bound to EC2 buffer (zero PC FYERS backfill by default)."""
     if configure_keyring:
         configure_remote_env_from_keyring()
-    history_adapter = RemoteBrokerHistoryAdapter()
+    direct_fn = RemoteBrokerHistoryAdapter().fetch_candles if enable_direct_backfill else None
     return CandleCollectorSyncService(
         data_dir,
         buffer_client=RemoteCandleBufferClient(),
-        direct_history_fn=history_adapter.fetch_candles,
+        direct_history_fn=direct_fn,
         backfill_lookback_days=backfill_lookback_days,
     )
 
@@ -453,6 +454,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--interval", type=float, default=DEFAULT_POLL_INTERVAL_SECONDS)
     parser.add_argument("--backfill-days", type=int, default=DEFAULT_BACKFILL_DAYS)
     parser.add_argument("--task-name", default=DEFAULT_TASK_NAME)
+    parser.add_argument(
+        "--legacy-standalone",
+        action="store_true",
+        help="Explicit rollback flag required to run or install deprecated standalone collector",
+    )
 
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--once", action="store_true", help="Run one sync cycle and exit")
@@ -500,7 +506,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         return 0
+    allow_legacy = bool(
+        getattr(args, "legacy_standalone", False)
+        or os.environ.get("VAYREN_ALLOW_LEGACY_COLLECTOR", "").strip() == "1"
+    )
     if args.install_task:
+        if not allow_legacy:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "retired": True,
+                        "error": (
+                            "Standalone PC collector task is retired; EC2 gateway owns continuous "
+                            "15m collection and desktop app syncs deltas while open."
+                        ),
+                    },
+                    indent=2,
+                )
+            )
+            return 1
         res = register_windows_task(
             task_name=args.task_name,
             data_dir=data_dir,
@@ -533,6 +558,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0
     if args.daemon:
+        if not allow_legacy:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "retired": True,
+                        "error": (
+                            "Standalone PC collector daemon is retired; use desktop app sync "
+                            "(or pass --legacy-standalone only for documented rollback)."
+                        ),
+                    },
+                    indent=2,
+                )
+            )
+            return 1
         try:
             return run_collector_daemon(
                 data_dir,
