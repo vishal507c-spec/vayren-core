@@ -586,7 +586,8 @@ def test_large_selection_coverage_is_bounded_and_labelled(tmp_path: Path) -> Non
     first_ms = (time.monotonic() - started) * 1000.0
     assert len(snap["selected"]) == 1000
     assert snap["plan"]["range"] == snap["requested_range"]
-    assert "sample: first 8 of 20 DBs" in snap["local_coverage"]
+    assert "min–max across 1000 symbols" in snap["local_coverage"]
+    assert len(snap["symbol_rows"]) == 1000
     assert "Broker availability unknown" in snap["downloadable_from_broker"]
     assert "Broker availability unknown" in snap["unavailable_from_broker"]
     assert first_ms < 2000.0, f"large selection snapshot took {first_ms:.0f}ms"
@@ -2950,3 +2951,346 @@ def test_excluded_holidays_weekends_and_open_candles_never_saved(
     assert len(stamps) == 8
     assert stamps[0] == "2026-12-04 09:15:00"
     assert stamps[-1] == "2026-12-04 11:00:00"
+
+
+def test_all_stocks_500_scan_speed_and_coverage_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Selecting 500 stocks computes snapshot + per-symbol availability quickly without freeze."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    syms = [f"SYM{i:04d}" for i in range(500)]
+    # Seed 50 real SQLite DBs directly via standard engine schema
+    for s in syms[:50]:
+        db_file = tmp_path / f"{s}.db"
+        with sqlite3.connect(db_file) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ohlcv ("
+                "candle_time TEXT PRIMARY KEY, open REAL, high REAL, "
+                "low REAL, close REAL, volume REAL)"
+            )
+            conn.execute(
+                "INSERT INTO ohlcv VALUES (?, ?, ?, ?, ?, ?)",
+                ("2026-12-04 09:15:00", 100.0, 101.0, 99.0, 100.5, 1000.0),
+            )
+            conn.commit()
+
+    class _Adapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": i + 1} for i, s in enumerate(symbols)]
+
+        def fetch_candles(self, *_args: Any) -> list[dict[str, Any]]:
+            return []
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _Adapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(syms)
+    svc.handle_wire("dl:day:from:2026:12:4")
+    svc.handle_wire("dl:day:to:2026:12:4")
+
+    t0 = time.perf_counter()
+    svc.handle_wire("dl:stock-mode:all")
+    snap = svc.snapshot()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert snap["stock_mode"] == "all"
+    assert len(snap["selected"]) == 500
+    assert len(snap["symbol_rows"]) == 500
+    assert elapsed_ms < 2500.0, f"500-stock snapshot too slow: {elapsed_ms:.1f}ms"
+    first_row = snap["symbol_rows"][0]
+    assert first_row["symbol"] == "SYM0000"
+    assert first_row["available_from"] != ""
+    assert first_row["available_to"] != ""
+    assert first_row["action_label"] != ""
+
+
+def test_pause_resume_and_app_restart_checkpoint_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pause preserves DB progress; restart detects checkpoint and resumes without duplicates."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    first_paused = threading.Event()
+    calls: dict[str, int] = {}
+
+    class _SlowResumeAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": i + 10} for i, s in enumerate(symbols)]
+
+        def fetch_candles(
+            self, sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            calls[sym] = calls.get(sym, 0) + 1
+            if sym == "PAUSCO2" and not first_paused.is_set():
+                first_paused.set()
+                time.sleep(0.05)
+            return _build_complete_candles(start, end, now_ist=datetime(2026, 12, 4, 16, 0))
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _SlowResumeAdapter()
+
+    mgr = _Mgr(broker_id="fyers")
+    svc1 = HistoricalDownloadService(str(tmp_path), mgr)
+    svc1.refresh_universe(["PAUSCO1", "PAUSCO2", "PAUSCO3"])
+    svc1.handle_wire("dl:stock-mode:all")
+    svc1.handle_wire("dl:day:from:2026:12:4")
+    svc1.handle_wire("dl:day:to:2026:12:4")
+
+    prog1: list[dict[str, Any]] = []
+    svc1.set_progress_emitter(prog1.append)
+    assert svc1.start()["ok"] is True
+    assert first_paused.wait(timeout=5.0)
+    svc1.pause()
+    _wait_done(prog1)
+    paused_snap = svc1.snapshot()
+    assert paused_snap["run_state"] == "PAUSED"
+    assert paused_snap["can_resume"] is True
+    assert paused_snap["has_resumable_checkpoint"] is True
+    assert (tmp_path / "PAUSCO1.db").exists()
+
+    # Simulate clean app restart with a fresh service instance on the same directory
+    svc2 = HistoricalDownloadService(str(tmp_path), mgr)
+    svc2.refresh_universe(["PAUSCO1", "PAUSCO2", "PAUSCO3"])
+    boot_snap = svc2.snapshot()
+    assert boot_snap["has_resumable_checkpoint"] is True
+    assert boot_snap["can_resume"] is True
+
+    prog2: list[dict[str, Any]] = []
+    svc2.set_progress_emitter(prog2.append)
+    resumed = svc2.resume()
+    assert resumed["ok"] is True
+    _wait_done(prog2)
+    done_snap = svc2.snapshot()
+    assert done_snap["run_state"] == "COMPLETED"
+    assert done_snap["verified_count"] == 3
+    assert done_snap["last_successful_update"] != "Never"
+
+    for sym in ("PAUSCO1", "PAUSCO2", "PAUSCO3"):
+        with sqlite3.connect(tmp_path / f"{sym}.db") as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
+        assert cnt == 25, f"{sym} expected 25 unique candles, got {cnt}"
+
+
+def test_network_failure_rate_limit_empty_response_and_retry_failed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Transient network failure never reports 100% success; Retry Failed recovers DB."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    fail_mode = {"FAILCO": "timeout", "EMPTYCO": "empty"}
+
+    class _FlakyAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": i + 20} for i, s in enumerate(symbols)]
+
+        def fetch_candles(
+            self, sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            mode = fail_mode.get(sym, "ok")
+            if mode == "timeout":
+                raise TimeoutError("429 Too Many Requests: transient socket timeout")
+            if mode == "empty":
+                return []
+            return _build_complete_candles(start, end, now_ist=datetime(2026, 12, 4, 16, 0))
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _FlakyAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["OKCO", "FAILCO", "EMPTYCO"])
+    svc.handle_wire("dl:stock-mode:all")
+    svc.handle_wire("dl:day:from:2026:12:4")
+    svc.handle_wire("dl:day:to:2026:12:4")
+
+    prog1: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog1.append)
+    assert svc.start()["ok"] is True
+    _wait_done(prog1)
+    part = svc.snapshot()
+    assert part["run_state"] != "COMPLETED"
+    assert part["failed_count"] >= 1
+    assert part["can_retry_failed"] is True
+    assert part["verified_count"] == 1
+
+    # Heal broker and retry ONLY failed symbols
+    fail_mode["FAILCO"] = "ok"
+    fail_mode["EMPTYCO"] = "ok"
+    prog2: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog2.append)
+    assert svc.handle_wire("dl:retry-failed")["ok"] is True
+    _wait_done(prog2)
+    healed = svc.snapshot()
+    assert healed["run_state"] == "COMPLETED"
+    assert healed["verified_count"] == 3
+    assert healed["failed_count"] == 0
+    for sym in ("OKCO", "FAILCO", "EMPTYCO"):
+        with sqlite3.connect(tmp_path / f"{sym}.db") as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
+        assert cnt == 25
+
+
+def test_verify_data_modes_quick_5y_and_single_symbol_action(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify Data, 5Y quick range, Missing/Full modes, and single symbol work accurately."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
+    fetches: list[str] = []
+
+    class _CountingAdapter:
+        def resolve_nse_symbols(self, symbols: list[str]) -> list[dict[str, Any]]:
+            return [{"tradingsymbol": s, "instrument_token": i + 30} for i, s in enumerate(symbols)]
+
+        def fetch_candles(
+            self, sym: str, _iv: str, start: datetime, end: datetime
+        ) -> list[dict[str, Any]]:
+            fetches.append(sym)
+            return _build_complete_candles(start, end, now_ist=datetime(2026, 12, 4, 16, 0))
+
+    class _Mgr(_Manager):
+        def read_only_adapter(self, _broker_id: str) -> Any:
+            return _CountingAdapter()
+
+    svc = HistoricalDownloadService(str(tmp_path), _Mgr(broker_id="fyers"))
+    svc.refresh_universe(["SOLO1", "SOLO2"])
+
+    # Quick 5Y sets 1825-day span cleanly
+    assert svc.handle_wire("dl:quick:5Y")["ok"] is True
+    q_snap = svc.snapshot()
+    assert q_snap["from_display"] != ""
+    svc.handle_wire("dl:day:from:2026:12:4")
+    svc.handle_wire("dl:day:to:2026:12:4")
+
+    # Single symbol action downloads only SOLO1 without fetching SOLO2
+    prog1: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog1.append)
+    gen_before = svc.db_generation()
+    assert svc.handle_wire("dl:symbol-action:SOLO1")["ok"] is True
+    _wait_done(prog1)
+    done1 = svc.snapshot()
+    assert done1["run_state"] == "COMPLETED"
+    assert svc.db_generation() > gen_before
+    assert "SOLO2" not in fetches
+
+    # Verify Data on ["SOLO1", "SOLO2"] marks SOLO1 Verified and SOLO2 Partial/Missing cleanly
+    svc.handle_wire("dl:stock-mode:all")
+    assert svc.handle_wire("dl:verify")["ok"] is True
+    v_snap = svc.snapshot()
+    assert v_snap["verified_count"] == 1
+    rows_by_sym = {r["symbol"]: r for r in v_snap["symbol_rows"]}
+    assert rows_by_sym["SOLO1"]["status"] == "Verified"
+    assert rows_by_sym["SOLO2"]["status"] != "Verified"
+
+    # Missing mode skips verified SOLO1 and downloads only SOLO2
+    fetches.clear()
+    svc.handle_wire("dl:mode:missing")
+    prog2: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog2.append)
+    assert svc.start()["ok"] is True
+    _wait_done(prog2)
+    assert fetches == ["SOLO2"]
+
+    # Full mode re-scans/fetches full history cleanly
+    fetches.clear()
+    svc.handle_wire("dl:mode:full")
+    assert svc.snapshot()["download_mode"] == "full"
+    prog3: list[dict[str, Any]] = []
+    svc.set_progress_emitter(prog3.append)
+    assert svc.start()["ok"] is True
+    _wait_done(prog3)
+    assert "SOLO1" in fetches and "SOLO2" in fetches
+
+
+def test_universal_stock_source_separation_and_live_collector_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """NSE Symbols, VAYREN Symbols, and Strategies stay isolated with zero leaks."""
+    _patch_fast_engine(monkeypatch, tmp_path)
+    collector_file = tmp_path / "live" / "candle_collector_selection.json"
+    collector_file.parent.mkdir(parents=True, exist_ok=True)
+    collector_before = '{"source":"ec2-ack","symbols":["LIVE_ONLY_KEEP"]}'
+    collector_file.write_text(collector_before, encoding="utf-8")
+
+    # Seed NSE Master with 5 symbols independently of VAYREN and Strategies.
+    svc = HistoricalDownloadService(str(tmp_path), _Manager(broker_id="fyers"))
+    svc.refresh_universe(["NSE1", "NSE2", "NSE3", "NSE4", "NSE5"])
+    svc.sync_watchlists(
+        None,
+        [
+            {"name": "VAYREN Symbols", "kind": "vayren", "symbols": ["VAY1", "VAY2"]},
+            {"name": "OBR C1C4", "kind": "strategy", "symbols": ["STR1", "STR2", "STR3"]},
+            {"name": "OBR", "kind": "strategy", "symbols": []},
+        ],
+    )
+
+    s_nse = svc.snapshot()
+    assert s_nse["watchlist_name"] == "NSE Symbols"
+    assert s_nse["total_available"] == 5
+    assert [o["id"] for o in s_nse["source_options"]] == [
+        "NSE Symbols",
+        "VAYREN Symbols",
+        "__strategies_header__",
+        "OBR C1C4",
+        "OBR",
+    ]
+    assert s_nse["source_options"][2]["is_header"] is True
+    assert s_nse["source_options"][0]["count_text"] == "(5)"
+    assert s_nse["source_options"][1]["count_text"] == "(2)"
+    assert s_nse["source_options"][3]["count_text"] == "(3)"
+    assert s_nse["source_options"][4]["count_text"] == "(0)"
+
+    # Selecting divider header is cleanly rejected.
+    assert svc.handle_wire("dl:watchlist:__strategies_header__")["ok"] is False
+
+    # Switch to Strategy OBR C1C4 -> total_available must equal 3 (never 5).
+    assert svc.handle_wire("dl:watchlist:OBR C1C4")["ok"] is True
+    s_strat = svc.snapshot()
+    assert s_strat["watchlist_name"] == "OBR C1C4"
+    assert s_strat["total_available"] == 3
+    assert s_strat["universe"] == ["STR1", "STR2", "STR3"]
+    assert s_strat["selected"] == []
+
+    # Clicking All Stocks selects ONLY the active strategy's 3 symbols.
+    assert svc.handle_wire("dl:stock-mode:all")["ok"] is True
+    s_strat_all = svc.snapshot()
+    assert s_strat_all["watchlist_name"] == "OBR C1C4"
+    assert s_strat_all["selected"] == ["STR1", "STR2", "STR3"]
+
+    # Switch to Empty Strategy OBR -> strict 0 stocks, never falls back.
+    assert svc.handle_wire("dl:watchlist:OBR")["ok"] is True
+    s_empty = svc.snapshot()
+    assert s_empty["watchlist_name"] == "OBR"
+    assert s_empty["universe"] == []
+    assert s_empty["total_available"] == 0
+    assert s_empty["selected"] == []
+    assert s_empty["can_verify"] is False
+    assert svc.handle_wire("dl:download")["ok"] is False
+    assert svc.handle_wire("dl:verify")["ok"] is False
+
+    # Switch to VAYREN Symbols, select 1 symbol, restart, check collector isolation.
+    assert svc.handle_wire("dl:watchlist:VAYREN Symbols")["ok"] is True
+    assert svc.handle_wire("dl:select:VAY2")["ok"] is True
+    s_vay = svc.snapshot()
+    assert s_vay["total_available"] == 2
+    assert s_vay["selected"] == ["VAY2"]
+    assert collector_file.read_text(encoding="utf-8") == collector_before
+
+    svc2 = HistoricalDownloadService(str(tmp_path), _Manager(broker_id="fyers"))
+    svc2.refresh_universe(["NSE1", "NSE2", "NSE3", "NSE4", "NSE5"])
+    svc2.sync_watchlists(
+        None,
+        [
+            {"name": "VAYREN Symbols", "kind": "vayren", "symbols": ["VAY1", "VAY2"]},
+            {"name": "OBR C1C4", "kind": "strategy", "symbols": ["STR1", "STR2", "STR3"]},
+            {"name": "OBR", "kind": "strategy", "symbols": []},
+        ],
+    )
+    restored = svc2.snapshot()
+    assert restored["watchlist_name"] == "VAYREN Symbols"
+    assert restored["selected"] == ["VAY2"]
+    assert collector_file.read_text(encoding="utf-8") == collector_before

@@ -7,7 +7,7 @@
 import { VayrenPalette, VayrenDesign } from "palette.slint";
 import { VBadge, VButton } from "components.slint";
 import { StrategyLabScreen, LabHeader, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabPoint, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow, LabPreset, RankWindow } from "lab.slint";
-import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketTradeContext, MarketRecoveryStage, MarketRecoveryHealth, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow } from "market.slint";
+import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketTradeContext, MarketRecoveryStage, MarketRecoveryHealth, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow, DlSourceItem } from "market.slint";
 import { ResearchScreen, ResearchMetric, ResearchSignalRow, ResearchTradeRow, ResearchRobustRow, ResearchKv, ResearchCompareRow, ResearchStrategyRow, ResearchExperimentRow, ResearchField, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchKvGroup } from "research.slint";
 import { PortfolioKpi, PortfolioGate, PortfolioPosition, PortfolioAlloc, PortfolioOrder, PortfolioFill, PortfolioRisk } from "portfolio.slint";
 import { LiveScreen, LiveBar, LiveSetup, LiveMarket, LiveSymbolRow, LiveGate, LiveKv, LiveStat, LivePosition, LiveOrder, LiveFill, LiveEventRow, LiveTiers, LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveEligibility, LiveEligibilityRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway } from "live.slint";
@@ -277,14 +277,27 @@ export component AppWindow inherits Window {
     callback market-dl-toggle-symbol(string);
     callback market-dl-select-all();
     callback market-dl-clear-all();
+    callback market-dl-select-filtered();
+    callback market-dl-toggle-show-selected-only();
+    callback market-dl-toggle-sort-alpha();
+    callback market-dl-focus-move(int);
+    callback market-dl-toggle-focused();
     callback market-dl-filter-changed(string);
     callback market-dl-open-cal(string);
     callback market-dl-close-cal();
+    callback market-dl-cal-prev-year();
     callback market-dl-cal-prev();
     callback market-dl-cal-next();
+    callback market-dl-cal-next-year();
     callback market-dl-pick-day(int);
     callback market-dl-quick(string);
     callback market-dl-download();
+    callback market-dl-pause();
+    callback market-dl-resume();
+    callback market-dl-verify();
+    callback market-dl-mode(string);
+    callback market-dl-stock-mode-picked(string);
+    callback market-dl-symbol-action(string);
     callback market-dl-coverage();
     callback market-dl-cancel();
     callback market-dl-retry();
@@ -579,10 +592,14 @@ export component AppWindow inherits Window {
     in-out property <string> market-dl-cal-title: "";
     in-out property <[DlCalDay]> market-dl-cal-days;
     in-out property <[string]> market-dl-weekdays;
-    in-out property <string> market-dl-watchlist-name: "All Symbols";
+    in-out property <string> market-dl-watchlist-name: "NSE Symbols";
     in-out property <[string]> market-dl-watchlists;
     in-out property <int> market-dl-watchlist-index: 0;
     in-out property <string> market-dl-watchlist-label: "";
+    in-out property <[DlSourceItem]> market-dl-source-options;
+    in-out property <string> market-dl-active-source-display: "NSE Symbols";
+    in-out property <string> market-dl-active-source-kind: "nse";
+    in-out property <bool> market-dl-universe-loading: false;
     in-out property <string> market-dl-symbols-summary: "";
     in-out property <string> market-dl-requested-range: "";
     in-out property <string> market-dl-local-coverage: "";
@@ -594,6 +611,30 @@ export component AppWindow inherits Window {
     in-out property <string> market-dl-remaining-symbols: "";
     in-out property <string> market-dl-missing-symbols-text: "";
     in-out property <string> market-dl-symbols-completed-text: "";
+    in-out property <string> market-dl-download-mode: "missing";
+    in-out property <string> market-dl-stock-mode: "custom";
+    in-out property <bool> market-dl-broker-connected: false;
+    in-out property <string> market-dl-broker-label: "Broker disconnected";
+    in-out property <string> market-dl-last-successful-update: "Never";
+    in-out property <int> market-dl-requested-count: 0;
+    in-out property <int> market-dl-downloaded-rows: 0;
+    in-out property <int> market-dl-saved-rows-count: 0;
+    in-out property <int> market-dl-verified-count: 0;
+    in-out property <int> market-dl-remaining-count: 0;
+    in-out property <int> market-dl-failed-count: 0;
+    in-out property <string> market-dl-eta-text: "";
+    in-out property <bool> market-dl-can-pause: false;
+    in-out property <bool> market-dl-can-resume: false;
+    in-out property <bool> market-dl-can-verify: true;
+    in-out property <bool> market-dl-has-resumable-checkpoint: false;
+    in-out property <string> market-dl-counters-summary: "";
+    in-out property <string> market-dl-total-available-text: "\u{2014}";
+    in-out property <string> market-dl-selected-count-text: "0";
+    in-out property <string> market-dl-showing-count-text: "0";
+    in-out property <bool> market-dl-show-selected-only: false;
+    in-out property <bool> market-dl-sort-asc: true;
+    in-out property <int> market-dl-focused-index: -1;
+    in-out property <string> market-dl-start-disabled-reason: "";
     in-out property <MarketRecoveryHealth> market-recovery-health;
 
     // Chart viewport zoom (Rust-owned state; Slint only renders + reports
@@ -1062,6 +1103,34 @@ export component AppWindow inherits Window {
                     dl-remaining-symbols: root.market-dl-remaining-symbols;
                     dl-missing-symbols-text: root.market-dl-missing-symbols-text;
                     dl-symbols-completed-text: root.market-dl-symbols-completed-text;
+                    dl-download-mode: root.market-dl-download-mode;
+                    dl-stock-mode: root.market-dl-stock-mode;
+                    dl-broker-connected: root.market-dl-broker-connected;
+                    dl-broker-label: root.market-dl-broker-label;
+                    dl-last-successful-update: root.market-dl-last-successful-update;
+                    dl-requested-count: root.market-dl-requested-count;
+                    dl-downloaded-rows: root.market-dl-downloaded-rows;
+                    dl-saved-rows-count: root.market-dl-saved-rows-count;
+                    dl-verified-count: root.market-dl-verified-count;
+                    dl-remaining-count: root.market-dl-remaining-count;
+                    dl-failed-count: root.market-dl-failed-count;
+                    dl-eta-text: root.market-dl-eta-text;
+                    dl-can-pause: root.market-dl-can-pause;
+                    dl-can-resume: root.market-dl-can-resume;
+                    dl-can-verify: root.market-dl-can-verify;
+                    dl-has-resumable-checkpoint: root.market-dl-has-resumable-checkpoint;
+                    dl-counters-summary: root.market-dl-counters-summary;
+                    dl-total-available-text: root.market-dl-total-available-text;
+                    dl-selected-count-text: root.market-dl-selected-count-text;
+                    dl-showing-count-text: root.market-dl-showing-count-text;
+                    dl-show-selected-only: root.market-dl-show-selected-only;
+                    dl-sort-asc: root.market-dl-sort-asc;
+                    dl-focused-index: root.market-dl-focused-index;
+                    dl-start-disabled-reason: root.market-dl-start-disabled-reason;
+                    dl-source-options: root.market-dl-source-options;
+                    dl-active-source-display: root.market-dl-active-source-display;
+                    dl-active-source-kind: root.market-dl-active-source-kind;
+                    dl-universe-loading: root.market-dl-universe-loading;
                     wide: root.width >= 1180px;
                     medium: root.width >= 820px;
                     panel-toggle() => { root.market-panel-toggle(); }
@@ -1133,14 +1202,27 @@ export component AppWindow inherits Window {
                     dl-toggle-symbol(s) => { root.market-dl-toggle-symbol(s); }
                     dl-select-all() => { root.market-dl-select-all(); }
                     dl-clear-all() => { root.market-dl-clear-all(); }
+                    dl-select-filtered() => { root.market-dl-select-filtered(); }
+                    dl-toggle-show-selected-only() => { root.market-dl-toggle-show-selected-only(); }
+                    dl-toggle-sort-alpha() => { root.market-dl-toggle-sort-alpha(); }
+                    dl-focus-move(d) => { root.market-dl-focus-move(d); }
+                    dl-toggle-focused() => { root.market-dl-toggle-focused(); }
                     dl-filter-changed(s) => { root.market-dl-filter-changed(s); }
                     dl-open-cal(s) => { root.market-dl-open-cal(s); }
                     dl-close-cal() => { root.market-dl-close-cal(); }
+                    dl-cal-prev-year() => { root.market-dl-cal-prev-year(); }
                     dl-cal-prev() => { root.market-dl-cal-prev(); }
                     dl-cal-next() => { root.market-dl-cal-next(); }
+                    dl-cal-next-year() => { root.market-dl-cal-next-year(); }
                     dl-pick-day(d) => { root.market-dl-pick-day(d); }
                     dl-quick(s) => { root.market-dl-quick(s); }
                     dl-download() => { root.market-dl-download(); }
+                    dl-pause() => { root.market-dl-pause(); }
+                    dl-resume() => { root.market-dl-resume(); }
+                    dl-verify() => { root.market-dl-verify(); }
+                    dl-mode(m) => { root.market-dl-mode(m); }
+                    dl-stock-mode-picked(s) => { root.market-dl-stock-mode-picked(s); }
+                    dl-symbol-action(s) => { root.market-dl-symbol-action(s); }
                     dl-coverage() => { root.market-dl-coverage(); }
                     dl-cancel() => { root.market-dl-cancel(); }
                     dl-retry() => { root.market-dl-retry(); }

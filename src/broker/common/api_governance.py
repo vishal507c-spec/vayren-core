@@ -10,7 +10,10 @@ adapter. No second broker layer is introduced.
 
 Behavior kept from the reference:
 
-* token bucket rate ``2.5``/s with capacity ``3``;
+* transaction bucket rate ``2.5``/s with capacity ``3`` (orders unchanged);
+* Data-API bucket paced by the configured FYERS plan budget (default
+  conservative Standard assumptions: 4/s, 40/min, 4,500/day) with priority
+  shedding — background history work yields before essentials;
 * call/error/latency/throttle/cache metrics;
 * circuit opens after ``5`` consecutive failures, probes after ``30`` s and
   closes after ``2`` consecutive successes;
@@ -38,11 +41,16 @@ Deliberate fail-closed deviations:
 
 from __future__ import annotations
 
+import contextlib
+import inspect
+import json
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, TypeVar
 
@@ -70,6 +78,114 @@ class CallClass(StrEnum):
     READ = "read"
     ENTRY = "entry"
     RISK_REDUCING = "risk_reducing"
+
+
+# Priority classes for account-level API budgeting (lower = more essential).
+# P0 essentials (reconciliation/protective reads), P1 session preparation,
+# P2 automatic collection, P3 missing-candle recovery, P4 manual historical
+# download, P5 background research. Background work is shed first when the
+# FYERS Data API budget runs low; essentials are never shed by budget alone.
+PRIORITY_ESSENTIAL = 0
+PRIORITY_SESSION_PREP = 1
+PRIORITY_COLLECTOR = 2
+PRIORITY_RECOVERY = 3
+PRIORITY_MANUAL_DOWNLOAD = 4
+PRIORITY_BACKGROUND = 5
+
+
+def fyers_data_budget() -> tuple[float, int, int]:
+    """Conservative FYERS Data-API budget (per-second, per-minute, per-day).
+
+    Defaults assume the unverified plan is FYERS Standard (officially
+    5/s, 50/min, 5,000/day) and stay below it. Operators with Prime can
+    raise the limits via environment without a code change.
+    """
+
+    def _pos(name: str, default: float) -> float:
+        try:
+            value = float(os.environ.get(name, "") or default)
+        except (TypeError, ValueError):
+            return float(default)
+        return value if value > 0 else float(default)
+
+    per_sec = _pos("VAYREN_FYERS_DATA_PER_SEC", 4.0)
+    per_min = int(_pos("VAYREN_FYERS_DATA_PER_MIN", 40))
+    per_day = int(_pos("VAYREN_FYERS_DATA_PER_DAY", 4500))
+    return per_sec, max(1, per_min), max(1, per_day)
+
+
+@contextlib.contextmanager
+def _usage_file_lock(path: str) -> Any:
+    """Exclusive advisory lock on ``<usage_path>.lock`` (stdlib only).
+
+    Serializes cross-process usage accounting on one host: every process
+    sharing the FYERS account increments the same persistent counters
+    atomically instead of each keeping a private, under-counted tally.
+    """
+    lock_path = f"{path}.lock"
+    with open(lock_path, "a+b") as fh:  # noqa: PTH123
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(Exception):
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def call_with_priority(func: Callable[..., Any], priority: int, *args: Any, **kwargs: Any) -> Any:
+    """Call ``func`` with ``priority=`` when its signature accepts it.
+
+    Provider adapters and test doubles vary; priority is an admission hint,
+    never a reason to break a caller. Signature inspection means a call is
+    never silently executed twice on a TypeError from inside the callee.
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts = "priority" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts:
+        return func(*args, priority=priority, **kwargs)
+    return func(*args, **kwargs)
+
+
+class ApiBudgetShedError(RuntimeError):
+    """Budget admission refused the call locally; nothing was sent to the venue."""
+
+    def __init__(
+        self,
+        method_name: str,
+        *,
+        priority: int,
+        category: str,
+        retry_after_s: float | None = None,
+    ) -> None:
+        super().__init__(
+            f"api budget shed — {method_name} not sent "
+            f"(priority={priority}, category={category}, budget exhausted)"
+        )
+        self.method_name = method_name
+        self.priority = priority
+        self.category = category
+        self.http_status = 429
+        self.retry_after_s = retry_after_s
 
 
 class CircuitOpenError(RuntimeError):
@@ -460,9 +576,37 @@ class APIGovernor:
     the shared bucket, so nothing here can be used to hammer the venue.
     """
 
-    def __init__(self, log: logging.Logger | None = None) -> None:
+    def __init__(
+        self,
+        log: logging.Logger | None = None,
+        usage_path: str | os.PathLike[str] | None = None,
+    ) -> None:
         self.metrics = APIMetricsCollector()
+        # Transaction/User-Info bucket (orders, positions): unchanged legacy
+        # pacing so order safety behaviour never regresses. `self.bucket`
+        # remains as the public alias existing callers/tests rely on.
         self.bucket = TokenBucket(rate=2.5, capacity=3)
+        self.txn_bucket = self.bucket
+        # FYERS Data-API bucket (history/quotes/depth): plan-aware pacing
+        # with hard per-minute and per-day caps below official limits.
+        per_sec, per_min, per_day = fyers_data_budget()
+        self.data_per_sec = per_sec
+        self.data_per_min = per_min
+        self.data_per_day = per_day
+        self.data_bucket = TokenBucket(rate=per_sec, capacity=max(1, int(per_sec)))
+        self._usage_path = (
+            str(usage_path)
+            if usage_path
+            else str(os.environ.get("VAYREN_API_USAGE_PATH", "") or "")
+        )
+        self._usage_lock = threading.Lock()
+        self._data_minute_start = 0.0
+        self._data_minute_count = 0
+        self._data_day = ""
+        self._data_day_count = 0
+        self._data_cooldown_until = 0.0
+        self._usage_since_save = 0
+        self._load_usage()
         self._log = log
         self.read_circuit = CircuitBreaker(
             failure_threshold=5,
@@ -483,6 +627,172 @@ class APIGovernor:
             max_entries=512,
             metrics=self.metrics,
         )
+
+    # -- FYERS Data-API budget accounting (per-minute / per-day caps) --
+
+    def _roll_data_windows(self, now_ts: float) -> None:
+        """Reset minute/day counters when their windows have rolled over."""
+        if now_ts - self._data_minute_start >= 60.0:
+            self._data_minute_start = now_ts
+            self._data_minute_count = 0
+        today = datetime.now(UTC).date().isoformat()
+        if today != self._data_day:
+            self._data_day = today
+            self._data_day_count = 0
+
+    def _load_usage(self) -> None:
+        if not self._usage_path:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            with open(self._usage_path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if (
+                isinstance(raw, dict)
+                and str(raw.get("day") or "") == datetime.now(UTC).date().isoformat()
+            ):
+                self._data_day = str(raw.get("day") or "")
+                self._data_day_count = max(0, int(raw.get("day_count") or 0))
+
+    def _save_usage_locked(self) -> None:
+        if not self._usage_path:
+            return
+        payload = {
+            "day": self._data_day,
+            "day_count": self._data_day_count,
+            "minute_start": self._data_minute_start,
+            "minute_count": self._data_minute_count,
+            "per_min": self.data_per_min,
+            "per_day": self.data_per_day,
+            "per_sec": self.data_per_sec,
+            "saved_at": datetime.now(UTC).isoformat(),
+        }
+        tmp = f"{self._usage_path}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, self._usage_path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+    def usage_summary(self) -> dict[str, Any]:
+        """Current Data-API budget consumption for health surfaces."""
+        with self._usage_lock:
+            self._roll_data_windows(time.time())
+            return {
+                "category": "data",
+                "per_sec": self.data_per_sec,
+                "per_min": self.data_per_min,
+                "per_day": self.data_per_day,
+                "minute_used": self._data_minute_count,
+                "day_used": self._data_day_count,
+                "day": self._data_day,
+                "cooldown_remaining_s": max(0.0, self._data_cooldown_until - time.time()),
+            }
+
+    def _admit_data_call(self, method_name: str, priority: int) -> None:
+        """Raise ApiBudgetShedError when this priority class must not spend budget."""
+        with self._usage_lock:
+            self._admit_data_call_locked(method_name, priority)
+
+    def _admit_data_call_locked(self, method_name: str, priority: int) -> None:
+        """Admission decision; caller must hold ``_usage_lock``."""
+        self._roll_data_windows(time.time())
+        minute_used = self._data_minute_count
+        day_used = self._data_day_count
+        cooldown_remaining = self._data_cooldown_until - time.time()
+        if priority >= PRIORITY_RECOVERY and cooldown_remaining > 0:
+            raise ApiBudgetShedError(
+                method_name,
+                priority=priority,
+                category="data",
+                retry_after_s=max(1.0, cooldown_remaining),
+            )
+        if day_used >= self.data_per_day + 1000:
+            raise ApiBudgetShedError(
+                method_name,
+                priority=priority,
+                category="data",
+                retry_after_s=60.0,
+            )
+        if day_used >= self.data_per_day and priority >= PRIORITY_COLLECTOR:
+            raise ApiBudgetShedError(
+                method_name,
+                priority=priority,
+                category="data",
+                retry_after_s=60.0,
+            )
+        if minute_used >= self.data_per_min:
+            if priority >= PRIORITY_RECOVERY:
+                raise ApiBudgetShedError(
+                    method_name,
+                    priority=priority,
+                    category="data",
+                    retry_after_s=max(1.0, 60.0 - (time.time() - self._data_minute_start)),
+                )
+            if priority == PRIORITY_COLLECTOR and minute_used >= self.data_per_min + 10:
+                raise ApiBudgetShedError(
+                    method_name,
+                    priority=priority,
+                    category="data",
+                    retry_after_s=max(1.0, 60.0 - (time.time() - self._data_minute_start)),
+                )
+
+    def _record_data_call(self) -> None:
+        with self._usage_lock:
+            self._increment_data_counters_locked()
+            self._usage_since_save += 1
+            if self._usage_since_save >= 20:
+                self._usage_since_save = 0
+                self._save_usage_locked()
+
+    def _increment_data_counters_locked(self) -> None:
+        self._roll_data_windows(time.time())
+        if self._data_minute_start == 0.0:
+            self._data_minute_start = time.time()
+        self._data_minute_count += 1
+        self._data_day_count += 1
+
+    def _merge_usage_from_file(self) -> None:
+        """Fold another process's persisted counters into ours (max-merge)."""
+        if not self._usage_path:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            with open(self._usage_path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if not isinstance(raw, dict):
+                return
+            today = datetime.now(UTC).date().isoformat()
+            if str(raw.get("day") or "") != today:
+                return
+            self._data_day_count = max(self._data_day_count, int(raw.get("day_count") or 0))
+            file_start = float(raw.get("minute_start") or 0.0)
+            file_count = int(raw.get("minute_count") or 0)
+            if file_start > self._data_minute_start:
+                self._data_minute_start = file_start
+                self._data_minute_count = file_count
+            elif file_start == self._data_minute_start:
+                self._data_minute_count = max(self._data_minute_count, file_count)
+
+    def _admit_and_count_data(self, method_name: str, priority: int) -> None:
+        """Atomic cross-process admission: merge counters, decide, count, persist.
+
+        With a shared usage file the whole read-modify-write runs under an
+        advisory file lock + the in-process lock, so two governor instances
+        on this host cannot both spend the last budget slot. Without a
+        path the same critical section runs in-process only.
+        """
+        if self._usage_path:
+            with _usage_file_lock(self._usage_path):
+                self._merge_usage_from_file()
+                with self._usage_lock:
+                    self._admit_data_call_locked(method_name, priority)
+                    self._increment_data_counters_locked()
+                self._save_usage_locked()
+            return
+        with self._usage_lock:
+            self._admit_data_call_locked(method_name, priority)
+            self._increment_data_counters_locked()
 
     def is_blocked(self, call_class: CallClass) -> bool:
         """True when a call of this class must not reach the venue."""
@@ -514,6 +824,8 @@ class APIGovernor:
         *args: Any,
         call_class: CallClass = CallClass.READ,
         bypass_circuit: bool = False,
+        category: str = "",
+        priority: int = PRIORITY_COLLECTOR,
         **kwargs: Any,
     ) -> Any:
         """Run one eligible call through the circuit, bucket and metrics.
@@ -523,6 +835,12 @@ class APIGovernor:
         stop). The read is still rate-limited and still fails loudly; it is
         only not refused by an already-open read circuit, so the protective
         order it guards is not blocked by the health of the read path.
+
+        ``category`` selects the FYERS budget family: ``"data"`` (history,
+        quotes — plan-capped per minute/day) or ``"txn"`` (orders and
+        user-info reads, paced by the legacy bucket so order safety never
+        waits behind downloads). ``priority`` sheds background Data-API
+        work first when the budget runs low; essentials pass.
         """
         if not bypass_circuit and self.is_blocked(call_class):
             self.metrics.record_error(method_name)
@@ -533,7 +851,12 @@ class APIGovernor:
                 retry_after_s=retry_after_s,
                 retry_at=retry_at,
             )
-        self.bucket.acquire()
+        cat = category or ("txn" if call_class is not CallClass.READ else "data")
+        if cat == "data":
+            self._admit_and_count_data(method_name, priority)
+            self.data_bucket.acquire()
+        else:
+            self.bucket.acquire()
         # Kept from the reference: every governed call counts as a throttle
         # wait, not only calls that actually slept.
         self.metrics.record_throttle_wait()
@@ -543,7 +866,22 @@ class APIGovernor:
             self._record_success(call_class)
             return result
         except Exception as exc:
-            if not self.is_validation_error(exc):
+            if cat == "data" and getattr(exc, "http_status", None) == 429:
+                # Venue rate limit: arm a Data-API cooldown for background
+                # priorities (recovery/download/research) so they stop
+                # hammering during the window. Essentials (P0/P1) and the
+                # collector (P2) keep the established threshold-circuit
+                # semantics: five consecutive failures open the read circuit.
+                retry_after = getattr(exc, "retry_after_s", None)
+                cooldown = (
+                    float(retry_after)
+                    if isinstance(retry_after, (int, float)) and retry_after > 0
+                    else 30.0
+                )
+                with self._usage_lock:
+                    self._data_cooldown_until = time.time() + max(15.0, min(300.0, cooldown))
+                self._record_failure(call_class)
+            elif not self.is_validation_error(exc):
                 self._record_failure(call_class)
             self.metrics.record_error(method_name)
             raise
@@ -595,6 +933,8 @@ class APIGovernor:
         from_date: object,
         to_date: object,
         interval: str,
+        *,
+        priority: int = PRIORITY_COLLECTOR,
     ) -> list[_T]:
         """Return cached candles or let exactly one caller fetch them."""
         cached = self.hist_cache.get(token, from_date, to_date, interval)
@@ -624,6 +964,8 @@ class APIGovernor:
                 from_date,
                 to_date,
                 interval,
+                category="data",
+                priority=priority,
             )
         except Exception as exc:
             self.hist_cache.put(
@@ -688,18 +1030,31 @@ class BrokerGateway:
         from_date: object,
         to_date: object,
         interval: str,
+        *,
+        priority: int = PRIORITY_COLLECTOR,
     ) -> list[_T]:
-        return self._governor.historical(fetch_func, token, from_date, to_date, interval)
+        return self._governor.historical(
+            fetch_func, token, from_date, to_date, interval, priority=priority
+        )
 
 
 __all__ = [
     "APIGovernor",
     "APIMetricsCollector",
+    "ApiBudgetShedError",
     "BrokerGateway",
     "CallClass",
     "CircuitBreaker",
     "CircuitBreakerState",
     "CircuitOpenError",
     "HistoricalDataCache",
+    "PRIORITY_BACKGROUND",
+    "PRIORITY_COLLECTOR",
+    "PRIORITY_ESSENTIAL",
+    "PRIORITY_MANUAL_DOWNLOAD",
+    "PRIORITY_RECOVERY",
+    "PRIORITY_SESSION_PREP",
     "TokenBucket",
+    "call_with_priority",
+    "fyers_data_budget",
 ]

@@ -213,6 +213,7 @@ pub enum BackendCommand {
         fast_switch: Option<bool>,
     },
     GetDownloadSnapshot,
+    CancelDownload,
     /// Forward SYSTEM's verified remote broker session to the local worker so
     /// Historical Download reads the exact same verified broker state/version.
     SyncBrokerSession {

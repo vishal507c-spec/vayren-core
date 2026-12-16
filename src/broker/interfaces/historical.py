@@ -10,10 +10,78 @@ Broker-independent canonical vocabulary for historical market data access:
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable
+import contextvars
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
+
+
+class AbortController:
+    """Lock-free, idempotent cancellation token with active transport closer hooks."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._next_id = 0
+        self._closers: dict[int, Callable[[], None]] = {}
+
+    def is_aborted(self) -> bool:
+        return self._event.is_set()
+
+    def register_closer(self, fn: Callable[[], None]) -> int:
+        with self._lock:
+            if self._event.is_set():
+                tok = -1
+            else:
+                self._next_id += 1
+                tok = self._next_id
+                self._closers[tok] = fn
+                return tok
+        with contextlib.suppress(Exception):
+            fn()
+        return tok
+
+    def unregister_closer(self, token: int) -> None:
+        if token < 0:
+            return
+        with self._lock:
+            self._closers.pop(token, None)
+
+    def abort(self) -> None:
+        self._event.set()
+        with self._lock:
+            closers = list(self._closers.values())
+            self._closers.clear()
+        for fn in closers:
+            with contextlib.suppress(Exception):
+                fn()
+
+    @contextlib.contextmanager
+    def bind(self) -> Iterator[AbortController]:
+        token = _ACTIVE_ABORT.set(self)
+        try:
+            yield self
+        finally:
+            _ACTIVE_ABORT.reset(token)
+
+
+_ACTIVE_ABORT: contextvars.ContextVar[AbortController | None] = contextvars.ContextVar(
+    "vayren_active_abort_controller", default=None
+)
+
+
+def current_abort_controller() -> AbortController | None:
+    """Return the active download worker's :class:`AbortController`, if any."""
+    return _ACTIVE_ABORT.get()
+
+
+def is_current_aborted() -> bool:
+    """True if the active bound :class:`AbortController` has been aborted."""
+    ctrl = _ACTIVE_ABORT.get()
+    return ctrl is not None and ctrl.is_aborted()
+
 
 TOKEN_EXPIRED = object()  # session/token invalid → renew and retry
 RATE_LIMITED = object()  # consecutive rate-limit hits → emergency stop
@@ -178,6 +246,7 @@ def probe_history_capability(
     now: datetime | None = None,
     on_validation_error: Callable[[], None] | None = None,
     cache: dict[tuple[str, date], tuple[HistoryRangeCapability, bool]] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> HistoryRangeCapability:
     """Dynamically determine broker-supported history bounds for one interval.
 
@@ -208,6 +277,12 @@ def probe_history_capability(
             source="probe_failed",
         )
 
+    def _aborted() -> bool:
+        return bool(should_abort is not None and should_abort()) or is_current_aborted()
+
+    if _aborted():
+        return _unknown("cancelled by user")
+
     cache_key = (iv, today_day)
     if cache is not None and cache_key in cache:
         cached_cap, exact_floor = cache[cache_key]
@@ -221,9 +296,13 @@ def probe_history_capability(
             return cached_cap
 
     def _call_probe(sym: str, day: date, *, midnight: bool = False) -> tuple[str, str]:
+        if _aborted():
+            return "unavailable", "cancelled by user"
         start_dt, end_dt = _probe_window(day, is_daily, midnight=midnight)
         try:
             res = fetch_fn(sym, iv, start_dt, end_dt)
+        except InterruptedError:
+            return "unavailable", "cancelled by user"
         except Exception as exc:
             kind = _classify_probe_error(exc)
             if kind == "range_rejected" and on_validation_error is not None:
@@ -281,6 +360,8 @@ def probe_history_capability(
     probe_targets.append(anchor_day)
 
     for target_day in probe_targets:
+        if _aborted():
+            return _unknown("cancelled by user")
         st, err = _probe_day(target_day)
         if st == "ok":
             hi_ok = target_day
@@ -293,6 +374,8 @@ def probe_history_capability(
     exact_floor = lo_bad is not None
     if lo_bad is not None:
         while (hi_ok - lo_bad).days > 1:
+            if _aborted():
+                return _unknown("cancelled by user")
             mid = lo_bad + timedelta(days=(hi_ok - lo_bad).days // 2)
             st, err = _probe_day(mid)
             if st == "ok":

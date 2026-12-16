@@ -25,7 +25,12 @@ from collections.abc import Iterator
 from datetime import UTC, date, datetime
 from typing import Any
 
-from broker.interfaces.historical import HistoryRangeCapability, probe_history_capability
+from broker.interfaces.historical import (
+    HistoryRangeCapability,
+    current_abort_controller,
+    is_current_aborted,
+    probe_history_capability,
+)
 
 _SUSPEND_REMOTE_PROXY: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "vayren_suspend_remote_proxy", default=False
@@ -100,6 +105,12 @@ class _WsConn:
         return self
 
     def __exit__(self, *_exc: object) -> None:
+        self.abort_close()
+
+    def abort_close(self) -> None:
+        """Close the socket from any thread so blocked recv/send unblocks at once."""
+        with contextlib.suppress(OSError):
+            self._sock.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
             self._sock.close()
 
@@ -120,7 +131,12 @@ class _WsConn:
 
     def _recv_exact(self, count: int) -> bytes:
         while len(self._buf) < count:
-            chunk = self._sock.recv(max(4096, count - len(self._buf)))
+            try:
+                chunk = self._sock.recv(max(4096, count - len(self._buf)))
+            except TimeoutError:
+                if is_current_aborted():
+                    raise InterruptedError("Cancelled by user") from None
+                raise
             if not chunk:
                 raise ConnectionError("WebSocket closed by peer")
             self._buf.extend(chunk)
@@ -129,14 +145,28 @@ class _WsConn:
         return out
 
     def recv(self, timeout: float = 10.0) -> str:
-        self._sock.settimeout(timeout)
+        deadline = time.monotonic() + max(0.05, float(timeout))
         fragments: list[bytes] = []
         while True:
-            hdr = self._recv_exact(2)
+            if is_current_aborted():
+                raise InterruptedError("Cancelled by user")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("WebSocket receive timed out")
+            self._sock.settimeout(min(0.25, rem))
+            try:
+                hdr = self._recv_exact(2)
+            except TimeoutError:
+                if is_current_aborted():
+                    raise InterruptedError("Cancelled by user") from None
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("WebSocket receive timed out") from None
+                continue
             fin = (hdr[0] & 0x80) != 0
             opcode = hdr[0] & 0x0F
             masked = (hdr[1] & 0x80) != 0
             length = hdr[1] & 0x7F
+            self._sock.settimeout(max(0.25, deadline - time.monotonic()))
             if length == 126:
                 (length,) = struct.unpack("!H", self._recv_exact(2))
             elif length == 127:
@@ -196,33 +226,43 @@ def _remote_credentials() -> tuple[str, str] | None:
 
 def _remote_snapshot_broker() -> tuple[str, str]:
     """Read ``broker_session`` from EC2's live snapshot (never touches DBs)."""
+    if is_current_aborted():
+        return "", "cancelled by user"
     creds = _remote_credentials()
     if creds is None:
         return "", ""
     url, token = creds
+    ctrl = current_abort_controller()
     with _WsConn(url, open_timeout=10) as ws:
-        ws.send(
-            json.dumps(
-                {
-                    "type": "hello",
-                    "v": 1,
-                    "ts": datetime.now(UTC).isoformat(),
-                    "payload": {"token": token, "client": "vayren-local-download"},
-                }
+        closer_tok = ctrl.register_closer(ws.abort_close) if ctrl is not None else -1
+        try:
+            ws.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "v": 1,
+                        "ts": datetime.now(UTC).isoformat(),
+                        "payload": {"token": token, "client": "vayren-local-download"},
+                    }
+                )
             )
-        )
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
-            msg = json.loads(raw)
-            mtype = msg.get("type")
-            payload = msg.get("payload") or {}
-            if mtype == "error":
-                return "", _error_text(payload, "EC2 gateway error")
-            if mtype == "snapshot":
-                snap = payload.get("snapshot") or {}
-                bs = snap.get("broker_session") or {}
-                return _session_verdict(bs)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if is_current_aborted():
+                    return "", "cancelled by user"
+                raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                payload = msg.get("payload") or {}
+                if mtype == "error":
+                    return "", _error_text(payload, "EC2 gateway error")
+                if mtype == "snapshot":
+                    snap = payload.get("snapshot") or {}
+                    bs = snap.get("broker_session") or {}
+                    return _session_verdict(bs)
+        finally:
+            if ctrl is not None:
+                ctrl.unregister_closer(closer_tok)
     return "", "Timed out reading EC2 broker status"
 
 
@@ -285,7 +325,9 @@ def _ssh_broker_history(op: str, **params: Any) -> dict[str, Any]:
         "    mgr._worker.stop()\n"
     )
     py_cmd = f"/home/ubuntu/vayren-core/.venv/bin/python -c {shlex.quote(script)}"
-    proc = subprocess.run(
+    if is_current_aborted():
+        raise InterruptedError("Cancelled by user")
+    proc = subprocess.Popen(
         [
             "ssh",
             "-o",
@@ -295,16 +337,48 @@ def _ssh_broker_history(op: str, **params: Any) -> dict[str, Any]:
             host,
             f"cd /home/ubuntu/vayren-core && {py_cmd}",
         ],
-        input=req_json,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        capture_output=True,
-        timeout=60,
-        check=False,
     )
+    ctrl = current_abort_controller()
+    closer_tok = ctrl.register_closer(lambda: proc.kill()) if ctrl is not None else -1
+    out_box: dict[str, str] = {}
+    err_box: dict[str, Any] = {}
+    done_ev = threading.Event()
+
+    def _wait_proc() -> None:
+        try:
+            stdout_s, stderr_s = proc.communicate(input=req_json, timeout=60)
+            out_box["stdout"] = stdout_s or ""
+            out_box["stderr"] = stderr_s or ""
+        except Exception as exc:
+            err_box["exc"] = exc
+        finally:
+            done_ev.set()
+
+    wt = threading.Thread(target=_wait_proc, name="vayren-ssh-rpc", daemon=True)
+    wt.start()
+    try:
+        while not done_ev.wait(0.05):
+            if is_current_aborted():
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                raise InterruptedError("Cancelled by user")
+    finally:
+        if ctrl is not None:
+            ctrl.unregister_closer(closer_tok)
+    if "exc" in err_box:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        raise err_box["exc"]
+    stdout_text = out_box.get("stdout", "")
+    stderr_text = out_box.get("stderr", "")
     if proc.returncode != 0:
-        err_msg = proc.stderr.strip() or proc.stdout.strip()
+        err_msg = stderr_text.strip() or stdout_text.strip()
         raise RuntimeError(f"EC2 SSH broker proxy failed: {err_msg}")
-    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in stdout_text.splitlines() if ln.strip()]
     if not lines:
         raise RuntimeError("EC2 SSH broker proxy returned empty output")
     return dict(json.loads(lines[-1]))
@@ -347,60 +421,70 @@ def configure_remote_env_from_keyring(*, url: str | None = None) -> bool:
 
 
 def _remote_action_rpc(action: str, **params: Any) -> dict[str, Any]:
+    if is_current_aborted():
+        raise InterruptedError("Cancelled by user")
     creds = _remote_credentials()
     if creds is None:
         raise RuntimeError("Remote broker URL/token not configured")
     url, token = creds
     req_id = f"rc-{uuid.uuid4().hex[:12]}"
     ts = datetime.now(UTC).isoformat()
+    ctrl = current_abort_controller()
     with _WsConn(url, open_timeout=10) as ws:
-        ws.send(
-            json.dumps(
-                {
-                    "type": "hello",
-                    "v": 1,
-                    "ts": ts,
-                    "payload": {"token": token, "client": "vayren-local-sync"},
-                }
+        closer_tok = ctrl.register_closer(ws.abort_close) if ctrl is not None else -1
+        try:
+            ws.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "v": 1,
+                        "ts": ts,
+                        "payload": {"token": token, "client": "vayren-local-sync"},
+                    }
+                )
             )
-        )
-        welcome = json.loads(ws.recv(timeout=10))
-        if welcome.get("type") == "error":
-            raise RuntimeError(_error_text(welcome.get("payload") or {}, "auth failed"))
-        ws.send(
-            json.dumps(
-                {
-                    "type": "command",
-                    "v": 1,
-                    "ts": datetime.now(UTC).isoformat(),
-                    "request_id": req_id,
-                    "payload": {
-                        "action": action,
-                        "params": dict(params),
-                    },
-                }
+            welcome = json.loads(ws.recv(timeout=10))
+            if welcome.get("type") == "error":
+                raise RuntimeError(_error_text(welcome.get("payload") or {}, "auth failed"))
+            ws.send(
+                json.dumps(
+                    {
+                        "type": "command",
+                        "v": 1,
+                        "ts": datetime.now(UTC).isoformat(),
+                        "request_id": req_id,
+                        "payload": {
+                            "action": action,
+                            "params": dict(params),
+                        },
+                    }
+                )
             )
-        )
-        deadline = time.monotonic() + 45.0
-        while time.monotonic() < deadline:
-            raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
-            msg = json.loads(raw)
-            mtype = msg.get("type")
-            payload = msg.get("payload") or {}
-            msg_req_id = msg.get("request_id") or payload.get("request_id")
-            if mtype == "command_result" and msg_req_id == req_id:
-                nested = payload.get(action)
-                if isinstance(nested, dict):
-                    return nested
-                return dict(payload) if isinstance(payload, dict) else {"ok": False}
-            if mtype == "error" and msg_req_id in (req_id, None):
-                code = str(payload.get("code") or "")
-                message = _error_text(payload, "remote command error")
-                if action == "broker_history" and code == "UNKNOWN_COMMAND":
-                    op_name = str(params.get("op") or "")
-                    if op_name != "status":
-                        return _ssh_broker_history(**params)
-                raise RemoteBrokerError(message, http_status=payload.get("http_status"))
+            deadline = time.monotonic() + 45.0
+            while time.monotonic() < deadline:
+                if is_current_aborted():
+                    raise InterruptedError("Cancelled by user")
+                raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                payload = msg.get("payload") or {}
+                msg_req_id = msg.get("request_id") or payload.get("request_id")
+                if mtype == "command_result" and msg_req_id == req_id:
+                    nested = payload.get(action)
+                    if isinstance(nested, dict):
+                        return nested
+                    return dict(payload) if isinstance(payload, dict) else {"ok": False}
+                if mtype == "error" and msg_req_id in (req_id, None):
+                    code = str(payload.get("code") or "")
+                    message = _error_text(payload, "remote command error")
+                    if action == "broker_history" and code == "UNKNOWN_COMMAND":
+                        op_name = str(params.get("op") or "")
+                        if op_name != "status":
+                            return _ssh_broker_history(**params)
+                    raise RemoteBrokerError(message, http_status=payload.get("http_status"))
+        finally:
+            if ctrl is not None:
+                ctrl.unregister_closer(closer_tok)
     raise TimeoutError(f"Timed out waiting for remote {action} ({params.get('op', '')})")
 
 
@@ -522,7 +606,13 @@ class RemoteBrokerHistoryAdapter:
         return list(res.get("rows") or [])
 
     def fetch_candles(
-        self, symbol: str, interval: str, start: datetime, end: datetime
+        self,
+        symbol: str,
+        interval: str,
+        start: datetime,
+        end: datetime,
+        *,
+        priority: int = 3,
     ) -> list[dict[str, Any]]:
         res = _remote_rpc(
             "fetch_candles",
@@ -530,6 +620,7 @@ class RemoteBrokerHistoryAdapter:
             interval=interval,
             start_iso=start.isoformat(),
             end_iso=end.isoformat(),
+            priority=int(priority),
         )
         if not res.get("ok"):
             raise RemoteBrokerError(
@@ -562,8 +653,17 @@ class RemoteBrokerHistoryAdapter:
         requested_to: datetime | None = None,
         probe_symbol: str = "RELIANCE",
         broker_id: str = "",
+        should_abort: Any = None,
     ) -> HistoryRangeCapability:
         """Dynamically determine EC2 remote broker history support for ``interval``."""
+        if should_abort is not None and should_abort():
+            return HistoryRangeCapability(
+                broker_id=str(broker_id or "broker").strip().lower() or "broker",
+                interval=str(interval or "15m"),
+                proven=False,
+                reason="Broker availability unknown (cancelled by user)",
+                source="probe_failed",
+            )
         bid, err = remote_broker_status(max_age_s=0.0)
         resolved_bid = str(broker_id or bid or "").strip().lower()
         if err or not resolved_bid:
@@ -580,6 +680,8 @@ class RemoteBrokerHistoryAdapter:
         def _reset_remote_circuit() -> None:
             # EC2 _CommandCircuit trips after 3 consecutive broker_history errors;
             # read-only op="status" succeeds and resets failure count during range probing.
+            if (should_abort is not None and should_abort()) or is_current_aborted():
+                return
             with contextlib.suppress(Exception):
                 _remote_rpc("status")
 
@@ -592,6 +694,7 @@ class RemoteBrokerHistoryAdapter:
             probe_symbol=probe_symbol,
             on_validation_error=_reset_remote_circuit,
             cache=self._history_capability_cache,
+            should_abort=should_abort,
         )
 
 

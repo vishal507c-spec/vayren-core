@@ -1519,7 +1519,7 @@ class RemoteServer:
                 raw_syms = args.get("symbols") or []
                 if isinstance(raw_syms, list):
                     out_args["symbols"] = [
-                        str(s).strip().upper() for s in raw_syms[:200] if str(s).strip()
+                        str(s).strip().upper() for s in raw_syms if str(s).strip()
                     ]
             elif op == "fetch_candles":
                 for key in ("symbol", "interval", "start_iso", "end_iso"):

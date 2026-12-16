@@ -21,6 +21,14 @@ from typing import Any, cast
 logger = logging.getLogger(__name__)
 
 
+def _clamp_priority(value: Any, default: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, min(5, parsed))
+
+
 def _seconds_to_next_bar_close() -> float:
     """Seconds until the next venue 15m boundary (fallback: far future)."""
     try:
@@ -341,7 +349,17 @@ class HeadlessGateway(BackendGateway):
                 start_dt = datetime.fromisoformat(str(action.get("start_iso") or ""))
                 end_dt = datetime.fromisoformat(str(action.get("end_iso") or ""))
                 if hasattr(adapter, "fetch_candles"):
-                    raw_rows = list(adapter.fetch_candles(symbol, interval, start_dt, end_dt))
+                    from broker.common.api_governance import (
+                        PRIORITY_MANUAL_DOWNLOAD,
+                        call_with_priority,
+                    )
+
+                    prio = _clamp_priority(action.get("priority"), PRIORITY_MANUAL_DOWNLOAD)
+                    raw_rows = list(
+                        call_with_priority(
+                            adapter.fetch_candles, prio, symbol, interval, start_dt, end_dt
+                        )
+                    )
                 else:
                     raw_rows = list(adapter.historical_data(0, start_dt, end_dt, interval))
                 candles: list[dict[str, Any]] = []
@@ -405,7 +423,16 @@ class HeadlessGateway(BackendGateway):
         if adapter is None:
             raise RuntimeError(f"No authenticated session for {broker_id!r}")
         if hasattr(adapter, "fetch_candles"):
-            return list(adapter.fetch_candles(symbol, interval, start_dt, end_dt))
+            from broker.common.api_governance import (
+                PRIORITY_COLLECTOR,
+                call_with_priority,
+            )
+
+            return list(
+                call_with_priority(
+                    adapter.fetch_candles, PRIORITY_COLLECTOR, symbol, interval, start_dt, end_dt
+                )
+            )
         return list(adapter.historical_data(0, start_dt, end_dt, interval))
 
     def _get_candle_buffer_service(self) -> Any:
@@ -468,7 +495,23 @@ class HeadlessGateway(BackendGateway):
         op = str(action.get("op") or "").strip()
         try:
             if op == "status":
-                return {"ok": True, "status": svc.status()}
+                status = svc.status()
+                # Attach the account-level FYERS budget consumption from the
+                # connected adapter's governor so PC health surfaces show
+                # real usage instead of guessing.
+                with contextlib.suppress(Exception):
+                    from data.download_broker_adapter import _selected_broker
+
+                    manager = self._ensure_manager()
+                    adapter = (
+                        manager.read_only_adapter(_selected_broker(manager))
+                        if manager is not None
+                        else None
+                    )
+                    summary_fn = getattr(adapter, "api_usage_summary", None)
+                    if callable(summary_fn):
+                        status["api_usage"] = summary_fn()
+                return {"ok": True, "status": status}
             if op == "set_subscription":
                 raw_syms = action.get("symbols") or []
                 symbols = [str(s).strip().upper() for s in raw_syms if str(s).strip()]

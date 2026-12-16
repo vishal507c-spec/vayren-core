@@ -30,6 +30,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from broker.common.api_governance import (
+    PRIORITY_SESSION_PREP,
+    call_with_priority,
+)
 from data.candle_policy import EXCLUDED_SESSIONS, is_excluded
 from data.candle_store import (
     BASE_STORE_INTERVAL,
@@ -527,7 +531,14 @@ def fetch_and_validate_session_candles(
     now_epoch = int(now.timestamp())
 
     try:
-        raw_rows = adapter.history(symbol, base_resolution, start_epoch, now_epoch)
+        raw_rows = call_with_priority(
+            adapter.history,
+            PRIORITY_SESSION_PREP,
+            symbol,
+            base_resolution,
+            start_epoch,
+            now_epoch,
+        )
     except Exception as exc:
         err = f"Failed to fetch historical session candles for {symbol}: {exc}"
         logger.error(err)

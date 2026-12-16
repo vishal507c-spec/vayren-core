@@ -1168,8 +1168,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         /// Viewport-only overlay answer. Coalesced by the viewport gate so at
         /// most one request is in flight and the latest generation wins.
         MarketViewport(MarketFetchMeta, Option<serde_json::Value>),
-        /// Historical-Download snapshot from the composition service.
-        Download(u64, Option<serde_json::Value>),
+        /// Historical-Download snapshot from the composition service: `(seq, is_poll, data)`.
+        Download(u64, bool, Option<serde_json::Value>),
         LabSelect(u64, Option<serde_json::Value>),
         LabRun(u64, Option<serde_json::Value>),
         LabCoverage(u64, Option<serde_json::Value>),
@@ -1571,8 +1571,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|v| v.get("busy"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let _ = result_tx.send(FetchResult::Download(id, payload));
-                if (wire == "dl:download" || wire == "dl:retry" || wire == "dl:retry-failed")
+                let _ = result_tx.send(FetchResult::Download(id, false, payload));
+                if (wire == "dl:download"
+                    || wire == "dl:include-missing"
+                    || wire == "dl:retry"
+                    || wire == "dl:retry-failed"
+                    || wire == "dl:resume"
+                    || wire == "dl:verify"
+                    || wire.starts_with("dl:symbol-action:"))
                     && is_busy
                     && !poll_active.swap(true, Ordering::SeqCst)
                 {
@@ -1605,10 +1611,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Ok(BackendResponse::DownloadSnapshot { data }) => {
                                     active =
                                         data.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
-                                    let _ =
-                                        poll_tx.send(FetchResult::Download(poll_id, Some(data)));
+                                    let _ = poll_tx.send(FetchResult::Download(
+                                        poll_id,
+                                        true,
+                                        Some(data),
+                                    ));
                                 }
                                 _ => break,
+                            }
+                            if active {
+                                std::thread::sleep(std::time::Duration::from_millis(250));
                             }
                         }
                         poll_active.store(false, Ordering::SeqCst);
@@ -1618,13 +1630,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let fetch_download: Rc<dyn Fn(String)> = Rc::new({
+        let backend = Arc::clone(&backend);
+        let result_tx = fetch_tx.clone();
         let seq = Arc::clone(&download_seq);
         let barrier = Arc::clone(&dl_barrier_seq);
         let dl_wire_tx = dl_wire_tx.clone();
         move |wire: String| {
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            if wire == "dl:download" || wire == "dl:retry" || wire == "dl:retry-failed" {
+            if wire == "dl:download"
+                || wire == "dl:include-missing"
+                || wire == "dl:retry"
+                || wire == "dl:retry-failed"
+                || wire == "dl:resume"
+                || wire == "dl:verify"
+                || wire == "dl:cancel"
+                || wire == "dl:pause"
+                || wire.starts_with("dl:watchlist:")
+                || wire.starts_with("dl:stock-mode:")
+                || wire.starts_with("dl:symbol-action:")
+            {
                 barrier.store(id, Ordering::SeqCst);
+            }
+            if wire == "dl:cancel" || wire == "dl:pause" {
+                // Control actions MUST NEVER queue behind dl_wire_rx FIFO work.
+                let backend = Arc::clone(&backend);
+                let tx = result_tx.clone();
+                std::thread::Builder::new()
+                    .name("vayren-dl-ctrl".into())
+                    .spawn(move || {
+                        let p_tx = tx.clone();
+                        let e_tx = tx.clone();
+                        let res = SharedBackend::lock_send_streaming(
+                            &backend,
+                            BackendCommand::DownloadAction {
+                                action: serde_json::Value::String(wire),
+                            },
+                            move |event| {
+                                let _ = p_tx.send(FetchResult::DownloadProgress(id, event));
+                            },
+                            move |message| {
+                                let _ = e_tx.send(FetchResult::DownloadProgress(
+                                    id,
+                                    serde_json::json!({"kind": "log", "line": message}),
+                                ));
+                            },
+                        );
+                        let payload = match res {
+                            Ok(BackendResponse::DownloadSnapshot { data }) => Some(data),
+                            _ => None,
+                        };
+                        let _ = tx.send(FetchResult::Download(id, false, payload));
+                    })
+                    .ok();
+                return;
             }
             let _ = dl_wire_tx.send((id, wire));
         }
@@ -1904,6 +1962,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok();
         }
         let mut last_download: u64 = 0;
+        let mut last_download_action: u64 = 0;
         let mut last_live: u64 = 0;
         // In-flight live answers (poll + actions) bound the backend load:
         // a new poll never starts while an answer is still travelling, so
@@ -2071,7 +2130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         gateway_instance_id: inst_id,
                                         session: bs,
                                     },
-                                    move |data| FetchResult::Download(id, data),
+                                    move |data| FetchResult::Download(id, false, data),
                                 );
                             },
                         );
@@ -2690,7 +2749,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &backend,
                             &tx,
                             BackendCommand::GetDownloadSnapshot,
-                            move |data| FetchResult::Download(poll_id, data),
+                            move |data| FetchResult::Download(poll_id, true, data),
                         );
                     }
                     next_dl_cov_poll =
@@ -2700,7 +2759,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut latest_market_delta: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_recovery_health: Option<(u64, bool, Option<serde_json::Value>)> = None;
                 let mut latest_candle_health: Option<(u64, bool, Option<serde_json::Value>)> = None;
-                let mut latest_download: Option<(u64, Option<serde_json::Value>)> = None;
+                let mut latest_download: Option<(u64, bool, Option<serde_json::Value>)> = None;
                 let mut latest_market_viewport: Option<(MarketFetchMeta, Option<serde_json::Value>)> =
                     None;
                 // Set by the last full snapshot. A viewport reply carrying a
@@ -2955,38 +3014,124 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 latest_market_viewport = Some((meta, data));
                             }
                         }
-                        FetchResult::Download(id, data) => {
+                        FetchResult::Download(id, is_poll, data) => {
                             let barrier = dl_barrier_timer.load(Ordering::SeqCst);
                             let busy_in_payload = data
                                 .as_ref()
                                 .and_then(|v| v.get("busy"))
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
-                            if id < barrier && !busy_in_payload {
+                            if id < barrier && (is_poll || !busy_in_payload) {
                                 continue;
                             }
-                            if id > last_download
-                                && latest_download
-                                    .as_ref()
-                                    .map_or(true, |(prev_id, _)| id > *prev_id)
+                            if is_poll {
+                                if id > last_download
+                                    && latest_download.as_ref().map_or(
+                                        true,
+                                        |(prev_id, prev_poll, _)| *prev_poll && id > *prev_id,
+                                    )
+                                {
+                                    latest_download = Some((id, true, data));
+                                }
+                            } else if id > last_download_action
+                                && latest_download.as_ref().map_or(
+                                    true,
+                                    |(prev_id, prev_poll, _)| *prev_poll || id > *prev_id,
+                                )
                             {
-                                latest_download = Some((id, data));
+                                last_download_action = id;
+                                latest_download = Some((id, false, data));
                             }
                         }
                         FetchResult::DownloadProgress(_id, event) => {
-                            // UI-thread progress frames never override authoritative
-                            // backend download state (`run_state`, `phase_label`, `%`);
-                            // only stream engine log lines here.
-                            if event.get("kind").and_then(|v| v.as_str()) == Some("log") {
+                            let kind = event.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                            if kind == "log" {
                                 if let Some(line) = event.get("line").and_then(|v| v.as_str()) {
                                     let mut state = market_state.borrow_mut();
                                     state.download.log.push(line.to_string());
                                     if state.download.log.len() > 200 {
                                         state.download.log.remove(0);
                                     }
-                                    drop(state);
-                                    shell::apply_market_download(&ui, &market_state.borrow());
+                                    if state.download.log_expanded || state.download.status.error_details_shown {
+                                        drop(state);
+                                        shell::apply_market_download(&ui, &market_state.borrow());
+                                    }
                                 }
+                            } else if kind == "progress" {
+                                let mut state = market_state.borrow_mut();
+                                let dl = &mut state.download;
+                                let ev_jid = event.get("job_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                                if ev_jid > 0 && dl.job_id > 0 && ev_jid < dl.job_id {
+                                    continue;
+                                }
+                                if let Some(ack) = event.get("cancel_acknowledged").and_then(|v| v.as_bool()) {
+                                    if ack {
+                                        dl.status.cancel_acknowledged = true;
+                                        dl.cancel_pending = false;
+                                        dl.cancel_timed_out = false;
+                                    }
+                                }
+                                if !dl.cancel_pending {
+                                    if let Some(rs) = event.get("run_state").and_then(|v| v.as_str()) {
+                                        if !rs.is_empty() {
+                                            dl.status.run_state = rs.to_string();
+                                        }
+                                    }
+                                    if let Some(pl) = event.get("phase_label").and_then(|v| v.as_str()) {
+                                        if !pl.is_empty() {
+                                            dl.status.phase_label = pl.to_string();
+                                        }
+                                    }
+                                } else if dl.status.cancel_acknowledged {
+                                    if let Some(pl) = event.get("phase_label").and_then(|v| v.as_str()) {
+                                        if !pl.is_empty() {
+                                            dl.status.phase_label = pl.to_string();
+                                        }
+                                    }
+                                }
+                                if let Some(note) = event.get("progress_note").and_then(|v| v.as_str()) {
+                                    if !note.is_empty() {
+                                        dl.status.progress_note = note.to_string();
+                                    }
+                                }
+                                if let Some(rl) = event.get("rate_limit_status").and_then(|v| v.as_str()) {
+                                    if !rl.is_empty() {
+                                        dl.status.rate_limit_status = rl.to_string();
+                                    }
+                                }
+                                if let Some(sym) = event.get("symbol").and_then(|v| v.as_str()) {
+                                    dl.status.symbol = sym.to_string();
+                                }
+                                if let Some(pct) = event.get("overall_pct").and_then(|v| v.as_f64()).or_else(|| event.get("pct").and_then(|v| v.as_f64())) {
+                                    dl.status.overall_pct = pct.clamp(0.0, 95.0);
+                                    dl.status.progress_pct = pct.clamp(0.0, 95.0);
+                                }
+                                if let Some(cpct) = event.get("chunk_pct").and_then(|v| v.as_f64()) {
+                                    dl.status.chunk_pct = cpct;
+                                }
+                                if let Some(eta) = event.get("eta").and_then(|v| v.as_str()) {
+                                    dl.eta_text = eta.to_string();
+                                }
+                                if let Some(req) = event.get("requested_count").and_then(|v| v.as_i64()) {
+                                    dl.requested_count = req as i32;
+                                }
+                                if let Some(ver) = event.get("verified_count").and_then(|v| v.as_i64()) {
+                                    dl.verified_count = ver as i32;
+                                }
+                                if let Some(rem) = event.get("remaining_count").and_then(|v| v.as_i64()) {
+                                    dl.remaining_count = rem as i32;
+                                }
+                                if let Some(fld) = event.get("failed_count").and_then(|v| v.as_i64()) {
+                                    dl.status.failed_count = fld as i32;
+                                }
+                                if let Some(dlr) = event.get("downloaded_rows").and_then(|v| v.as_i64()) {
+                                    dl.downloaded_rows = dlr;
+                                }
+                                if let Some(svr) = event.get("saved_rows").and_then(|v| v.as_i64()) {
+                                    dl.saved_rows_count = svr;
+                                }
+                                drop(state);
+                                shell::apply_market_download_progress(&ui, &market_state.borrow().download);
                             }
                         }
                         FetchResult::LabSelect(id, data) => {
@@ -3336,8 +3481,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         reload_market(None, None);
                     }
                 }
-                if let Some((id, data)) = latest_download {
-                    last_download = id;
+                if let Some((id, _is_poll, data)) = latest_download {
+                    if id > last_download {
+                        last_download = id;
+                    }
                     if let Some(data) = data {
                         let mut st = market_state.borrow_mut();
                         let terminal = |s: &str| {
@@ -3345,6 +3492,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 s,
                                 "COMPLETED"
                                     | "PARTIAL"
+                                    | "PAUSED"
                                     | "FAILED"
                                     | "CANCELLED"
                                     | "COMPLETED_WITH_ERRORS"
@@ -4604,6 +4752,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let weak_close = ui.as_weak();
         let market_close = market_state.clone();
+        let backend_close = Arc::clone(&backend);
         let settings_close = settings_writer.clone();
         let closed_flag = Arc::clone(&window_closed);
         ui.window().on_close_requested(move || {
@@ -4622,16 +4771,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Trailing layout writes must land even if the window closes inside
             // the debounce window.
             settings_close.flush();
+            // Never trap the OS Close button (`x`). If a download worker is active,
+            // fire an immediate non-blocking cancel signal so SQLite commits and
+            // lock files unwind safely while `backend.shutdown()` joins cleanly.
             if market_close.borrow().download.is_active() {
-                let mut st = market_close.borrow_mut();
-                st.download.open = true;
-                st.download.close_confirm_open = true;
-                drop(st);
-                if let Some(ui) = weak_close.upgrade() {
-                    shell::select(&ui, shell::ShellScreen::Chart);
-                    shell::apply_market(&ui, &market_close.borrow());
-                }
-                return slint::CloseRequestResponse::KeepWindowShown;
+                let b = Arc::clone(&backend_close);
+                std::thread::spawn(move || {
+                    let _ = SharedBackend::lock_send(&b, BackendCommand::CancelDownload);
+                });
             }
             closed_flag.store(true, Ordering::SeqCst);
             slint::CloseRequestResponse::HideWindow

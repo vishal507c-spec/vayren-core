@@ -29,7 +29,6 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from app.services.candle_sync_client_service import save_collector_selection  # noqa: E402
 from app.services.historical_download_service import HistoricalDownloadService  # noqa: E402
 from broker.common import remote_history  # noqa: E402
 from data import download_broker_adapter  # noqa: E402
@@ -116,7 +115,18 @@ def test_22_selected_max_range_fast_snapshot_does_not_scan_or_probe(
             tmp_path / f"{sym}.db",
             [("2026-12-04 09:15:00", 100.0, 102.0, 99.0, 101.0, 500)],
         )
-    save_collector_selection(tmp_path, symbols, source="test")
+    (tmp_path / ".download_state.json").write_text(
+        json.dumps(
+            {
+                "ui_selection": {
+                    "source": "NSE Symbols",
+                    "selected": symbols,
+                    "stock_mode": "custom",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
 
     monkeypatch.setenv("VAYREN_REMOTE_URL", "wss://example.invalid:8443/ws")
     monkeypatch.setenv("VAYREN_REMOTE_TOKEN", "test-token-value")
@@ -198,7 +208,18 @@ def test_ec2_offline_and_corrupt_db_never_break_startup_snapshot(tmp_path: Path)
         ],
     )
     (tmp_path / "BROKEN.db").write_bytes(b"not a valid sqlite database file at all")
-    save_collector_selection(tmp_path, ["HEALTHY", "BROKEN"], source="test")
+    (tmp_path / ".download_state.json").write_text(
+        json.dumps(
+            {
+                "ui_selection": {
+                    "source": "NSE Symbols",
+                    "selected": ["HEALTHY", "BROKEN"],
+                    "stock_mode": "custom",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     strat_dir = tmp_path / "strats"
     strat_dir.mkdir()
 

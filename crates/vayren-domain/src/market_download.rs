@@ -12,15 +12,54 @@ use std::time::{Duration, Instant};
 
 const CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// One entry in the Stock Source selector dropdown (NSE / VAYREN / Strategy / section header).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DlSourceOption {
+    pub id: String,
+    pub label: String,
+    pub count_text: String,
+    pub kind: String,
+    pub is_header: bool,
+}
+
 /// One symbol's live or final row in the Symbol Status table.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DlSymbolStatus {
     pub symbol: String,
-    /// Pending | Running | Waiting | Retrying | Completed | Failed | Cancelled
+    pub selected: bool,
+    /// Pending | Running | Downloading | Waiting | Retrying | Saved | Verified | Completed | Partial | Paused | Failed | Cancelled
     pub status: String,
     pub rows: String,
     pub progress: String,
     pub last_message: String,
+    pub available_from: String,
+    pub available_to: String,
+    pub missing: String,
+    pub action_label: String,
+    /// 0=Grey(Pending), 1=Teal(Active), 2=Green(Verified), 3=Amber(Partial/Paused), 4=Red(Failed)
+    pub status_tone: i32,
+}
+
+fn format_with_commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+pub fn symbol_status_tone(status: &str) -> i32 {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "verified" | "completed" => 2,
+        "running" | "downloading" | "waiting" | "retrying" | "saved" | "verifying" => 1,
+        "partial" | "paused" | "pausing" => 3,
+        "failed" | "error" => 4,
+        _ => 0,
+    }
 }
 
 /// Download-plan estimate rows (verbatim from `DownloadPanel._update_plan`).
@@ -176,6 +215,33 @@ pub struct DownloadState {
     pub close_after_cancel: bool,
     pub clear_log_confirm_open: bool,
     pub coverage_loading: bool,
+    pub download_mode: String, // "missing" | "full"
+    pub stock_mode: String,    // "all" | "custom"
+    pub broker_connected: bool,
+    pub broker_label: String,
+    pub last_successful_update: String,
+    pub requested_count: i32,
+    pub downloaded_rows: i64,
+    pub saved_rows_count: i64,
+    pub verified_count: i32,
+    pub remaining_count: i32,
+    pub cancelled_count: i32,
+    pub eta_text: String,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub can_verify: bool,
+    pub has_resumable_checkpoint: bool,
+    // Authoritative job & universal stock selection UI state
+    pub job_id: u64,
+    pub total_available: Option<i32>,
+    pub universe_loading: bool,
+    pub show_selected_only: bool,
+    pub sort_asc: bool,
+    pub focused_index: i32,
+    pub active_source_kind: String,
+    pub source_options: Vec<DlSourceOption>,
+    pub source_seq: u64,
+    pub pending_source_name: Option<String>,
 }
 
 impl Default for DownloadState {
@@ -206,8 +272,8 @@ impl Default for DownloadState {
             cal_field: String::new(),
             cal_year: 0,
             cal_month: 0,
-            watchlist_name: "All Symbols".to_string(),
-            watchlists: vec!["All Symbols".to_string()],
+            watchlist_name: "NSE Symbols".to_string(),
+            watchlists: vec!["NSE Symbols".to_string()],
             watchlist_label: String::new(),
             symbols_summary: String::new(),
             requested_range: String::new(),
@@ -227,6 +293,32 @@ impl Default for DownloadState {
             close_after_cancel: false,
             clear_log_confirm_open: false,
             coverage_loading: false,
+            download_mode: "missing".to_string(),
+            stock_mode: "custom".to_string(),
+            broker_connected: false,
+            broker_label: "Broker disconnected".to_string(),
+            last_successful_update: "Never".to_string(),
+            requested_count: 0,
+            downloaded_rows: 0,
+            saved_rows_count: 0,
+            verified_count: 0,
+            remaining_count: 0,
+            cancelled_count: 0,
+            eta_text: String::new(),
+            can_pause: false,
+            can_resume: false,
+            can_verify: false,
+            has_resumable_checkpoint: false,
+            job_id: 0,
+            total_available: None,
+            universe_loading: false,
+            show_selected_only: false,
+            sort_asc: true,
+            focused_index: -1,
+            active_source_kind: "nse".to_string(),
+            source_options: Vec::new(),
+            source_seq: 0,
+            pending_source_name: None,
         }
     }
 }
@@ -242,15 +334,28 @@ pub enum DownloadAction {
     ToggleSymbol(String),
     SelectAll,
     ClearAll,
+    SelectFiltered,
+    ToggleShowSelectedOnly,
+    ToggleSortAlpha,
+    FocusMove(i32),
+    ToggleFocused,
     SetFilter(String),
     SelectWatchlist(String),
     OpenCal(String), // "from" | "to"
     CloseCal,
     CalPrevMonth,
     CalNextMonth,
+    CalPrevYear,
+    CalNextYear,
     PickDay(i32), // day-of-month of the shown month
     QuickRange(String),
     Download,
+    Pause,
+    Resume,
+    Verify,
+    SetDownloadMode(String), // "missing" | "full"
+    SetStockMode(String),    // "all" | "custom"
+    SymbolAction(String),    // per-row Download/Retry/Resume/Verify
     CheckCoverage,
     Cancel,
     Retry,
@@ -282,7 +387,11 @@ fn shift_month(state: &mut DownloadState, delta: i32) {
 impl DownloadState {
     /// True while a download run is actively executing or cancelling.
     pub fn is_active(&self) -> bool {
-        self.busy || matches!(self.status.run_state.as_str(), "RUNNING" | "CANCELLING")
+        self.busy
+            || matches!(
+                self.status.run_state.as_str(),
+                "RUNNING" | "CANCELLING" | "PAUSING" | "VERIFYING"
+            )
     }
 
     /// True while a continuity proposal waits for explicit approval.
@@ -318,6 +427,9 @@ impl DownloadState {
         self.cancel_pending = true;
         self.cancel_timed_out = false;
         self.cancel_requested_at = Some(Instant::now());
+        self.status.progress_note = "Cancelling download…".to_string();
+        self.status.stall_note.clear();
+        self.can_pause = false;
         self.close_confirm_open = false;
         self.close_after_cancel = close_after;
         Some("dl:cancel".to_string())
@@ -346,8 +458,41 @@ impl DownloadState {
                     return None;
                 }
                 DownloadAction::Cancel => return self.request_cancel(false),
+                DownloadAction::Pause => {
+                    if self.status.run_state == "PAUSING" {
+                        return None;
+                    }
+                    self.status.run_state = "PAUSING".to_string();
+                    self.status.phase_label = "PAUSING".to_string();
+                    self.can_pause = false;
+                    self.status.progress_note = "Pausing cleanly — saving chunk…".to_string();
+                    return Some("dl:pause".to_string());
+                }
                 DownloadAction::SetFilter(text) => {
                     self.filter = text;
+                    self.focused_index = -1;
+                    return None;
+                }
+                DownloadAction::ToggleShowSelectedOnly => {
+                    self.show_selected_only = !self.show_selected_only;
+                    self.focused_index = -1;
+                    return None;
+                }
+                DownloadAction::ToggleSortAlpha => {
+                    self.sort_asc = !self.sort_asc;
+                    self.focused_index = -1;
+                    return None;
+                }
+                DownloadAction::FocusMove(delta) => {
+                    let count = self.symbols.len().max(self.symbol_rows.len()) as i32;
+                    if count > 0 {
+                        let base = if self.focused_index < 0 {
+                            0
+                        } else {
+                            self.focused_index + delta
+                        };
+                        self.focused_index = base.clamp(0, count - 1);
+                    }
                     return None;
                 }
                 DownloadAction::CloseCal => {
@@ -412,12 +557,17 @@ impl DownloadState {
             DownloadAction::ToggleSymbol(sym) => {
                 if let Some(pos) = self.selected.iter().position(|s| s == &sym) {
                     self.selected.remove(pos);
+                    if self.stock_mode == "all" {
+                        self.stock_mode = "custom".to_string();
+                    }
                 } else {
                     self.selected.push(sym.clone());
                     self.selected.sort();
                 }
-                if !self.selected.is_empty() && self.plan.error == "Select at least one stock." {
-                    self.plan.error.clear();
+                if !self.selected.is_empty() && self.plan.error.contains("Select at least one") {
+                    if self.plan.error == "Select at least one stock." {
+                        self.plan.error.clear();
+                    }
                 }
                 Some(format!("dl:select:{sym}"))
             }
@@ -427,21 +577,126 @@ impl DownloadState {
                 Some("dl:select-all".to_string())
             }
             DownloadAction::ClearAll => {
+                self.stock_mode = "custom".to_string();
                 self.selected.clear();
+                self.show_selected_only = false;
                 Some("dl:clear-all".to_string())
+            }
+            DownloadAction::SelectFiltered => {
+                let needle = self.filter.trim().to_uppercase();
+                let mut set: HashSet<String> = self.selected.iter().cloned().collect();
+                for s in &self.symbols {
+                    if needle.is_empty() || s.to_uppercase().contains(&needle) {
+                        set.insert(s.clone());
+                    }
+                }
+                let mut next: Vec<String> = set.into_iter().collect();
+                next.sort();
+                self.selected = next;
+                self.stock_mode = "custom".to_string();
+                self.plan.error.clear();
+                Some(format!("dl:select-filtered:{}", self.filter.trim()))
+            }
+            DownloadAction::ToggleShowSelectedOnly => {
+                self.show_selected_only = !self.show_selected_only;
+                self.focused_index = -1;
+                None
+            }
+            DownloadAction::ToggleSortAlpha => {
+                self.sort_asc = !self.sort_asc;
+                self.focused_index = -1;
+                None
+            }
+            DownloadAction::FocusMove(delta) => {
+                let view = project_download(self);
+                let count = view.symbol_rows.len() as i32;
+                if count > 0 {
+                    let next = if self.focused_index < 0 {
+                        0
+                    } else {
+                        self.focused_index + delta
+                    };
+                    self.focused_index = next.clamp(0, count - 1);
+                }
+                None
+            }
+            DownloadAction::ToggleFocused => {
+                let view = project_download(self);
+                let idx = usize::try_from(self.focused_index).ok();
+                if let Some(row) = idx.and_then(|i| view.symbol_rows.get(i)) {
+                    let sym = row.symbol.clone();
+                    if let Some(pos) = self.selected.iter().position(|s| s == &sym) {
+                        self.selected.remove(pos);
+                        if self.stock_mode == "all" {
+                            self.stock_mode = "custom".to_string();
+                        }
+                    } else {
+                        self.selected.push(sym.clone());
+                        self.selected.sort();
+                    }
+                    return Some(format!("dl:select:{sym}"));
+                }
+                None
             }
             DownloadAction::SetFilter(text) => {
                 self.filter = text;
+                self.focused_index = -1;
                 None
             }
             DownloadAction::SelectWatchlist(name) => {
-                let norm = name.trim().to_string();
-                if !norm.is_empty() {
-                    self.watchlist_name = norm.clone();
-                    self.plan.error.clear();
-                    return Some(format!("dl:watchlist:{norm}"));
+                if self.is_active() {
+                    return None;
                 }
-                None
+                let norm = name.trim().to_string();
+                if norm.is_empty() || norm == "__strategies_header__" || norm.starts_with("──")
+                {
+                    return None;
+                }
+                self.watchlist_name = norm.clone();
+                self.source_seq = self.source_seq.saturating_add(1);
+                self.pending_source_name = Some(norm.clone());
+                self.symbols.clear();
+                self.selected.clear();
+                self.symbol_rows.clear();
+                self.with_candles.clear();
+                self.filter.clear();
+                self.show_selected_only = false;
+                self.focused_index = -1;
+                self.stock_mode = "custom".to_string();
+                self.symbols_summary.clear();
+                self.requested_range.clear();
+                self.local_coverage.clear();
+                self.downloadable_from_broker.clear();
+                self.unavailable_from_broker.clear();
+                self.remaining_rows.clear();
+                self.missing_range.clear();
+                self.missing_rows.clear();
+                self.remaining_symbols_text.clear();
+                self.missing_symbols_text.clear();
+                if let Some(opt) = self
+                    .source_options
+                    .iter()
+                    .find(|o| !o.is_header && o.id == norm)
+                {
+                    self.active_source_kind = opt.kind.clone();
+                    let is_empty_opt = opt.count_text.trim() == "(0)";
+                    self.total_available = if is_empty_opt { Some(0) } else { None };
+                    self.universe_loading = !is_empty_opt;
+                } else {
+                    self.active_source_kind = if norm == "NSE Symbols" {
+                        "nse".to_string()
+                    } else if norm == "VAYREN Symbols" {
+                        "vayren".to_string()
+                    } else {
+                        "custom".to_string()
+                    };
+                    self.total_available = None;
+                    self.universe_loading = true;
+                }
+                if self.plan.error == "Select at least one stock." {
+                    self.plan.error.clear();
+                }
+                Some(format!("dl:watchlist:{norm}"))
             }
             DownloadAction::OpenCal(which) => {
                 // No reported bounds → no calendar. Inventing a month to draw
@@ -468,6 +723,14 @@ impl DownloadState {
             }
             DownloadAction::CalNextMonth => {
                 shift_month(self, 1);
+                None
+            }
+            DownloadAction::CalPrevYear => {
+                shift_month(self, -12);
+                None
+            }
+            DownloadAction::CalNextYear => {
+                shift_month(self, 12);
                 None
             }
             DownloadAction::PickDay(day) => {
@@ -497,6 +760,9 @@ impl DownloadState {
                 Some(format!("dl:quick:{caption}"))
             }
             DownloadAction::Download => {
+                if self.is_active() {
+                    return None;
+                }
                 // A pending continuity proposal: Download means "include the
                 // missing period", never a silent expanded request.
                 if self.is_awaiting_approval() {
@@ -505,8 +771,25 @@ impl DownloadState {
                         "Including the missing period and starting Download...".to_string();
                     return Some("dl:include-missing".to_string());
                 }
-                // Single active run guard + honest pending state until the
-                // authoritative backend snapshot replaces it.
+                let empty_source = self.symbols.is_empty()
+                    && self.selected.is_empty()
+                    && (self.total_available == Some(0)
+                        || self.active_source_kind == "strategy"
+                        || !self.source_options.is_empty());
+                if empty_source {
+                    self.plan.error = if self.active_source_kind == "strategy" {
+                        "No stocks assigned to this strategy.".to_string()
+                    } else {
+                        "No stocks available in selected source.".to_string()
+                    };
+                    return None;
+                }
+                if self.selected.is_empty() {
+                    self.plan.error = "Select at least one stock to start download.".to_string();
+                    return None;
+                }
+                // Single active run guard + authoritative optimistic job state.
+                self.job_id = self.job_id.saturating_add(1);
                 self.status.mode = "pending".to_string();
                 self.status.progress_note = "Starting Download...".to_string();
                 self.plan.error.clear();
@@ -514,16 +797,121 @@ impl DownloadState {
                 self.cancel_timed_out = false;
                 self.cancel_requested_at = None;
                 self.status.cancel_acknowledged = false;
-                if !self.selected.is_empty() {
-                    self.busy = true;
-                    self.status.run_state = "RUNNING".to_string();
-                    self.status.phase_label = "RUNNING".to_string();
-                    if self.status.overall_pct < 1.0 {
-                        self.status.overall_pct = 1.0;
-                        self.status.progress_pct = 1.0;
+                self.busy = true;
+                self.can_pause = true;
+                self.requested_count = self.selected.len() as i32;
+                self.remaining_count = self.selected.len() as i32;
+                self.verified_count = 0;
+                self.cancelled_count = 0;
+                self.status.failed_count = 0;
+                self.downloaded_rows = 0;
+                self.saved_rows_count = 0;
+                self.status.symbol = self.selected.first().cloned().unwrap_or_default();
+                self.status.run_state = "RUNNING".to_string();
+                self.status.phase_label = "CHECKING LOCAL DATA".to_string();
+                self.status.progress_note = "Starting Download...".to_string();
+                self.status.overall_pct = 0.0;
+                self.status.progress_pct = 0.0;
+                Some("dl:download".to_string())
+            }
+            DownloadAction::Pause => {
+                if !self.is_active() || self.status.run_state == "PAUSING" {
+                    return None;
+                }
+                self.status.run_state = "PAUSING".to_string();
+                self.status.phase_label = "PAUSING".to_string();
+                self.can_pause = false;
+                self.status.progress_note = "Pausing cleanly — saving chunk…".to_string();
+                Some("dl:pause".to_string())
+            }
+            DownloadAction::Resume => {
+                if self.is_active() {
+                    return None;
+                }
+                self.busy = true;
+                self.can_pause = true;
+                self.status.mode = "pending".to_string();
+                self.status.run_state = "RUNNING".to_string();
+                self.status.phase_label = "RUNNING".to_string();
+                self.status.progress_note = "Resuming download…".to_string();
+                Some("dl:resume".to_string())
+            }
+            DownloadAction::Verify => {
+                let empty_source = self.symbols.is_empty()
+                    && self.selected.is_empty()
+                    && (self.total_available == Some(0)
+                        || self.active_source_kind == "strategy"
+                        || !self.source_options.is_empty());
+                if self.is_active() || self.status.phase_label == "VERIFYING" || empty_source {
+                    return None;
+                }
+                self.status.phase_label = "VERIFYING".to_string();
+                self.status.progress_note = "Verifying local database coverage…".to_string();
+                Some("dl:verify".to_string())
+            }
+            DownloadAction::SetDownloadMode(mode) => {
+                if self.is_active() {
+                    return None;
+                }
+                let norm = if mode.eq_ignore_ascii_case("full") {
+                    "full".to_string()
+                } else {
+                    "missing".to_string()
+                };
+                self.download_mode = norm.clone();
+                Some(format!("dl:mode:{norm}"))
+            }
+            DownloadAction::SetStockMode(smode) => {
+                if self.is_active() {
+                    return None;
+                }
+                let norm = if smode.eq_ignore_ascii_case("all") {
+                    "all".to_string()
+                } else {
+                    "custom".to_string()
+                };
+                self.stock_mode = norm.clone();
+                if norm == "all" {
+                    self.show_selected_only = false;
+                    if !self.symbols.is_empty() {
+                        self.selected = self.symbols.clone();
+                    }
+                    if self.plan.error == "Select at least one stock." {
+                        self.plan.error.clear();
                     }
                 }
-                Some("dl:download".to_string())
+                Some(format!("dl:stock-mode:{norm}"))
+            }
+            DownloadAction::SymbolAction(sym) => {
+                if self.is_active() {
+                    return None;
+                }
+                let clean = sym.trim().to_uppercase();
+                if clean.is_empty() {
+                    return None;
+                }
+                self.job_id = self.job_id.saturating_add(1);
+                self.busy = true;
+                self.can_pause = true;
+                self.plan.error.clear();
+                self.cancel_pending = false;
+                self.cancel_timed_out = false;
+                self.cancel_requested_at = None;
+                self.status.cancel_acknowledged = false;
+                self.requested_count = 1;
+                self.remaining_count = 1;
+                self.verified_count = 0;
+                self.cancelled_count = 0;
+                self.status.failed_count = 0;
+                self.downloaded_rows = 0;
+                self.saved_rows_count = 0;
+                self.status.overall_pct = 1.0;
+                self.status.progress_pct = 1.0;
+                self.status.run_state = "RUNNING".to_string();
+                self.status.phase_label = "RUNNING".to_string();
+                self.status.symbol = clean.clone();
+                self.status.progress_note = format!("Downloading {clean}…");
+                Some(format!("dl:symbol-action:{clean}"))
             }
             DownloadAction::CheckCoverage => {
                 // Paint the check immediately; the authoritative coverage
@@ -537,10 +925,13 @@ impl DownloadState {
                     self.status.progress_note = "Discarding the continuity proposal…".to_string();
                     return Some("dl:discard-continuity".to_string());
                 }
+                if self.status.run_state == "PAUSED" || self.has_resumable_checkpoint {
+                    return Some("dl:cancel".to_string());
+                }
                 None
             }
             DownloadAction::Retry => {
-                if self.status.failed_count <= 0 {
+                if self.is_active() || self.status.failed_count <= 0 {
                     return None;
                 }
                 self.busy = true;
@@ -650,6 +1041,36 @@ pub struct DownloadView {
     pub remaining_symbols_text: String,
     pub missing_symbols_text: String,
     pub symbols_completed_text: String,
+    pub download_mode: String,
+    pub stock_mode: String,
+    pub broker_connected: bool,
+    pub broker_label: String,
+    pub last_successful_update: String,
+    pub requested_count: i32,
+    pub downloaded_rows: i64,
+    pub saved_rows_count: i64,
+    pub verified_count: i32,
+    pub remaining_count: i32,
+    pub failed_count: i32,
+    pub eta_text: String,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub can_verify: bool,
+    pub has_resumable_checkpoint: bool,
+    pub counters_summary: String,
+    pub job_id: u64,
+    pub total_available_text: String,
+    pub selected_count_text: String,
+    pub showing_count_text: String,
+    pub show_selected_only: bool,
+    pub sort_asc: bool,
+    pub focused_index: i32,
+    pub cancelled_count: i32,
+    pub start_disabled_reason: String,
+    pub active_source_kind: String,
+    pub active_source_display: String,
+    pub source_options: Vec<DlSourceOption>,
+    pub universe_loading: bool,
 }
 
 /// One checklist row (filtered universe + its selection flag).
@@ -841,11 +1262,11 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
         state.status.progress_pct
     };
     let overall_pct = if is_active {
-        raw_overall.max(1.0).min(100.0)
+        raw_overall.clamp(0.0, 95.0)
     } else if run_state == "COMPLETED" {
         100.0
     } else {
-        raw_overall.clamp(0.0, 100.0)
+        raw_overall.clamp(0.0, 99.0)
     };
     let chunk_pct = state.status.chunk_pct.clamp(0.0, 100.0);
     let awaiting = state.is_awaiting_approval();
@@ -857,7 +1278,12 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
     };
     let cancel_button_enabled =
         (is_active || awaiting) && !state.cancel_pending && run_state != "CANCELLING";
-    let can_download = !is_active;
+    let empty_source = state.symbols.is_empty()
+        && state.selected.is_empty()
+        && (state.total_available == Some(0)
+            || state.active_source_kind == "strategy"
+            || !state.source_options.is_empty());
+    let can_download = !is_active && !empty_source;
     let can_cancel = is_active || awaiting;
     let can_retry_failed = !is_active && !awaiting && state.status.failed_count > 0;
     let retry_button_text = if state.status.failed_count > 0 {
@@ -865,25 +1291,122 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
     } else {
         "Retry Failed".to_string()
     };
-    let symbol_rows = if !state.symbol_rows.is_empty() {
-        state.symbol_rows.clone()
+    let raw_symbol_rows: Vec<DlSymbolStatus> = if !state.symbol_rows.is_empty()
+        && (is_active
+            || matches!(
+                run_state.as_str(),
+                "PAUSED"
+                    | "PARTIAL"
+                    | "FAILED"
+                    | "CANCELLED"
+                    | "COMPLETED"
+                    | "COMPLETED_WITH_ERRORS"
+            )) {
+        state
+            .symbol_rows
+            .iter()
+            .map(|r| {
+                let mut cloned = r.clone();
+                cloned.selected = selected.contains(r.symbol.as_str());
+                cloned
+            })
+            .collect()
+    } else if !state.symbols.is_empty() {
+        let mut by_sym: std::collections::HashMap<&str, &DlSymbolStatus> =
+            std::collections::HashMap::with_capacity(state.symbol_rows.len());
+        for r in &state.symbol_rows {
+            by_sym.insert(r.symbol.as_str(), r);
+        }
+        state
+            .symbols
+            .iter()
+            .map(|sym| {
+                if let Some(existing) = by_sym.get(sym.as_str()) {
+                    let mut cloned = (*existing).clone();
+                    cloned.selected = selected.contains(sym.as_str());
+                    cloned
+                } else {
+                    let has_c = state.with_candles.contains(sym.as_str());
+                    DlSymbolStatus {
+                        symbol: sym.clone(),
+                        selected: selected.contains(sym.as_str()),
+                        status: if has_c {
+                            "Verified".into()
+                        } else {
+                            "Pending".into()
+                        },
+                        rows: "0".to_string(),
+                        progress: if has_c { "100%".into() } else { "0%".into() },
+                        last_message: if has_c {
+                            "Local candles present".to_string()
+                        } else {
+                            "Pending".to_string()
+                        },
+                        available_from: "—".to_string(),
+                        available_to: "—".to_string(),
+                        missing: if has_c { "—".into() } else { "All".into() },
+                        action_label: if has_c {
+                            "Re-verify".into()
+                        } else {
+                            "Fetch".into()
+                        },
+                        status_tone: if has_c { 2 } else { 0 },
+                    }
+                }
+            })
+            .collect()
     } else {
         state
-            .selected
+            .symbol_rows
             .iter()
-            .map(|sym| DlSymbolStatus {
-                symbol: sym.clone(),
-                status: "Pending".to_string(),
-                rows: "0".to_string(),
-                progress: "0%".to_string(),
-                last_message: if state.with_candles.contains(sym.as_str()) {
-                    "Local candles present".to_string()
-                } else {
-                    "Pending".to_string()
-                },
+            .map(|r| {
+                let mut cloned = r.clone();
+                cloned.selected = selected.contains(r.symbol.as_str());
+                cloned
             })
             .collect()
     };
+    let mut symbol_rows: Vec<DlSymbolStatus> = raw_symbol_rows
+        .into_iter()
+        .filter(|r| {
+            let match_filter = needle.is_empty() || r.symbol.to_uppercase().contains(&needle);
+            let match_sel = !state.show_selected_only || r.selected;
+            match_filter && match_sel
+        })
+        .map(|mut r| {
+            if r.status_tone == 0 {
+                r.status_tone = symbol_status_tone(&r.status);
+            }
+            if r.action_label.is_empty() {
+                r.action_label = match r.status_tone {
+                    2 => "Re-verify".to_string(),
+                    4 => "Retry".to_string(),
+                    3 if r.status.eq_ignore_ascii_case("Paused") => "Resume".to_string(),
+                    1 => "Active".to_string(),
+                    _ => "Fetch".to_string(),
+                };
+            }
+            if r.available_from.is_empty() {
+                r.available_from = "—".to_string();
+            }
+            if r.available_to.is_empty() {
+                r.available_to = "—".to_string();
+            }
+            if r.missing.is_empty() {
+                r.missing = if r.status_tone == 2 {
+                    "0".into()
+                } else {
+                    "—".into()
+                };
+            }
+            r
+        })
+        .collect();
+    if state.sort_asc {
+        symbol_rows.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    } else {
+        symbol_rows.sort_by(|a, b| b.symbol.cmp(&a.symbol));
+    }
     let missing_symbols_text = if !state.status.missing_symbols_text.is_empty() {
         state.status.missing_symbols_text.clone()
     } else if !state.missing_symbols_text.is_empty() {
@@ -913,17 +1436,110 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
         status.missing_symbols_text = missing_symbols_text.clone();
     }
 
+    let requested_final = if state.requested_count > 0 {
+        state.requested_count
+    } else if is_active {
+        state
+            .selected
+            .len()
+            .max(symbol_rows.len())
+            .max(usize::from(!status.symbol.is_empty())) as i32
+    } else {
+        state.selected.len() as i32
+    };
+    let total_available_text = if state.universe_loading && state.symbols.is_empty() {
+        "Loading…".to_string()
+    } else if !state.symbols.is_empty() {
+        format_with_commas(state.symbols.len())
+    } else if let Some(avail) = state.total_available {
+        format_with_commas(avail.max(0) as usize)
+    } else {
+        "—".to_string()
+    };
+    let selected_count_text = format_with_commas(state.selected.len());
+    let showing_count_text = if state.universe_loading && symbol_rows.is_empty() {
+        "Loading…".to_string()
+    } else {
+        format_with_commas(symbol_rows.len())
+    };
+    let start_disabled_reason = if is_active {
+        format!("Download active ({phase_label})")
+    } else if state.universe_loading && state.symbols.is_empty() {
+        "Loading stock source…".to_string()
+    } else if state.symbols.is_empty() {
+        if state.active_source_kind == "strategy" {
+            "No stocks assigned to this strategy.".to_string()
+        } else {
+            format!("No stocks in {}.", state.watchlist_name)
+        }
+    } else if state.selected.is_empty() && !awaiting {
+        "Select at least 1 stock to enable Start Download".to_string()
+    } else if !plan.error.is_empty() && plan.error != "Select at least one stock." {
+        plan.error.clone()
+    } else {
+        String::new()
+    };
+    let active_source_options: Vec<DlSourceOption> = if !state.source_options.is_empty() {
+        state.source_options.clone()
+    } else {
+        state
+            .watchlists
+            .iter()
+            .map(|w| DlSourceOption {
+                id: w.clone(),
+                label: w.clone(),
+                count_text: if w == &state.watchlist_name
+                    && (!state.symbols.is_empty() || state.total_available == Some(0))
+                {
+                    format!("({})", format_with_commas(state.symbols.len()))
+                } else {
+                    String::new()
+                },
+                kind: if w == "NSE Symbols" {
+                    "nse".to_string()
+                } else if w == "VAYREN Symbols" {
+                    "vayren".to_string()
+                } else {
+                    "custom".to_string()
+                },
+                is_header: false,
+            })
+            .collect()
+    };
+    let active_source_display = active_source_options
+        .iter()
+        .find(|o| !o.is_header && o.id == state.watchlist_name)
+        .map(|o| {
+            if o.count_text.is_empty() {
+                o.label.clone()
+            } else {
+                format!("{} {}", o.label, o.count_text)
+            }
+        })
+        .unwrap_or_else(|| {
+            if state.symbols.is_empty() && state.total_available.is_none() {
+                state.watchlist_name.clone()
+            } else {
+                let n = state
+                    .total_available
+                    .map(|v| v.max(0) as usize)
+                    .filter(|_| state.symbols.is_empty())
+                    .unwrap_or(state.symbols.len());
+                format!("{} ({})", state.watchlist_name, format_with_commas(n))
+            }
+        });
+
     DownloadView {
         open: state.open,
         busy: state.busy,
         is_active,
-        run_state,
+        run_state: run_state.clone(),
         phase_label,
         interval_index: state.interval_index,
         interval_label,
         interval_items: state.interval_items.clone(),
         selected_count: state.selected.len(),
-        selected_text: format!("Selected: {}", state.selected.len()),
+        selected_text: format!("Selected: {}", format_with_commas(state.selected.len())),
         progress_text: format!("{:.0}%", overall_pct),
         overall_pct,
         chunk_pct,
@@ -954,7 +1570,7 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
         weekday_labels: WEEKDAYS.iter().map(|s| s.to_string()).collect(),
         watchlist_name: state.watchlist_name.clone(),
         watchlists: if state.watchlists.is_empty() {
-            vec!["All Symbols".to_string()]
+            vec!["NSE Symbols".to_string()]
         } else {
             state.watchlists.clone()
         },
@@ -970,6 +1586,71 @@ pub fn project_download(state: &DownloadState) -> DownloadView {
         remaining_symbols_text,
         missing_symbols_text,
         symbols_completed_text,
+        download_mode: if state.download_mode.is_empty() {
+            "missing".to_string()
+        } else {
+            state.download_mode.clone()
+        },
+        stock_mode: if state.stock_mode.is_empty() {
+            "custom".to_string()
+        } else {
+            state.stock_mode.clone()
+        },
+        broker_connected: state.broker_connected,
+        broker_label: if state.broker_label.is_empty() {
+            if state.status.broker.is_empty() {
+                "Broker disconnected".to_string()
+            } else {
+                state.status.broker.clone()
+            }
+        } else {
+            state.broker_label.clone()
+        },
+        last_successful_update: if state.last_successful_update.is_empty() {
+            "Never".to_string()
+        } else {
+            state.last_successful_update.clone()
+        },
+        requested_count: requested_final,
+        downloaded_rows: state.downloaded_rows,
+        saved_rows_count: state.saved_rows_count,
+        verified_count: state.verified_count,
+        remaining_count: state.remaining_count,
+        failed_count: state.status.failed_count,
+        eta_text: if !state.eta_text.is_empty() {
+            state.eta_text.clone()
+        } else {
+            state.status.perf_eta.clone()
+        },
+        can_pause: is_active && run_state == "RUNNING" && state.can_pause,
+        can_resume: !is_active
+            && (run_state == "PAUSED" || state.has_resumable_checkpoint || state.can_resume),
+        can_verify: !is_active
+            && !empty_source
+            && (!state.selected.is_empty() || !state.symbols.is_empty() || state.can_verify),
+        has_resumable_checkpoint: state.has_resumable_checkpoint,
+        counters_summary: format!(
+            "Req: {} · Downloaded: {} · Saved: {} · Verified: {} · Failed: {} · Cancelled: {}",
+            requested_final,
+            state.downloaded_rows,
+            state.saved_rows_count,
+            state.verified_count,
+            state.status.failed_count,
+            state.cancelled_count,
+        ),
+        job_id: state.job_id,
+        total_available_text,
+        selected_count_text,
+        showing_count_text,
+        show_selected_only: state.show_selected_only,
+        sort_asc: state.sort_asc,
+        focused_index: state.focused_index,
+        cancelled_count: state.cancelled_count,
+        start_disabled_reason,
+        active_source_kind: state.active_source_kind.clone(),
+        active_source_display,
+        source_options: active_source_options,
+        universe_loading: state.universe_loading,
     }
 }
 
@@ -1050,13 +1731,69 @@ fn dl_i32(v: &serde_json::Value, key: &str) -> i32 {
 /// PRESERVING all view-local fields (open toggle, calendar, modal, filter,
 /// optimistic selection) — the backend facts overwrite only what legacy owns.
 pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Value) {
+    let snap_job_id = value.get("job_id").and_then(|v| v.as_u64()).unwrap_or(0);
+    if snap_job_id > 0 && state.job_id > 0 && snap_job_id < state.job_id {
+        return;
+    }
+    if snap_job_id > state.job_id {
+        state.job_id = snap_job_id;
+    }
+    let snap_wl = dl_str(value, "watchlist_name");
+    if let Some(ref expected) = state.pending_source_name {
+        if !snap_wl.is_empty() && snap_wl != *expected {
+            return;
+        }
+        if snap_wl == *expected {
+            state.pending_source_name = None;
+        }
+    }
     state.busy = dl_bool(value, "busy");
+    state.universe_loading = dl_bool(value, "universe_loading");
+    let ask = dl_str(value, "active_source_kind");
+    if !ask.is_empty() {
+        state.active_source_kind = ask;
+    }
+    if let Some(opts) = value.get("source_options").and_then(|x| x.as_array()) {
+        let parsed: Vec<DlSourceOption> = opts
+            .iter()
+            .filter_map(|item| {
+                let id = dl_str(item, "id");
+                let label = dl_str(item, "label");
+                if id.is_empty() && label.is_empty() {
+                    return None;
+                }
+                Some(DlSourceOption {
+                    id: if id.is_empty() { label.clone() } else { id },
+                    label: if label.is_empty() {
+                        dl_str(item, "id")
+                    } else {
+                        label
+                    },
+                    count_text: dl_str(item, "count_text"),
+                    kind: dl_str(item, "kind"),
+                    is_header: dl_bool(item, "is_header"),
+                })
+            })
+            .collect();
+        if !parsed.is_empty() {
+            state.source_options = parsed;
+        }
+    }
     state.interval_items = dl_list(value, "interval_items");
     if let Some(i) = value.get("interval_index").and_then(|x| x.as_u64()) {
         state.interval_index = i as usize;
     }
-    state.symbols = dl_list(value, "universe");
-    state.with_candles = dl_list(value, "with_candles").into_iter().collect();
+    if value.get("universe").is_some() {
+        state.symbols = dl_list(value, "universe");
+    }
+    if let Some(avail) = value.get("total_available").and_then(|v| v.as_i64()) {
+        state.total_available = Some(avail as i32);
+    } else if value.get("universe").is_some() {
+        state.total_available = Some(state.symbols.len() as i32);
+    }
+    if value.get("with_candles").is_some() {
+        state.with_candles = dl_list(value, "with_candles").into_iter().collect();
+    }
     // Backend selection wins over optimistic ONLY when it differs (the host
     // round-trip); otherwise keep optimistic so the checkbox feels instant.
     if let Some(sel) = value.get("selected").and_then(|x| x.as_array()) {
@@ -1065,6 +1802,7 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
             .filter_map(|t| t.as_str().map(str::to_string))
             .collect();
     }
+    let selected_set: HashSet<String> = state.selected.iter().cloned().collect();
     state.from_display = dl_str(value, "from_display");
     state.to_display = dl_str(value, "to_display");
     let wl = dl_str(value, "watchlist_name");
@@ -1095,16 +1833,66 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
                 if sym.is_empty() {
                     return None;
                 }
+                let st_str = dl_str(item, "status");
+                let is_sel = selected_set.contains(&sym);
                 Some(DlSymbolStatus {
                     symbol: sym,
-                    status: dl_str(item, "status"),
+                    selected: is_sel,
+                    status_tone: symbol_status_tone(&st_str),
+                    status: st_str,
                     rows: dl_str(item, "rows"),
                     progress: dl_str(item, "progress"),
                     last_message: dl_str(item, "last_message"),
+                    available_from: dl_str(item, "available_from"),
+                    available_to: dl_str(item, "available_to"),
+                    missing: dl_str(item, "missing"),
+                    action_label: dl_str(item, "action_label"),
                 })
             })
             .collect();
     }
+    let dm = dl_str(value, "download_mode");
+    if !dm.is_empty() {
+        state.download_mode = dm;
+    }
+    let sm = dl_str(value, "stock_mode");
+    if !sm.is_empty() {
+        state.stock_mode = sm;
+    }
+    if value.get("broker_connected").is_some() {
+        state.broker_connected = dl_bool(value, "broker_connected");
+    }
+    let bl = dl_str(value, "broker_label");
+    if !bl.is_empty() {
+        state.broker_label = bl;
+    }
+    let lsu = dl_str(value, "last_successful_update");
+    if !lsu.is_empty() {
+        state.last_successful_update = lsu;
+    }
+    if let Some(v) = value.get("requested_count").and_then(|x| x.as_i64()) {
+        state.requested_count = v as i32;
+    }
+    if let Some(v) = value.get("downloaded_rows").and_then(|x| x.as_i64()) {
+        state.downloaded_rows = v;
+    }
+    if let Some(v) = value.get("saved_rows").and_then(|x| x.as_i64()) {
+        state.saved_rows_count = v;
+    }
+    if let Some(v) = value.get("verified_count").and_then(|x| x.as_i64()) {
+        state.verified_count = v as i32;
+    }
+    if let Some(v) = value.get("remaining_count").and_then(|x| x.as_i64()) {
+        state.remaining_count = v as i32;
+    }
+    if let Some(v) = value.get("cancelled_count").and_then(|x| x.as_i64()) {
+        state.cancelled_count = v as i32;
+    }
+    state.eta_text = dl_str(value, "eta_text");
+    state.can_pause = dl_bool(value, "can_pause");
+    state.can_resume = dl_bool(value, "can_resume");
+    state.can_verify = dl_bool(value, "can_verify");
+    state.has_resumable_checkpoint = dl_bool(value, "has_resumable_checkpoint");
     if let Some(cal) = value.get("calendar").and_then(|x| x.as_object()) {
         for (key, slot) in [("from", &mut state.from_ymd), ("to", &mut state.to_ymd)] {
             if let Some(f) = cal.get(key) {
@@ -1139,11 +1927,19 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
     let top_run_state = dl_str(value, "run_state");
     let top_phase = dl_str(value, "phase_label");
     let top_cancel_ack = dl_bool(value, "cancel_acknowledged");
+    // Preserve optimistic CANCELLING state against an older in-flight RUNNING poll
+    // of the same job whose snapshot was captured before `dl:cancel` landed.
+    let same_or_older_job = snap_job_id == 0 || state.job_id == 0 || snap_job_id <= state.job_id;
+    let cancelling_in_flight = state.cancel_pending
+        && same_or_older_job
+        && !top_cancel_ack
+        && !dl_bool(value, "cancel_acknowledged");
+
     if let Some(st) = value.get("status") {
         let s = &mut state.status;
         s.mode = dl_str(st, "mode");
         let st_run = dl_str(st, "run_state");
-        s.run_state = normalize_run_state(
+        let parsed_run = normalize_run_state(
             state.busy,
             &s.mode,
             if !st_run.is_empty() {
@@ -1152,15 +1948,28 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
                 &top_run_state
             },
         );
-        let st_phase = dl_str(st, "phase_label");
-        s.phase_label = if !st_phase.is_empty() {
-            st_phase
-        } else if !top_phase.is_empty() {
-            top_phase
+        let parsed_ack = dl_bool(st, "cancel_acknowledged") || top_cancel_ack;
+        if cancelling_in_flight
+            && !parsed_ack
+            && matches!(parsed_run.as_str(), "RUNNING" | "PAUSING")
+        {
+            s.run_state = parsed_run;
+            s.progress_note = "Cancelling download…".to_string();
+            s.stall_note.clear();
         } else {
-            s.run_state.replace('_', " ")
-        };
-        s.cancel_acknowledged = dl_bool(st, "cancel_acknowledged") || top_cancel_ack;
+            s.run_state = parsed_run;
+            let st_phase = dl_str(st, "phase_label");
+            s.phase_label = if !st_phase.is_empty() {
+                st_phase
+            } else if !top_phase.is_empty() {
+                top_phase
+            } else {
+                s.run_state.replace('_', " ")
+            };
+            s.cancel_acknowledged = parsed_ack;
+            s.progress_note = dl_str(st, "progress_note");
+            s.stall_note = dl_str(st, "stall_note");
+        }
         s.broker = dl_str(st, "run_broker");
         s.status = dl_str(st, "run_status");
         s.symbol = dl_str(st, "run_symbol");
@@ -1190,8 +1999,6 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
         s.speed_text = dl_str(st, "speed_text");
         s.last_activity_at = dl_str(st, "last_activity_at");
         s.no_progress_s = dl_i32(st, "no_progress_s");
-        s.stall_note = dl_str(st, "stall_note");
-        s.progress_note = dl_str(st, "progress_note");
         s.perf_rows = dl_str(st, "perf_rows");
         s.perf_elapsed = dl_str(st, "perf_elapsed");
         s.perf_eta = dl_str(st, "perf_eta");
@@ -1217,14 +2024,19 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
         s.db_total_rows = dl_str(st, "db_total_rows");
         s.exclusion_notice = dl_str(st, "exclusion_notice");
     } else {
-        state.status.run_state =
-            normalize_run_state(state.busy, &state.status.mode, &top_run_state);
-        state.status.phase_label = if !top_phase.is_empty() {
-            top_phase
+        let parsed_run = normalize_run_state(state.busy, &state.status.mode, &top_run_state);
+        if cancelling_in_flight && matches!(parsed_run.as_str(), "RUNNING" | "PAUSING") {
+            state.status.run_state = parsed_run;
+            state.status.progress_note = "Cancelling download…".to_string();
         } else {
-            state.status.run_state.replace('_', " ")
-        };
-        state.status.cancel_acknowledged = top_cancel_ack;
+            state.status.run_state = parsed_run;
+            state.status.phase_label = if !top_phase.is_empty() {
+                top_phase
+            } else {
+                state.status.run_state.replace('_', " ")
+            };
+            state.status.cancel_acknowledged = top_cancel_ack;
+        }
     }
     state.log = dl_list(value, "log");
 
@@ -1522,7 +2334,7 @@ mod tests {
         let running = project_download(&st);
         assert!(!running.can_download);
         assert!(running.can_cancel);
-        assert!(running.overall_pct >= 1.0);
+        assert_eq!(running.overall_pct, 0.0);
         // Second click must NOT launch a parallel download.
         assert_eq!(st.apply(DownloadAction::Download), None);
         assert_eq!(st.apply(DownloadAction::Retry), None);
@@ -1592,6 +2404,19 @@ mod tests {
         let pending = project_download(&st);
         assert_eq!(pending.cancel_button_text, "Cancelling…");
         assert!(!pending.cancel_button_enabled);
+        assert_eq!(st.status.progress_note, "Cancelling download…");
+        // Late unacknowledged RUNNING poll must NOT wipe optimistic Cancelling feedback.
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "busy": true,
+                "run_state": "RUNNING",
+                "phase_label": "DOWNLOADING",
+                "cancel_acknowledged": false,
+                "status": {"mode": "running", "run_state": "RUNNING", "phase_label": "DOWNLOADING", "progress_note": "Downloading..."}
+            }),
+        );
+        assert_eq!(st.status.progress_note, "Cancelling download…");
         // Does NOT claim "Cancellation requested" before backend acknowledges.
         assert_eq!(pending.phase_label, "RUNNING");
         assert!(!pending.status.cancel_acknowledged);
@@ -1738,5 +2563,196 @@ mod tests {
         assert!(st.status.next_action.contains("unknown"));
         assert!(st.status.coverage_verified);
         assert!(st.status.verification_note.contains("Verified 2 candles"));
+    }
+
+    #[test]
+    fn pause_resume_verify_mode_and_double_click_guards() {
+        let mut st = DownloadState::default();
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "universe": ["INFY", "TCS"],
+                "selected": ["INFY", "TCS"],
+                "busy": false,
+                "can_download": true,
+                "can_verify": true,
+                "download_mode": "missing",
+                "stock_mode": "custom",
+            }),
+        );
+        // Set mode / stock mode / verify
+        assert_eq!(
+            st.apply(DownloadAction::SetDownloadMode("full".into()))
+                .as_deref(),
+            Some("dl:mode:full")
+        );
+        assert_eq!(st.download_mode, "full");
+        assert_eq!(
+            st.apply(DownloadAction::SetStockMode("all".into()))
+                .as_deref(),
+            Some("dl:stock-mode:all")
+        );
+        assert_eq!(st.stock_mode, "all");
+
+        // Double click on Download emits once and immediately sets active lock until state clears
+        assert_eq!(
+            st.apply(DownloadAction::Download).as_deref(),
+            Some("dl:download")
+        );
+        assert_eq!(st.apply(DownloadAction::Download), None);
+        assert_eq!(st.apply(DownloadAction::Verify), None);
+
+        // Active RUNNING <= 95% cap until terminal verify
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "busy": true,
+                "run_state": "RUNNING",
+                "overall_pct": 100.0,
+                "can_pause": true,
+                "can_cancel": true,
+                "requested_count": 2,
+                "verified_count": 1,
+            }),
+        );
+        let view_active = project_download(&st);
+        assert!(view_active.overall_pct <= 95.0);
+        assert!(view_active.can_pause);
+
+        // Pause emits once then blocks double click
+        assert_eq!(st.apply(DownloadAction::Pause).as_deref(), Some("dl:pause"));
+        assert_eq!(st.apply(DownloadAction::Pause), None);
+
+        // Paused snapshot allows Resume + Verify
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "busy": false,
+                "run_state": "PAUSED",
+                "can_resume": true,
+                "can_verify": true,
+                "has_resumable_checkpoint": true,
+            }),
+        );
+        let view_paused = project_download(&st);
+        assert!(view_paused.can_resume);
+        assert!(view_paused.can_verify);
+        assert_eq!(
+            st.apply(DownloadAction::Resume).as_deref(),
+            Some("dl:resume")
+        );
+        assert_eq!(st.apply(DownloadAction::Resume), None);
+
+        // Verify double click guard
+        st.busy = false;
+        st.status.run_state = "PAUSED".to_string();
+        st.status.phase_label = "PAUSED".to_string();
+        assert_eq!(
+            st.apply(DownloadAction::Verify).as_deref(),
+            Some("dl:verify")
+        );
+        assert_eq!(st.apply(DownloadAction::Verify), None);
+    }
+
+    #[test]
+    fn symbol_rows_filter_and_tone_mapping() {
+        let mut st = DownloadState::default();
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "symbols": ["INFY", "TCS", "RELIANCE"],
+                "selected": ["INFY", "TCS", "RELIANCE"],
+                "symbol_rows": [
+                    {"symbol": "INFY", "available_from": "01 Jan 2024", "available_to": "10 Jan 2024", "missing": "0", "status": "Verified", "action_label": "Re-verify", "rows": "100", "progress": "100%", "last_message": "Verified"},
+                    {"symbol": "TCS", "available_from": "01 Jan 2024", "available_to": "05 Jan 2024", "missing": "5", "status": "Partial", "action_label": "Fetch Missing", "rows": "50", "progress": "50%", "last_message": "Missing tail"},
+                    {"symbol": "RELIANCE", "available_from": "--", "available_to": "--", "missing": "100%", "status": "Failed", "action_label": "Retry", "rows": "0", "progress": "0%", "last_message": "Network error"}
+                ]
+            }),
+        );
+        st.filter = "rel".to_string();
+        let view = project_download(&st);
+        assert_eq!(view.symbol_rows.len(), 1);
+        assert_eq!(view.symbol_rows[0].symbol, "RELIANCE");
+        assert_eq!(view.symbol_rows[0].status_tone, 4);
+    }
+
+    #[test]
+    fn source_separation_empty_strategy_and_stale_response_guards() {
+        let mut st = DownloadState::default();
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "watchlist_name": "OBR C1C4",
+                "active_source_kind": "strategy",
+                "universe": ["INFY", "TCS", "KAYNES"],
+                "total_available": 3,
+                "selected": [],
+                "source_options": [
+                    {"id": "NSE Symbols", "label": "NSE Symbols", "count_text": "(3,170)", "kind": "nse", "is_header": false},
+                    {"id": "VAYREN Symbols", "label": "VAYREN Symbols", "count_text": "(523)", "kind": "vayren", "is_header": false},
+                    {"id": "__strategies_header__", "label": "── STRATEGIES ──", "count_text": "", "kind": "header", "is_header": true},
+                    {"id": "OBR C1C4", "label": "OBR C1C4", "count_text": "(3)", "kind": "strategy", "is_header": false},
+                    {"id": "OBR", "label": "OBR", "count_text": "(0)", "kind": "strategy", "is_header": false}
+                ]
+            }),
+        );
+        let v1 = project_download(&st);
+        assert_eq!(v1.total_available_text, "3");
+        assert_eq!(v1.selected_count_text, "0");
+        assert_eq!(v1.showing_count_text, "3");
+        assert_eq!(v1.active_source_display, "OBR C1C4 (3)");
+
+        // All Stocks stays scoped to OBR C1C4 (never flips to "All Symbols" or NSE).
+        assert_eq!(
+            st.apply(DownloadAction::SetStockMode("all".into()))
+                .as_deref(),
+            Some("dl:stock-mode:all")
+        );
+        assert_eq!(st.watchlist_name, "OBR C1C4");
+        assert_eq!(st.selected, vec!["INFY", "TCS", "KAYNES"]);
+
+        // Header divider click is rejected cleanly.
+        assert_eq!(
+            st.apply(DownloadAction::SelectWatchlist(
+                "__strategies_header__".into()
+            )),
+            None
+        );
+
+        // Selecting empty strategy OBR resets cleanly and rejects stale OBR C1C4 reply.
+        assert_eq!(
+            st.apply(DownloadAction::SelectWatchlist("OBR".into()))
+                .as_deref(),
+            Some("dl:watchlist:OBR")
+        );
+        assert_eq!(st.watchlist_name, "OBR");
+        assert!(st.symbols.is_empty());
+        assert!(st.selected.is_empty());
+
+        // Stale OBR C1C4 snapshot arriving late must be discarded.
+        apply_download_snapshot(
+            &mut st,
+            &serde_json::json!({
+                "watchlist_name": "OBR C1C4",
+                "active_source_kind": "strategy",
+                "universe": ["INFY", "TCS", "KAYNES"],
+                "total_available": 3
+            }),
+        );
+        assert_eq!(st.watchlist_name, "OBR");
+        assert!(st.symbols.is_empty());
+
+        let v_empty = project_download(&st);
+        assert_eq!(v_empty.total_available_text, "0");
+        assert_eq!(v_empty.selected_count_text, "0");
+        assert_eq!(v_empty.showing_count_text, "0");
+        assert!(!v_empty.can_download);
+        assert!(!v_empty.can_verify);
+        assert_eq!(
+            v_empty.start_disabled_reason,
+            "No stocks assigned to this strategy."
+        );
+        assert_eq!(st.apply(DownloadAction::Download), None);
+        assert_eq!(st.apply(DownloadAction::Verify), None);
     }
 }

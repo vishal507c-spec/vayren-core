@@ -85,6 +85,13 @@ def collector_selection_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / "live" / "candle_collector_selection.json"
 
 
+def download_selection_path(data_dir: str | Path) -> Path:
+    """Historical Download Engine's OWN selection state (isolated from the
+    automatic collector). Downloading 530 symbols must never rewrite the
+    collector subscription — the 15 Dec failure started exactly there."""
+    return Path(data_dir) / "live" / "download_selection.json"
+
+
 def collector_status_path(data_dir: str | Path) -> Path:
     return Path(data_dir) / "live" / "candle_collector_status.json"
 
@@ -99,6 +106,28 @@ def recovery_state_path(data_dir: str | Path) -> Path:
 
 def sync_mismatch_dir(data_dir: str | Path) -> Path:
     return Path(data_dir) / "live" / "sync_ohlcv_mismatches"
+
+
+def api_usage_path(data_dir: str | Path) -> Path:
+    return Path(data_dir) / "live" / "api_usage.json"
+
+
+def load_api_usage_summary(data_dir: str | Path) -> dict[str, Any]:
+    """Persisted FYERS Data-API budget consumption (empty when untracked)."""
+    path = api_usage_path(data_dir)
+    if not path.is_file():
+        return {}
+    with contextlib.suppress(OSError, ValueError):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                "day": str(raw.get("day") or ""),
+                "day_used": int(raw.get("day_count") or 0),
+                "per_day": int(raw.get("per_day") or 0),
+                "per_min": int(raw.get("per_min") or 0),
+                "per_sec": float(raw.get("per_sec") or 0),
+            }
+    return {}
 
 
 def load_recovery_state(data_dir: str | Path) -> dict[str, Any]:
@@ -156,9 +185,8 @@ class _CommitOutcome:
     error: str = ""
 
 
-def load_collector_selection(data_dir: str | Path) -> PersistedCollectorSelection | None:
-    """Return saved collector selection if the file exists, else None."""
-    path = collector_selection_path(data_dir)
+def _load_selection_file(path: Path) -> PersistedCollectorSelection | None:
+    """Return the selection persisted in ``path`` if it exists, else None."""
     if not path.is_file():
         return None
     try:
@@ -182,6 +210,16 @@ def load_collector_selection(data_dir: str | Path) -> PersistedCollectorSelectio
         updated_at=str(raw.get("updated_at") or ""),
         source=str(raw.get("source") or ""),
     )
+
+
+def load_collector_selection(data_dir: str | Path) -> PersistedCollectorSelection | None:
+    """Return saved collector selection if the file exists, else None."""
+    return _load_selection_file(collector_selection_path(data_dir))
+
+
+def load_download_selection(data_dir: str | Path) -> PersistedCollectorSelection | None:
+    """Return the Historical Download Engine's own persisted selection."""
+    return _load_selection_file(download_selection_path(data_dir))
 
 
 def _extract_universe_tokens(items: Sequence[Any]) -> list[str]:
@@ -219,17 +257,16 @@ def load_preview_strategy_symbols(data_dir: str | Path) -> tuple[str, ...]:
     return ()
 
 
-def save_collector_selection(
-    data_dir: str | Path,
+def _save_selection_to(
+    path: Path,
     symbols: Sequence[str],
     *,
     source: str = "operator",
     synced_version_on_ec2: int | None = None,
 ) -> PersistedCollectorSelection:
-    """Normalize and atomically persist the selected-stock subscription list."""
     validate_base_write_interval(BASE_STORE_INTERVAL)
     normalized = normalize_selected_symbols(symbols)
-    existing = load_collector_selection(data_dir)
+    existing = _load_selection_file(path)
     next_local_ver = 1 if existing is None else existing.local_version
     if existing is not None and existing.symbols != normalized:
         next_local_ver = existing.local_version + 1
@@ -253,7 +290,7 @@ def save_collector_selection(
         "source": str(source or "operator"),
         "updated_at": now_str,
     }
-    atomic_write_json(collector_selection_path(data_dir), payload)
+    atomic_write_json(path, payload)
     return PersistedCollectorSelection(
         symbols=normalized,
         interval=BASE_STORE_INTERVAL,
@@ -261,6 +298,39 @@ def save_collector_selection(
         synced_version_on_ec2=synced_ver,
         updated_at=now_str,
         source=str(source or "operator"),
+    )
+
+
+def save_collector_selection(
+    data_dir: str | Path,
+    symbols: Sequence[str],
+    *,
+    source: str = "operator",
+    synced_version_on_ec2: int | None = None,
+) -> PersistedCollectorSelection:
+    """Normalize and atomically persist the collector subscription list."""
+    return _save_selection_to(
+        collector_selection_path(data_dir),
+        symbols,
+        source=source,
+        synced_version_on_ec2=synced_version_on_ec2,
+    )
+
+
+def save_download_selection(
+    data_dir: str | Path,
+    symbols: Sequence[str],
+    *,
+    source: str = "download-ui",
+) -> PersistedCollectorSelection:
+    """Persist ONLY the Historical Download Engine's own selection.
+
+    This file is fully isolated from the automatic collector: changing the
+    download selection (e.g. All Symbols = 530) can never rewrite the
+    collector subscription that EC2 collects against.
+    """
+    return _save_selection_to(
+        download_selection_path(data_dir), symbols, source=source, synced_version_on_ec2=0
     )
 
 
@@ -771,9 +841,17 @@ class CandleCollectorSyncService:
         return inserted_total, mismatches_all, retry_count, ""
 
     def sync_once(self, *, now_ist: datetime | None = None) -> dict[str, Any]:
-        """Synchronize persisted selection, drain EC2 buffer into local DBs, verify, and ACK."""
+        """Synchronize the LIVE-universe subscription, drain EC2 buffer, verify, ACK.
+
+        The authoritative collector subscription is the configured LIVE
+        strategy universe (``load_preview_strategy_symbols``); the persisted
+        collector selection file is only a fallback for hosts without a
+        saved universe. The Historical Download Engine writes a fully
+        separate selection file and can never redirect this subscription.
+        """
         sel = load_collector_selection(self._dir)
-        selected = sel.symbols if sel is not None else ()
+        universe = load_preview_strategy_symbols(self._dir)
+        selected = universe if universe else (sel.symbols if sel is not None else ())
         return self._run_sync_for_symbols(
             selected,
             selection=sel,
@@ -881,9 +959,25 @@ class CandleCollectorSyncService:
 
         try:
             # 2. Check EC2 buffer status & optional subscription version ACK.
+            # Status is retried briefly (wake/network-restore races at daemon
+            # start), and a status failure must NOT skip the buffer drain:
+            # pull_candles does not need the status payload, and skipping it
+            # for a whole cycle is how a transient blip starves the PC for a
+            # full day (15 Dec 14:33 failure). Subscription push still needs
+            # a successful status read.
             if self._buffer_client is not None:
-                try:
-                    raw_st = dict(self._buffer_client.status() or {})
+                raw_st: dict[str, Any] = {}
+                status_ok = False
+                for attempt in range(3):
+                    try:
+                        raw_st = dict(self._buffer_client.status() or {})
+                        status_ok = True
+                        break
+                    except Exception as exc:  # noqa: BLE001 - retry then drain anyway
+                        sync_error = f"EC2 status check failed: {exc}"
+                        if attempt < 2:
+                            time.sleep(float(attempt + 1))
+                if status_ok:
                     ec2_status = (
                         dict(raw_st["status"]) if isinstance(raw_st.get("status"), dict) else raw_st
                     )
@@ -891,25 +985,32 @@ class CandleCollectorSyncService:
                     remote_syms = tuple(ec2_status.get("subscribed_symbols") or ())
                     remote_ver = int(ec2_status.get("subscription_version") or 0)
                     if sync_subscription and (remote_syms != selected or sub_version != remote_ver):
-                        ack = self._buffer_client.set_subscription(
-                            list(selected),
-                            expected_version=remote_ver if remote_ver > 0 else None,
-                            source="local-pc-collector",
-                        )
-                        if ack.get("ok") and ack.get("ack"):
-                            sub_version = int(ack.get("subscription_version") or remote_ver)
-                            _mark_subscription_acked(
-                                self._dir, selected, sub_version, source="ec2-ack"
+                        try:
+                            ack = self._buffer_client.set_subscription(
+                                list(selected),
+                                expected_version=remote_ver if remote_ver > 0 else None,
+                                source="local-pc-collector",
                             )
-                        else:
-                            sync_error = str(ack.get("error") or "Subscription sync failed")
-                except Exception as exc:  # noqa: BLE001
-                    ec2_reachable = False
-                    sync_error = f"EC2 unreachable: {exc}"
+                            if ack.get("ok") and ack.get("ack"):
+                                sub_version = int(ack.get("subscription_version") or remote_ver)
+                                _mark_subscription_acked(
+                                    self._dir, selected, sub_version, source="ec2-ack"
+                                )
+                            else:
+                                sync_error = str(ack.get("error") or "Subscription sync failed")
+                        except Exception as exc:  # noqa: BLE001
+                            sync_error = f"Subscription sync failed: {exc}"
 
             # 3. Drain buffered candles from EC2 -> local DB commit -> verify -> ACK.
-            if ec2_reachable and self._buffer_client is not None:
+            # Runs even when the status read failed: pull is independent of
+            # status, and one transient status failure must never starve the
+            # PC for a whole cycle (15 Dec 14:33 failure).
+            if self._buffer_client is not None:
+                drain_batches = 0
                 while True:
+                    drain_batches += 1
+                    batch_quarantined = 0
+                    inserted_before_batch = inserted_buffer
                     try:
                         pulled = self._buffer_client.pull_candles(
                             symbols=list(selected), limit=1500
@@ -940,6 +1041,7 @@ class CandleCollectorSyncService:
                             security_category=self._security_category,
                             provider="FYERS",
                         )
+                        batch_quarantined += len(batch.quarantined)
                         self._quarantine(batch.quarantined)
                         if batch.valid_rows:
                             outcome = self._commit_validated_rows(
@@ -986,7 +1088,19 @@ class CandleCollectorSyncService:
                         except Exception as exc:  # noqa: BLE001
                             sync_error = f"EC2 conflict-ACK failed: {exc}"
                             break
-                    if not pulled.get("has_more") or total_pairs == 0:
+                    if not pulled.get("has_more"):
+                        break
+                    # One bad batch must never wedge the queue behind it:
+                    # keep draining (bounded per cycle) while batches make
+                    # any progress — verified/conflict ACKs, inserts, or
+                    # quarantines that consume backlog rows. Only a batch
+                    # with zero progress of every kind stops the drain.
+                    made_progress = (
+                        total_pairs > 0
+                        or batch_quarantined > 0
+                        or inserted_buffer > inserted_before_batch
+                    )
+                    if not made_progress or drain_batches >= 100:
                         break
 
             # 4. Per-symbol gap detection + existing FYERS downloader backfill (<= 366d).
@@ -1184,6 +1298,15 @@ class CandleCollectorSyncService:
                 "broker_available": broker_avail or self._direct_history_fn is not None,
                 "ec2_reachable": ec2_reachable,
                 "ec2_buffer_health": ec2_status,
+                "ec2_collector_last_successful_collect_at": str(
+                    ec2_status.get("last_successful_collect_at") or ""
+                ),
+                "api_usage": (
+                    dict(ec2_status.get("api_usage") or {})
+                    if isinstance(ec2_status.get("api_usage"), dict)
+                    else {}
+                )
+                or load_api_usage_summary(self._dir),
                 "last_successful_candle": latest_overall,
                 "last_successful_sync_at": str(rec_state.get("last_successful_sync_at") or ""),
                 "last_candle_by_symbol": per_symbol_latest,
@@ -1241,7 +1364,19 @@ def build_recovery_health_snapshot(
         dict(ec2_status) if ec2_status is not None else dict(c_stat.get("ec2_buffer_health") or {})
     )
 
-    sym = str(symbol or (sel.symbols[0] if sel and sel.symbols else "")).strip().upper()
+    universe_syms = load_preview_strategy_symbols(root)
+    sym = (
+        str(
+            symbol
+            or (
+                universe_syms[0]
+                if universe_syms
+                else (sel.symbols[0] if sel and sel.symbols else "")
+            )
+        )
+        .strip()
+        .upper()
+    )
     if ":" in sym:
         sym = sym.rsplit(":", 1)[-1].strip()
     if sym.endswith("-EQ"):
@@ -1448,9 +1583,24 @@ def build_recovery_health_snapshot(
         if (miss_total > 0 or mismatch_cnt > 0)
         else "0 pending gaps"
     )
+    api_usage_src: Mapping[str, Any] = (
+        dict(ec2.get("api_usage") or {})
+        if isinstance(ec2.get("api_usage"), dict)
+        else load_api_usage_summary(root)
+    )
+    api_day_used = int(api_usage_src.get("day_used") or api_usage_src.get("day_count") or 0)
+    api_day_limit = int(api_usage_src.get("per_day") or 0)
     return {
         "ok": True,
         "symbol": sym,
+        "api_day_used": api_day_used,
+        "api_day_limit": api_day_limit,
+        "api_remaining": max(0, api_day_limit - api_day_used) if api_day_limit else 0,
+        "ec2_collector_state": ec2_state,
+        "collection_stocks": len(universe_syms)
+        if universe_syms
+        else (len(sel.symbols) if sel is not None else 0),
+        "next_retry_seconds": int(float(api_usage_src.get("cooldown_remaining_s") or 0)),
         "overall_state": overall_state,
         "overall_tone": overall_tone,
         "complete": overall_state == "HEALTHY" and miss_total == 0 and mismatch_cnt == 0,
@@ -1479,11 +1629,16 @@ __all__ = [
     "collector_quarantine_path",
     "collector_selection_path",
     "collector_status_path",
+    "api_usage_path",
+    "download_selection_path",
+    "load_api_usage_summary",
     "load_collector_selection",
+    "load_download_selection",
     "load_preview_strategy_symbols",
     "load_recovery_state",
     "record_tick_checkpoint",
     "recovery_state_path",
     "save_collector_selection",
+    "save_download_selection",
     "sync_mismatch_dir",
 ]

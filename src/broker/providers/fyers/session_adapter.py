@@ -28,7 +28,14 @@ from types import SimpleNamespace
 from typing import Any
 
 from broker.capabilities import CapabilitySet, Caps, Domain, capability_set
-from broker.common.api_governance import APIGovernor, BrokerGateway, CallClass, CircuitOpenError
+from broker.common.api_governance import (
+    PRIORITY_COLLECTOR,
+    PRIORITY_ESSENTIAL,
+    APIGovernor,
+    BrokerGateway,
+    CallClass,
+    CircuitOpenError,
+)
 from broker.interfaces.historical import HistoryRangeCapability, probe_history_capability
 from broker.order_tag import from_broker_tag, tag_registry, to_broker_tag
 from broker.providers.fyers.live_auth import (
@@ -439,7 +446,7 @@ class FyersSessionAdapter:
                 self._governor.metrics.record_cache_hit()
                 return cached_body
         self._governor.metrics.record_cache_miss()
-        body = self._get("profile")
+        body = self._get("profile", category="txn", priority=PRIORITY_ESSENTIAL)
         if isinstance(body, dict) and body.get("s") == "ok":
             self._profile_cache = (now, body)
             data = body.get("data")
@@ -1136,7 +1143,7 @@ class FyersSessionAdapter:
           id 3 / 'Clear Balance': clear balance
         Never sums across rows, preserving exact field semantics.
         """
-        body = self._get("funds")
+        body = self._get("funds", category="txn", priority=PRIORITY_ESSENTIAL)
         limits = body.get("fund_limit", []) if isinstance(body, dict) else []
         if not isinstance(limits, list) or not limits:
             raise AuthError("venue returned empty fund_limit", code="BAD_RESPONSE")
@@ -1476,7 +1483,7 @@ class FyersSessionAdapter:
         return rows
 
     def _read_positions(self) -> list[dict[str, Any]]:
-        body = self._get("positions")
+        body = self._get("positions", category="txn", priority=PRIORITY_ESSENTIAL)
         rows = self._required_rows(body, "netPositions", "positions")
         out: list[dict[str, Any]] = []
         for row in rows:
@@ -1606,12 +1613,18 @@ class FyersSessionAdapter:
             return None
         return price if price > 0 else None
 
+    def api_usage_summary(self) -> dict[str, Any]:
+        """FYERS Data-API budget consumption from the shared governor."""
+        return self._governor.usage_summary()
+
     def history(
         self,
         symbol: str,
         resolution: str,
         range_from_epoch: int,
         range_to_epoch: int,
+        *,
+        priority: int = PRIORITY_COLLECTOR,
     ) -> list[tuple[int, float, float, float, float, int]]:
         """Historical candles for one symbol (read-only, `/data/history`).
 
@@ -1700,6 +1713,7 @@ class FyersSessionAdapter:
             int(range_from_epoch),
             int(range_to_epoch),
             resolution_text,
+            priority=priority,
         )
 
     def fetch_candles(
@@ -1708,6 +1722,8 @@ class FyersSessionAdapter:
         interval: str,
         start: Any,
         end: Any,
+        *,
+        priority: int = PRIORITY_COLLECTOR,
     ) -> list[dict[str, Any]]:
         """Normalized candles for one symbol/interval/range via Historical API."""
         resolution = _RESOLUTION_MAP.get(str(interval).lower(), str(interval))
@@ -1721,7 +1737,7 @@ class FyersSessionAdapter:
             if getattr(end, "tzinfo", None) is None
             else int(end.timestamp())
         )
-        rows = self.history(symbol, resolution, from_epoch, to_epoch)
+        rows = self.history(symbol, resolution, from_epoch, to_epoch, priority=priority)
         return [
             {
                 "date": datetime.fromtimestamp(r[0], _VENUE_TZ).replace(tzinfo=None),
@@ -1876,6 +1892,8 @@ class FyersSessionAdapter:
         *,
         call_class: CallClass = CallClass.READ,
         bypass_circuit: bool = False,
+        category: str = "",
+        priority: int = PRIORITY_COLLECTOR,
     ) -> dict[str, Any]:
         """Governed GET under the market-data base; a 404 is surfaced, never hidden."""
         metric_name = f"GET data {path.split('?', 1)[0]}"
@@ -1885,6 +1903,8 @@ class FyersSessionAdapter:
             path,
             call_class=call_class,
             bypass_circuit=bypass_circuit,
+            category=category,
+            priority=priority,
         )
 
     def _raw_get_data(self, path: str) -> dict[str, Any]:
@@ -2392,7 +2412,12 @@ class FyersSessionAdapter:
         and expired orders included) — it is NOT a working-orders list, so
         every consumer decides for itself what "still working" means.
         """
-        body = self._get("orders", bypass_circuit=bypass_circuit)
+        body = self._get(
+            "orders",
+            bypass_circuit=bypass_circuit,
+            category="txn",
+            priority=PRIORITY_ESSENTIAL,
+        )
         rows = self._required_rows(body, "orderBook", "orders")
         return [self._normalized_order(row) for row in rows if isinstance(row, dict)]
 
@@ -2761,6 +2786,8 @@ class FyersSessionAdapter:
         *,
         call_class: CallClass = CallClass.READ,
         bypass_circuit: bool = False,
+        category: str = "",
+        priority: int = PRIORITY_COLLECTOR,
     ) -> dict[str, Any]:
         metric_name = f"GET {path.split('?', 1)[0]}"
         return self._gateway.call(
@@ -2769,6 +2796,8 @@ class FyersSessionAdapter:
             path,
             call_class=call_class,
             bypass_circuit=bypass_circuit,
+            category=category,
+            priority=priority,
         )
 
     def _raw_get(self, path: str) -> dict[str, Any]:

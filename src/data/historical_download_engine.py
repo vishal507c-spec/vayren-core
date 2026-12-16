@@ -45,6 +45,7 @@
 # =============================================================================
 
 import csv as _csv
+import inspect
 import logging
 import math
 import os
@@ -61,6 +62,7 @@ from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, cast
 
+from broker.interfaces.historical import AbortController
 from data.candle_policy import clip_excluded, filter_excluded_candles, is_excluded
 from data.settings import NSE_HOLIDAYS as _SETTINGS_NSE_HOLIDAYS
 from data.settings import NSE_SPECIAL_SESSIONS
@@ -187,16 +189,26 @@ log = _setup_logger()
 def _sleep_interruptible(
     seconds: float,
     should_abort: Optional[Callable[[], bool]] = None,
+    on_tick: Optional[Callable[[float], None]] = None,
 ) -> bool:
-    """Sleep up to ``seconds`` in short slices; return False immediately on abort."""
+    """Sleep up to ``seconds`` in short 50ms slices; return False immediately on abort."""
     deadline = time.monotonic() + max(0.0, float(seconds))
+    last_tick: Optional[int] = None
     while True:
         if should_abort is not None and should_abort():
             return False
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return True
-        time.sleep(min(0.25, remaining))
+        if on_tick is not None:
+            sec_left = max(1, int(math.ceil(remaining)))
+            if sec_left != last_tick:
+                last_tick = sec_left
+                try:
+                    on_tick(float(sec_left))
+                except Exception:
+                    pass
+        time.sleep(min(0.05, remaining))
 
 
 class _Throttle:
@@ -735,10 +747,12 @@ class CandleDB:
         *,
         checkpoint_type: str = "",
         checkpoint_value: str = "",
+        should_abort: Optional[Callable[[], bool]] = None,
     ) -> int:
         """Atomically insert deduplicated 15m candles and optional chunk checkpoint."""
         from data.candle_store import (
             inspect_store_interval,
+            invalidate_store_interval_cache,
             store_write_lock,
             validate_15m_timestamps,
             validate_base_write_interval,
@@ -760,7 +774,12 @@ class CandleDB:
         assert conn is not None
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         lock_dir = os.path.dirname(os.path.abspath(self._path)) or DATA_FOLDER
-        with store_write_lock(lock_dir, owner="candle_db.commit_chunk", timeout_s=10.0):
+        with store_write_lock(
+            lock_dir,
+            owner="candle_db.commit_chunk",
+            timeout_s=10.0,
+            should_abort=should_abort,
+        ):
             if os.path.isfile(self._path):
                 report = inspect_store_interval(self._path)
                 if not report.writable:
@@ -792,6 +811,8 @@ class CandleDB:
                         "VALUES (?, ?, 0, ?)",
                         ("CHECKPOINT_15m", "base_15m", now_str),
                     )
+        if inserted > 0 or checkpoint_type:
+            invalidate_store_interval_cache(self._path)
         return inserted
 
     def remove_duplicates(self) -> int:
@@ -888,9 +909,12 @@ class DatabaseScanner:
         *,
         start_dt: Optional[datetime] = None,
         end_dt: Optional[datetime] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
     ) -> List[SymbolInfo]:
         infos: List[SymbolInfo] = []
         for sym in symbols:
+            if should_abort is not None and should_abort():
+                break
             min_dt = min_history_fn(sym["interval"]) if min_history_fn else None
             info = self._scan_one(
                 sym["trading_symbol"],
@@ -898,6 +922,7 @@ class DatabaseScanner:
                 min_history_dt=min_dt,
                 requested_start=start_dt,
                 requested_end=end_dt,
+                should_abort=should_abort,
             )
             infos.append(info)
         return infos
@@ -910,6 +935,7 @@ class DatabaseScanner:
         *,
         requested_start: Optional[datetime] = None,
         requested_end: Optional[datetime] = None,
+        should_abort: Optional[Callable[[], bool]] = None,
     ) -> SymbolInfo:
         from data.candle_store import inspect_range_coverage
 
@@ -929,6 +955,7 @@ class DatabaseScanner:
                     target,
                     today_end,
                     now_ist=ist_now().replace(tzinfo=None),
+                    should_abort=should_abort,
                 )
                 is_complete = not cov.missing_ranges
                 return SymbolInfo(
@@ -979,6 +1006,7 @@ class DatabaseScanner:
                 target,
                 today_end,
                 now_ist=ist_now().replace(tzinfo=None),
+                should_abort=should_abort,
             )
             cov_pct = (
                 min(100.0, round(cov.present_valid_slots / cov.expected_slots * 100.0, 2))
@@ -1101,6 +1129,7 @@ class DownloadJob:
     to_dt: datetime
     reason: str
     broker_clipped: bool = False
+    broker_bounds_verified: bool = False
 
     @property
     def key(self) -> str:
@@ -1139,6 +1168,8 @@ class DownloadQueue:
         broker_bounds_fn: Optional[
             Callable[[str], Tuple[Optional[datetime], Optional[datetime]]]
         ] = None,
+        force_full: bool = False,
+        should_abort: Optional[Callable[[], bool]] = None,
     ):
         self._jobs = []
         self._unavailable_ranges = []
@@ -1156,8 +1187,10 @@ class DownloadQueue:
         from data.candle_store import validate_base_write_interval
 
         for si in sorted_infos:
+            if should_abort is not None and should_abort():
+                return
             validate_base_write_interval(si.interval)
-            if si.state == DLState.DOWNLOAD_COMPLETE:
+            if not force_full and si.state == DLState.DOWNLOAD_COMPLETE:
                 # Nothing to download — skip entirely
                 continue
 
@@ -1211,6 +1244,7 @@ class DownloadQueue:
                             to_dt=dl_to,
                             reason=reason,
                             broker_clipped=clipped,
+                            broker_bounds_verified=bool(_bf is not None and not clipped),
                         )
                     )
 
@@ -1233,7 +1267,9 @@ class DownloadQueue:
                         merged.append((b_from, b_to))
                 return merged
 
-            if si.state == DLState.NOT_STARTED:
+            if force_full:
+                _enqueue_range(target, default_end, "FULL_HISTORY: backfill and verify range")
+            elif si.state == DLState.NOT_STARTED:
                 if si.missing_ranges:
                     for b_from, b_to in _coalesced_missing():
                         _enqueue_range(b_from, b_to, "NOT_STARTED: full history")
@@ -1298,7 +1334,7 @@ class DownloadQueue:
 
 
 class FetchEngine:
-    ABORT_INFLIGHT_TIMEOUT_S = 1.5
+    ABORT_INFLIGHT_TIMEOUT_S = 0.15
     REQUEST_TIMEOUT_S = 35.0
 
     def __init__(
@@ -1306,11 +1342,13 @@ class FetchEngine:
         kite: KiteConnect,
         should_abort: Optional[Callable[[], bool]] = None,
         event_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
+        abort_ctrl: Optional[AbortController] = None,
     ):
         self._kite = kite
         self._consec_429 = 0
         self._should_abort = should_abort or (lambda: False)
         self._event_cb = event_cb
+        self._abort_ctrl = abort_ctrl
         self.request_count: int = 0
         self.last_failure_reason: str = ""
         self.last_failure_message: str = ""
@@ -1326,20 +1364,32 @@ class FetchEngine:
     def _call_with_abort(
         self, token: int, from_dt: datetime, to_dt: datetime, interval: str
     ) -> Any:
-        """Run one broker history request with bounded wait and cancel timeout."""
+        """Run one broker history request with bounded wait and instant cancel unwind."""
         done = threading.Event()
         box: Dict[str, Any] = {}
+        ctrl = self._abort_ctrl
 
         def _worker() -> None:
             try:
-                box["data"] = self._kite.historical_data(
-                    instrument_token=token,
-                    from_date=from_dt,
-                    to_date=to_dt,
-                    interval=interval,
-                    continuous=False,
-                    oi=False,
-                )
+                if ctrl is not None:
+                    with ctrl.bind():
+                        box["data"] = self._kite.historical_data(
+                            instrument_token=token,
+                            from_date=from_dt,
+                            to_date=to_dt,
+                            interval=interval,
+                            continuous=False,
+                            oi=False,
+                        )
+                else:
+                    box["data"] = self._kite.historical_data(
+                        instrument_token=token,
+                        from_date=from_dt,
+                        to_date=to_dt,
+                        interval=interval,
+                        continuous=False,
+                        oi=False,
+                    )
             except BaseException as exc:
                 box["exc"] = exc
             finally:
@@ -1349,7 +1399,7 @@ class FetchEngine:
         t.start()
         started = time.monotonic()
         abort_seen_at: Optional[float] = None
-        while not done.wait(0.05):
+        while not done.wait(0.02):
             now = time.monotonic()
             if self._should_abort():
                 if abort_seen_at is None:
@@ -1363,6 +1413,8 @@ class FetchEngine:
         if self._should_abort() and abort_seen_at is not None:
             return _ABORTED
         if "exc" in box:
+            if isinstance(box["exc"], InterruptedError) or self._should_abort():
+                return _ABORTED
             raise box["exc"]
         return box.get("data") or []
 
@@ -1461,7 +1513,23 @@ class FetchEngine:
                             "message": wait_msg,
                         }
                     )
-                    if not _sleep_interruptible(wait_s, self._should_abort):
+
+                    def _tick_circuit(
+                        sec_left: float, _msg: str = wait_msg, _r: str = retry_at_str
+                    ) -> None:
+                        self._emit(
+                            {
+                                "type": "waiting_retry",
+                                "reason": "circuit_open",
+                                "chunk": chunk_num,
+                                "retry_after_s": round(wait_s, 1),
+                                "countdown_s": int(sec_left),
+                                "retry_at": _r,
+                                "message": f"{_msg} ({int(sec_left)}s)",
+                            }
+                        )
+
+                    if not _sleep_interruptible(wait_s, self._should_abort, on_tick=_tick_circuit):
                         self.last_failure_reason = "aborted"
                         self.last_failure_message = "Cancelled by user"
                         return _ABORTED
@@ -1568,7 +1636,21 @@ class FetchEngine:
                             "message": f"Waiting to retry at {retry_at_str} — rate limited (429)",
                         }
                     )
-                    if not _sleep_interruptible(wait_s, self._should_abort):
+
+                    def _tick_429(sec_left: float, _r: str = retry_at_str) -> None:
+                        self._emit(
+                            {
+                                "type": "waiting_retry",
+                                "reason": "rate_limit",
+                                "chunk": chunk_num,
+                                "retry_after_s": round(wait_s, 1),
+                                "countdown_s": int(sec_left),
+                                "retry_at": _r,
+                                "message": f"Rate limited (429) — retrying in {int(sec_left)}s (at {_r})",
+                            }
+                        )
+
+                    if not _sleep_interruptible(wait_s, self._should_abort, on_tick=_tick_429):
                         self.last_failure_reason = "aborted"
                         self.last_failure_message = "Cancelled by user"
                         return _ABORTED
@@ -1597,7 +1679,23 @@ class FetchEngine:
                             "message": f"Waiting to retry at {retry_at_str} — {exc}",
                         }
                     )
-                    if not _sleep_interruptible(wait, self._should_abort):
+
+                    def _tick_retry(
+                        sec_left: float, _r: str = retry_at_str, _ex: str = msg
+                    ) -> None:
+                        self._emit(
+                            {
+                                "type": "waiting_retry",
+                                "reason": fail_reason,
+                                "chunk": chunk_num,
+                                "retry_after_s": round(wait, 1),
+                                "countdown_s": int(sec_left),
+                                "retry_at": _r,
+                                "message": f"Retrying in {int(sec_left)}s — {_ex}",
+                            }
+                        )
+
+                    if not _sleep_interruptible(wait, self._should_abort, on_tick=_tick_retry):
                         self.last_failure_reason = "aborted"
                         self.last_failure_message = "Cancelled by user"
                         return _ABORTED
@@ -1828,14 +1926,47 @@ def forward_sweep(
                 "rows": len(candles),
             }
         )
-        if hasattr(candle_db, "commit_chunk"):
-            new = candle_db.commit_chunk(
-                candles,
-                checkpoint_type=f"CHECKPOINT_{lbl}",
-                checkpoint_value=ckpt_value,
+        try:
+            if hasattr(candle_db, "commit_chunk"):
+                try:
+                    new = candle_db.commit_chunk(
+                        candles,
+                        checkpoint_type=f"CHECKPOINT_{lbl}",
+                        checkpoint_value=ckpt_value,
+                        should_abort=should_abort,
+                    )
+                except TypeError:
+                    new = candle_db.commit_chunk(
+                        candles,
+                        checkpoint_type=f"CHECKPOINT_{lbl}",
+                        checkpoint_value=ckpt_value,
+                    )
+            else:
+                new = candle_db.upsert(candles) if candles else 0
+        except Exception as exc:
+            if should_abort is not None and should_abort():
+                fetcher.last_failure_reason = "aborted"
+                fetcher.last_failure_message = "Cancelled by user"
+                return False, total_new, False
+            err_msg = f"Database write failed: {exc}"
+            fetcher.last_failure_reason = "db_write_error"
+            fetcher.last_failure_message = err_msg
+            fetcher.last_failure_http_status = None
+            _emit(
+                {
+                    "type": "chunk_aborted",
+                    "symbol": symbol,
+                    "interval": lbl,
+                    "chunk": n,
+                    "total_chunks": total_chunks,
+                    "from_date": req_from,
+                    "to_date": req_to,
+                    "reason": "db_write_error",
+                    "message": err_msg,
+                    "broker_requests": getattr(fetcher, "request_count", 0),
+                }
             )
-        else:
-            new = candle_db.upsert(candles) if candles else 0
+            return False, total_new, False
         if new:
             total_new += new
             log.info(f"  [{symbol}] chunk {n}: {chunk.date()}→{end.date()} +{new} rows")
@@ -1853,7 +1984,9 @@ def forward_sweep(
                 "total_chunks": total_chunks,
                 "from_date": req_from,
                 "to_date": req_to,
+                "raw_rows": len(candles),
                 "new_rows": new,
+                "empty_response": len(raw_candles) == 0,
                 "db_total": db_total,
                 "earliest": e_now.strftime("%Y-%m-%d %H:%M") if e_now else "",
                 "latest": l_now.strftime("%Y-%m-%d %H:%M") if l_now else "",
@@ -1900,14 +2033,56 @@ def forward_sweep(
 
 
 class InstrumentResolver:
-    def __init__(self, kite: KiteConnect):
+    def __init__(self, kite: KiteConnect, abort_ctrl: Optional[AbortController] = None):
         self._kite = kite
+        self._abort_ctrl = abort_ctrl
         self._map: Dict[str, int] = {}
 
-    def fetch(self):
+    def fetch(self, should_abort: Optional[Callable[[], bool]] = None):
+        if should_abort is not None and should_abort():
+            return
         log.info("Fetching NSE instruments …")
-        _throttle.wait()
-        for inst in self._kite.instruments("NSE"):
+        if not _throttle.wait(should_abort=should_abort):
+            return
+        done = threading.Event()
+        box: Dict[str, Any] = {}
+        ctrl = self._abort_ctrl
+
+        def _worker() -> None:
+            try:
+                if ctrl is not None:
+                    with ctrl.bind():
+                        box["rows"] = list(self._kite.instruments("NSE"))
+                else:
+                    box["rows"] = list(self._kite.instruments("NSE"))
+            except BaseException as exc:
+                box["exc"] = exc
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_worker, name="hist-dl-instruments", daemon=True)
+        t.start()
+        abort_seen_at: Optional[float] = None
+        while not done.wait(0.02):
+            now = time.monotonic()
+            if should_abort is not None and should_abort():
+                if abort_seen_at is None:
+                    abort_seen_at = now
+                elif (now - abort_seen_at) >= 0.15:
+                    log.info("Instrument resolution aborted by user.")
+                    return
+        if should_abort is not None and should_abort():
+            log.info("Instrument resolution aborted by user.")
+            return
+        if "exc" in box:
+            if isinstance(box["exc"], InterruptedError):
+                log.info("Instrument resolution aborted by user.")
+                return
+            raise box["exc"]
+        for inst in box.get("rows") or ():
+            if should_abort is not None and should_abort():
+                log.info("Instrument resolution aborted by user.")
+                return
             sym = inst.get("tradingsymbol", "").strip().upper()
             tok = inst.get("instrument_token")
             if sym and tok:
@@ -2093,7 +2268,10 @@ def _print_live_download_summary(infos: List[SymbolInfo]):
 # =============================================================================
 
 
-def cleanup_candle_dbs(infos: List[SymbolInfo]):
+def cleanup_candle_dbs(
+    infos: List[SymbolInfo],
+    should_abort: Optional[Callable[[], bool]] = None,
+):
     """
     Per-startup housekeeping:
       1. migrate_normalise_timestamps()
@@ -2104,6 +2282,8 @@ def cleanup_candle_dbs(infos: List[SymbolInfo]):
 
     total_m = total_d = total_c = 0
     for si in infos:
+        if should_abort is not None and should_abort():
+            return
         if si.state == DLState.DOWNLOAD_COMPLETE:
             continue
         try:
@@ -2174,6 +2354,9 @@ class HistoricalDownloadEngine:
         self._fetcher: Optional[FetchEngine] = None
         self._resolver: Optional[InstrumentResolver] = None
         self._abort = False
+        self._paused = False
+        self._abort_ctrl: AbortController = AbortController()
+        self._force_full = False
         self._symbols_ref: List[Dict] = []
         self._event_cb: Optional[Callable[[Dict[str, Any]], None]] = None
         self._failed_pairs: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -2196,11 +2379,27 @@ class HistoricalDownloadEngine:
         broker_bounds_by_interval: Optional[
             Dict[str, Tuple[Optional[datetime], Optional[datetime]]]
         ] = None,
+        force_full: bool = False,
     ) -> None:
-        """Set authoritative user request dates and optional proven broker bounds."""
+        """Set authoritative user request dates, optional broker bounds, and mode."""
         self._requested_start_dt = start_dt
         self._requested_end_dt = end_dt
         self._broker_bounds_by_interval = dict(broker_bounds_by_interval or {})
+        self._force_full = bool(force_full)
+
+    def request_pause(self) -> None:
+        """Pause the download cleanly after committing any finished chunk."""
+        self._paused = True
+        self._abort = True
+
+    def trigger_abort(self) -> None:
+        """Immediately abort active fetches/sockets and unwind without waiting."""
+        self._abort = True
+        self._abort_ctrl.abort()
+
+    def is_paused(self) -> bool:
+        """Return True if interruption was triggered by a cooperative Pause."""
+        return self._paused
 
     def _broker_bounds_for(self, interval: str) -> Tuple[Optional[datetime], Optional[datetime]]:
         lbl = INTERVAL_LABEL.get(interval, interval)
@@ -2253,7 +2452,9 @@ class HistoricalDownloadEngine:
         os.makedirs(DATA_FOLDER, exist_ok=True)
 
         if not self._lock.try_acquire():
-            sys.exit(1)
+            raise RuntimeError(
+                "Download engine lock is busy (another download worker is already active)"
+            )
 
         self._hb_stop.clear()
         self._start_heartbeat()
@@ -2273,6 +2474,10 @@ class HistoricalDownloadEngine:
             self._lock.release()
 
     def _run_inner(self):
+        with self._abort_ctrl.bind():
+            self._run_inner_bound()
+
+    def _run_inner_bound(self):
         if is_market_open():
             now = ist_now()
             _print_box(
@@ -2307,13 +2512,27 @@ class HistoricalDownloadEngine:
         )
         symbols = load_symbols()
         self._symbols_ref = symbols
+        if self._abort:
+            return
+        self._emit_event(
+            {
+                "type": "phase",
+                "phase": "CHECKING LOCAL DATA",
+                "message": f"Checking local candle DB for {len(symbols)} symbol(s)…",
+            }
+        )
         infos = self._scanner.scan(
             symbols,
             min_history_fn=self._min_history_for,
             start_dt=self._requested_start_dt,
             end_dt=self._requested_end_dt,
+            should_abort=lambda: self._abort,
         )
-        cleanup_candle_dbs(infos)
+        if self._abort:
+            return
+        cleanup_candle_dbs(infos, should_abort=lambda: self._abort)
+        if self._abort:
+            return
 
         TARGET_TRADING_DAYS = MAX_HISTORY_YEARS * 252
 
@@ -2360,27 +2579,34 @@ class HistoricalDownloadEngine:
         print("═" * 100)
         print()
 
-        # Emit already-covered symbols cleanly so status tables reflect 100% Completed.
-        for si in infos:
-            if si.state == DLState.DOWNLOAD_COMPLETE:
-                self._emit_event(
-                    {
-                        "type": "symbol_done",
-                        "broker": "",
-                        "symbol": si.symbol,
-                        "interval": INTERVAL_LABEL.get(si.interval, si.interval),
-                        "new_rows": 0,
-                        "db_total": si.row_count,
-                        "trading_days": si.trading_days,
-                        "earliest": si.earliest.strftime("%Y-%m-%d %H:%M") if si.earliest else "",
-                        "latest": si.latest.strftime("%Y-%m-%d %H:%M") if si.latest else "",
-                        "already_complete": True,
-                    }
-                )
+        # Emit already-covered symbols cleanly so status tables reflect pre-verified state.
+        if not self._force_full:
+            for si in infos:
+                if si.state == DLState.DOWNLOAD_COMPLETE:
+                    self._emit_event(
+                        {
+                            "type": "symbol_done",
+                            "broker": "",
+                            "symbol": si.symbol,
+                            "interval": INTERVAL_LABEL.get(si.interval, si.interval),
+                            "new_rows": 0,
+                            "db_total": si.row_count,
+                            "trading_days": si.trading_days,
+                            "earliest": si.earliest.strftime("%Y-%m-%d %H:%M")
+                            if si.earliest
+                            else "",
+                            "latest": si.latest.strftime("%Y-%m-%d %H:%M") if si.latest else "",
+                            "already_complete": True,
+                        }
+                    )
 
         # DB-first guarantee: if all selected symbols are already covered in local
-        # SQLite stores, skip broker auth, instrument resolution, and candle fetch.
-        initial_remaining = [si for si in infos if si.state != DLState.DOWNLOAD_COMPLETE]
+        # SQLite stores (and not in Full History mode), skip broker auth and fetch.
+        initial_remaining = (
+            list(infos)
+            if self._force_full
+            else [si for si in infos if si.state != DLState.DOWNLOAD_COMPLETE]
+        )
         if not initial_remaining:
             print()
             print("  ✔  All symbols DOWNLOAD_COMPLETE (covered in local DB — 0 broker requests).")
@@ -2390,6 +2616,8 @@ class HistoricalDownloadEngine:
             return
 
         if self._abort:
+            if self._paused:
+                self._emit_event({"type": "run_paused", "message": "Download paused cleanly"})
             return
 
         # Pre-check against already-configured broker bounds: if no downloadable job exists
@@ -2405,6 +2633,7 @@ class HistoricalDownloadEngine:
                 start_dt=self._requested_start_dt,
                 end_dt=self._requested_end_dt,
                 broker_bounds_fn=self._broker_bounds_for,
+                force_full=self._force_full,
             )
             if preview_queue.total() == 0 and preview_queue.unavailable_ranges:
                 unavail_payload = [
@@ -2441,20 +2670,34 @@ class HistoricalDownloadEngine:
         # Resolve per-interval capability dynamically if adapter exposes it and bounds weren't pre-set.
         cap_fn = getattr(self._kite, "history_capability", None)
         if callable(cap_fn):
+            self._emit_event(
+                {
+                    "type": "phase",
+                    "phase": "RESOLVING BROKER BOUNDS",
+                    "message": f"Checking {broker_id or 'broker'} supported range…",
+                }
+            )
             probe_sym = requested_syms[0] if requested_syms else "RELIANCE"
             for iv in {si.interval for si in initial_remaining if si.interval}:
+                if self._abort:
+                    return
                 lbl = INTERVAL_LABEL.get(iv, iv)
                 if (
                     iv not in self._broker_bounds_by_interval
                     and lbl not in self._broker_bounds_by_interval
                 ):
                     try:
-                        cap = cap_fn(
-                            lbl,
-                            requested_from=self._requested_start_dt,
-                            requested_to=self._requested_end_dt,
-                            probe_symbol=probe_sym,
-                        )
+                        cap_kwargs: Dict[str, Any] = {
+                            "requested_from": self._requested_start_dt,
+                            "requested_to": self._requested_end_dt,
+                            "probe_symbol": probe_sym,
+                        }
+                        try:
+                            if "should_abort" in inspect.signature(cap_fn).parameters:
+                                cap_kwargs["should_abort"] = lambda: self._abort
+                        except (TypeError, ValueError):
+                            pass
+                        cap = cap_fn(lbl, **cap_kwargs)
                         if getattr(cap, "proven", False):
                             self._broker_bounds_by_interval[iv] = (
                                 getattr(cap, "supported_from", None),
@@ -2467,14 +2710,17 @@ class HistoricalDownloadEngine:
             return
 
         print("  Loading instruments …", end="", flush=True)
-        self._resolver = InstrumentResolver(self._kite)
-        self._resolver.fetch()
+        self._resolver = InstrumentResolver(self._kite, abort_ctrl=self._abort_ctrl)
+        self._resolver.fetch(should_abort=lambda: self._abort)
         print(" ✓\n")
+        if self._abort:
+            return
 
         self._fetcher = FetchEngine(
             self._kite,
             should_abort=lambda: self._abort,
             event_cb=self._emit_event,
+            abort_ctrl=self._abort_ctrl,
         )
         token_map = self._resolver.map()
 
@@ -2485,6 +2731,10 @@ class HistoricalDownloadEngine:
         self._unavailable_pairs = []
 
         for pass_num in range(1, self.MAX_PASSES + 1):
+            if self._abort:
+                if self._paused:
+                    self._emit_event({"type": "run_paused", "message": "Download paused cleanly"})
+                return
             log.info(f"[HistDL] === PASS {pass_num}/{self.MAX_PASSES} ===")
 
             if pass_num > 1:
@@ -2494,15 +2744,18 @@ class HistoricalDownloadEngine:
                     min_history_fn=self._min_history_for,
                     start_dt=self._requested_start_dt,
                     end_dt=self._requested_end_dt,
+                    should_abort=lambda: self._abort,
                 )
-                cleanup_candle_dbs(infos)
+                cleanup_candle_dbs(infos, should_abort=lambda: self._abort)
+                if self._abort:
+                    return
 
             _print_download_status(infos)
 
             remaining = [
                 si
                 for si in infos
-                if si.state != DLState.DOWNLOAD_COMPLETE
+                if ((self._force_full and pass_num == 1) or si.state != DLState.DOWNLOAD_COMPLETE)
                 and (si.symbol, si.interval) not in self._failed_pairs
                 and (si.symbol, si.interval) not in self._stalled_pairs
             ]
@@ -2616,6 +2869,13 @@ class HistoricalDownloadEngine:
                 log.error(f"[HistDL] {err_msg}")
                 self._emit_event(failure_entry)
 
+            self._emit_event(
+                {
+                    "type": "phase",
+                    "phase": "FINDING MISSING CANDLES",
+                    "message": "Computing missing candle ranges…",
+                }
+            )
             queue = DownloadQueue()
             queue.build_from_scan(
                 infos,
@@ -2625,7 +2885,11 @@ class HistoricalDownloadEngine:
                 start_dt=self._requested_start_dt,
                 end_dt=self._requested_end_dt,
                 broker_bounds_fn=self._broker_bounds_for,
+                force_full=self._force_full and pass_num == 1,
+                should_abort=lambda: self._abort,
             )
+            if self._abort:
+                return
             for s, iv, u_from, u_to, reason in queue.unavailable_ranges:
                 entry = {
                     "symbol": s,
@@ -2679,19 +2943,24 @@ class HistoricalDownloadEngine:
             self._execute_queue(queue, infos, token_map)
 
             if self._abort:
-                print(
-                    "\n  ⚠  Engine aborted (rate-limit, error, cancel or broker state). Re-run to continue."
-                )
+                if self._paused:
+                    self._emit_event({"type": "run_paused", "message": "Download paused cleanly"})
+                else:
+                    print(
+                        "\n  ⚠  Engine aborted (rate-limit, error, cancel or broker state). Re-run to continue."
+                    )
                 break
 
-        # Final scan
-        final_infos = self._scanner.scan(
-            symbols,
-            min_history_fn=self._min_history_for,
-            start_dt=self._requested_start_dt,
-            end_dt=self._requested_end_dt,
-        )
-        _print_download_status(final_infos)
+        # Final scan only when not cancelled/aborted (never scan 3,000+ DBs after Cancel).
+        if not self._abort:
+            final_infos = self._scanner.scan(
+                symbols,
+                min_history_fn=self._min_history_for,
+                start_dt=self._requested_start_dt,
+                end_dt=self._requested_end_dt,
+                should_abort=lambda: self._abort,
+            )
+            _print_download_status(final_infos)
         if not self._abort and (
             self._failed_pairs or self._unavailable_pairs or self._incomplete_pairs
         ):
@@ -2727,7 +2996,11 @@ class HistoricalDownloadEngine:
                 log.warning(f"[HistDL] {symbol}: token not found — skip.")
                 continue
 
-            ok = self._process_symbol(symbol, interval, token, queue)
+            initial_si = next(
+                (si for si in infos if si.symbol == symbol and si.interval == interval),
+                None,
+            )
+            ok = self._process_symbol(symbol, interval, token, queue, initial_si=initial_si)
 
             if not ok:
                 reason = self._fetcher.last_failure_reason if self._fetcher else ""
@@ -2759,15 +3032,6 @@ class HistoricalDownloadEngine:
                     self._failed_pairs[(symbol, interval)] = failure_entry
                     self._emit_event(failure_entry)
 
-            # Live summary after every symbol
-            fresh_infos = self._scanner.scan(
-                self._symbols_ref,
-                min_history_fn=self._min_history_for,
-                start_dt=self._requested_start_dt,
-                end_dt=self._requested_end_dt,
-            )
-            _print_live_download_summary(fresh_infos)
-
             if not self._abort and idx < len(ordered) - 1:
                 if not _jitter_sleep(
                     SYMBOL_DELAY_MIN,
@@ -2783,6 +3047,8 @@ class HistoricalDownloadEngine:
         interval: str,
         token: int,
         queue: DownloadQueue,
+        *,
+        initial_si: Optional[SymbolInfo] = None,
     ) -> bool:
         """
         Download all missing ranges for one symbol.
@@ -2818,7 +3084,8 @@ class HistoricalDownloadEngine:
         try:
             _print_current_symbol_header(symbol, interval)
 
-            for job in jobs:
+            total_jobs = len(jobs)
+            for job_idx, job in enumerate(jobs):
                 if self._abort:
                     return False
                 print(f"  Reason : {job.reason}")
@@ -2836,6 +3103,8 @@ class HistoricalDownloadEngine:
                         "broker": broker_id,
                         "symbol": symbol,
                         "interval": lbl,
+                        "job_index": job_idx,
+                        "total_jobs": total_jobs,
                         "from_date": job.from_dt.strftime("%Y-%m-%d"),
                         "to_date": job.to_dt.strftime("%Y-%m-%d"),
                         "reason": job.reason,
@@ -2873,8 +3142,8 @@ class HistoricalDownloadEngine:
                     print()
                     return False
 
-                # ── Listing boundary: write when head sweep found nothing at requested start ──────
-                if is_head and all_chunks_zero and not job.broker_clipped:
+                # ── Listing boundary: only store verified boundary when broker range is proven ──────
+                if is_head and all_chunks_zero and job.broker_bounds_verified:
                     earliest_now = cdb.earliest()
                     if earliest_now is not None:
                         boundary_date = earliest_now.strftime("%Y-%m-%d")
@@ -2897,6 +3166,8 @@ class HistoricalDownloadEngine:
                         )
                 # ────────────────────────────────────────────────────────────────
 
+            if self._abort:
+                return False
             # Symbol summary
             td = cdb.trading_day_count()
             total_c = cdb.count()
@@ -2908,13 +3179,16 @@ class HistoricalDownloadEngine:
             has_explicit_range = (
                 self._requested_start_dt is not None or self._requested_end_dt is not None
             )
-            post_info = self._scanner._scan_one(
-                symbol,
-                interval,
-                self._min_history_for(interval),
-                requested_start=self._requested_start_dt,
-                requested_end=self._requested_end_dt,
-            )
+            if total_new == 0 and initial_si is not None:
+                post_info = initial_si
+            else:
+                post_info = self._scanner._scan_one(
+                    symbol,
+                    interval,
+                    self._min_history_for(interval),
+                    requested_start=self._requested_start_dt,
+                    requested_end=self._requested_end_dt,
+                )
             if post_info.state != DLState.DOWNLOAD_COMPLETE and (
                 has_explicit_range or total_new == 0
             ):

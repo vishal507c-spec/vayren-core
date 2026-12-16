@@ -330,3 +330,30 @@ def test_keys_come_from_the_rust_kernel_not_python(tmp_path: Path) -> None:
             tzinfo=None
         )
     )
+
+
+def test_sparse_15m_session_is_not_misclassified_as_higher_timeframe(tmp_path: Path) -> None:
+    """Illiquid/sparse 15m days with 4 trades 30m apart stay valid while full 30m streams fail."""
+    from data.candle_store import validate_15m_timestamps
+
+    sparse_day = [
+        datetime(2026, 10, 14, 9, 15),
+        datetime(2026, 10, 14, 9, 45),
+        datetime(2026, 10, 14, 10, 15),
+        datetime(2026, 10, 14, 10, 45),
+    ]
+    assert validate_15m_timestamps(sparse_day) is None
+
+    # Full-day 30m stream (12+ consecutive 30m candles with zero 15m steps) still rejected.
+    full_30m = [datetime(2026, 10, 14, 9, 15) + timedelta(minutes=30 * i) for i in range(13)]
+    assert validate_15m_timestamps(full_30m) is not None
+
+    rows = [
+        _bar("2026-10-14", 9, 15, 100.0),
+        _bar("2026-10-14", 9, 45, 101.0),
+        _bar("2026-10-14", 10, 15, 102.0),
+        _bar("2026-10-14", 10, 45, 103.0),
+    ]
+    rep = write_candles(tmp_path, "SPARSEEQ", rows)
+    assert rep.written == 4
+    assert rep.rejected == 0

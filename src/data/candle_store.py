@@ -159,12 +159,42 @@ def _parse_store_stamp(raw: object) -> datetime | None:
     if not isinstance(raw, str):
         return None
     text = raw.strip()
-    if len(text) == 16:
+    n = len(text)
+    if n == 16:
         text += ":00"
+        n = 19
+    if (
+        n == 19
+        and text[10] == " "
+        and text[4] == "-"
+        and text[7] == "-"
+        and text[13] == ":"
+        and text[16] == ":"
+    ):
+        try:
+            return datetime.fromisoformat(text)
+        except ValueError:
+            return None
     try:
         return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return None
+
+
+_STORE_INTERVAL_CACHE_LOCK = threading.Lock()
+_STORE_INTERVAL_CACHE: dict[tuple[str, int, int], StoreIntervalReport] = {}
+_STORE_INTERVAL_CACHE_MIN_BYTES = 131_072
+
+
+def invalidate_store_interval_cache(path: str | Path | None = None) -> None:
+    """Drop cached StoreIntervalReport entries for ``path`` (or all paths)."""
+    with _STORE_INTERVAL_CACHE_LOCK:
+        if path is None:
+            _STORE_INTERVAL_CACHE.clear()
+            return
+        resolved = str(Path(path).resolve())
+        for k in [k for k in _STORE_INTERVAL_CACHE if k[0] == resolved]:
+            _STORE_INTERVAL_CACHE.pop(k, None)
 
 
 def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
@@ -181,6 +211,17 @@ def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
             writable=True,
             reason="New database will be initialized as 15m base store",
         )
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        st = db.stat()
+        if st.st_size >= _STORE_INTERVAL_CACHE_MIN_BYTES:
+            cache_key = (str(db.resolve()), st.st_mtime_ns, st.st_size)
+            with _STORE_INTERVAL_CACHE_LOCK:
+                cached = _STORE_INTERVAL_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+    except OSError:
+        cache_key = None
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10.0)
     except sqlite3.Error as exc:
@@ -296,8 +337,75 @@ def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
             non_trading_intervals=nt_tuple,
         )
 
-    dts: list[datetime] = []
+    off_grid = False
+    all_midnight = True
+    by_day_set: dict[str, set[int]] = {}
+    by_day_count: dict[str, int] = {}
+    by_day_has_900: set[str] = set()
+    deltas_seen: set[int] = set()
+    count_900 = 0
+    distinct_day_strs: set[str] = set()
+    valid_date_cache: dict[str, bool] = {}
+    prev_day: str = ""
+    prev_secs: int = 0
+
     for raw in raw_stamps:
+        if isinstance(raw, str):
+            text = raw.strip()
+            n = len(text)
+            if n == 16:
+                text += ":00"
+                n = 19
+            if (
+                n == 19
+                and text[10] == " "
+                and text[4] == "-"
+                and text[7] == "-"
+                and text[13] == ":"
+                and text[16] == ":"
+            ):
+                day_str = text[:10]
+                is_valid_day = valid_date_cache.get(day_str)
+                if is_valid_day is None:
+                    try:
+                        date(int(day_str[:4]), int(day_str[5:7]), int(day_str[8:10]))
+                        is_valid_day = True
+                    except ValueError:
+                        is_valid_day = False
+                    valid_date_cache[day_str] = is_valid_day
+                if is_valid_day:
+                    hh = mm = ss = 0
+                    try:
+                        hh = int(text[11:13])
+                        mm = int(text[14:16])
+                        ss = int(text[17:19])
+                    except ValueError:
+                        is_valid_day = False
+                    if is_valid_day and 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+                        if ss != 0 or mm % 15 != 0:
+                            off_grid = True
+                        if hh != 0 or mm != 0:
+                            all_midnight = False
+                        distinct_day_strs.add(day_str)
+                        secs = hh * 3600 + mm * 60 + ss
+                        if day_str == prev_day:
+                            delta = secs - prev_secs
+                            if delta > 0:
+                                deltas_seen.add(delta)
+                                if delta == BASE_STORE_SECONDS:
+                                    count_900 += 1
+                                    by_day_has_900.add(day_str)
+                                else:
+                                    bset = by_day_set.get(day_str)
+                                    if bset is None:
+                                        by_day_set[day_str] = {delta}
+                                    else:
+                                        bset.add(delta)
+                                by_day_count[day_str] = by_day_count.get(day_str, 0) + 1
+                        else:
+                            prev_day = day_str
+                        prev_secs = secs
+                        continue
         dt = _parse_store_stamp(raw)
         if dt is None:
             return StoreIntervalReport(
@@ -309,23 +417,37 @@ def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
                 checkpoints=ckpt_tuple,
                 non_trading_intervals=nt_tuple,
             )
-        dts.append(dt)
-
-    off_grid = any(dt.second != 0 or dt.minute % 15 != 0 for dt in dts)
-    by_day: dict[object, list[int]] = {}
-    all_deltas: list[int] = []
-    for prev, cur in zip(dts, dts[1:], strict=False):
-        if prev.date() == cur.date():
-            delta = int((cur - prev).total_seconds())
+        if dt.second != 0 or dt.minute % 15 != 0:
+            off_grid = True
+        if dt.hour != 0 or dt.minute != 0:
+            all_midnight = False
+        day_str = dt.date().isoformat()
+        distinct_day_strs.add(day_str)
+        secs = dt.hour * 3600 + dt.minute * 60 + dt.second
+        if day_str == prev_day:
+            delta = secs - prev_secs
             if delta > 0:
-                all_deltas.append(delta)
-                by_day.setdefault(cur.date(), []).append(delta)
-    deltas_set = sorted(set(all_deltas))
+                deltas_seen.add(delta)
+                if delta == BASE_STORE_SECONDS:
+                    count_900 += 1
+                    by_day_has_900.add(day_str)
+                else:
+                    bset = by_day_set.get(day_str)
+                    if bset is None:
+                        by_day_set[day_str] = {delta}
+                    else:
+                        bset.add(delta)
+                by_day_count[day_str] = by_day_count.get(day_str, 0) + 1
+        else:
+            prev_day = day_str
+        prev_secs = secs
+
+    deltas_set = sorted(deltas_seen)
     deltas_tuple = tuple(deltas_set)
 
     if non_15m_meta:
         inferred = non_15m_meta[0]
-        if any(d == BASE_STORE_SECONDS for d in all_deltas):
+        if BASE_STORE_SECONDS in deltas_seen:
             return StoreIntervalReport(
                 status="MIXED",
                 interval=None,
@@ -353,11 +475,11 @@ def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
         )
 
     has_sub_or_non_grid = off_grid or any(
-        d < BASE_STORE_SECONDS or d % BASE_STORE_SECONDS != 0 for d in all_deltas
+        d < BASE_STORE_SECONDS or d % BASE_STORE_SECONDS != 0 for d in deltas_set
     )
     if has_sub_or_non_grid:
-        has_15m_evidence = BASE_STORE_SECONDS in deltas_set or BASE_STORE_INTERVAL in meta_set
-        if has_15m_evidence or len(deltas_set) > 1 or not all_deltas:
+        has_15m_evidence = BASE_STORE_SECONDS in deltas_seen or BASE_STORE_INTERVAL in meta_set
+        if has_15m_evidence or len(deltas_set) > 1 or not deltas_seen:
             return StoreIntervalReport(
                 status="MIXED" if has_15m_evidence or len(deltas_set) > 1 else "NON_15M",
                 interval=None,
@@ -384,18 +506,13 @@ def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
             positive_deltas_s=deltas_tuple,
         )
 
-    count_900 = sum(1 for d in all_deltas if d == BASE_STORE_SECONDS)
     regular_higher_days = [
-        day
-        for day, day_deltas in by_day.items()
-        if (
-            len(day_deltas) >= 3
-            and BASE_STORE_SECONDS not in day_deltas
-            and len(set(day_deltas)) == 1
-        )
+        day_s
+        for day_s, cnt in by_day_count.items()
+        if (cnt >= 3 and day_s not in by_day_has_900 and len(by_day_set.get(day_s, ())) == 1)
     ]
     if count_900 == 0:
-        if all_deltas:
+        if deltas_seen:
             only_d = deltas_set[0] if len(deltas_set) == 1 else 0
             known_higher = _DELTA_TO_INTERVAL.get(only_d) if only_d else None
             if BASE_STORE_INTERVAL in meta_set:
@@ -444,8 +561,7 @@ def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
                 non_trading_intervals=nt_tuple,
                 positive_deltas_s=deltas_tuple,
             )
-        distinct_days = {dt.date() for dt in dts}
-        if len(distinct_days) >= 2 and all(dt.hour == 0 and dt.minute == 0 for dt in dts):
+        if len(distinct_day_strs) >= 2 and all_midnight:
             return StoreIntervalReport(
                 status="NON_15M",
                 interval="1d",
@@ -493,7 +609,7 @@ def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
             positive_deltas_s=deltas_tuple,
         )
 
-    return StoreIntervalReport(
+    report = StoreIntervalReport(
         status="VERIFIED_15M",
         interval=BASE_STORE_INTERVAL,
         row_count=row_count,
@@ -503,6 +619,12 @@ def inspect_store_interval(path: str | Path) -> StoreIntervalReport:
         non_trading_intervals=nt_tuple,
         positive_deltas_s=deltas_tuple,
     )
+    if cache_key is not None:
+        with _STORE_INTERVAL_CACHE_LOCK:
+            if len(_STORE_INTERVAL_CACHE) > 512:
+                _STORE_INTERVAL_CACHE.clear()
+            _STORE_INTERVAL_CACHE[cache_key] = report
+    return report
 
 
 def validate_15m_timestamps(stamps: Sequence[datetime]) -> str | None:
@@ -522,8 +644,12 @@ def validate_15m_timestamps(stamps: Sequence[datetime]) -> str | None:
                     return f"Intraday bar spacing {delta}s violates 15m base interval"
                 by_day.setdefault(cur.date(), []).append(delta)
     for day, day_deltas in by_day.items():
+        # Sparse/illiquid 15m stocks can legitimately print 3-6 trades spaced
+        # 30m/60m apart on the 15m grid; only infer a pure higher-timeframe
+        # stream when a full session of >= 12 consecutive bars shows uniform
+        # higher cadence with zero 15m steps.
         if (
-            len(day_deltas) >= 3
+            len(day_deltas) >= 12
             and BASE_STORE_SECONDS not in day_deltas
             and len(set(day_deltas)) == 1
         ):
@@ -597,7 +723,7 @@ def normalize_store_symbol(symbol: object) -> str:
             raise ValueError(f"unsupported segment {segment!r} for store: {symbol!r}")
     else:
         bare = text
-    safe = "".join(c for c in bare if c.isalnum() or c in "-_").strip().upper()
+    safe = "".join(c for c in bare if c.isalnum() or c in "-_&").strip().upper()
     if not safe or safe != bare:
         raise ValueError(f"invalid symbol for store: {symbol!r}")
     return safe
@@ -859,6 +985,7 @@ def write_candles(
                 con.commit()
             finally:
                 con.close()
+        invalidate_store_interval_cache(path)
 
     return WriteReport(
         symbol=str(symbol).upper(),
@@ -919,6 +1046,7 @@ def session_windows_for_day(
 _REGULAR_15M_SUFFIXES: tuple[str, ...] = tuple(
     f"{(9 * 60 + 15 + 15 * i) // 60:02d}:{(9 * 60 + 15 + 15 * i) % 60:02d}:00" for i in range(25)
 )
+_REGULAR_15M_SUFFIX_SET: frozenset[str] = frozenset(_REGULAR_15M_SUFFIXES)
 
 
 def _special_15m_slots_for_day(
@@ -1138,6 +1266,7 @@ def inspect_range_coverage(
     now_ist: datetime | None = None,
     security_category: str | None = None,
     provider: str = "FYERS",
+    should_abort: Any = None,
 ) -> RangeCoverage:
     """Inspect valid closed 15m slots actually stored inside ``start_dt..end_dt``.
 
@@ -1222,8 +1351,11 @@ def inspect_range_coverage(
                             if dt is None:
                                 invalid_rows += 1
                                 continue
-                            stamp = dt.strftime("%Y-%m-%d %H:%M:%S")
-                            valid_by_day.setdefault(stamp[:10], set()).add(stamp)
+                            if isinstance(ts_raw, str) and len(ts_raw) == 19:
+                                valid_by_day.setdefault(ts_raw[:10], set()).add(ts_raw[11:])
+                            else:
+                                stamp = dt.strftime("%Y-%m-%d %H:%M:%S")
+                                valid_by_day.setdefault(stamp[:10], set()).add(stamp[11:])
                     else:
                         q = (
                             "SELECT candle_time FROM ohlcv "
@@ -1234,8 +1366,11 @@ def inspect_range_coverage(
                             if dt is None or dt.second != 0 or dt.minute % 15 != 0:
                                 invalid_rows += 1
                                 continue
-                            stamp = dt.strftime("%Y-%m-%d %H:%M:%S")
-                            valid_by_day.setdefault(stamp[:10], set()).add(stamp)
+                            if isinstance(ts_raw, str) and len(ts_raw) == 19:
+                                valid_by_day.setdefault(ts_raw[:10], set()).add(ts_raw[11:])
+                            else:
+                                stamp = dt.strftime("%Y-%m-%d %H:%M:%S")
+                                valid_by_day.setdefault(stamp[:10], set()).add(stamp[11:])
         except sqlite3.Error:
             pass
         finally:
@@ -1270,7 +1405,37 @@ def inspect_range_coverage(
     slot_tail_delta = timedelta(seconds=BASE_STORE_SECONDS - 1)
     if eff_start <= req_end and eff_start.date() <= scan_end_day:
         day = eff_start.date()
+        eff_start_d = day
+        eff_start_hm = (eff_start.hour, eff_start.minute)
+        req_end_d = req_end.date()
+        req_end_hm = (req_end.hour, req_end.minute)
+        today_now = now_naive.date()
+        one_day = timedelta(days=1)
         while day <= scan_end_day:
+            if should_abort is not None and should_abort():
+                break
+            day_iso = day.isoformat()
+            # Fast-path for complete regular NSE trading days (single C set-subset check).
+            if (
+                day < today_now
+                and day.weekday() < 5
+                and day_iso not in NSE_HOLIDAYS
+                and day_iso not in NSE_SPECIAL_SESSIONS
+                and day not in EXCLUDED_SESSIONS
+                and (day > eff_start_d or (day == eff_start_d and eff_start_hm <= (9, 15)))
+                and (day < req_end_d or (day == req_end_d and req_end_hm >= (15, 30)))
+            ):
+                valid_set = valid_by_day.get(day_iso)
+                if (
+                    valid_set is not None
+                    and len(valid_set) >= 25
+                    and _REGULAR_15M_SUFFIX_SET.issubset(valid_set)
+                ):
+                    expected_slots += 25
+                    present_valid_slots += 25
+                    _flush()
+                    day += one_day
+                    continue
             day_slots, is_special = expected_closed_15m_slots_for_day(
                 day,
                 start_dt=eff_start,
@@ -1279,7 +1444,6 @@ def inspect_range_coverage(
                 security_category=security_category,
                 provider=provider,
             )
-            day_iso = day.isoformat()
             if is_special:
                 wins = resolve_special_session_windows(day, security_category=security_category)
                 valid_set = valid_by_day.get(day_iso, set())
@@ -1290,7 +1454,7 @@ def inspect_range_coverage(
                     if not is_ver:
                         special_uncertain.append(f"{day_iso}:no_verified_slots")
                     _flush()
-                    day += timedelta(days=1)
+                    day += one_day
                     continue
                 if security_category is None:
                     ceiling_slots = _special_15m_slots_for_day(
@@ -1303,36 +1467,39 @@ def inspect_range_coverage(
                         use_non_cas_ceiling=True,
                     )
                     if len(ceiling_slots) > len(day_slots):
-                        if all(s in valid_set for s in ceiling_slots):
+                        if all(s[11:] in valid_set for s in ceiling_slots):
                             expected_slots += len(ceiling_slots)
                             present_valid_slots += len(ceiling_slots)
                             _flush()
-                            day += timedelta(days=1)
+                            day += one_day
                             continue
-                        if all(s in valid_set for s in day_slots):
+                        if all(s[11:] in valid_set for s in day_slots):
                             expected_slots += len(day_slots)
                             present_valid_slots += len(day_slots)
                             special_uncertain.append(f"{day_iso}:category_unknown_1515")
                             _flush()
-                            day += timedelta(days=1)
+                            day += one_day
                             continue
                         special_uncertain.append(f"{day_iso}:category_unknown_1515")
             if day_slots:
                 valid_set = valid_by_day.get(day_iso, set())
                 expected_slots += len(day_slots)
                 if is_special and len(valid_set) >= len(day_slots):
-                    exact_missing = [s for s in day_slots if s not in valid_set]
+                    exact_missing = [s for s in day_slots if s[11:] not in valid_set]
                     if exact_missing:
                         special_uncertain.append(f"{day_iso}:unverified_slot_mismatch")
                         present_valid_slots += len(day_slots)
                         _flush()
-                        day += timedelta(days=1)
+                        day += one_day
                         continue
                 if not valid_set:
                     missing_slots.extend(day_slots)
-                    first_dt = datetime.fromisoformat(day_slots[0])
-                    last_end = datetime.fromisoformat(day_slots[-1]) + slot_tail_delta
-                    present_end = None
+                    first_dt = _fast_parse_stamp(day_slots[0]) or datetime.fromisoformat(
+                        day_slots[0]
+                    )
+                    last_end = (
+                        _fast_parse_stamp(day_slots[-1]) or datetime.fromisoformat(day_slots[-1])
+                    ) + slot_tail_delta
                     if cur_start is None:
                         cur_start = first_dt
                         cur_end = last_end
@@ -1349,16 +1516,15 @@ def inspect_range_coverage(
                     else:
                         cur_end = last_end
                         cur_day = day
-                    _ = present_end
-                    day += timedelta(days=1)
+                    day += one_day
                     continue
                 for slot_str in day_slots:
-                    if slot_str in valid_set:
+                    if slot_str[11:] in valid_set:
                         present_valid_slots += 1
                         _flush()
                     else:
                         missing_slots.append(slot_str)
-                        slot_dt = datetime.fromisoformat(slot_str)
+                        slot_dt = _fast_parse_stamp(slot_str) or datetime.fromisoformat(slot_str)
                         slot_end = slot_dt + slot_tail_delta
                         if cur_start is None:
                             cur_start = slot_dt
@@ -1376,7 +1542,7 @@ def inspect_range_coverage(
                         else:
                             cur_end = slot_end
                             cur_day = day
-            day += timedelta(days=1)
+            day += one_day
         _flush()
 
     return RangeCoverage(
@@ -1543,6 +1709,7 @@ def store_write_lock(
     owner: str = "writer",
     timeout_s: float = 0.0,
     respect_engine_lock: bool = True,
+    should_abort: Any = None,
 ) -> Iterator[None]:
     """Serialize all candle DB mutations inside ``data_dir`` across threads & processes.
 
@@ -1594,12 +1761,14 @@ def store_write_lock(
     try:
         with contextlib.ExitStack() as stack:
             while True:
+                if should_abort is not None and should_abort():
+                    raise StoreWriteLockBusyError("Cancelled while waiting for candle store lock")
                 if respect_engine_lock:
                     holder = _active_engine_lock_holder(root)
                     if holder is not None:
                         if time.monotonic() >= deadline:
                             raise StoreWriteLockBusyError(f"Candle store write lock busy: {holder}")
-                        time.sleep(0.05)
+                        time.sleep(0.03)
                         continue
                 fh = stack.enter_context(open(lock_path, "a+b"))
                 try:
@@ -1613,6 +1782,8 @@ def store_write_lock(
                     break
                 stack.close()
                 fh = None
+                if should_abort is not None and should_abort():
+                    raise StoreWriteLockBusyError("Cancelled while waiting for candle store lock")
                 if time.monotonic() >= deadline:
                     active = current_store_writer(root)
                     who = str((active or {}).get("owner") or "another writer")

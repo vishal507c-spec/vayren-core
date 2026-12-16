@@ -391,6 +391,12 @@ fn set_recovery_health(ui: &MarketHostWindow, rh: &market::RecoveryHealthState) 
         alert_message: rh.alert_message.clone().into(),
         action_note: rh.action_note.clone().into(),
         collector_selection_active: rh.collector_selection_active,
+        api_day_used: rh.api_day_used,
+        api_day_limit: rh.api_day_limit,
+        api_remaining: rh.api_remaining,
+        ec2_collector_state: rh.ec2_collector_state.clone().into(),
+        collection_stocks: rh.collection_stocks,
+        next_retry_seconds: rh.next_retry_seconds,
         stages: model(
             rh.stages
                 .iter()
@@ -451,10 +457,16 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
             .iter()
             .map(|s| DlSymbolRow {
                 symbol: s.symbol.clone().into(),
+                selected: s.selected,
                 status: s.status.clone().into(),
                 rows: s.rows.clone().into(),
                 progress: s.progress.clone().into(),
                 last_message: s.last_message.clone().into(),
+                available_from: s.available_from.clone().into(),
+                available_to: s.available_to.clone().into(),
+                missing: s.missing.clone().into(),
+                action_label: s.action_label.clone().into(),
+                status_tone: s.status_tone,
             })
             .collect(),
     ));
@@ -582,6 +594,21 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
             .collect(),
     ));
     ui.set_dl_watchlist_label(d.watchlist_label.clone().into());
+    ui.set_dl_active_source_display(d.active_source_display.clone().into());
+    ui.set_dl_active_source_kind(d.active_source_kind.clone().into());
+    ui.set_dl_universe_loading(d.universe_loading);
+    ui.set_dl_source_options(model(
+        d.source_options
+            .iter()
+            .map(|opt| DlSourceItem {
+                id: opt.id.clone().into(),
+                label: opt.label.clone().into(),
+                count_text: opt.count_text.clone().into(),
+                kind: opt.kind.clone().into(),
+                is_header: opt.is_header,
+            })
+            .collect(),
+    ));
     ui.set_dl_symbols_summary(d.symbols_summary.clone().into());
     ui.set_dl_requested_range(d.requested_range.clone().into());
     ui.set_dl_local_coverage(d.local_coverage.clone().into());
@@ -593,6 +620,30 @@ fn set_dl(ui: &MarketHostWindow, d: &mdownload::DownloadView) {
     ui.set_dl_remaining_symbols(d.remaining_symbols_text.clone().into());
     ui.set_dl_missing_symbols_text(d.missing_symbols_text.clone().into());
     ui.set_dl_symbols_completed_text(d.symbols_completed_text.clone().into());
+    ui.set_dl_download_mode(d.download_mode.clone().into());
+    ui.set_dl_stock_mode(d.stock_mode.clone().into());
+    ui.set_dl_broker_connected(d.broker_connected);
+    ui.set_dl_broker_label(d.broker_label.clone().into());
+    ui.set_dl_last_successful_update(d.last_successful_update.clone().into());
+    ui.set_dl_requested_count(d.requested_count);
+    ui.set_dl_downloaded_rows(d.downloaded_rows as i32);
+    ui.set_dl_saved_rows_count(d.saved_rows_count as i32);
+    ui.set_dl_verified_count(d.verified_count);
+    ui.set_dl_remaining_count(d.remaining_count);
+    ui.set_dl_failed_count(d.failed_count);
+    ui.set_dl_eta_text(d.eta_text.clone().into());
+    ui.set_dl_can_pause(d.can_pause);
+    ui.set_dl_can_resume(d.can_resume);
+    ui.set_dl_can_verify(d.can_verify);
+    ui.set_dl_has_resumable_checkpoint(d.has_resumable_checkpoint);
+    ui.set_dl_counters_summary(d.counters_summary.clone().into());
+    ui.set_dl_total_available_text(d.total_available_text.clone().into());
+    ui.set_dl_selected_count_text(d.selected_count_text.clone().into());
+    ui.set_dl_showing_count_text(d.showing_count_text.clone().into());
+    ui.set_dl_show_selected_only(d.show_selected_only);
+    ui.set_dl_sort_asc(d.sort_asc);
+    ui.set_dl_focused_index(d.focused_index);
+    ui.set_dl_start_disabled_reason(d.start_disabled_reason.clone().into());
 }
 
 /// Report a Slint interaction into the central state, then re-bind the view.
@@ -760,10 +811,33 @@ fn wire_dl(ui: &MarketHostWindow, state: &Rc<RefCell<MarketState>>) {
     );
     dl_unit!(on_dl_select_all, DownloadAction::SelectAll);
     dl_unit!(on_dl_clear_all, DownloadAction::ClearAll);
+    dl_unit!(on_dl_select_filtered, DownloadAction::SelectFiltered);
+    dl_unit!(
+        on_dl_toggle_show_selected_only,
+        DownloadAction::ToggleShowSelectedOnly
+    );
+    dl_unit!(on_dl_toggle_sort_alpha, DownloadAction::ToggleSortAlpha);
+    dl_unit!(on_dl_toggle_focused, DownloadAction::ToggleFocused);
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_dl_focus_move(move |delta: i32| {
+            let Some(ui) = weak.upgrade() else { return };
+            dl_refresh(&ui, &strong, DownloadAction::FocusMove(delta));
+        });
+    }
     dl_unit!(on_dl_close_cal, DownloadAction::CloseCal);
+    dl_unit!(on_dl_cal_prev_year, DownloadAction::CalPrevYear);
     dl_unit!(on_dl_cal_prev, DownloadAction::CalPrevMonth);
     dl_unit!(on_dl_cal_next, DownloadAction::CalNextMonth);
+    dl_unit!(on_dl_cal_next_year, DownloadAction::CalNextYear);
     dl_unit!(on_dl_download, DownloadAction::Download);
+    dl_unit!(on_dl_pause, DownloadAction::Pause);
+    dl_unit!(on_dl_resume, DownloadAction::Resume);
+    dl_unit!(on_dl_verify, DownloadAction::Verify);
+    dl_str!(on_dl_mode, |v| DownloadAction::SetDownloadMode(v));
+    dl_str!(on_dl_stock_mode_picked, |v| DownloadAction::SetStockMode(v));
+    dl_str!(on_dl_symbol_action, |v| DownloadAction::SymbolAction(v));
     dl_unit!(on_dl_coverage, DownloadAction::CheckCoverage);
     dl_unit!(on_dl_cancel, DownloadAction::Cancel);
     dl_unit!(on_dl_retry, DownloadAction::Retry);
@@ -1643,11 +1717,11 @@ mod tests {
             .iter()
             .any(|w| w == "dl:coverage"));
 
-        // Clicking Download Data starts single active run immediately.
+        // Clicking Download Data starts single active run immediately without fake 1% progress.
         view._ui.invoke_dl_download();
         assert!(!view._ui.get_dl_can_download());
         assert!(view._ui.get_dl_can_cancel());
-        assert!(view._ui.get_dl_overall_pct() >= 1.0);
+        assert_eq!(view._ui.get_dl_overall_pct(), 0.0);
         let dl_count_1 = view
             .state
             .borrow()

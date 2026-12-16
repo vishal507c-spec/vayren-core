@@ -270,3 +270,144 @@ def test_headless_concurrent_req_id_and_a_b_a_cancellation(tmp_path: Path) -> No
     assert snap3["fast_switch"] is True
     assert snap3["has_more_bars"] is True
     assert len(snap3["bars"]) == 2
+
+
+def test_headless_universal_source_separation_and_live_strategy_changes(tmp_path: Path) -> None:
+    """Headless backend separates VAYREN/Strategies, keeps empty 0, syncs Lab."""
+    import json
+    import os
+    import subprocess
+
+    root = Path(__file__).resolve().parents[3]
+    data_dir = tmp_path / "data"
+    strat_dir = tmp_path / "strategies"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    strat_dir.mkdir(parents=True, exist_ok=True)
+    for sym in ("INFY", "TCS"):
+        _write_db(data_dir / f"{sym}.db")
+
+    # Saved universes: OBR C1C4 has 2 valid NSE symbols; OBR is explicitly empty [].
+    (data_dir / "live").mkdir(parents=True, exist_ok=True)
+    live_universe_payload = {
+        "kind": "vayren.strategy_universes",
+        "version": 2,
+        "universes": {
+            "obr-c1c4": {
+                "strategy_id": "obr-c1c4",
+                "symbols": ["NSE:INFY", "NSE:RELIANCE"],
+                "updated_at": "2026-12-16T00:00:00",
+            },
+            "obr": {
+                "strategy_id": "obr",
+                "symbols": [],
+                "updated_at": "2026-12-16T00:00:00",
+            },
+        },
+    }
+    univ_file = data_dir / "live" / "strategy_universes.json"
+    univ_file.write_text(json.dumps(live_universe_payload), encoding="utf-8")
+    (strat_dir / "OBR.py").write_text("", encoding="utf-8")
+
+    # Wait synchronously per step so IPC reflects sequential user clicks accurately.
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "app.headless",
+            "--data-dir",
+            str(data_dir),
+            "--strategy-dir",
+            str(strat_dir),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(root),
+        env={**dict(os.environ), "PYTHONPATH": str(root / "src")},
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    # Consume ready message
+    ready = json.loads(proc.stdout.readline())
+    assert ready["type"] == "ready"
+
+    def _call(msg: dict) -> dict:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+        while True:
+            line = proc.stdout.readline()
+            assert line, "headless stdout closed early"
+            resp = json.loads(line)
+            if resp.get("req_id") == msg["req_id"]:
+                return resp
+
+    r_mkt = _call({"type": "get_market_snapshot", "req_id": 1})
+    by_strat = {s["name"]: s["symbols"] for s in r_mkt["data"]["strategy_stocks"]}
+    assert by_strat["OBR C1C4"] == ["INFY", "RELIANCE"]
+    assert by_strat["OBR"] == []
+
+    dl_vay = _call(
+        {"type": "download_action", "action": "dl:watchlist:VAYREN Symbols", "req_id": 2}
+    )["data"]
+    assert dl_vay["watchlist_name"] == "VAYREN Symbols"
+    assert dl_vay["universe"] == ["INFY", "TCS"]
+    assert dl_vay["total_available"] == 2
+
+    dl_empty = _call({"type": "download_action", "action": "dl:watchlist:OBR", "req_id": 3})["data"]
+    assert dl_empty["watchlist_name"] == "OBR"
+    assert dl_empty["universe"] == []
+    assert dl_empty["total_available"] == 0
+
+    _call(
+        {
+            "type": "save_lab_strategy",
+            "strategy": "Future_Strat",
+            "code": "# new empty strategy\n",
+            "req_id": 4,
+        }
+    )
+    dl_future = _call(
+        {"type": "download_action", "action": "dl:watchlist:Future_Strat", "req_id": 5}
+    )["data"]
+    assert dl_future["watchlist_name"] == "Future_Strat"
+    assert dl_future["universe"] == []
+
+    # Add/remove stocks in Future_Strat's saved universe -> reflected without affecting OBR.
+    from strategy.universe_store import StrategyUniverseStore
+
+    store = StrategyUniverseStore(univ_file)
+    store.save("Future_Strat", ("NSE:INFY", "NSE:TCS", "NSE:HDFCBANK"))
+    dl_after_add = _call({"type": "download_action", "action": "dl:refresh", "req_id": 6})["data"]
+    assert dl_after_add["watchlist_name"] == "Future_Strat"
+    assert dl_after_add["universe"] == ["INFY", "TCS", "HDFCBANK"]
+    assert dl_after_add["total_available"] == 3
+
+    store.save("Future_Strat", ("NSE:INFY",))
+    dl_after_remove = _call({"type": "download_action", "action": "dl:refresh", "req_id": 7})[
+        "data"
+    ]
+    assert dl_after_remove["watchlist_name"] == "Future_Strat"
+    assert dl_after_remove["universe"] == ["INFY"]
+    assert dl_after_remove["total_available"] == 1
+
+    # Double-check OBR (0) and OBR C1C4 (2) remain isolated from each other.
+    dl_obr_again = _call({"type": "download_action", "action": "dl:watchlist:OBR", "req_id": 8})[
+        "data"
+    ]
+    assert dl_obr_again["universe"] == []
+    dl_c1c4 = _call({"type": "download_action", "action": "dl:watchlist:OBR C1C4", "req_id": 9})[
+        "data"
+    ]
+    assert dl_c1c4["universe"] == ["INFY", "RELIANCE"]
+
+    assert proc.stdin is not None
+    proc.stdin.write(json.dumps({"type": "shutdown", "req_id": 99}) + "\n")
+    proc.stdin.flush()
+    proc.stdin.close()
+    proc.wait(timeout=10)
+    assert proc.returncode == 0
+
+    after_live = json.loads(univ_file.read_text(encoding="utf-8"))
+    assert len(after_live["universes"]["obr-c1c4"]["instruments"]) == 2
+    assert after_live["universes"]["obr"]["instruments"] == []

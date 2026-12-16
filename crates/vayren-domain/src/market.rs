@@ -64,6 +64,12 @@ pub struct RecoveryHealthState {
     pub alert_message: String,
     pub action_note: String,
     pub collector_selection_active: bool,
+    pub api_day_used: i32,
+    pub api_day_limit: i32,
+    pub api_remaining: i32,
+    pub ec2_collector_state: String,
+    pub collection_stocks: i32,
+    pub next_retry_seconds: i32,
     pub stages: Vec<RecoveryStageRow>,
 }
 
@@ -2438,8 +2444,37 @@ impl MarketState {
     }
 
     /// Synchronize active MARKET watchlist, custom watchlists, and strategy
-    /// watchlists into `self.download` without mixing lists or disrupting active runs.
+    /// watchlists into `self.download` without ever shrinking `download.symbols`
+    /// or overriding the independent backend stock sources (`NSE Symbols`,
+    /// `VAYREN Symbols`, saved strategies) once initialized.
     pub fn sync_download_from_market(&mut self, follow_active: bool) {
+        if self.download.is_active() {
+            return;
+        }
+        // When backend multi-source options are live, NEVER let MARKET's active
+        // watchlist override the user's Download source (`NSE Symbols`,
+        // `VAYREN Symbols`, or a strategy). Keep only `VAYREN Symbols`'s
+        // optimistic count/symbols in sync when it is active.
+        if !self.download.source_options.is_empty() {
+            let vayren_syms = self.full_watchlist_symbols(ALL_SYMBOLS_WATCHLIST);
+            let vayren_count = vayren_syms.len();
+            if let Some(opt) = self
+                .download
+                .source_options
+                .iter_mut()
+                .find(|o| !o.is_header && (o.kind == "vayren" || o.id == "VAYREN Symbols"))
+            {
+                opt.count_text = format!("({})", vayren_count);
+            }
+            if self.download.watchlist_name == "VAYREN Symbols" && !vayren_syms.is_empty() {
+                self.download.symbols = vayren_syms.clone();
+                self.download.total_available = Some(vayren_count as i32);
+                self.download
+                    .selected
+                    .retain(|s| vayren_syms.iter().any(|x| x == s));
+            }
+            return;
+        }
         let mut names = vec![ALL_SYMBOLS_WATCHLIST.to_string()];
         for w in self.custom_watchlists() {
             if !names.iter().any(|n| n.eq_ignore_ascii_case(&w)) {
@@ -2452,15 +2487,23 @@ impl MarketState {
             }
         }
         self.download.watchlists = names;
-        if self.download.is_active() {
-            return;
-        }
         let prev_name = self.download.watchlist_name.clone();
         if follow_active {
-            self.download.watchlist_name = self.active_watchlist.clone();
+            // Only mirror MARKET active watchlist when it is a specific named
+            // list OR no backend master universe has loaded yet.
+            if self.active_watchlist != ALL_SYMBOLS_WATCHLIST
+                || self.download.total_available.is_none()
+            {
+                self.download.watchlist_name = self.active_watchlist.clone();
+            }
         }
         let target = self.download.watchlist_name.clone();
-        let has_resolved_source = target != ALL_SYMBOLS_WATCHLIST || !self.symbols.is_empty();
+        let allow_market_all = self.download.total_available.is_none();
+        let has_resolved_source = if target == ALL_SYMBOLS_WATCHLIST {
+            allow_market_all && !self.symbols.is_empty()
+        } else {
+            true
+        };
         if has_resolved_source {
             let syms = self.full_watchlist_symbols(&target);
             self.download.symbols = syms.clone();
@@ -2474,16 +2517,16 @@ impl MarketState {
         }
     }
 
-    /// JSON wire payload syncing MARKET's full left list + custom + strategy watchlists.
+    /// JSON wire payload syncing VAYREN Symbols (MARKET All Symbols), custom
+    /// watchlists, and strategy watchlists cleanly without mixing NSE Master.
     pub fn download_watchlist_sync_wire(&self) -> String {
         let mut entries = Vec::new();
-        if !self.symbols.is_empty() {
-            entries.push(serde_json::json!({
-                "name": ALL_SYMBOLS_WATCHLIST,
-                "kind": "market",
-                "symbols": self.full_watchlist_symbols(ALL_SYMBOLS_WATCHLIST),
-            }));
-        }
+        let vayren_syms = self.full_watchlist_symbols(ALL_SYMBOLS_WATCHLIST);
+        entries.push(serde_json::json!({
+            "name": "VAYREN Symbols",
+            "kind": "vayren",
+            "symbols": vayren_syms,
+        }));
         for w in self.custom_watchlists() {
             if self
                 .strategy_stocks
@@ -2517,7 +2560,7 @@ impl MarketState {
             }
         }
         let payload = serde_json::json!({
-            "active_watchlist": self.download.watchlist_name,
+            "active_watchlist": serde_json::Value::Null,
             "watchlists": entries,
         });
         format!("dl:sync-watchlists:{payload}")
@@ -7631,6 +7674,27 @@ impl MarketState {
             action_note: snap_str(value, "action_note"),
             collector_selection_active: snap_bool(value, "collector_selection_active")
                 .unwrap_or(false),
+            api_day_used: value
+                .get("api_day_used")
+                .and_then(|t| t.as_i64())
+                .unwrap_or(0) as i32,
+            api_day_limit: value
+                .get("api_day_limit")
+                .and_then(|t| t.as_i64())
+                .unwrap_or(0) as i32,
+            api_remaining: value
+                .get("api_remaining")
+                .and_then(|t| t.as_i64())
+                .unwrap_or(0) as i32,
+            ec2_collector_state: snap_str(value, "ec2_collector_state"),
+            collection_stocks: value
+                .get("collection_stocks")
+                .and_then(|t| t.as_i64())
+                .unwrap_or(0) as i32,
+            next_retry_seconds: value
+                .get("next_retry_seconds")
+                .and_then(|t| t.as_i64())
+                .unwrap_or(0) as i32,
             stages,
         };
         if self.recovery_health == next {
@@ -11796,6 +11860,34 @@ mod tests {
             vec!["KAYNES", "ACUTAAS", "AARTIIND"]
         );
         assert_eq!(st.download.symbols, vec!["KAYNES", "ACUTAAS", "AARTIIND"]);
+
+        // Once backend multi-source options are present, opening Download or
+        // syncing MARKET watchlists preserves Download's independent source.
+        st.download.source_options = vec![
+            crate::market_download::DlSourceOption {
+                id: "NSE Symbols".into(),
+                label: "NSE Symbols".into(),
+                count_text: "(3,170)".into(),
+                kind: "nse".into(),
+                is_header: false,
+            },
+            crate::market_download::DlSourceOption {
+                id: "VAYREN Symbols".into(),
+                label: "VAYREN Symbols".into(),
+                count_text: "(5)".into(),
+                kind: "vayren".into(),
+                is_header: false,
+            },
+        ];
+        st.download.watchlist_name = "NSE Symbols".into();
+        st.download.symbols = vec!["INFY".into(), "TCS".into(), "HDFCBANK".into()];
+        st.download.total_available = Some(3);
+        st.sync_download_from_market(true);
+        assert_eq!(st.download.watchlist_name, "NSE Symbols");
+        assert_eq!(st.download.symbols.len(), 3);
+        let wire = st.download_watchlist_sync_wire();
+        assert!(wire.contains("\"VAYREN Symbols\""));
+        assert!(wire.contains("\"kind\":\"vayren\""));
     }
 
     #[test]

@@ -1251,12 +1251,14 @@ impl LabState {
             filter_a: side,
             filter_b: result,
             filter_c: compare_side,
+            fingerprint: trade_order_fingerprint(rows, sort),
         };
         let previous = self.trade_win.key();
         let order_changed = self.trade_win.order.len() != rows.len()
             || previous.rows != key.rows
             || previous.criterion != key.criterion
-            || previous.desc != key.desc;
+            || previous.desc != key.desc
+            || previous.fingerprint != key.fingerprint;
 
         if order_changed {
             let all_indices: Vec<u32> = (0..rows.len() as u32).collect();
@@ -1576,10 +1578,12 @@ impl LabState {
     /// Visible universe rows under the current search (legacy popup rule:
     /// case-insensitive substring; filtering never loses draft state).
     pub fn sym_visible(&self) -> Vec<String> {
-        let needle = self.sym_search.trim().to_lowercase();
+        // Allocation-free per symbol (tickers are ASCII by contract): the old
+        // pass lowercased every one of the 500+ universe symbols per keystroke.
+        let needle = self.sym_search.trim();
         self.universe_symbols
             .iter()
-            .filter(|s| needle.is_empty() || s.to_lowercase().contains(&needle))
+            .filter(|s| needle.is_empty() || contains_ignore_ascii_case(s, needle))
             .cloned()
             .collect()
     }
@@ -1736,11 +1740,13 @@ impl LabState {
             })
             .filter(|(_, s)| {
                 self.search.is_empty()
-                    || s.name.to_lowercase().contains(&self.search)
-                    || s.description.to_lowercase().contains(&self.search)
+                    || contains_ignore_ascii_case(&s.name, &self.search)
+                    || contains_ignore_ascii_case(&s.description, &self.search)
             })
             .collect();
-        rows.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()));
+        // Lowercase each name ONCE (cached key), not once per comparison:
+        // sort comparators run O(n log n) times over the same strings.
+        rows.sort_by_cached_key(|r| r.1.name.to_lowercase());
         rows
     }
 
@@ -2416,7 +2422,11 @@ pub struct VirtualWindow {
 /// What the index layer was built from. Cheap to compare, complete enough that
 /// a stale view is impossible. `criterion`/`desc` are the sort; `filter_a` and
 /// `filter_b` carry the two extra dimensions a table may filter on (the trade
-/// blotter's side and result filters leave them at -1).
+/// blotter's side and result filters leave them at -1). `fingerprint` is the
+/// content identity of the sort keys themselves: a re-run that returns the
+/// SAME row count with different values must still re-sort, while a poll
+/// echoing identical data keeps the fast no-re-sort path (same precedent as
+/// `trade_signature`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ViewKey {
     pub rows: usize,
@@ -2428,6 +2438,7 @@ pub struct ViewKey {
     /// Third filter dimension (the blotter's COMPARE side segment); -1 when the
     /// table has no such dimension.
     pub filter_c: i32,
+    pub fingerprint: u64,
 }
 
 /// Backwards-compatible name: the ranking grid was the first table to need it.
@@ -2600,6 +2611,51 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     })
 }
 
+fn mix_sort_hash(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+/// Content identity of the ranking sort keys. Row COUNT alone cannot prove
+/// the cached order is still valid: a re-run over the same universe returns
+/// the same count with new values, and the old index order would then rank
+/// the new rows by the previous run's values. `None` criterion = identity
+/// order, where values cannot stale anything (0).
+fn rank_order_fingerprint(rows: &[RankRow], criterion: Option<usize>) -> u64 {
+    let Some(field) = criterion else { return 0 };
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ rows.len() as u64;
+    for row in rows {
+        let raw = row.sort.get(field).copied().unwrap_or(f64::NAN);
+        let flagged = if row.unranked {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            0
+        };
+        hash = mix_sort_hash(hash, raw.to_bits() ^ flagged);
+    }
+    hash
+}
+
+/// Same content identity for the trade blotter, over whichever column the
+/// sort reads (numeric keys, or the symbol strings for the symbol column).
+fn trade_order_fingerprint(rows: &[TradeRow], sort: i32) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ rows.len() as u64;
+    if sort == TRADE_SORT_SYMBOL {
+        for row in rows {
+            for byte in row.symbol.as_bytes() {
+                hash = mix_sort_hash(hash, u64::from(*byte));
+            }
+            hash = mix_sort_hash(hash, 0xff);
+        }
+        return hash;
+    }
+    let field = sort.max(0) as usize;
+    for row in rows {
+        let raw = row.sort.get(field).copied().unwrap_or(f64::NAN);
+        hash = mix_sort_hash(hash, raw.to_bits());
+    }
+    hash
+}
+
 impl VirtualWindow {
     /// Rebuild the index layer for the current data/filter/sort. O(N) over
     /// INDICES with cached keys — no row clone, no display-string compare
@@ -2621,14 +2677,18 @@ impl VirtualWindow {
             filter_a: -1,
             filter_b: -1,
             filter_c: -1,
+            fingerprint: rank_order_fingerprint(rows, criterion),
         };
         // The order only changes when the DATA or the SORT changes. A keystroke
         // filters the existing order instead of re-sorting it (`spec §15/§16`),
-        // so typing never reorders what the user is reading.
+        // so typing never reorders what the user is reading. DATA identity is
+        // the sort-key fingerprint, not the row count: a same-count re-run
+        // with new values must re-sort, an identical poll echo must not.
         let order_changed = self.order.len() != rows.len()
             || previous.rows != key.rows
             || previous.criterion != key.criterion
-            || previous.desc != key.desc;
+            || previous.desc != key.desc
+            || previous.fingerprint != key.fingerprint;
 
         if order_changed {
             let all_indices: Vec<u32> = (0..rows.len() as u32).collect();
@@ -4942,6 +5002,48 @@ mod tests {
     }
 
     #[test]
+    fn trade_blotter_same_count_rerun_resorts_instead_of_keeping_stale_order() {
+        // Regression: the order cache keyed on row COUNT (+ sort), so a re-run
+        // returning the same number of trades with different P&L values kept
+        // the previous run's ordering — the blotter silently ranked new trades
+        // by stale values. Identical data must still skip the re-sort.
+        let mut st = LabState::default();
+        st.engine_wired = true;
+        st.strategies = vec![strategy_fixture()];
+        st.selected = Some(0);
+        st.rankby_labels = vec!["Net P&L".into()];
+        st.results = Some(LabResults {
+            trades: synthetic_trades(3),
+            ..LabResults::default()
+        });
+        st.run = RunState::Complete;
+        st.interaction_tradesort(1); // Net P&L, descending
+                                     // P&L ascending by index (100, 100.5, 101): best trade is the last row.
+        assert_eq!(project(&st).trades[0].symbol, "SYM0002");
+
+        // Same count, values reversed (a re-run): the best trade is now first.
+        let mut rerun = synthetic_trades(3);
+        for (i, trade) in rerun.iter_mut().enumerate() {
+            trade.sort[1] = 200.0 - i as f64 * 50.0;
+        }
+        st.results = Some(LabResults {
+            trades: rerun,
+            ..LabResults::default()
+        });
+        st.rebuild_trade_view();
+        assert_eq!(
+            project(&st).trades[0].symbol,
+            "SYM0000",
+            "same-count re-run must re-sort by the new values"
+        );
+
+        // Identical echo (the poll path): order is kept, not re-sorted.
+        let kept: Vec<u32> = st.trade_win.view.clone();
+        st.rebuild_trade_view();
+        assert_eq!(st.trade_win.view, kept);
+    }
+
+    #[test]
     fn trade_pick_opens_only_the_selected_trade() {
         // Spec §27: the detail is built for the ONE clicked trade.
         let mut st = LabState::default();
@@ -6205,6 +6307,20 @@ mod tests {
         // 4. Search cleared -> all 3 rows restored in descending sort order
         window.rebuild(&rows, "", Some(0), true);
         assert_eq!(window.view, vec![1, 0, 2]);
+
+        // 5. Same-count re-run (new values, same length): the cached order
+        // must NOT survive — 300/10/200 descending is [0, 2, 1], not [1, 0, 2].
+        let rerun = vec![
+            mock("INFY", 300.0),
+            mock("TCS", 10.0),
+            mock("RELIANCE", 200.0),
+        ];
+        window.rebuild(&rerun, "", Some(0), true);
+        assert_eq!(window.view, vec![0, 2, 1]);
+
+        // 6. Identical echo keeps the fast path: no re-sort, same order.
+        window.rebuild(&rerun, "", Some(0), true);
+        assert_eq!(window.view, vec![0, 2, 1]);
     }
 
     #[test]

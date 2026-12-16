@@ -25,6 +25,7 @@ from app.lifecycle.candle_collector import (
 from app.services.candle_sync_client_service import (
     CandleCollectorSyncService,
     load_collector_selection,
+    save_collector_selection,
 )
 from app.services.ec2_candle_buffer_service import EC2CandleBufferService
 from app.services.historical_download_service import HistoricalDownloadService
@@ -109,15 +110,19 @@ def test_selection_persists_across_app_and_ec2_restarts(tmp_path: Path) -> None:
     dl1.handle_wire("dl:select:ZEEL")
     assert dl1.snapshot()["selected"] == ["KEC", "ZEEL"]
 
-    # Simulate desktop app restart: selection reloads and stays across initial watchlist sync.
+    # Simulate desktop app restart: Download UI selection reloads cleanly once sources
+    # sync WITHOUT modifying Automatic Candle Collector selection.
     dl2 = HistoricalDownloadService(str(pc_dir), None)
-    assert dl2.snapshot()["selected"] == ["KEC", "ZEEL"]
     dl2.sync_watchlists(
         "OBR C1C4",
         [{"name": "OBR C1C4", "kind": "strategy", "symbols": ["KEC", "SCI", "ZEEL"]}],
         preserve_custom=False,
     )
     assert dl2.snapshot()["selected"] == ["KEC", "ZEEL"]
+    assert load_collector_selection(pc_dir) is None
+
+    # Configure Automatic Candle Collector selection explicitly & sync to EC2.
+    save_collector_selection(pc_dir, ["KEC", "ZEEL"], source="test")
     saved = load_collector_selection(pc_dir)
     assert saved is not None and saved.symbols == ("KEC", "ZEEL")
 
@@ -183,6 +188,7 @@ def test_multiday_pc_offline_sync_verify_ack_and_ack_failure_idempotent(tmp_path
     assert col["inserted_this_cycle"] == 150
     assert ec2_svc.status()["unacked_rows"] == 150
 
+    save_collector_selection(pc_dir, ["KEC", "ZEEL"], source="test")
     dl = HistoricalDownloadService(str(pc_dir), None)
     dl.refresh_universe(["KEC", "ZEEL"])
     dl.handle_wire("dl:select:KEC")
@@ -276,6 +282,7 @@ def test_ec2_restart_fyers_outage_partial_response_and_out_of_order(tmp_path: Pa
     assert r_full["inserted_this_cycle"] == 22
     assert r_full["pending_gaps"] == {}
 
+    save_collector_selection(pc_dir, ["ZEEL"], source="test")
     dl = HistoricalDownloadService(str(pc_dir), None)
     dl.refresh_universe(["ZEEL"])
     dl.handle_wire("dl:select:ZEEL")
@@ -554,6 +561,7 @@ def test_local_writer_lock_yields_when_busy_and_serializes_real_processes(
         ec2.set_subscription(["KEC"], source="test")
         ec2.collect_once(now_ist=datetime(2026, 12, 4, 15, 35, 0), lookback_days=1)
 
+        save_collector_selection(pc_dir, ["KEC"], source="test")
         dl = HistoricalDownloadService(str(pc_dir), None)
         dl.refresh_universe(["KEC"])
         dl.handle_wire("dl:select:KEC")

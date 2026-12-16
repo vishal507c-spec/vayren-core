@@ -149,6 +149,8 @@ def test_prefixed_and_plain_nse_symbols_share_store_contract(tmp_path: Path) -> 
     assert normalize_store_symbol("nse:kaynes") == "KAYNES"
     assert normalize_store_symbol("NSE:EQUITY:KAYNES") == "KAYNES"
     assert normalize_store_symbol("BAJAJ-AUTO") == "BAJAJ-AUTO"
+    assert normalize_store_symbol("M&M") == "M&M"
+    assert normalize_store_symbol("ARE&M") == "ARE&M"
     assert store_path(tmp_path, "NSE:KAYNES") == tmp_path / "KAYNES.db"
 
     now_dt = datetime(2026, 10, 28, 10, 20, tzinfo=IST)

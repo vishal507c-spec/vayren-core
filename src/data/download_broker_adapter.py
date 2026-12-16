@@ -483,10 +483,26 @@ class SelectedBrokerKite:
         adapter = self._active_adapter()
         try:
             if hasattr(adapter, "fetch_candles"):
-                return list(adapter.fetch_candles(symbol, canonical, from_date, to_date))
+                from broker.common.api_governance import (
+                    PRIORITY_MANUAL_DOWNLOAD,
+                    call_with_priority,
+                )
+
+                return list(
+                    call_with_priority(
+                        adapter.fetch_candles,
+                        PRIORITY_MANUAL_DOWNLOAD,
+                        symbol,
+                        canonical,
+                        from_date,
+                        to_date,
+                    )
+                )
             return list(
                 adapter.historical_data(int(instrument_token), from_date, to_date, interval)
             )
+        except InterruptedError:
+            raise
         except Exception as exc:
             # Never mask an already-open API circuit as a generic or auth error.
             if getattr(exc, "http_status", None) == 503 or "circuit open" in str(exc).lower():
@@ -508,6 +524,8 @@ class SelectedBrokerKite:
                     venue_code=v_code or None,
                     raw_error=safe_raw,
                 ) from exc
+            if isinstance(exc, InterruptedError):
+                raise
             if err_type == "NETWORK_TIMEOUT":
                 raise TimeoutError(f"venue request timeout: {safe_msg}") from exc
             if err_type == "RATE_LIMIT":

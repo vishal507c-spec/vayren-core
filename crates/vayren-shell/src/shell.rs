@@ -20,19 +20,20 @@ pub use crate::ShellScreen;
 use crate::{
     ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CandleDataHealthView,
     CandleHealthAlertView, CandleHealthBackupView, CandleHealthStageView, CandleHealthSymbolView,
-    CapabilityRowView, CredentialFieldView, DlCalDay, DlPlan, DlStatus, DlStock, DlSymbolRow,
-    LabBoardCell, LabCheckData, LabDetailMetric, LabHeader, LabKpi, LabLibraryRow, LabMatrixRow,
-    LabParam, LabPoint, LabPreset, LabRankRow, LabTradeMetric, LabTradeRow, LiveActiveStrategy,
-    LiveBar, LiveEligibility, LiveEligibilityRow, LiveEventRow, LiveFill, LiveFooter, LiveGate,
-    LiveKv, LiveMarket, LiveMarketData, LiveOrder, LivePipelineStep, LivePosition,
-    LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow, LiveWatchlistRow,
-    LiveWebSocket, MarketAddStockRow, MarketCandle, MarketIndicator, MarketMarker, MarketPlotSeg,
-    MarketPopupRow, MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage, MarketSettingsRow,
-    MarketTick, MarketTimeframe, MarketTradeContext, MarketWatchRow, PortfolioAlloc, PortfolioFill,
-    PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition, PortfolioRisk,
-    ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup, ResearchEvidenceDim,
-    ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv, ResearchKvGroup,
-    ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
+    CapabilityRowView, CredentialFieldView, DlCalDay, DlPlan, DlSourceItem, DlStatus, DlStock,
+    DlSymbolRow, LabBoardCell, LabCheckData, LabDetailMetric, LabHeader, LabKpi, LabLibraryRow,
+    LabMatrixRow, LabParam, LabPoint, LabPreset, LabRankRow, LabTradeMetric, LabTradeRow,
+    LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow, LiveEventRow, LiveFill,
+    LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder, LivePipelineStep,
+    LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow,
+    LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle, MarketIndicator,
+    MarketMarker, MarketPlotSeg, MarketPopupRow, MarketRayLevel, MarketRecoveryHealth,
+    MarketRecoveryStage, MarketSettingsRow, MarketTick, MarketTimeframe, MarketTradeContext,
+    MarketWatchRow, PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder,
+    PortfolioPosition, PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow,
+    ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow,
+    ResearchField, ResearchKv, ResearchKvGroup, ResearchMetric, ResearchRobustRow,
+    ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -826,18 +827,211 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
 }
 
 fn apply_download_props(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
+    use std::cell::RefCell;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    #[derive(Default)]
+    struct DlModelSigCache {
+        intervals: u64,
+        stock_rows: u64,
+        symbol_rows: u64,
+        chips: u64,
+        log: u64,
+        cal_days: u64,
+        weekdays: u64,
+        watchlists: u64,
+        source_options: u64,
+    }
+
+    thread_local! {
+        static SIG_CACHE: RefCell<DlModelSigCache> = RefCell::new(DlModelSigCache::default());
+    }
+
     let dl = mdownload::project_download(dl_state);
     ui.set_market_dl_open(dl.open);
     ui.set_market_dl_busy(dl.busy);
     ui.set_market_dl_is_active(dl.is_active);
     ui.set_market_dl_run_state(dl.run_state.clone().into());
     ui.set_market_dl_phase_label(dl.phase_label.clone().into());
-    ui.set_market_dl_interval_items(market_model(
-        dl.interval_items
-            .iter()
-            .map(|s| slint::SharedString::from(s.clone()))
-            .collect(),
-    ));
+
+    let mut hasher = DefaultHasher::new();
+    dl.interval_items.hash(&mut hasher);
+    let interval_sig = hasher.finish();
+
+    let mut h_stocks = DefaultHasher::new();
+    for s in &dl.stock_rows {
+        s.symbol.hash(&mut h_stocks);
+        s.selected.hash(&mut h_stocks);
+        s.has_candles.hash(&mut h_stocks);
+    }
+    let stocks_sig = h_stocks.finish();
+
+    let mut h_syms = DefaultHasher::new();
+    for s in &dl.symbol_rows {
+        s.symbol.hash(&mut h_syms);
+        s.selected.hash(&mut h_syms);
+        s.status.hash(&mut h_syms);
+        s.rows.hash(&mut h_syms);
+        s.progress.hash(&mut h_syms);
+        s.available_from.hash(&mut h_syms);
+        s.available_to.hash(&mut h_syms);
+        s.missing.hash(&mut h_syms);
+        s.action_label.hash(&mut h_syms);
+        s.status_tone.hash(&mut h_syms);
+    }
+    let syms_sig = h_syms.finish();
+
+    let mut h_chips = DefaultHasher::new();
+    dl.chips.hash(&mut h_chips);
+    let chips_sig = h_chips.finish();
+
+    let mut h_log = DefaultHasher::new();
+    dl.log.len().hash(&mut h_log);
+    if let Some(last) = dl.log.last() {
+        last.hash(&mut h_log);
+    }
+    let log_sig = h_log.finish();
+
+    let mut h_cal = DefaultHasher::new();
+    dl.cal_title.hash(&mut h_cal);
+    for c in &dl.cal_days {
+        c.day.hash(&mut h_cal);
+        c.x.to_bits().hash(&mut h_cal);
+        c.y.to_bits().hash(&mut h_cal);
+    }
+    let cal_sig = h_cal.finish();
+
+    let mut h_wd = DefaultHasher::new();
+    dl.weekday_labels.hash(&mut h_wd);
+    let wd_sig = h_wd.finish();
+
+    let mut h_wl = DefaultHasher::new();
+    dl.watchlists.hash(&mut h_wl);
+    let wl_sig = h_wl.finish();
+
+    let mut h_src = DefaultHasher::new();
+    for opt in &dl.source_options {
+        opt.id.hash(&mut h_src);
+        opt.label.hash(&mut h_src);
+        opt.count_text.hash(&mut h_src);
+        opt.kind.hash(&mut h_src);
+        opt.is_header.hash(&mut h_src);
+    }
+    let src_sig = h_src.finish();
+
+    SIG_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        if c.intervals != interval_sig || interval_sig == 0 {
+            c.intervals = interval_sig;
+            ui.set_market_dl_interval_items(market_model(
+                dl.interval_items
+                    .iter()
+                    .map(|s| slint::SharedString::from(s.clone()))
+                    .collect(),
+            ));
+        }
+        if c.stock_rows != stocks_sig {
+            c.stock_rows = stocks_sig;
+            ui.set_market_dl_stock_rows(market_model(
+                dl.stock_rows
+                    .iter()
+                    .map(|s| DlStock {
+                        symbol: s.symbol.clone().into(),
+                        selected: s.selected,
+                        has_candles: s.has_candles,
+                    })
+                    .collect(),
+            ));
+        }
+        if c.symbol_rows != syms_sig {
+            c.symbol_rows = syms_sig;
+            ui.set_market_dl_symbol_rows(market_model(
+                dl.symbol_rows
+                    .iter()
+                    .map(|s| DlSymbolRow {
+                        symbol: s.symbol.clone().into(),
+                        selected: s.selected,
+                        status: s.status.clone().into(),
+                        rows: s.rows.clone().into(),
+                        progress: s.progress.clone().into(),
+                        last_message: s.last_message.clone().into(),
+                        available_from: s.available_from.clone().into(),
+                        available_to: s.available_to.clone().into(),
+                        missing: s.missing.clone().into(),
+                        action_label: s.action_label.clone().into(),
+                        status_tone: s.status_tone,
+                    })
+                    .collect(),
+            ));
+        }
+        if c.chips != chips_sig {
+            c.chips = chips_sig;
+            ui.set_market_dl_chips(market_model(
+                dl.chips
+                    .iter()
+                    .map(|s| slint::SharedString::from(s.clone()))
+                    .collect(),
+            ));
+        }
+        if c.log != log_sig {
+            c.log = log_sig;
+            ui.set_market_dl_log(market_model(
+                dl.log
+                    .iter()
+                    .map(|s| slint::SharedString::from(s.clone()))
+                    .collect(),
+            ));
+        }
+        if c.cal_days != cal_sig {
+            c.cal_days = cal_sig;
+            ui.set_market_dl_cal_days(market_model(
+                dl.cal_days
+                    .iter()
+                    .map(|c_day| DlCalDay {
+                        day: c_day.day,
+                        label: c_day.label.clone().into(),
+                        x: c_day.x,
+                        y: c_day.y,
+                    })
+                    .collect(),
+            ));
+        }
+        if c.weekdays != wd_sig || wd_sig == 0 {
+            c.weekdays = wd_sig;
+            ui.set_market_dl_weekdays(market_model(
+                dl.weekday_labels
+                    .iter()
+                    .map(|s| slint::SharedString::from(s.clone()))
+                    .collect(),
+            ));
+        }
+        if c.watchlists != wl_sig || wl_sig == 0 {
+            c.watchlists = wl_sig;
+            ui.set_market_dl_watchlists(market_model(
+                dl.watchlists
+                    .iter()
+                    .map(|s| slint::SharedString::from(s.clone()))
+                    .collect(),
+            ));
+        }
+        if c.source_options != src_sig || src_sig == 0 {
+            c.source_options = src_sig;
+            ui.set_market_dl_source_options(market_model(
+                dl.source_options
+                    .iter()
+                    .map(|opt| DlSourceItem {
+                        id: opt.id.clone().into(),
+                        label: opt.label.clone().into(),
+                        count_text: opt.count_text.clone().into(),
+                        kind: opt.kind.clone().into(),
+                        is_header: opt.is_header,
+                    })
+                    .collect(),
+            ));
+        }
+    });
+
     ui.set_market_dl_interval_index(dl.interval_index as i32);
     ui.set_market_dl_interval_label(dl.interval_label.clone().into());
     ui.set_market_dl_selected_count(dl.selected_count as i32);
@@ -855,34 +1049,6 @@ fn apply_download_props(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
     ui.set_market_dl_retry_button_text(dl.retry_button_text.clone().into());
     ui.set_market_dl_close_confirm_open(dl.close_confirm_open);
     ui.set_market_dl_clear_log_confirm_open(dl.clear_log_confirm_open);
-    ui.set_market_dl_stock_rows(market_model(
-        dl.stock_rows
-            .iter()
-            .map(|s| DlStock {
-                symbol: s.symbol.clone().into(),
-                selected: s.selected,
-                has_candles: s.has_candles,
-            })
-            .collect(),
-    ));
-    ui.set_market_dl_symbol_rows(market_model(
-        dl.symbol_rows
-            .iter()
-            .map(|s| DlSymbolRow {
-                symbol: s.symbol.clone().into(),
-                status: s.status.clone().into(),
-                rows: s.rows.clone().into(),
-                progress: s.progress.clone().into(),
-                last_message: s.last_message.clone().into(),
-            })
-            .collect(),
-    ));
-    ui.set_market_dl_chips(market_model(
-        dl.chips
-            .iter()
-            .map(|s| slint::SharedString::from(s.clone()))
-            .collect(),
-    ));
     ui.set_market_dl_chips_note(dl.chips_note.clone().into());
     ui.set_market_dl_filter(dl.filter.clone().into());
     ui.set_market_dl_from_display(dl.from_display.clone().into());
@@ -925,9 +1091,6 @@ fn apply_download_props(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
         failed_count: dl_status.failed_count,
         failed_symbols_text: dl_status.failed_symbols_text.clone().into(),
         failed_overview: dl_status.failed_overview.clone().into(),
-        // Slint's `float` is f32, so the narrowing happens exactly here at the
-        // UI boundary — the view-model keeps the full f64 so the label and any
-        // Rust-side comparison use the value the backend actually measured.
         progress_pct: dl_status.progress_pct as f32,
         overall_pct: dl_status.overall_pct as f32,
         chunk_pct: dl_status.chunk_pct as f32,
@@ -962,46 +1125,20 @@ fn apply_download_props(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
         db_total_rows: dl_status.db_total_rows.clone().into(),
         exclusion_notice: dl_status.exclusion_notice.clone().into(),
     });
-    ui.set_market_dl_log(market_model(
-        dl.log
-            .iter()
-            .map(|s| slint::SharedString::from(s.clone()))
-            .collect(),
-    ));
     ui.set_market_dl_log_expanded(dl.log_expanded);
     ui.set_market_dl_cal_open(dl.cal_open);
     ui.set_market_dl_cal_title(dl.cal_title.clone().into());
-    ui.set_market_dl_cal_days(market_model(
-        dl.cal_days
-            .iter()
-            .map(|c| DlCalDay {
-                day: c.day,
-                label: c.label.clone().into(),
-                x: c.x,
-                y: c.y,
-            })
-            .collect(),
-    ));
-    ui.set_market_dl_weekdays(market_model(
-        dl.weekday_labels
-            .iter()
-            .map(|s| slint::SharedString::from(s.clone()))
-            .collect(),
-    ));
     let wl_idx = dl
         .watchlists
         .iter()
         .position(|w| w == &dl.watchlist_name)
         .unwrap_or(0) as i32;
-    ui.set_market_dl_watchlists(market_model(
-        dl.watchlists
-            .iter()
-            .map(|s| slint::SharedString::from(s.clone()))
-            .collect(),
-    ));
     ui.set_market_dl_watchlist_name(dl.watchlist_name.clone().into());
     ui.set_market_dl_watchlist_index(wl_idx);
     ui.set_market_dl_watchlist_label(dl.watchlist_label.clone().into());
+    ui.set_market_dl_active_source_display(dl.active_source_display.clone().into());
+    ui.set_market_dl_active_source_kind(dl.active_source_kind.clone().into());
+    ui.set_market_dl_universe_loading(dl.universe_loading);
     ui.set_market_dl_symbols_summary(dl.symbols_summary.clone().into());
     ui.set_market_dl_requested_range(dl.requested_range.clone().into());
     ui.set_market_dl_local_coverage(dl.local_coverage.clone().into());
@@ -1013,12 +1150,82 @@ fn apply_download_props(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
     ui.set_market_dl_remaining_symbols(dl.remaining_symbols_text.clone().into());
     ui.set_market_dl_missing_symbols_text(dl.missing_symbols_text.clone().into());
     ui.set_market_dl_symbols_completed_text(dl.symbols_completed_text.clone().into());
+    ui.set_market_dl_download_mode(dl.download_mode.clone().into());
+    ui.set_market_dl_stock_mode(dl.stock_mode.clone().into());
+    ui.set_market_dl_broker_connected(dl.broker_connected);
+    ui.set_market_dl_broker_label(dl.broker_label.clone().into());
+    ui.set_market_dl_last_successful_update(dl.last_successful_update.clone().into());
+    ui.set_market_dl_requested_count(dl.requested_count);
+    ui.set_market_dl_downloaded_rows(dl.downloaded_rows as i32);
+    ui.set_market_dl_saved_rows_count(dl.saved_rows_count as i32);
+    ui.set_market_dl_verified_count(dl.verified_count);
+    ui.set_market_dl_remaining_count(dl.remaining_count);
+    ui.set_market_dl_failed_count(dl.failed_count);
+    ui.set_market_dl_eta_text(dl.eta_text.clone().into());
+    ui.set_market_dl_can_pause(dl.can_pause);
+    ui.set_market_dl_can_resume(dl.can_resume);
+    ui.set_market_dl_can_verify(dl.can_verify);
+    ui.set_market_dl_has_resumable_checkpoint(dl.has_resumable_checkpoint);
+    ui.set_market_dl_counters_summary(dl.counters_summary.clone().into());
+    ui.set_market_dl_total_available_text(dl.total_available_text.clone().into());
+    ui.set_market_dl_selected_count_text(dl.selected_count_text.clone().into());
+    ui.set_market_dl_showing_count_text(dl.showing_count_text.clone().into());
+    ui.set_market_dl_show_selected_only(dl.show_selected_only);
+    ui.set_market_dl_sort_asc(dl.sort_asc);
+    ui.set_market_dl_focused_index(dl.focused_index);
+    ui.set_market_dl_start_disabled_reason(dl.start_disabled_reason.clone().into());
 }
 
 /// Update ONLY the Historical-Download properties (used for streaming log frames
 /// so a single log line never rebuilds 530 watchlist rows or chart candles).
 pub fn apply_market_download(ui: &AppWindow, state: &market::MarketState) {
     apply_download_props(ui, &state.download);
+}
+
+/// Fast-path streaming progress update (scalars only; zero list clones).
+pub fn apply_market_download_progress(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
+    let pct = if dl_state.busy {
+        dl_state.status.overall_pct.clamp(0.0, 95.0)
+    } else {
+        dl_state.status.overall_pct
+    };
+    let req = if dl_state.requested_count > 0 {
+        dl_state.requested_count
+    } else {
+        dl_state.selected.len() as i32
+    };
+    let dl_status = &dl_state.status;
+    let mut cur_status = ui.get_market_dl_status();
+    cur_status.phase_label = dl_status.phase_label.clone().into();
+    cur_status.run_state = dl_status.run_state.clone().into();
+    cur_status.cancel_acknowledged = dl_status.cancel_acknowledged;
+    cur_status.symbol = dl_status.symbol.clone().into();
+    cur_status.progress_note = dl_status.progress_note.clone().into();
+    cur_status.rate_limit_status = dl_status.rate_limit_status.clone().into();
+    cur_status.overall_pct = pct as f32;
+    cur_status.progress_pct = pct as f32;
+    ui.set_market_dl_status(cur_status);
+    ui.set_market_dl_overall_pct(pct as f32);
+    ui.set_market_dl_chunk_pct(dl_status.chunk_pct as f32);
+    ui.set_market_dl_overall_progress_text(format!("{pct:.0}%").into());
+    ui.set_market_dl_chunk_progress_text(format!("{:.0}%", dl_status.chunk_pct).into());
+    ui.set_market_dl_progress_text(format!("{pct:.0}%").into());
+    ui.set_market_dl_verified_count(dl_state.verified_count);
+    ui.set_market_dl_remaining_count(dl_state.remaining_count);
+    ui.set_market_dl_failed_count(dl_status.failed_count);
+    ui.set_market_dl_downloaded_rows(dl_state.downloaded_rows as i32);
+    ui.set_market_dl_saved_rows_count(dl_state.saved_rows_count as i32);
+    ui.set_market_dl_eta_text(dl_state.eta_text.clone().into());
+    ui.set_market_dl_counters_summary(
+        format!(
+            "Req: {req} \u{00b7} Downloaded: {} \u{00b7} Saved: {} \u{00b7} Verified: {} \u{00b7} Failed: {}",
+            dl_state.downloaded_rows,
+            dl_state.saved_rows_count,
+            dl_state.verified_count,
+            dl_status.failed_count
+        )
+        .into(),
+    );
 }
 
 /// Update ONLY the 1-second right-axis MM:SS candle countdown scalar properties.
@@ -1162,6 +1369,12 @@ pub fn apply_market_recovery_health(ui: &AppWindow, state: &market::MarketState)
         alert_message: rh.alert_message.clone().into(),
         action_note: rh.action_note.clone().into(),
         collector_selection_active: rh.collector_selection_active,
+        api_day_used: rh.api_day_used,
+        api_day_limit: rh.api_day_limit,
+        api_remaining: rh.api_remaining,
+        ec2_collector_state: rh.ec2_collector_state.clone().into(),
+        collection_stocks: rh.collection_stocks,
+        next_retry_seconds: rh.next_retry_seconds,
         stages: market_model(
             rh.stages
                 .iter()
@@ -2670,7 +2883,42 @@ pub fn wire_market_with_settings(
         mdownload::DownloadAction::SelectAll
     );
     dl_act!(on_market_dl_clear_all, mdownload::DownloadAction::ClearAll);
+    dl_act!(
+        on_market_dl_select_filtered,
+        mdownload::DownloadAction::SelectFiltered
+    );
+    dl_act!(
+        on_market_dl_toggle_show_selected_only,
+        mdownload::DownloadAction::ToggleShowSelectedOnly
+    );
+    dl_act!(
+        on_market_dl_toggle_sort_alpha,
+        mdownload::DownloadAction::ToggleSortAlpha
+    );
+    dl_act!(
+        on_market_dl_toggle_focused,
+        mdownload::DownloadAction::ToggleFocused
+    );
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_dl_focus_move(move |delta: i32| {
+            let Some(ui) = weak.upgrade() else { return };
+            strong
+                .borrow_mut()
+                .interact_download(mdownload::DownloadAction::FocusMove(delta));
+            refresh(&ui, &strong);
+        });
+    }
     dl_act!(on_market_dl_close_cal, mdownload::DownloadAction::CloseCal);
+    dl_act!(
+        on_market_dl_cal_prev,
+        mdownload::DownloadAction::CalPrevMonth
+    );
+    dl_act!(
+        on_market_dl_cal_prev_year,
+        mdownload::DownloadAction::CalPrevYear
+    );
     dl_act!(
         on_market_dl_cal_prev,
         mdownload::DownloadAction::CalPrevMonth
@@ -2679,7 +2927,26 @@ pub fn wire_market_with_settings(
         on_market_dl_cal_next,
         mdownload::DownloadAction::CalNextMonth
     );
+    dl_act!(
+        on_market_dl_cal_next_year,
+        mdownload::DownloadAction::CalNextYear
+    );
     dl_act!(on_market_dl_download, mdownload::DownloadAction::Download);
+    dl_act!(on_market_dl_pause, mdownload::DownloadAction::Pause);
+    dl_act!(on_market_dl_resume, mdownload::DownloadAction::Resume);
+    dl_act!(on_market_dl_verify, mdownload::DownloadAction::Verify);
+    dl_str!(
+        on_market_dl_mode,
+        mdownload::DownloadAction::SetDownloadMode
+    );
+    dl_str!(
+        on_market_dl_stock_mode_picked,
+        mdownload::DownloadAction::SetStockMode
+    );
+    dl_str!(
+        on_market_dl_symbol_action,
+        mdownload::DownloadAction::SymbolAction
+    );
     dl_act!(
         on_market_dl_coverage,
         mdownload::DownloadAction::CheckCoverage

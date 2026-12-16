@@ -27,6 +27,7 @@ import {
     DlCalDay,
     DlStock,
     DlSymbolRow,
+    DlSourceItem,
 } from "../../vayren-shell/ui/market.slint";
 
 export component MarketHostWindow inherits Window {
@@ -172,10 +173,14 @@ export component MarketHostWindow inherits Window {
     in-out property <string> dl-cal-title;
     in-out property <[DlCalDay]> dl-cal-days;
     in-out property <[string]> dl-weekdays;
-    in-out property <string> dl-watchlist-name: "All Symbols";
+    in-out property <string> dl-watchlist-name: "NSE Symbols";
     in-out property <[string]> dl-watchlists;
     in-out property <int> dl-watchlist-index: 0;
     in-out property <string> dl-watchlist-label: "";
+    in-out property <[DlSourceItem]> dl-source-options;
+    in-out property <string> dl-active-source-display: "NSE Symbols";
+    in-out property <string> dl-active-source-kind: "nse";
+    in-out property <bool> dl-universe-loading: false;
     in-out property <string> dl-symbols-summary: "";
     in-out property <string> dl-requested-range: "";
     in-out property <string> dl-local-coverage: "";
@@ -187,6 +192,30 @@ export component MarketHostWindow inherits Window {
     in-out property <string> dl-remaining-symbols: "";
     in-out property <string> dl-missing-symbols-text: "";
     in-out property <string> dl-symbols-completed-text: "";
+    in-out property <string> dl-download-mode: "missing";
+    in-out property <string> dl-stock-mode: "custom";
+    in-out property <bool> dl-broker-connected: false;
+    in-out property <string> dl-broker-label: "Broker disconnected";
+    in-out property <string> dl-last-successful-update: "Never";
+    in-out property <int> dl-requested-count: 0;
+    in-out property <int> dl-downloaded-rows: 0;
+    in-out property <int> dl-saved-rows-count: 0;
+    in-out property <int> dl-verified-count: 0;
+    in-out property <int> dl-remaining-count: 0;
+    in-out property <int> dl-failed-count: 0;
+    in-out property <string> dl-eta-text: "";
+    in-out property <bool> dl-can-pause: false;
+    in-out property <bool> dl-can-resume: false;
+    in-out property <bool> dl-can-verify: true;
+    in-out property <bool> dl-has-resumable-checkpoint: false;
+    in-out property <string> dl-counters-summary: "";
+    in-out property <string> dl-total-available-text: "\u{2014}";
+    in-out property <string> dl-selected-count-text: "0";
+    in-out property <string> dl-showing-count-text: "0";
+    in-out property <bool> dl-show-selected-only: false;
+    in-out property <bool> dl-sort-asc: true;
+    in-out property <int> dl-focused-index: -1;
+    in-out property <string> dl-start-disabled-reason: "";
     callback dl-toggle();
     callback dl-confirm-cancel-and-close();
     callback dl-dismiss-close-confirm();
@@ -195,14 +224,27 @@ export component MarketHostWindow inherits Window {
     callback dl-toggle-symbol(string);
     callback dl-select-all();
     callback dl-clear-all();
+    callback dl-select-filtered();
+    callback dl-toggle-show-selected-only();
+    callback dl-toggle-sort-alpha();
+    callback dl-focus-move(int);
+    callback dl-toggle-focused();
     callback dl-filter-changed(string);
     callback dl-open-cal(string);
     callback dl-close-cal();
+    callback dl-cal-prev-year();
     callback dl-cal-prev();
     callback dl-cal-next();
+    callback dl-cal-next-year();
     callback dl-pick-day(int);
     callback dl-quick(string);
     callback dl-download();
+    callback dl-pause();
+    callback dl-resume();
+    callback dl-verify();
+    callback dl-mode(string);
+    callback dl-stock-mode-picked(string);
+    callback dl-symbol-action(string);
     callback dl-coverage();
     callback dl-cancel();
     callback dl-retry();
@@ -476,6 +518,10 @@ export component MarketHostWindow inherits Window {
         dl-watchlists: root.dl-watchlists;
         dl-watchlist-index: root.dl-watchlist-index;
         dl-watchlist-label: root.dl-watchlist-label;
+        dl-source-options: root.dl-source-options;
+        dl-active-source-display: root.dl-active-source-display;
+        dl-active-source-kind: root.dl-active-source-kind;
+        dl-universe-loading: root.dl-universe-loading;
         dl-symbols-summary: root.dl-symbols-summary;
         dl-requested-range: root.dl-requested-range;
         dl-local-coverage: root.dl-local-coverage;
@@ -487,6 +533,30 @@ export component MarketHostWindow inherits Window {
         dl-remaining-symbols: root.dl-remaining-symbols;
         dl-missing-symbols-text: root.dl-missing-symbols-text;
         dl-symbols-completed-text: root.dl-symbols-completed-text;
+        dl-download-mode: root.dl-download-mode;
+        dl-stock-mode: root.dl-stock-mode;
+        dl-broker-connected: root.dl-broker-connected;
+        dl-broker-label: root.dl-broker-label;
+        dl-last-successful-update: root.dl-last-successful-update;
+        dl-requested-count: root.dl-requested-count;
+        dl-downloaded-rows: root.dl-downloaded-rows;
+        dl-saved-rows-count: root.dl-saved-rows-count;
+        dl-verified-count: root.dl-verified-count;
+        dl-remaining-count: root.dl-remaining-count;
+        dl-failed-count: root.dl-failed-count;
+        dl-eta-text: root.dl-eta-text;
+        dl-can-pause: root.dl-can-pause;
+        dl-can-resume: root.dl-can-resume;
+        dl-can-verify: root.dl-can-verify;
+        dl-has-resumable-checkpoint: root.dl-has-resumable-checkpoint;
+        dl-counters-summary: root.dl-counters-summary;
+        dl-total-available-text: root.dl-total-available-text;
+        dl-selected-count-text: root.dl-selected-count-text;
+        dl-showing-count-text: root.dl-showing-count-text;
+        dl-show-selected-only: root.dl-show-selected-only;
+        dl-sort-asc: root.dl-sort-asc;
+        dl-focused-index: root.dl-focused-index;
+        dl-start-disabled-reason: root.dl-start-disabled-reason;
         dl-toggle() => { root.dl-toggle(); }
         dl-confirm-cancel-and-close() => { root.dl-confirm-cancel-and-close(); }
         dl-dismiss-close-confirm() => { root.dl-dismiss-close-confirm(); }
@@ -495,14 +565,27 @@ export component MarketHostWindow inherits Window {
         dl-toggle-symbol(s) => { root.dl-toggle-symbol(s); }
         dl-select-all() => { root.dl-select-all(); }
         dl-clear-all() => { root.dl-clear-all(); }
+        dl-select-filtered() => { root.dl-select-filtered(); }
+        dl-toggle-show-selected-only() => { root.dl-toggle-show-selected-only(); }
+        dl-toggle-sort-alpha() => { root.dl-toggle-sort-alpha(); }
+        dl-focus-move(d) => { root.dl-focus-move(d); }
+        dl-toggle-focused() => { root.dl-toggle-focused(); }
         dl-filter-changed(v) => { root.dl-filter-changed(v); }
         dl-open-cal(w) => { root.dl-open-cal(w); }
         dl-close-cal() => { root.dl-close-cal(); }
+        dl-cal-prev-year() => { root.dl-cal-prev-year(); }
         dl-cal-prev() => { root.dl-cal-prev(); }
         dl-cal-next() => { root.dl-cal-next(); }
+        dl-cal-next-year() => { root.dl-cal-next-year(); }
         dl-pick-day(d) => { root.dl-pick-day(d); }
         dl-quick(c) => { root.dl-quick(c); }
         dl-download() => { root.dl-download(); }
+        dl-pause() => { root.dl-pause(); }
+        dl-resume() => { root.dl-resume(); }
+        dl-verify() => { root.dl-verify(); }
+        dl-mode(m) => { root.dl-mode(m); }
+        dl-stock-mode-picked(s) => { root.dl-stock-mode-picked(s); }
+        dl-symbol-action(s) => { root.dl-symbol-action(s); }
         dl-coverage() => { root.dl-coverage(); }
         dl-cancel() => { root.dl-cancel(); }
         dl-retry() => { root.dl-retry(); }

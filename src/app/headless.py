@@ -237,34 +237,76 @@ def _normalize_watch_symbol(raw: object) -> str:
     return text
 
 
+def _strict_strategy_universe(
+    name: str,
+    reg: Any,
+    saved_map: dict[str, Any],
+) -> Any:
+    """Resolve a strategy's saved universe WITHOUT cross-aliasing distinct strategies.
+
+    Unlike ``universe_strategy_id("OBR")`` (which maps legacy ``obr`` -> ``obr-c1c4``
+    for LIVE backward compatibility), Download/Market strategy lists MUST keep ``OBR``
+    and ``OBR C1C4`` strictly separate so an empty strategy never inherits another's stocks.
+    """
+    candidates: list[str] = []
+    clean = str(name or "").strip()
+    if clean.lower().endswith(".py"):
+        clean = clean[:-3].strip()
+    if reg is not None:
+        try:
+            if reg.contains(clean):
+                rid = str(getattr(reg.get(clean), "id", "") or "").strip()
+                if rid:
+                    candidates.append(rid)
+        except Exception:  # noqa: BLE001
+            pass
+    if clean:
+        slug = clean.lower().replace("_", "-").replace(" ", "-")
+        candidates.extend([clean, clean.lower(), slug])
+    by_lower = {str(k).strip().lower(): v for k, v in saved_map.items()}
+    for key in candidates:
+        if key in saved_map:
+            return saved_map[key]
+        low = key.lower()
+        if low in by_lower:
+            return by_lower[low]
+    return None
+
+
 def _strategy_stock_lists(strategy_dir: str, data_dir: str | Path | None) -> list[dict[str, Any]]:
     """Read-only configured symbols per strategy for Market's 'From strategy' popup."""
     try:
         rows = _lab_library_rows(strategy_dir)
     except Exception:  # noqa: BLE001
         return []
-    universe_service = None
+    saved_map: dict[str, Any] = {}
     if data_dir:
         try:
             from app.services.lab_universe_service import LabUniverseService
 
             universe_service = LabUniverseService(data_dir)
+            saved_map = universe_service._store.load_all()
         except Exception:  # noqa: BLE001
-            universe_service = None
+            saved_map = {}
+    reg = None
+    try:
+        from strategy.registry import get_strategy_registry
+
+        reg = get_strategy_registry(data_dir=strategy_dir)
+    except Exception:  # noqa: BLE001
+        reg = None
     out: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
     for row in rows:
         name = str(row.get("name") or "").strip()
-        if not name:
+        if not name or name in seen_names:
             continue
+        seen_names.add(name)
         raw_symbols: list[str] = []
-        if universe_service is not None:
-            try:
-                saved = universe_service.saved_universe(name)
-                if saved is not None and saved.symbols:
-                    raw_symbols = [str(s) for s in saved.symbols]
-            except Exception:  # noqa: BLE001
-                raw_symbols = []
-        if not raw_symbols:
+        saved = _strict_strategy_universe(name, reg, saved_map)
+        if saved is not None:
+            raw_symbols = [str(s) for s in saved.symbols]
+        else:
             raw_symbols = [str(s) for s in (row.get("configured_symbols") or ())]
         seen: set[str] = set()
         symbols: list[str] = []
@@ -2194,10 +2236,47 @@ def _progress_emitter(req_id: Any = None):
 # ── historical download console (preserved engine, composition only) ───────
 # The engine runs on its own daemon thread; it never blocks this command loop.
 _DOWNLOAD_SERVICE: Any = None
+_DOWNLOAD_WIRE_LOCK = threading.Lock()
+_DOWNLOAD_CTX: dict[str, Any] = {
+    "data_dir": None,
+    "strategy_dir": None,
+    "repository": None,
+    "vayren_synced_from_ui": False,
+}
+_LAST_SEEN_DL_DB_GEN: int = 0
 
 
-def _ensure_download_service(data_dir: Any = None, broker_manager: Any = None) -> Any:
+def _refresh_repo_if_downloaded(repository: Any) -> None:
+    """Refresh MarketDataService discovery cache whenever Download Engine writes new DB data."""
+    global _LAST_SEEN_DL_DB_GEN
+    svc = _DOWNLOAD_SERVICE
+    if svc is None or repository is None or not hasattr(svc, "db_generation"):
+        return
+    try:
+        gen = int(svc.db_generation())
+    except Exception:
+        return
+    if gen > _LAST_SEEN_DL_DB_GEN:
+        _LAST_SEEN_DL_DB_GEN = gen
+        if hasattr(repository, "refresh"):
+            with suppress(Exception):
+                repository.refresh()
+
+
+def _ensure_download_service(
+    data_dir: Any = None,
+    broker_manager: Any = None,
+    *,
+    strategy_dir: Any = None,
+    repository: Any = None,
+) -> Any:
     global _DOWNLOAD_SERVICE
+    if data_dir is not None:
+        _DOWNLOAD_CTX["data_dir"] = Path(data_dir)
+    if strategy_dir is not None:
+        _DOWNLOAD_CTX["strategy_dir"] = Path(strategy_dir)
+    if repository is not None:
+        _DOWNLOAD_CTX["repository"] = repository
     if _DOWNLOAD_SERVICE is None:
         from app.services.historical_download_service import HistoricalDownloadService
 
@@ -2206,15 +2285,68 @@ def _ensure_download_service(data_dir: Any = None, broker_manager: Any = None) -
     return _DOWNLOAD_SERVICE
 
 
+def _sync_download_sources_from_ctx(
+    *,
+    vayren_symbols: list[str] | None = None,
+    strategy_stocks: list[dict[str, Any]] | None = None,
+    include_vayren: bool = True,
+) -> None:
+    """Sync independent VAYREN Symbols and Strategy lists into Download Service."""
+    svc = _DOWNLOAD_SERVICE
+    if svc is None or not hasattr(svc, "sync_watchlists"):
+        return
+    entries: list[dict[str, Any]] = []
+    if include_vayren:
+        v_syms = vayren_symbols
+        if v_syms is None:
+            repo = _DOWNLOAD_CTX.get("repository")
+            if repo is not None and hasattr(repo, "list_symbols"):
+                with suppress(Exception):
+                    v_syms = [str(s) for s in (repo.list_symbols() or ())]
+        if v_syms is not None:
+            entries.append(
+                {
+                    "name": "VAYREN Symbols",
+                    "kind": "vayren",
+                    "symbols": list(v_syms),
+                }
+            )
+    s_list = strategy_stocks
+    if s_list is None:
+        s_dir = _DOWNLOAD_CTX.get("strategy_dir")
+        d_dir = _DOWNLOAD_CTX.get("data_dir")
+        if s_dir:
+            with suppress(Exception):
+                s_list = _strategy_stock_lists(str(s_dir), d_dir)
+    if s_list is not None:
+        for s in s_list:
+            if isinstance(s, dict) and s.get("name"):
+                entries.append(
+                    {
+                        "name": str(s["name"]),
+                        "kind": "strategy",
+                        "symbols": [str(sym) for sym in (s.get("symbols") or ())],
+                    }
+                )
+    if entries or s_list is not None:
+        with suppress(Exception):
+            svc.sync_watchlists(None, entries, preserve_custom=True)
+
+
 def _download_snapshot(*, fast: bool = False) -> dict:
     """Exact ``download`` section consumed by Rust apply_download_snapshot.
 
-    The selector's universe is the authoritative NSE instrument master; candle
-    DBs are reported as a separate coverage fact, never as the stock list.
+    The selector's universe sources (NSE Symbols, VAYREN Symbols, and saved
+    strategy lists) remain strictly separated; candle DBs are reported as a
+    separate coverage fact.
     """
     service = _ensure_download_service()
-    if not fast or not getattr(service, "_universe", None):
+    if not fast or not getattr(service, "_master_universe", None):
         service.refresh_universe_from_catalog()
+    if not fast:
+        _sync_download_sources_from_ctx(
+            include_vayren=not bool(_DOWNLOAD_CTX.get("vayren_synced_from_ui"))
+        )
     # SYSTEM is the sole broker authority; skip blocking remote handshakes
     # during fast startup / background poll snapshots.
     service.refresh_broker_state(allow_remote=not fast)
@@ -2225,14 +2357,41 @@ def _download_action(command: dict) -> dict:
     svc = _ensure_download_service()
     action = command.get("action")
     wire = str(action if isinstance(action, str) else (action or {}).get("wire", "")).strip()
-    outcome = svc.handle_wire(wire)
-    use_fast = wire not in ("dl:coverage", "dl:view-coverage")
-    if use_fast:
-        svc.refresh_broker_state(allow_remote=False)
-        snapshot = svc.snapshot(fast=True)
+    is_control = wire in ("dl:cancel", "dl:pause")
+    use_fast = wire not in ("dl:coverage", "dl:view-coverage", "dl:verify")
+
+    def _exec() -> tuple[Any, dict[str, Any]]:
+        if wire.startswith("dl:sync-watchlists:"):
+            _DOWNLOAD_CTX["vayren_synced_from_ui"] = True
+        if wire == "dl:refresh" or wire.startswith("dl:watchlist:"):
+            if wire == "dl:refresh":
+                repo = _DOWNLOAD_CTX.get("repository")
+                if repo is not None and hasattr(repo, "refresh"):
+                    with suppress(Exception):
+                        repo.refresh()
+            if hasattr(svc, "refresh_universe_from_catalog"):
+                with suppress(Exception):
+                    svc.refresh_universe_from_catalog()
+            _sync_download_sources_from_ctx(
+                include_vayren=not bool(_DOWNLOAD_CTX.get("vayren_synced_from_ui"))
+            )
+        out = svc.handle_wire(wire)
+        if is_control:
+            # Control actions never wait on remote broker network calls.
+            snap = svc.snapshot(fast=True)
+        elif use_fast:
+            svc.refresh_broker_state(allow_remote=False)
+            snap = svc.snapshot(fast=True)
+        else:
+            svc.refresh_broker_state(allow_remote=True)
+            snap = svc.snapshot(fast=False)
+        return out, snap
+
+    if is_control:
+        outcome, snapshot = _exec()
     else:
-        svc.refresh_broker_state(allow_remote=True)
-        snapshot = svc.snapshot(fast=False)
+        with _DOWNLOAD_WIRE_LOCK:
+            outcome, snapshot = _exec()
     # Rejections (already running, stale coverage, no selection, no
     # downloadable range, broker unavailable) must reach the panel. The old
     # path dropped ``outcome.reason``, so pressing Download could look like a
@@ -2288,26 +2447,19 @@ def _finalize_market_snapshot(
     """Attach watchlist-synced fast download projection and cached recovery health."""
     if not fast_switch:
         svc = _ensure_download_service(data_dir, broker_manager)
-        market_syms = [
-            item["symbol"] if isinstance(item, dict) else str(item)
-            for item in (snap.get("symbols") or ())
-            if (isinstance(item, dict) and item.get("symbol"))
-            or (isinstance(item, str) and item.strip())
+        if hasattr(svc, "refresh_universe_from_catalog"):
+            svc.refresh_universe_from_catalog()
+        _DOWNLOAD_CTX["vayren_synced_from_ui"] = False
+        vayren_syms = [
+            str(r["symbol"])
+            for r in (snap.get("symbols") or ())
+            if isinstance(r, dict) and r.get("symbol")
         ]
-        entries = [
-            {"name": "All Symbols", "kind": "market", "symbols": market_syms},
-            *[
-                {
-                    "name": s["name"],
-                    "kind": "strategy",
-                    "symbols": s.get("symbols") or [],
-                }
-                for s in (snap.get("strategy_stocks") or ())
-                if isinstance(s, dict) and s.get("name")
-            ],
-        ]
-        if hasattr(svc, "sync_watchlists"):
-            svc.sync_watchlists(None, entries, preserve_custom=True)
+        _sync_download_sources_from_ctx(
+            vayren_symbols=vayren_syms,
+            strategy_stocks=list(snap.get("strategy_stocks") or ()),
+            include_vayren=True,
+        )
         try:
             snap["download"] = _download_snapshot(fast=True)
         except TypeError:
@@ -3622,7 +3774,13 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     # Historical download console: the preserved engine is driven by the
     # broker that is CONNECTED in SYSTEM; no credentials are copied here.
     try:
-        _ensure_download_service(data_dir, broker_manager)
+        _ensure_download_service(
+            data_dir,
+            broker_manager,
+            strategy_dir=strategy_dir,
+            repository=repository,
+        )
+        _sync_download_sources_from_ctx(include_vayren=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Historical download service startup failed: %s", exc)
 
@@ -3659,7 +3817,8 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     _ensure_stdin_reader()
     delta_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vayren-delta")
     market_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vayren-market")
-    heavy_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vayren-heavy")
+    download_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vayren-dl")
+    heavy_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vayren-heavy")
 
     def _run_heavy_or_sync(command: dict[str, Any], req_id: Any) -> bool:
         """Execute non-delta/non-snapshot commands; returns False on shutdown."""
@@ -3686,6 +3845,7 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                 if result is not None:
                     _emit(result, req_id)
             elif cmd_type == "get_download_snapshot":
+                _refresh_repo_if_downloaded(repository)
                 _emit(_handle_get_download_snapshot_cmd(command), req_id)
             elif cmd_type == "sync_broker_session":
                 _emit(_handle_sync_broker_session_cmd(command), req_id)
@@ -3743,12 +3903,16 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                             logger.error("Failed to save strategy %s: %s", strategy_name, exc)
                         _LAB_ROWS_CACHE.clear()
                         _DESCRIBE_CACHE.clear()
+                        _sync_download_sources_from_ctx(include_vayren=False)
                 snapshot = _lab_snapshot(
                     str(strategy_dir), command, repository, data_dir=str(data_dir)
                 )
                 _emit({"type": "lab_snapshot", "data": snapshot}, req_id)
             elif cmd_type in _LAB_UNIVERSE_COMMANDS:
-                _emit(_lab_universe_result(cmd_type, command, data_dir), req_id)
+                res = _lab_universe_result(cmd_type, command, data_dir)
+                _LAB_ROWS_CACHE.clear()
+                _sync_download_sources_from_ctx(include_vayren=False)
+                _emit(res, req_id)
             elif cmd_type == "lab_coverage":
                 requested = command.get("symbols") or []
                 if isinstance(requested, str):
@@ -3933,6 +4097,7 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                     req_id,
                 )
                 return
+            _refresh_repo_if_downloaded(repository)
             snapshot = _market_snapshot(
                 repository,
                 command,
@@ -3978,6 +4143,7 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                 )
                 _emit({"type": "market_snapshot", "data": data}, req_id)
                 return
+            _refresh_repo_if_downloaded(repository)
             snapshot = _market_snapshot(
                 repository,
                 command,
@@ -4013,9 +4179,54 @@ def run_headless_backend(args: argparse.Namespace) -> int:
 
                 if cmd_type == "shutdown":
                     logger.info("Shutdown requested")
+                    if _DOWNLOAD_SERVICE is not None and hasattr(_DOWNLOAD_SERVICE, "shutdown"):
+                        with suppress(Exception):
+                            _DOWNLOAD_SERVICE.shutdown(timeout_s=2.0)
                     if broker_manager is not None:
                         broker_manager.stop_worker()
                     break
+                if cmd_type == "cancel_download":
+                    svc = _ensure_download_service(data_dir, broker_manager)
+                    threading.Thread(
+                        target=lambda r=req_id, s=svc: (
+                            s.cancel(),
+                            _emit({"type": "download_snapshot", "data": s.snapshot(fast=True)}, r),
+                        ),
+                        name="vayren-dl-cancel-imm",
+                        daemon=True,
+                    ).start()
+                    continue
+                if cmd_type == "download_action":
+                    raw_act = command.get("action")
+                    wire_str = str(
+                        raw_act if isinstance(raw_act, str) else (raw_act or {}).get("wire", "")
+                    ).strip()
+                    if wire_str in ("dl:cancel", "dl:pause"):
+                        # NEVER queue cancel/pause behind heavy or download work.
+                        def _do_dl_ctrl(c: dict = command, r: Any = req_id) -> None:
+                            payload = _download_action(c)
+                            _emit({"type": "download_snapshot", "data": payload["snapshot"]}, r)
+
+                        if req_id is None:
+                            _do_dl_ctrl()
+                        else:
+                            threading.Thread(
+                                target=_do_dl_ctrl,
+                                name="vayren-dl-ctrl",
+                                daemon=True,
+                            ).start()
+                        continue
+                    if req_id is None:
+                        _run_heavy_or_sync(command, req_id)
+                    else:
+                        download_pool.submit(_run_heavy_or_sync, command, req_id)
+                    continue
+                if cmd_type in ("get_download_snapshot", "sync_broker_session"):
+                    if req_id is None:
+                        _run_heavy_or_sync(command, req_id)
+                    else:
+                        download_pool.submit(_run_heavy_or_sync, command, req_id)
+                    continue
                 if cmd_type == "cancel_backtest":
                     _LAB_CANCEL.set()
                     logger.info("cancel_backtest received")
@@ -4085,15 +4296,18 @@ def run_headless_backend(args: argparse.Namespace) -> int:
         logger.info("Interrupted")
         delta_pool.shutdown(wait=False)
         market_pool.shutdown(wait=False)
+        download_pool.shutdown(wait=False)
         heavy_pool.shutdown(wait=False)
         return 130
     finally:
+        if _DOWNLOAD_SERVICE is not None and hasattr(_DOWNLOAD_SERVICE, "shutdown"):
+            with suppress(Exception):
+                _DOWNLOAD_SERVICE.shutdown(timeout_s=1.5)
         delta_pool.shutdown(wait=True)
         market_pool.shutdown(wait=True)
-        heavy_pool.shutdown(wait=True)
+        download_pool.shutdown(wait=False, cancel_futures=True)
+        heavy_pool.shutdown(wait=False, cancel_futures=True)
         market_live.close()
-        if broker_manager is not None:
-            broker_manager.stop_worker()
         if broker_manager is not None:
             broker_manager.stop_worker()
 

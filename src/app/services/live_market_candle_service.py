@@ -44,6 +44,7 @@ from data.candle_store import (
     BASE_STORE_SECONDS,
     StoreWriteLockBusyError,
     allowed_closed_15m_slots_for_day,
+    current_store_writer,
     detect_symbol_ambiguity,
     inspect_range_coverage,
     inspect_store_interval,
@@ -142,6 +143,7 @@ class _SymbolRuntime:
     missing_count: int = 0
     unverified_special_days: tuple[str, ...] = ()
     last_error: str = ""
+    persist_defer_logged_at: float = 0.0
 
 
 def _parse_naive_ist(raw: Any) -> datetime | None:
@@ -244,8 +246,31 @@ class LiveMarketCandleService:
         self._active_symbol: str = ""
         self._active_timeframe: str = BASE_STORE_INTERVAL
         self._series_generation: int = 0
+        self._formation_symbols: set[str] = set()
         self._runtimes: dict[str, _SymbolRuntime] = {}
         self._revisions_dir = self._data_dir / "live" / "candle_revisions"
+
+    def set_formation_symbols(self, symbols: Any) -> tuple[str, ...]:
+        """Universe symbols whose ticks form candles even when not chart-active.
+
+        Tick ingestion accepts the active chart symbol plus this formation
+        set, so every LIVE-universe symbol gets provisional 15m candles from
+        the WebSocket stream independent of which chart is open.
+        """
+        cleaned: set[str] = set()
+        for raw in symbols or ():
+            try:
+                norm = normalize_store_symbol(str(raw))
+            except ValueError:
+                continue
+            cleaned.add(norm[:-3] if norm.endswith("-EQ") else norm)
+        with self._lock:
+            self._formation_symbols = cleaned
+        return tuple(sorted(cleaned))
+
+    def formation_symbols(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(sorted(self._formation_symbols))
 
     def select_series(
         self,
@@ -413,7 +438,11 @@ class LiveMarketCandleService:
                     rejected += 1
                     continue
                 bare_sym = norm_sym[:-3] if norm_sym.endswith("-EQ") else norm_sym
-                if self._active_symbol and bare_sym != self._active_symbol:
+                if (
+                    (self._active_symbol or self._formation_symbols)
+                    and bare_sym != self._active_symbol
+                    and bare_sym not in self._formation_symbols
+                ):
                     rejected += 1
                     continue
                 rt = self._get_or_init_runtime_locked(bare_sym, self._series_generation)
@@ -742,7 +771,20 @@ class LiveMarketCandleService:
                         last_locally_verified_candle=rt.last_closed_stamp,
                     )
         except StoreWriteLockBusyError:
-            # Yield gracefully if HistoricalDownloadEngine or Phase 3 sync holds the writer lock.
+            # Yield gracefully if HistoricalDownloadEngine or Phase 3 sync holds
+            # the writer lock — but never silently: a permanently busy lock
+            # froze EC2 DB writes for a full day on 14 Dec with zero log lines.
+            rt.last_error = "persist deferred: store write lock busy"
+            now_mono = time.monotonic()
+            if now_mono - rt.persist_defer_logged_at >= 60.0:
+                rt.persist_defer_logged_at = now_mono
+                holder = current_store_writer(self._data_dir) or {}
+                logger.warning(
+                    "live candle persist deferred sym=%s holder=%s pending=%d",
+                    rt.symbol,
+                    holder.get("owner", "unknown"),
+                    len(rt.pending_persist),
+                )
             return
         except Exception as exc:  # noqa: BLE001
             rt.last_error = str(exc)
@@ -788,10 +830,12 @@ class LiveMarketCandleService:
                 ambig = detect_symbol_ambiguity(self._data_dir, bare)
                 if ambig is not None:
                     rt.gap_summary = ambig.reason
+                    logger.warning("reconcile skipped sym=%s reason=%s", bare, ambig.reason)
                     return {"ok": False, "error": ambig.reason}
                 db_path = resolve_store_read_path(self._data_dir, bare)
             except ValueError as exc:
                 rt.gap_summary = str(exc)
+                logger.warning("reconcile skipped sym=%s reason=%s", bare, exc)
                 return {"ok": False, "error": str(exc)}
 
             scan_from = datetime.combine(
@@ -845,7 +889,19 @@ class LiveMarketCandleService:
                             fetch_err = str(exc)
                             low_e = fetch_err.lower()
                             if attempt == 1 or any(
-                                t in low_e for t in ("401", "403", "422", "auth", "token")
+                                t in low_e
+                                for t in (
+                                    "401",
+                                    "403",
+                                    "422",
+                                    "auth",
+                                    "token",
+                                    "429",
+                                    "rate limit",
+                                    "circuit open",
+                                    "too many requests",
+                                    "budget shed",
+                                )
                             ):
                                 break
 
@@ -1102,7 +1158,14 @@ class LiveMarketCandleService:
 
         written = 0
         try:
-            with store_write_lock(self._data_dir, owner="live-market-reconcile", timeout_s=0.1):
+            # Bounded lock wait: a single 0.1s probe turned transient writer
+            # contention into permanently missing EC2 rows. Reconcile is not
+            # on the ingest hot path, so waiting briefly is safe; deferral is
+            # logged with the current holder instead of vanishing silently.
+            lock_ctx = store_write_lock(
+                self._data_dir, owner="live-market-reconcile", timeout_s=2.0
+            )
+            with lock_ctx:
                 if to_insert:
                     rep = write_candles(
                         self._data_dir,
@@ -1153,6 +1216,13 @@ class LiveMarketCandleService:
                             )
         except StoreWriteLockBusyError:
             rt.last_error = "Reconcile deferred: local store write lock busy"
+            holder = current_store_writer(self._data_dir) or {}
+            logger.warning(
+                "reconcile write deferred sym=%s holder=%s inserts=%d",
+                rt.symbol,
+                holder.get("owner", "unknown"),
+                len(to_insert),
+            )
         return len(audit_records), written
 
     def _append_revision_audit(self, symbol: str, records: Sequence[Mapping[str, Any]]) -> None:
@@ -1526,6 +1596,7 @@ class MarketLiveCoordinator:
         poll_interval_s: float = 0.25,
         reconcile_interval_s: float = 30.0,
         delta_push_fn: Any = None,
+        universe_symbols_fn: Callable[[], Any] | None = None,
     ) -> None:
         self._data_dir = Path(data_dir)
         self._broker_manager = broker_manager
@@ -1548,6 +1619,9 @@ class MarketLiveCoordinator:
         self._reconcile_due_symbols: set[str] = set()
         self._last_reconcile_mono: dict[str, float] = {}
         self._prev_broker_ready: dict[str, bool] = {}
+        self._universe_symbols_fn = universe_symbols_fn
+        self._formation_subscribed: set[str] = set()
+        self._formation_refresh_mono = 0.0
 
     def select_series(self, symbol: str, timeframe: str = BASE_STORE_INTERVAL) -> dict[str, Any]:
         info = self.service.select_series(symbol, timeframe)
@@ -1751,13 +1825,28 @@ class MarketLiveCoordinator:
             if bid and mgr.is_connected(bid) and hasattr(mgr, "read_only_adapter"):
                 ad = mgr.read_only_adapter(bid)
                 if ad is not None:
-                    return list(ad.fetch_candles(symbol, target_interval, start_dt, end_dt))
+                    from broker.common.api_governance import (
+                        PRIORITY_RECOVERY,
+                        call_with_priority,
+                    )
+
+                    return list(
+                        call_with_priority(
+                            ad.fetch_candles,
+                            PRIORITY_RECOVERY,
+                            symbol,
+                            target_interval,
+                            start_dt,
+                            end_dt,
+                        )
+                    )
         if self._has_remote_stream_env():
+            from broker.common.api_governance import PRIORITY_RECOVERY
             from broker.common.remote_history import RemoteBrokerHistoryAdapter
 
             return list(
                 RemoteBrokerHistoryAdapter().fetch_candles(
-                    symbol, target_interval, start_dt, end_dt
+                    symbol, target_interval, start_dt, end_dt, priority=PRIORITY_RECOVERY
                 )
             )
         raise RuntimeError("No connected broker available for 15m reconciliation")
@@ -1847,8 +1936,11 @@ class MarketLiveCoordinator:
                 return
             self._reconcile_due_symbols.discard(symbol)
             self._last_reconcile_mono[symbol] = now_m
-        if not broker_ready:
-            return
+        # Deliberately NOT gated on broker_ready: a dead tick stream must not
+        # freeze persistence, because the REST history path keeps working
+        # (14 Dec: WebSocket died at 10:01 IST and EC2 DB writes froze at the
+        # 10:00 bucket for the rest of the day). Without a broker the fetch
+        # fails locally before any venue call and the gap simply persists.
         with contextlib.suppress(Exception):
             self.service.reconcile_history(symbol, lookback_days=2)
 
@@ -1881,6 +1973,62 @@ class MarketLiveCoordinator:
         with contextlib.suppress(Exception):
             self._delta_push_fn(delta)
 
+    def _resolve_formation_symbols(self) -> tuple[str, ...]:
+        """LIVE-universe symbols that must form candles from ticks.
+
+        Explicit provider wins; the default reads the persisted strategy
+        universe (authoritative LIVE stock list) from the data dir.
+        """
+        fn = self._universe_symbols_fn
+        if fn is None:
+            from app.services.candle_sync_client_service import (
+                load_preview_strategy_symbols,
+            )
+
+            fn = lambda: load_preview_strategy_symbols(self._data_dir)  # noqa: E731
+        try:
+            raw = fn() or ()
+        except Exception:  # noqa: BLE001 - formation list must never break the loop
+            return ()
+        return self.service.set_formation_symbols(raw)
+
+    def _maintain_formation(self, md: Any, broker_ready: bool, gen: int) -> None:
+        """Subscribe LIVE-universe symbols and reconcile their candles.
+
+        Runs on the local broker face (EC2 gateway process and local mode):
+        every universe symbol — not just the chart-active one — gets tick
+        ingestion, bucket formation, and periodic reconciliation, so EC2
+        collection continues with the desktop app closed and no chart open.
+        """
+        now_m = time.monotonic()
+        if now_m - self._formation_refresh_mono >= 60.0 or not self._formation_subscribed:
+            self._formation_refresh_mono = now_m
+            formation = self._resolve_formation_symbols()
+            active = str(self.service._active_symbol or "")  # noqa: SLF001
+            to_subscribe = [
+                s for s in formation if s not in self._formation_subscribed and s != active
+            ]
+            if to_subscribe and hasattr(md, "subscribe"):
+                with contextlib.suppress(Exception):
+                    md.subscribe(tuple(f"NSE:{s}-EQ" for s in to_subscribe))
+                self._formation_subscribed.update(to_subscribe)
+        # Drain any ticks the active-symbol poll left queued (formation
+        # symbols share the same consumer queue on the local face).
+        if hasattr(md, "poll"):
+            try:
+                raw_ticks = md.poll(consumer_id=self._consumer_id)
+            except TypeError:
+                raw_ticks = ()
+            except Exception:  # noqa: BLE001 - formation poll must never kill the loop
+                raw_ticks = ()
+            if raw_ticks:
+                self._last_tick_mono = time.monotonic()
+                with contextlib.suppress(Exception):
+                    self.service.ingest_ticks(raw_ticks, series_generation=gen)
+        for sym in self.service.formation_symbols():
+            if sym != str(self.service._active_symbol or ""):  # noqa: SLF001
+                self._maybe_reconcile(sym, broker_ready=broker_ready)
+
     def _run_loop(self) -> None:
         while not self._stop.is_set():
             symbol = self.service._active_symbol  # noqa: SLF001
@@ -1906,6 +2054,8 @@ class MarketLiveCoordinator:
                     )
                     sleep_s = 1.0
                 self._maybe_reconcile(symbol, broker_ready=broker_ready)
+                if md is not None:
+                    self._maintain_formation(md, broker_ready, gen)
                 ticked = self._last_tick_mono != prev_tick_mono
                 if ticked:
                     self._maybe_push_delta(symbol)
@@ -1918,6 +2068,12 @@ class MarketLiveCoordinator:
                 if ticked or recent_tick:
                     sleep_s = 0.01
             else:
+                # No chart symbol selected: EC2 collection must still run for
+                # the whole LIVE universe on the local broker face.
+                md_idle, _bid_idle = self._active_local_face()
+                if md_idle is not None:
+                    with contextlib.suppress(Exception):
+                        self._maintain_formation(md_idle, False, gen)
                 sleep_s = 1.0
             self._wake.wait(timeout=sleep_s)
             self._wake.clear()

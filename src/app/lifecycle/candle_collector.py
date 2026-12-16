@@ -13,10 +13,12 @@ import contextlib
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -345,6 +347,18 @@ def build_collector_service(
     )
 
 
+def _sleep_gap_seconds(
+    prev_wall: float, prev_mono: float, now_wall: float, now_mono: float
+) -> float:
+    """Wall-clock seconds that passed without monotonic time passing (sleep).
+
+    During Windows Modern Standby the wall clock jumps forward while the
+    monotonic clock largely pauses, so a large positive gap means the
+    machine slept between the two samples.
+    """
+    return (now_wall - prev_wall) - (now_mono - prev_mono)
+
+
 def run_collector_daemon(
     data_dir: str | Path,
     *,
@@ -353,39 +367,83 @@ def run_collector_daemon(
     sync_service: CandleCollectorSyncService | None = None,
     max_cycles: int | None = None,
 ) -> int:
-    """Run closed-15m sync continuously under a single-instance PID lock."""
+    """Run closed-15m sync continuously under a single-instance PID lock.
+
+    Self-contained recovery (no watchdog process): per-cycle failures are
+    logged and retried next cycle, network outages surface as sync errors
+    and heal on reconnect, and sleep/wake gaps are detected in-process so
+    pending sync resumes immediately after wake.
+    """
     root = Path(data_dir)
     _configure_file_logging(root)
     halt = stop_event or threading.Event()
     poll_s = max(5.0, float(interval_seconds))
     service = sync_service or build_collector_service(root)
     cycles = 0
-    with CollectorPidLock(root):
-        logger.info("candle_collector daemon started (data_dir=%s, poll=%.0fs)", root, poll_s)
-        while not halt.is_set():
-            try:
-                report = service.sync_once()
-                logger.info(
-                    "collector cycle health=%s selected=%d buf=%d bf=%d written=%d acked=%d",
-                    report.get("collector_health", ""),
-                    len(report.get("selected_symbols") or ()),
-                    int(report.get("inserted_from_buffer") or 0),
-                    int(report.get("inserted_from_backfill") or 0),
-                    int(report.get("written_local") or 0),
-                    int(report.get("acked_to_ec2") or 0),
+    exit_reason = "completed"
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal exit_reason
+        exit_reason = f"signal:{signum}"
+        logger.warning("collector daemon stop requested reason=signal:%s", signum)
+        halt.set()
+
+    previous_handlers: dict[int, Any] = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError, OSError):
+            previous_handlers[sig] = signal.signal(sig, _on_signal)
+    try:
+        with CollectorPidLock(root):
+            logger.info(
+                "candle_collector daemon started (data_dir=%s, poll=%.0fs, pid=%s)",
+                root,
+                poll_s,
+                os.getpid(),
+            )
+            while not halt.is_set():
+                try:
+                    report = service.sync_once()
+                    logger.info(
+                        "collector cycle health=%s selected=%d buf=%d bf=%d written=%d acked=%d",
+                        report.get("collector_health", ""),
+                        len(report.get("selected_symbols") or ()),
+                        int(report.get("inserted_from_buffer") or 0),
+                        int(report.get("inserted_from_backfill") or 0),
+                        int(report.get("written_local") or 0),
+                        int(report.get("acked_to_ec2") or 0),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("collector cycle failed: %s", exc)
+                cycles += 1
+                if max_cycles is not None and cycles >= max_cycles:
+                    exit_reason = "max_cycles"
+                    break
+                # Pull right after each 15m close (EC2 collects at boundary+2s;
+                # +3s here lets that write land) instead of waiting out the
+                # fixed cadence; capped at poll_s, floored at 1s.
+                wait_s = max(1.0, min(poll_s, _seconds_to_next_bar_close() + 3.0))
+                wait_wall_start = time.time()
+                wait_mono_start = time.monotonic()
+                if halt.wait(timeout=wait_s):
+                    break
+                gap_s = _sleep_gap_seconds(
+                    wait_wall_start, wait_mono_start, time.time(), time.monotonic()
                 )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("collector cycle failed: %s", exc)
-            cycles += 1
-            if max_cycles is not None and cycles >= max_cycles:
-                break
-            # Pull right after each 15m close (EC2 collects at boundary+2s;
-            # +3s here lets that write land) instead of waiting out the
-            # fixed cadence; capped at poll_s, floored at 1s.
-            wait_s = max(1.0, min(poll_s, _seconds_to_next_bar_close() + 3.0))
-            if halt.wait(timeout=wait_s):
-                break
-    logger.info("candle_collector daemon stopped cleanly")
+                if gap_s > 30.0:
+                    logger.info(
+                        "collector wake detected sleep_gap_s=%.0f — resuming pending sync now",
+                        gap_s,
+                    )
+    except CollectorAlreadyRunningError:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - record abnormal exit, never die silently
+        exit_reason = f"abnormal:{type(exc).__name__}:{exc}"
+        logger.exception("collector daemon exited abnormally reason=%s", exit_reason)
+    finally:
+        for sig, handler in previous_handlers.items():
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, handler)
+    logger.info("candle_collector daemon stopped cleanly reason=%s cycles=%d", exit_reason, cycles)
     return 0
 
 
@@ -458,7 +516,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = query_windows_task(task_name=args.task_name)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
-
     service = build_collector_service(data_dir, backfill_lookback_days=args.backfill_days)
     if args.status:
         local = service.read_status()

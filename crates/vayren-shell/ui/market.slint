@@ -202,6 +202,12 @@ export struct MarketRecoveryHealth {
     alert-message: string,
     action-note: string,
     collector-selection-active: bool,
+    api-day-used: int,
+    api-day-limit: int,
+    api-remaining: int,
+    ec2-collector-state: string,
+    collection-stocks: int,
+    next-retry-seconds: int,
     stages: [MarketRecoveryStage],
 }
 
@@ -292,12 +298,26 @@ export struct DlStock {
     has-candles: bool,
 }
 
+export struct DlSourceItem {
+    id: string,
+    label: string,
+    count-text: string,
+    kind: string,
+    is-header: bool,
+}
+
 export struct DlSymbolRow {
     symbol: string,
+    selected: bool,
     status: string,
     rows: string,
     progress: string,
     last-message: string,
+    available-from: string,
+    available-to: string,
+    missing: string,
+    action-label: string,
+    status-tone: int,
 }
 
 // Dark Obsidian single-line text field matching VAYREN's watchlist palette.
@@ -1910,52 +1930,6 @@ component DlSection inherits Rectangle {
     }
 }
 
-component DlField inherits Rectangle {
-    in property <string> caption;
-    in property <string> value;
-    in property <bool> enabled: true;
-    callback open();
-    height: 44px;
-    VerticalLayout {
-        spacing: 2px;
-        Text {
-            text: root.caption;
-            color: VayrenPalette.faint;
-            font-size: VayrenDesign.fs-label;
-            font-weight: 600;
-        }
-        Rectangle {
-            height: 26px;
-            border-radius: VayrenDesign.radius-sm;
-            border-width: 1px;
-            border-color: VayrenPalette.hairline;
-            background: root.enabled && ta.has-hover ? VayrenPalette.hover : VayrenPalette.bg;
-            ta := TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: root.enabled ? pointer : default;
-                clicked => { if root.enabled { root.open(); } }
-            }
-            HorizontalLayout {
-                padding-left: 6px;
-                padding-right: 6px;
-                Text {
-                    text: root.value;
-                    color: root.enabled ? VayrenPalette.text : VayrenPalette.faint;
-                    font-size: VayrenDesign.fs-small;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-                Rectangle { horizontal-stretch: 1; background: transparent; }
-                Text {
-                    text: "\u{1f4c5}";
-                    font-size: VayrenDesign.fs-small;
-                    vertical-alignment: center;
-                }
-            }
-        }
-    }
-}
-
 component DlKVRow inherits Rectangle {
     in property <string> caption;
     in property <string> value;
@@ -1979,80 +1953,6 @@ component DlKVRow inherits Rectangle {
             wrap: root.wrap ? TextWrap.word-wrap : TextWrap.no-wrap;
             overflow: root.wrap ? TextOverflow.clip : TextOverflow.elide;
             horizontal-alignment: right;
-            vertical-alignment: center;
-        }
-    }
-}
-
-component DlCheckRow inherits Rectangle {
-    in property <string> label;
-    in property <bool> checked: false;
-    in property <bool> enabled: true;
-    in property <bool> has-candles: true;
-    callback picked();
-    height: 26px;
-    background: ta.has-hover && root.enabled ? VayrenPalette.hover : transparent;
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { if root.enabled { root.picked(); } }
-    }
-    HorizontalLayout {
-        spacing: 8px;
-        padding-left: 6px;
-        Rectangle {
-            width: 14px;
-            height: 14px;
-            border-radius: 3px;
-            border-width: root.checked ? 0px : 1px;
-            border-color: VayrenPalette.hairline;
-            background: root.checked ? VayrenPalette.accent : VayrenPalette.bg;
-            if root.checked: Text {
-                text: "\u{2713}";
-                color: VayrenPalette.accent-text;
-                font-size: VayrenDesign.fs-label;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-        Text {
-            text: root.label;
-            color: root.enabled ? VayrenPalette.text : VayrenPalette.faint;
-            font-size: VayrenDesign.fs-small;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        Text {
-            text: root.has-candles ? "" : "↓";
-            color: VayrenPalette.accent;
-            font-size: VayrenDesign.fs-small;
-            vertical-alignment: center;
-        }
-    }
-}
-
-component DlChip inherits Rectangle {
-    in property <string> label;
-    in property <bool> enabled: true;
-    callback removed();
-    height: 20px;
-    border-radius: VayrenDesign.radius-sm;
-    border-width: 1px;
-    border-color: VayrenPalette.hairline;
-    background: root.enabled && ta.has-hover ? VayrenPalette.hover : VayrenPalette.bg;
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { if root.enabled { root.removed(); } }
-    }
-    HorizontalLayout {
-        padding-left: 6px;
-        padding-right: 6px;
-        Text {
-            text: root.label + " \u{00d7}";
-            color: root.enabled ? VayrenPalette.accent : VayrenPalette.faint;
-            font-size: VayrenDesign.fs-label;
-            horizontal-alignment: center;
             vertical-alignment: center;
         }
     }
@@ -2083,23 +1983,26 @@ component CalendarPopup inherits Rectangle {
     in property <string> title;
     in property <[DlCalDay]> days;
     in property <[string]> weekdays;
+    callback prev-year();
     callback prev();
     callback next();
+    callback next-year();
     callback pick(int);
 
     property <int> rows: Math.ceil(root.days.length / 7);
 
-    width: 236px;
-    height: 96px + root.rows * 26px;
-    border-radius: VayrenDesign.radius-sm;
+    width: 248px;
+    height: 100px + root.rows * 26px;
+    border-radius: VayrenDesign.radius;
     border-width: 1px;
     border-color: VayrenPalette.hairline;
-    background: VayrenPalette.surface;
+    background: VayrenPalette.elevated;
     VerticalLayout {
         spacing: 4px;
         padding: 8px;
         HorizontalLayout {
-            spacing: 6px;
+            spacing: 4px;
+            SmallButton { label: "\u{00ab}"; picked => { root.prev-year(); } }
             SmallButton { label: "\u{2039}"; picked => { root.prev(); } }
             Text {
                 text: root.title;
@@ -2111,6 +2014,7 @@ component CalendarPopup inherits Rectangle {
                 horizontal-stretch: 1;
             }
             SmallButton { label: "\u{203a}"; picked => { root.next(); } }
+            SmallButton { label: "\u{00bb}"; picked => { root.next-year(); } }
         }
         HorizontalLayout {
             spacing: 0px;
@@ -2135,29 +2039,129 @@ component CalendarPopup inherits Rectangle {
     }
 }
 
-component DlCard inherits Rectangle {
+component DlActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> warn: false;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> btn-height: 28px;
+    callback clicked();
+
+    height: root.btn-height;
+    border-radius: VayrenDesign.radius;
+    border-width: (root.primary && root.enabled) ? 0px : 1px;
+    border-color: !root.enabled ? VayrenPalette.hairline
+        : root.active ? VayrenPalette.accent
+        : root.danger ? VayrenPalette.neg
+        : root.warn ? VayrenPalette.amber
+        : VayrenPalette.hairline;
+    background: !root.enabled ? VayrenPalette.surface
+        : root.primary ? (ta.pressed ? VayrenPalette.accent-pressed : ta.has-hover ? VayrenPalette.accent-hover : VayrenPalette.accent)
+        : ta.pressed ? VayrenPalette.pressed
+        : ta.has-hover ? VayrenPalette.hover
+        : root.active ? VayrenPalette.flash-info-bg
+        : root.danger ? VayrenPalette.neg-dim
+        : root.warn ? VayrenPalette.warn-dim
+        : VayrenPalette.bg2;
+
+    property <color> ink: !root.enabled ? VayrenPalette.faint
+        : root.primary ? VayrenPalette.accent-text
+        : root.active ? VayrenPalette.accent
+        : root.danger ? VayrenPalette.neg
+        : root.warn ? VayrenPalette.amber
+        : ta.has-hover ? VayrenPalette.text-bright
+        : VayrenPalette.text;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+    HorizontalLayout {
+        padding-left: VayrenDesign.sp-lg;
+        padding-right: VayrenDesign.sp-lg;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.ink;
+            font-size: VayrenDesign.fs-small;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component DlSegPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback picked();
+
+    height: 24px;
     border-radius: VayrenDesign.radius-sm;
     border-width: 1px;
-    border-color: VayrenPalette.hairline;
-    background: VayrenPalette.bg1;
+    border-color: root.selected ? VayrenPalette.accent-dim : VayrenPalette.hairline;
+    background: root.selected ? VayrenPalette.flash-info-bg
+        : (root.enabled && ta.has-hover) ? VayrenPalette.hover
+        : VayrenPalette.bg1;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if root.enabled { root.picked(); } }
+    }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: !root.enabled ? VayrenPalette.faint
+                : root.selected ? VayrenPalette.accent
+                : ta.has-hover ? VayrenPalette.text-bright
+                : VayrenPalette.muted;
+            font-size: VayrenDesign.fs-label;
+            font-weight: root.selected ? 700 : 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
 }
 
 component DlStatusBadge inherits Rectangle {
     in property <string> label: "IDLE";
     in property <string> run-state: "IDLE";
-    property <bool> is-pos: root.label == "COMPLETED" || root.run-state == "COMPLETED";
+    property <bool> is-pos: root.label == "COMPLETED" || root.label == "VERIFIED" || root.run-state == "COMPLETED";
     property <bool> is-neg: root.label == "FAILED" || root.run-state == "FAILED";
-    property <bool> is-warn: root.label == "WAITING FOR BROKER"
-        || root.label == "RETRYING"
-        || root.label == "CANCELLING"
-        || root.label == "COMPLETED WITH ERRORS"
+    property <bool> is-warn: root.label == "PAUSED"
+        || root.label == "PAUSING"
         || root.label == "PARTIAL"
+        || root.label == "CANCELLING"
+        || root.label == "CANCELLED"
+        || root.label == "RETRYING"
+        || root.label == "COMPLETED WITH ERRORS"
+        || root.label == "AWAITING APPROVAL"
+        || root.run-state == "PAUSED"
+        || root.run-state == "PAUSING"
         || root.run-state == "CANCELLING"
+        || root.run-state == "CANCELLED"
         || root.run-state == "COMPLETED_WITH_ERRORS"
         || root.run-state == "PARTIAL";
-    property <bool> is-active: root.label == "RUNNING" || root.label == "SAVING" || root.run-state == "RUNNING";
+    property <bool> is-active: root.label == "RUNNING"
+        || root.label == "DOWNLOADING"
+        || root.label == "CHECKING LOCAL DATA"
+        || root.label == "FINDING MISSING CANDLES"
+        || root.label == "RESOLVING BROKER BOUNDS"
+        || root.label == "SAVING"
+        || root.label == "VERIFYING"
+        || root.label == "WAITING FOR BROKER"
+        || root.run-state == "RUNNING"
+        || root.run-state == "VERIFYING";
     height: 22px;
-    border-radius: 3px;
+    border-radius: VayrenDesign.radius-sm;
     border-width: 1px;
     border-color: root.is-pos ? VayrenPalette.pos
         : root.is-neg ? VayrenPalette.neg
@@ -2188,61 +2192,187 @@ component DlStatusBadge inherits Rectangle {
 
 component DlSymbolStatusRow inherits Rectangle {
     in property <DlSymbolRow> entry;
-    height: 24px;
-    border-width: 0px;
-    background: transparent;
-    property <color> st-color: root.entry.status == "Completed" ? VayrenPalette.pos
-        : root.entry.status == "Failed" ? VayrenPalette.neg
-        : (root.entry.status == "Waiting" || root.entry.status == "Retrying" || root.entry.status == "Cancelled") ? VayrenPalette.amber
-        : root.entry.status == "Running" ? VayrenPalette.accent
-        : VayrenPalette.faint;
+    in property <bool> can-select: true;
+    in property <bool> can-act: true;
+    in property <bool> focused-row: false;
+    callback row-toggled(string);
+    callback action-clicked(string);
+
+    height: 30px;
+    background: root.focused-row ? VayrenPalette.flash-info-bg
+        : row-ta.has-hover ? VayrenPalette.row-hover
+        : root.entry.selected ? VayrenPalette.surface
+        : transparent;
+
+    property <color> tone-color: root.entry.status-tone == 2 ? VayrenPalette.pos
+        : root.entry.status-tone == 4 ? VayrenPalette.neg
+        : root.entry.status-tone == 3 ? VayrenPalette.amber
+        : root.entry.status-tone == 1 ? VayrenPalette.accent
+        : VayrenPalette.muted;
+    property <string> act-text: root.entry.action-label != "" ? root.entry.action-label : "Fetch";
+
+    // Single click on row / checkbox toggles stock selection cleanly (zero double-toggle).
+    row-ta := TouchArea {
+        enabled: root.can-select && root.entry.symbol != "";
+        mouse-cursor: root.can-select ? pointer : default;
+        clicked => {
+            if root.can-select && root.entry.symbol != "" {
+                root.row-toggled(root.entry.symbol);
+            }
+        }
+    }
+
     HorizontalLayout {
-        spacing: 4px;
-        padding-left: 6px;
-        padding-right: 6px;
+        spacing: 8px;
+        padding-left: 12px;
+        padding-right: 12px;
+        VerticalLayout {
+            alignment: center;
+            width: 18px;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 3px;
+                border-width: root.entry.selected ? 0px : 1px;
+                border-color: root.can-select ? VayrenPalette.hairline : VayrenPalette.faint;
+                background: root.entry.selected ? VayrenPalette.accent : VayrenPalette.bg1;
+                if root.entry.selected: Text {
+                    text: "\u{2713}";
+                    color: VayrenPalette.accent-text;
+                    font-size: VayrenDesign.fs-label;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
         Text {
-            width: 82px;
+            min-width: 92px;
+            horizontal-stretch: 2;
             text: root.entry.symbol;
-            color: VayrenPalette.text;
-            font-size: VayrenDesign.fs-label;
-            font-weight: 600;
+            color: root.entry.selected ? VayrenPalette.text-bright : VayrenPalette.text;
+            font-size: VayrenDesign.fs-small;
+            font-weight: root.entry.selected ? 700 : 600;
             vertical-alignment: center;
             overflow: elide;
         }
         Text {
-            width: 64px;
-            text: root.entry.status;
-            color: root.st-color;
-            font-size: VayrenDesign.fs-label;
-            font-weight: 600;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        Text {
-            width: 44px;
-            text: root.entry.rows;
-            color: VayrenPalette.text;
-            font-size: VayrenDesign.fs-label;
-            horizontal-alignment: right;
-            vertical-alignment: center;
-            overflow: elide;
-        }
-        Text {
-            width: 44px;
-            text: root.entry.progress;
+            min-width: 78px;
+            horizontal-stretch: 1;
+            text: root.entry.available-from != "" ? root.entry.available-from : "\u{2014}";
             color: VayrenPalette.muted;
             font-size: VayrenDesign.fs-label;
-            horizontal-alignment: right;
             vertical-alignment: center;
             overflow: elide;
         }
         Text {
+            min-width: 78px;
             horizontal-stretch: 1;
-            text: root.entry.last-message;
-            color: VayrenPalette.faint;
+            text: root.entry.available-to != "" ? root.entry.available-to : "\u{2014}";
+            color: VayrenPalette.muted;
             font-size: VayrenDesign.fs-label;
             vertical-alignment: center;
             overflow: elide;
+        }
+        Text {
+            min-width: 64px;
+            horizontal-stretch: 1;
+            text: root.entry.missing != "" ? root.entry.missing : "\u{2014}";
+            color: (root.entry.missing == "0" || root.entry.missing == "Verified") ? VayrenPalette.pos
+                : root.entry.status-tone == 4 ? VayrenPalette.neg
+                : root.entry.status-tone == 3 ? VayrenPalette.amber
+                : VayrenPalette.muted;
+            font-size: VayrenDesign.fs-label;
+            font-weight: 600;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            min-width: 82px;
+            horizontal-stretch: 1;
+            spacing: 5px;
+            padding-left: 6px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: root.tone-color;
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.entry.status != "" ? root.entry.status : "Pending";
+                color: root.tone-color;
+                font-size: VayrenDesign.fs-label;
+                font-weight: 700;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            width: 102px;
+            background: transparent;
+            VerticalLayout {
+                alignment: center;
+                SmallButton {
+                    height: 22px;
+                    label: root.act-text;
+                    enabled: root.can-act && root.entry.symbol != "";
+                    outlined: root.entry.status-tone == 4 || root.entry.status-tone == 3;
+                    picked => { root.action-clicked(root.entry.symbol); }
+                }
+            }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: VayrenPalette.hairline-soft;
+    }
+}
+
+component DlSourceDropdownTrigger inherits Rectangle {
+    in property <string> label: "NSE Symbols";
+    in property <bool> open: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 24px;
+    border-radius: VayrenDesign.radius-sm;
+    border-width: 1px;
+    border-color: root.open || (root.enabled && ta.has-hover) ? VayrenPalette.accent : VayrenPalette.hairline;
+    background: !root.enabled ? VayrenPalette.bg
+        : root.open ? VayrenPalette.surface
+        : ta.has-hover ? VayrenPalette.row-hover
+        : VayrenPalette.bg2;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.label;
+            color: root.enabled ? VayrenPalette.text-bright : VayrenPalette.muted;
+            font-size: VayrenDesign.fs-label;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: "\u{25be}";
+            color: root.open ? VayrenPalette.accent : VayrenPalette.muted;
+            font-size: VayrenDesign.fs-label;
+            vertical-alignment: center;
         }
     }
 }
@@ -2255,10 +2385,14 @@ component DownloadDock inherits Rectangle {
     in property <int> interval-index: 0;
     in property <string> interval-label;
     in property <[string]> interval-items;
-    in property <string> watchlist-name: "All Symbols";
+    in property <string> watchlist-name: "NSE Symbols";
     in property <[string]> watchlists;
     in property <int> watchlist-index: 0;
     in property <string> watchlist-label: "";
+    in property <[DlSourceItem]> source-options;
+    in property <string> active-source-display: "NSE Symbols";
+    in property <string> active-source-kind: "nse";
+    in property <bool> universe-loading: false;
     in property <string> symbols-summary: "";
     in property <string> requested-range: "";
     in property <string> local-coverage: "";
@@ -2301,10 +2435,39 @@ component DownloadDock inherits Rectangle {
     in property <[DlCalDay]> cal-days;
     in property <[string]> weekdays;
 
-    // True while a dock editor (search field / pickers) owns keyboard
-    // focus; bubbled so MarketScreen's arrow keys never steal them.
-    property <bool> editor-focused: dl-filter-edit.has-focus || dl-watchlist-pick.has-focus || dl-interval-pick.has-focus;
+    // Redesign institutional telemetry & control properties
+    in property <string> download-mode: "missing";
+    in property <string> stock-mode: "custom";
+    in property <bool> broker-connected: false;
+    in property <string> broker-label: "Broker disconnected";
+    in property <string> last-successful-update: "Never";
+    in property <int> requested-count: 0;
+    in property <int> downloaded-rows: 0;
+    in property <int> saved-rows-count: 0;
+    in property <int> verified-count: 0;
+    in property <int> remaining-count: 0;
+    in property <int> failed-count: 0;
+    in property <string> eta-text: "";
+    in property <bool> can-pause: false;
+    in property <bool> can-resume: false;
+    in property <bool> can-verify: true;
+    in property <bool> has-resumable-checkpoint: false;
+    in property <string> counters-summary: "";
+    in property <string> total-available-text: "\u{2014}";
+    in property <string> selected-count-text: "0";
+    in property <string> showing-count-text: "0";
+    in property <bool> show-selected-only: false;
+    in property <bool> sort-asc: true;
+    in property <int> focused-index: -1;
+    in property <string> start-disabled-reason: "";
+
+    property <bool> compact: root.width < 880px;
+    property <bool> filter-focused: false;
+    property <bool> source-menu-open: false;
+    property <bool> editor-focused: root.filter-focused;
     changed editor-focused => { root.editor-focus-changed(root.editor-focused); }
+    changed is-active => { if root.is-active { root.source-menu-open = false; } }
+    changed cal-open => { if root.cal-open { root.source-menu-open = false; } }
 
     callback close();
     callback confirm-cancel-and-close();
@@ -2314,15 +2477,28 @@ component DownloadDock inherits Rectangle {
     callback toggle-symbol(string);
     callback select-all();
     callback clear-all();
+    callback select-filtered();
+    callback toggle-show-selected-only();
+    callback toggle-sort-alpha();
+    callback focus-move(int);
+    callback toggle-focused();
     callback filter-changed(string);
     callback editor-focus-changed(bool);
     callback open-cal(string);
     callback close-cal();
+    callback cal-prev-year();
     callback cal-prev();
     callback cal-next();
+    callback cal-next-year();
     callback pick-day(int);
     callback quick(string);
     callback download();
+    callback pause();
+    callback resume();
+    callback verify();
+    callback set-download-mode(string);
+    callback set-stock-mode(string);
+    callback symbol-action(string);
     callback coverage();
     callback cancel();
     callback retry();
@@ -2338,614 +2514,829 @@ component DownloadDock inherits Rectangle {
     property <string> bar-note: root.status.stall-note != "" ? root.status.stall-note
         : (root.status.progress-note != "" ? root.status.progress-note
             : (root.status.complete-status != "" ? root.status.complete-status : ""));
-    // Always-visible explanation for a disabled primary action / next step.
-    // While the error card is shown its message is the single warning source.
-    property <string> action-hint: root.plan.error != "" ? root.plan.error
-        : (root.show-error-card ? ""
-            : (root.status.next-action != "" ? root.status.next-action
-                : (root.status.broker-action != "" ? root.status.broker-action
-                    : root.status.verification-note)));
-    property <bool> show-live-card: root.is-active || (root.status.symbol != "" && root.run-state != "IDLE");
-    property <bool> show-error-card: root.status.failed-count > 0 || root.status.simple-error != "" || root.status.error-line != "";
-    property <string> overview-saved-rows: root.status.saved-rows != "" ? root.status.saved-rows
-        : (root.status.complete-rows != "" ? root.status.complete-rows : root.plan.rows);
-    property <string> overview-failed: root.status.failed-overview != "" ? root.status.failed-overview : "0";
-    property <string> live-chunk-text: root.status.chunk-label != "" ? root.status.chunk-label : root.status.chunk;
-    property <string> live-date-range: root.status.current-date-range != "" ? root.status.current-date-range : root.status.range;
-    property <string> live-speed: root.status.speed-text != "" ? root.status.speed-text : (root.status.perf-rows != "" ? root.status.perf-rows : "\u{2014}");
-    property <string> live-activity: root.status.stall-note != "" ? root.status.stall-note : root.status.last-activity-at;
+    property <bool> show-error-card: !root.is-active && (root.status.failed-count > 0 || root.status.simple-error != "" || root.status.error-line != "");
     property <string> error-simple-text: root.status.simple-error != "" ? root.status.simple-error : root.status.error-line;
+    property <bool> can-start-primary: root.can-download && !root.is-active && (root.selected-count > 0 || root.run-state == "AWAITING_APPROVAL") && (root.plan.error == "" || root.plan.error == "Select at least one stock.");
 
     background: VayrenPalette.bg;
     VerticalLayout {
         spacing: 0;
 
-        // ── Header (title + Close ×) ──────────────────────────────────────
+        // ── 1. Compact Header (38px) ──────────────────────────────────────
         Rectangle {
-            height: 40px;
+            height: 38px;
+            vertical-stretch: 0;
             background: VayrenPalette.surface;
             HorizontalLayout {
-                spacing: 4px;
-                padding-left: 12px;
-                padding-right: 8px;
+                spacing: 10px;
+                padding-left: 14px;
+                padding-right: 10px;
+                Text {
+                    text: "Historical Data";
+                    color: VayrenPalette.text-bright;
+                    font-size: VayrenDesign.fs-body;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
                 VerticalLayout {
                     alignment: center;
-                    Text {
-                        text: "Historical Download";
-                        color: VayrenPalette.text;
-                        font-size: VayrenDesign.fs-small;
-                        font-weight: 600;
-                    }
-                    Text {
-                        text: "Market Data Acquisition";
-                        color: VayrenPalette.faint;
-                        font-size: VayrenDesign.fs-label;
+                    DlStatusBadge {
+                        label: root.phase-label;
+                        run-state: root.run-state;
                     }
                 }
                 Rectangle { horizontal-stretch: 1; background: transparent; }
-                SmallButton {
-                    label: "\u{00d7}";
-                    picked => { root.close(); }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 4px;
+                                background: root.broker-connected ? VayrenPalette.pos : VayrenPalette.neg;
+                            }
+                        }
+                        Text {
+                            text: root.broker-label;
+                            color: root.broker-connected ? VayrenPalette.pos : VayrenPalette.neg;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                if !root.compact: Text {
+                    text: "Last Updated: " + root.last-successful-update;
+                    color: VayrenPalette.muted;
+                    font-size: VayrenDesign.fs-label;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    SmallButton {
+                        width: 24px;
+                        height: 24px;
+                        label: "\u{00d7}";
+                        picked => { root.close(); }
+                    }
                 }
             }
         }
         Rectangle { height: 1px; background: VayrenPalette.hairline; }
 
-        // ── Close-while-running confirmation modal banner ────────────────
+        // ── Close-dock-while-running confirmation banner ──────────────────
         if root.close-confirm-open: Rectangle {
+            vertical-stretch: 0;
             background: VayrenPalette.warn-dim;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 8px;
                 Text {
-                    text: "Download is active. Cancel and close, or keep running?";
+                    horizontal-stretch: 1;
+                    text: "Download active. Cancel download & close panel, or keep running?";
                     color: VayrenPalette.text-bright;
                     font-size: VayrenDesign.fs-label;
                     font-weight: 600;
+                    vertical-alignment: center;
                     wrap: word-wrap;
                 }
-                HorizontalLayout {
-                    spacing: 6px;
-                    SmallButton {
-                        label: "Cancel and Close";
-                        outlined: true;
-                        picked => { root.confirm-cancel-and-close(); }
-                    }
-                    SmallButton {
-                        label: "Keep Running";
-                        primary: true;
-                        picked => { root.dismiss-close-confirm(); }
-                    }
+                SmallButton {
+                    label: "Cancel & Close";
+                    outlined: true;
+                    picked => { root.confirm-cancel-and-close(); }
+                }
+                SmallButton {
+                    label: "Keep Running";
+                    primary: true;
+                    picked => { root.dismiss-close-confirm(); }
                 }
             }
         }
         if root.close-confirm-open: Rectangle { height: 1px; background: VayrenPalette.amber; }
 
-        // ── A. Sticky Top Status Bar (always visible, 3-second clarity) ──
+        // ── 2. Compact Settings Row ───────────────────────────────────────
         Rectangle {
+            vertical-stretch: 0;
             background: VayrenPalette.bg1;
             VerticalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 6px;
+                padding-bottom: 6px;
                 spacing: 6px;
-                HorizontalLayout {
+
+                if !root.compact: HorizontalLayout {
                     spacing: 6px;
-                    DlStatusBadge {
-                        label: root.phase-label;
-                        run-state: root.run-state;
+                    DlSourceDropdownTrigger {
+                        min-width: 196px;
+                        enabled: !root.is-active;
+                        open: root.source-menu-open;
+                        label: root.active-source-display != "" ? root.active-source-display : root.watchlist-name;
+                        clicked => {
+                            if !root.is-active {
+                                if root.cal-open { root.close-cal(); }
+                                root.source-menu-open = !root.source-menu-open;
+                            }
+                        }
+                    }
+                    ComboBox {
+                        min-width: 68px;
+                        height: 24px;
+                        enabled: !root.is-active;
+                        model: root.interval-items;
+                        current-index: root.interval-index;
+                        selected(v) => { root.interval-picked(v); }
+                    }
+                    DlSegPill {
+                        label: "From: " + (root.from-display != "" ? root.from-display : "\u{2014}");
+                        selected: false;
+                        enabled: !root.is-active;
+                        picked => { root.open-cal("from"); }
                     }
                     Text {
-                        text: root.symbols-completed-text + " symbols";
-                        visible: root.is-active || root.overall-pct > 0;
+                        text: "\u{2192}";
+                        color: VayrenPalette.faint;
+                        font-size: VayrenDesign.fs-small;
+                        vertical-alignment: center;
+                    }
+                    DlSegPill {
+                        label: "To: " + (root.to-display != "" ? root.to-display : "\u{2014}");
+                        selected: false;
+                        enabled: !root.is-active;
+                        picked => { root.open-cal("to"); }
+                    }
+                    for cap in ["1M", "3M", "1Y", "5Y", "MAX"]: SmallButton {
+                        height: 24px;
+                        label: cap;
+                        enabled: !root.is-active;
+                        picked => { root.quick(cap); }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    DlSegPill {
+                        label: "Missing data";
+                        selected: root.download-mode != "full";
+                        enabled: !root.is-active;
+                        picked => { root.set-download-mode("missing"); }
+                    }
+                    DlSegPill {
+                        label: "Full history";
+                        selected: root.download-mode == "full";
+                        enabled: !root.is-active;
+                        picked => { root.set-download-mode("full"); }
+                    }
+                }
+                if root.compact: VerticalLayout {
+                    spacing: 5px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DlSourceDropdownTrigger {
+                            min-width: 168px;
+                            enabled: !root.is-active;
+                            open: root.source-menu-open;
+                            label: root.active-source-display != "" ? root.active-source-display : root.watchlist-name;
+                            clicked => {
+                                if !root.is-active {
+                                    if root.cal-open { root.close-cal(); }
+                                    root.source-menu-open = !root.source-menu-open;
+                                }
+                            }
+                        }
+                        ComboBox {
+                            min-width: 62px;
+                            height: 24px;
+                            enabled: !root.is-active;
+                            model: root.interval-items;
+                            current-index: root.interval-index;
+                            selected(v) => { root.interval-picked(v); }
+                        }
+                        DlSegPill {
+                            label: "From: " + (root.from-display != "" ? root.from-display : "\u{2014}");
+                            selected: false;
+                            enabled: !root.is-active;
+                            picked => { root.open-cal("from"); }
+                        }
+                        Text { text: "\u{2192}"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-small; vertical-alignment: center; }
+                        DlSegPill {
+                            label: "To: " + (root.to-display != "" ? root.to-display : "\u{2014}");
+                            selected: false;
+                            enabled: !root.is-active;
+                            picked => { root.open-cal("to"); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    HorizontalLayout {
+                        spacing: 5px;
+                        for cap in ["1M", "3M", "1Y", "5Y", "MAX"]: SmallButton {
+                            height: 22px;
+                            label: cap;
+                            enabled: !root.is-active;
+                            picked => { root.quick(cap); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        DlSegPill {
+                            label: "Missing";
+                            selected: root.download-mode != "full";
+                            enabled: !root.is-active;
+                            picked => { root.set-download-mode("missing"); }
+                        }
+                        DlSegPill {
+                            label: "Full";
+                            selected: root.download-mode == "full";
+                            enabled: !root.is-active;
+                            picked => { root.set-download-mode("full"); }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: VayrenPalette.hairline; }
+
+        // ── 3. Universal Stock Selection Toolbar ──────────────────────────
+        Rectangle {
+            vertical-stretch: 0;
+            background: VayrenPalette.surface;
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 5px;
+                if !root.compact: HorizontalLayout {
+                    spacing: 6px;
+                    DlSegPill {
+                        label: "All Stocks";
+                        selected: root.stock-mode == "all" && !root.show-selected-only;
+                        enabled: !root.is-active;
+                        picked => { root.set-stock-mode("all"); }
+                    }
+                    DlSegPill {
+                        label: "Custom";
+                        selected: root.stock-mode != "all" && !root.show-selected-only;
+                        enabled: !root.is-active;
+                        picked => { root.set-stock-mode("custom"); }
+                    }
+                    DlSegPill {
+                        label: "Selected Only";
+                        selected: root.show-selected-only;
+                        enabled: true;
+                        picked => { root.toggle-show-selected-only(); }
+                    }
+                    WatchTextField {
+                        horizontal-stretch: 1;
+                        min-width: 110px;
+                        text: root.filter;
+                        placeholder-text: "Search stocks\u{2026}";
+                        focus-changed(f) => { root.filter-focused = f; }
+                        edited(v) => { root.filter-changed(v); }
+                    }
+                    SmallButton {
+                        height: 24px;
+                        label: "Select All";
+                        enabled: !root.is-active;
+                        picked => { root.select-all(); }
+                    }
+                    SmallButton {
+                        height: 24px;
+                        label: "Clear All";
+                        enabled: !root.is-active && root.selected-count > 0;
+                        picked => { root.clear-all(); }
+                    }
+                    if root.filter != "": SmallButton {
+                        height: 24px;
+                        label: "Select Filtered";
+                        enabled: !root.is-active;
+                        picked => { root.select-filtered(); }
+                    }
+                    Text {
+                        text: "Total: " + root.total-available-text + "  \u{00b7}  Selected: " + root.selected-count-text + "  \u{00b7}  Showing: " + root.showing-count-text;
+                        color: root.selected-count > 0 ? VayrenPalette.accent : VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+                if root.compact: VerticalLayout {
+                    spacing: 5px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DlSegPill {
+                            label: "All Stocks";
+                            selected: root.stock-mode == "all" && !root.show-selected-only;
+                            enabled: !root.is-active;
+                            picked => { root.set-stock-mode("all"); }
+                        }
+                        DlSegPill {
+                            label: "Custom";
+                            selected: root.stock-mode != "all" && !root.show-selected-only;
+                            enabled: !root.is-active;
+                            picked => { root.set-stock-mode("custom"); }
+                        }
+                        DlSegPill {
+                            label: "Selected";
+                            selected: root.show-selected-only;
+                            enabled: true;
+                            picked => { root.toggle-show-selected-only(); }
+                        }
+                        WatchTextField {
+                            horizontal-stretch: 1;
+                            min-width: 90px;
+                            text: root.filter;
+                            placeholder-text: "Search\u{2026}";
+                            focus-changed(f) => { root.filter-focused = f; }
+                            edited(v) => { root.filter-changed(v); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        SmallButton {
+                            height: 22px;
+                            label: "Select All";
+                            enabled: !root.is-active;
+                            picked => { root.select-all(); }
+                        }
+                        SmallButton {
+                            height: 22px;
+                            label: "Clear All";
+                            enabled: !root.is-active && root.selected-count > 0;
+                            picked => { root.clear-all(); }
+                        }
+                        if root.filter != "": SmallButton {
+                            height: 22px;
+                            label: "Select Filtered";
+                            enabled: !root.is-active;
+                            picked => { root.select-filtered(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Text {
+                            text: "Total: " + root.total-available-text + " \u{00b7} Sel: " + root.selected-count-text + " \u{00b7} Show: " + root.showing-count-text;
+                            color: root.selected-count > 0 ? VayrenPalette.accent : VayrenPalette.muted;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; vertical-stretch: 0; background: VayrenPalette.hairline; }
+
+        // ── 4. MAIN UNIFIED STOCK TABLE (60-70%+ viewport height) ─────────
+        Rectangle {
+            height: 26px;
+            vertical-stretch: 0;
+            background: VayrenPalette.bg2;
+            HorizontalLayout {
+                spacing: 8px;
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    width: 18px;
+                    text: "\u{2611}";
+                    color: VayrenPalette.faint;
+                    font-size: VayrenDesign.fs-label;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    min-width: 92px;
+                    horizontal-stretch: 2;
+                    background: transparent;
+                    sort-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-sort-alpha(); }
+                    }
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "Symbol " + (root.sort-asc ? "\u{2191}" : "\u{2193}");
+                        color: sort-ta.has-hover ? VayrenPalette.accent : VayrenPalette.faint;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+                Text { min-width: 78px; horizontal-stretch: 1; text: "Available From"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; overflow: elide; }
+                Text { min-width: 78px; horizontal-stretch: 1; text: "Available To"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; overflow: elide; }
+                Text { min-width: 64px; horizontal-stretch: 1; text: "Missing"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+                Text { min-width: 82px; horizontal-stretch: 1; text: "Status"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
+                Text { width: 102px; text: "Action"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        Rectangle { height: 1px; background: VayrenPalette.hairline; }
+
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 150px;
+            background: VayrenPalette.bg;
+            if root.symbol-rows.length == 0: VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                Text {
+                    text: root.filter != "" ? ("No stocks match \"" + root.filter + "\"")
+                        : root.show-selected-only ? "No stocks selected yet — switch off 'Selected Only' or pick symbols."
+                        : root.universe-loading ? "Loading stock universe\u{2026}"
+                        : root.active-source-kind == "strategy" ? "No stocks assigned to this strategy."
+                        : "No stocks available in " + root.watchlist-name + ".";
+                    color: VayrenPalette.muted;
+                    font-size: VayrenDesign.fs-small;
+                    horizontal-alignment: center;
+                }
+            }
+            if root.symbol-rows.length > 0: FocusScope {
+                width: 100%;
+                height: 100%;
+                key-pressed(ev) => {
+                    if !root.editor-focused {
+                        if ev.text == Key.DownArrow {
+                            root.focus-move(1);
+                            return accept;
+                        }
+                        if ev.text == Key.UpArrow {
+                            root.focus-move(-1);
+                            return accept;
+                        }
+                        if ev.text == " " && !root.is-active {
+                            root.toggle-focused();
+                            return accept;
+                        }
+                    }
+                    reject
+                }
+                ListView {
+                    width: 100%;
+                    height: 100%;
+                    for sr[idx] in root.symbol-rows: DlSymbolStatusRow {
+                        entry: sr;
+                        focused-row: idx == root.focused-index;
+                        can-select: !root.is-active;
+                        can-act: !root.is-active;
+                        row-toggled(sym) => { root.toggle-symbol(sym); }
+                        action-clicked(sym) => { root.symbol-action(sym); }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; vertical-stretch: 0; background: VayrenPalette.hairline; }
+
+        // ── 5. Compact Download Progress Strip ────────────────────────────
+        Rectangle {
+            vertical-stretch: 0;
+            background: VayrenPalette.bg1;
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 5px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        horizontal-stretch: 0;
+                        min-width: 96px;
+                        text: "Current: " + (root.status.symbol != "" ? root.status.symbol : "\u{2014}");
+                        color: root.is-active ? VayrenPalette.accent : VayrenPalette.text-bright;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        horizontal-stretch: 0;
+                        text: "Verified: " + root.verified-count + " / " + root.requested-count;
+                        color: root.run-state == "COMPLETED" ? VayrenPalette.pos : VayrenPalette.text;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 0;
+                        text: "Remaining: " + root.remaining-count;
                         color: VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 0;
+                        text: "Failed: " + root.failed-count;
+                        color: root.failed-count > 0 ? VayrenPalette.neg : VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: root.failed-count > 0 ? 700 : 400;
+                        vertical-alignment: center;
+                    }
+                    if root.eta-text != "": Text {
+                        horizontal-stretch: 0;
+                        text: "ETA: " + root.eta-text;
+                        color: VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        vertical-alignment: center;
+                    }
+                    if root.bar-note == "": Rectangle { horizontal-stretch: 1; background: transparent; }
+                    if root.bar-note != "": Text {
+                        horizontal-stretch: 1;
+                        horizontal-alignment: right;
+                        text: root.bar-note;
+                        color: root.status.stall-note != "" ? VayrenPalette.amber
+                            : root.run-state == "FAILED" ? VayrenPalette.neg
+                            : root.run-state == "COMPLETED" ? VayrenPalette.pos
+                            : VayrenPalette.muted;
                         font-size: VayrenDesign.fs-label;
                         vertical-alignment: center;
                         overflow: elide;
                     }
-                    Rectangle { horizontal-stretch: 1; background: transparent; }
                     Text {
+                        horizontal-stretch: 0;
                         text: root.overall-progress-text;
-                        color: root.is-active ? VayrenPalette.accent : VayrenPalette.text;
+                        color: root.is-active ? VayrenPalette.accent
+                            : root.run-state == "COMPLETED" ? VayrenPalette.pos
+                            : root.run-state == "FAILED" ? VayrenPalette.neg
+                            : VayrenPalette.text-bright;
                         font-size: VayrenDesign.fs-small;
                         font-weight: 700;
                         vertical-alignment: center;
                     }
                 }
-                if root.is-active || root.overall-pct > 0 || root.show-error-card: Rectangle {
-                    height: 6px;
-                    border-radius: 3px;
+
+                Rectangle {
+                    height: 4px;
+                    border-radius: 2px;
                     background: VayrenPalette.bg2;
                     Rectangle {
                         x: 0;
                         y: 0;
                         height: parent.height;
-                        border-radius: 3px;
+                        border-radius: 2px;
                         width: parent.width * Math.clamp(root.overall-pct, 0.0, 100.0) / 100.0;
                         background: root.run-state == "FAILED" ? VayrenPalette.neg
-                            : (root.run-state == "COMPLETED_WITH_ERRORS" || root.run-state == "PARTIAL" || root.run-state == "CANCELLING" || root.status.stall-note != "") ? VayrenPalette.amber
+                            : (root.run-state == "COMPLETED_WITH_ERRORS" || root.run-state == "PARTIAL" || root.run-state == "PAUSED" || root.run-state == "PAUSING" || root.run-state == "CANCELLING" || root.status.stall-note != "") ? VayrenPalette.amber
                             : root.run-state == "COMPLETED" ? VayrenPalette.pos
                             : VayrenPalette.accent;
                     }
                 }
-                if root.bar-note != "": Text {
-                    text: root.bar-note;
-                    color: root.status.stall-note != "" ? VayrenPalette.amber
-                        : root.run-state == "FAILED" ? VayrenPalette.neg
-                        : VayrenPalette.muted;
-                    font-size: VayrenDesign.fs-label;
-                    wrap: word-wrap;
-                }
-                if root.status.exclusion-notice != "": Text {
-                    text: root.status.exclusion-notice;
-                    color: VayrenPalette.amber;
-                    font-size: VayrenDesign.fs-label;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    spacing: 12px;
-                    if root.status.symbol != "": Text {
-                        text: "Stock: " + root.status.symbol;
-                        color: VayrenPalette.muted;
-                        font-size: VayrenDesign.fs-label;
-                        overflow: elide;
-                        vertical-alignment: center;
-                    }
-                    if root.status.rows != "": Text {
-                        text: "Saved this run: " + root.status.rows;
-                        color: VayrenPalette.muted;
-                        font-size: VayrenDesign.fs-label;
-                        overflow: elide;
-                        vertical-alignment: center;
-                    }
-                    if root.status.failed-count > 0: Text {
-                        text: root.status.failed-count + " failed";
-                        color: VayrenPalette.neg;
-                        font-size: VayrenDesign.fs-label;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                }
             }
         }
-        Rectangle { height: 1px; background: VayrenPalette.hairline; }
+        Rectangle { height: 1px; vertical-stretch: 0; background: VayrenPalette.hairline; }
 
-        // ── Scrollable Body (single main scroll area) ─────────────────────
-        ScrollView {
-            horizontal-stretch: 1;
-            vertical-stretch: 1;
-            viewport-width: self.width;
-            body := VerticalLayout {
-                spacing: 10px;
-                padding: 12px;
-
-                // ── Configuration (Watchlist, Interval, Stocks, Dates) ────
-                DlCard {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 8px;
-                        DlSection { label: "Configuration"; }
-                        VerticalLayout {
-                            spacing: 2px;
-                            Text {
-                                text: "WATCHLIST";
-                                color: VayrenPalette.faint;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 600;
-                            }
-                            dl-watchlist-pick := ComboBox {
-                                enabled: !root.is-active;
-                                model: root.watchlists;
-                                current-index: root.watchlist-index;
-                                selected(v) => { root.select-watchlist(v); }
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 2px;
-                            Text {
-                                text: "INTERVAL";
-                                color: VayrenPalette.faint;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 600;
-                            }
-                            dl-interval-pick := ComboBox {
-                                enabled: !root.is-active;
-                                model: root.interval-items;
-                                current-index: root.interval-index;
-                                selected(v) => { root.interval-picked(v); }
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 4px;
-                            Text {
-                                text: "STOCKS (" + root.watchlist-name + ")";
-                                color: VayrenPalette.faint;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 600;
-                            }
-                            dl-filter-edit := LineEdit {
-                                enabled: !root.is-active;
-                                text: root.filter;
-                                placeholder-text: "Search in watchlist\u{2026}";
-                                edited(v) => { root.filter-changed(v); }
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                SmallButton { label: "Select All"; enabled: !root.is-active; picked => { root.select-all(); } }
-                                SmallButton { label: "Clear All"; enabled: !root.is-active; picked => { root.clear-all(); } }
-                                Rectangle { horizontal-stretch: 1; background: transparent; }
-                                Text {
-                                    text: root.selected-text;
-                                    color: VayrenPalette.faint;
-                                    font-size: VayrenDesign.fs-label;
-                                    vertical-alignment: center;
-                                }
-                            }
-                            if root.chips.length > 0: HorizontalLayout {
-                                spacing: 4px;
-                                for chip in root.chips: DlChip {
-                                    label: chip;
-                                    enabled: !root.is-active;
-                                    removed() => { root.toggle-symbol(chip); }
-                                }
-                            }
-                            if root.chips-note != "": Text {
-                                text: root.chips-note;
-                                color: VayrenPalette.faint;
-                                font-size: VayrenDesign.fs-label;
-                            }
-                            Rectangle {
-                                height: Math.min(182px, Math.max(78px, root.stock-rows.length * 26px));
-                                border-radius: VayrenDesign.radius-sm;
-                                border-width: 1px;
-                                border-color: VayrenPalette.hairline;
-                                ScrollView {
-                                    viewport-width: self.width;
-                                    stock-col := VerticalLayout {
-                                        spacing: 0;
-                                        for s in root.stock-rows: DlCheckRow {
-                                            label: s.symbol;
-                                            checked: s.selected;
-                                            has-candles: s.has-candles;
-                                            enabled: !root.is-active;
-                                            picked() => { root.toggle-symbol(s.symbol); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 6px;
-                            Text {
-                                text: "DATE RANGE";
-                                color: VayrenPalette.faint;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 600;
-                            }
-                            DlField {
-                                caption: "FROM";
-                                value: root.from-display;
-                                enabled: !root.is-active;
-                                open() => { root.open-cal("from"); }
-                            }
-                            DlField {
-                                caption: "TO";
-                                value: root.to-display;
-                                enabled: !root.is-active;
-                                open() => { root.open-cal("to"); }
-                            }
-                            HorizontalLayout {
-                                spacing: 4px;
-                                for cap in ["1M", "3M", "6M", "1Y", "MAX"]: SmallButton {
-                                    label: cap;
-                                    enabled: !root.is-active;
-                                    picked => { root.quick(cap); }
-                                }
-                            }
-                        }
-                        if root.plan.error != "" && !(root.is-active && root.plan.error == "Select at least one stock."): Text {
-                            text: root.plan.error;
-                            color: VayrenPalette.neg;
-                            font-size: VayrenDesign.fs-label;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                // ── B. Coverage Summary (exact selection + range) ─────────
-                if root.details-visible: DlCard {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        DlSection { label: "Coverage"; }
-                        if root.status.cov-symbol != "": DlKVRow {
-                            caption: "Selection";
-                            value: root.status.cov-symbol + " · " + root.status.cov-interval;
-                            strong: true;
-                            wrap: true;
-                        }
-                        DlKVRow { caption: "Requested period"; value: root.requested-range; wrap: true; }
-                        DlKVRow { caption: "Saved locally"; value: root.local-coverage; wrap: true; }
-                        DlKVRow { caption: "Broker history"; value: root.downloadable-from-broker; wrap: true; }
-                        DlKVRow { caption: "Unavailable from broker"; value: root.unavailable-from-broker; wrap: true; }
-                        DlKVRow {
-                            caption: "Candles in selected range";
-                            value: root.status.range-rows != "" ? root.status.range-rows : root.overview-saved-rows;
-                            strong: true;
-                        }
-                        if root.status.db-total-rows != "": DlKVRow {
-                            caption: "DB total (all dates)";
-                            value: root.status.db-total-rows;
-                        }
-                        DlKVRow { caption: "Remaining"; value: root.remaining-rows; wrap: true; }
-                        if root.status.verification-note != "": Text {
-                            text: root.status.verification-note;
-                            color: root.status.coverage-verified ? VayrenPalette.pos : VayrenPalette.amber;
-                            font-size: VayrenDesign.fs-label;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                // ── C. Single Live Activity Card ──────────────────────────
-                if root.details-visible && root.show-live-card: DlCard {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        DlSection { label: "Live Activity"; }
-                        DlKVRow { caption: "Current Symbol"; value: root.status.symbol != "" ? root.status.symbol : "\u{2014}"; strong: true; }
-                        DlKVRow { caption: "Interval"; value: root.status.interval != "" ? root.status.interval : root.status.cov-interval; }
-                        DlKVRow { caption: "Current Chunk"; value: root.live-chunk-text != "" ? root.live-chunk-text : "\u{2014}"; wrap: true; }
-                        DlKVRow { caption: "Current Date Range"; value: root.live-date-range != "" ? root.live-date-range : "\u{2014}"; wrap: true; }
-                        DlKVRow { caption: "Rows Downloaded"; value: root.status.rows != "" ? root.status.rows : "0"; }
-                        DlKVRow { caption: "Candles in DB"; value: root.status.saved-rows != "" ? root.status.saved-rows : "\u{2014}"; }
-                        DlKVRow { caption: "Chunk Progress"; value: root.chunk-progress-text; }
-                        Rectangle {
-                            height: 5px;
-                            border-radius: 2px;
-                            background: VayrenPalette.bg2;
-                            Rectangle {
-                                x: 0;
-                                y: 0;
-                                height: parent.height;
-                                border-radius: 2px;
-                                width: parent.width * Math.clamp(root.chunk-pct, 0.0, 100.0) / 100.0;
-                                background: VayrenPalette.accent;
-                            }
-                        }
-                        DlKVRow { caption: "Speed"; value: root.live-speed; }
-                        DlKVRow { caption: "Last Activity"; value: root.live-activity != "" ? root.live-activity : "\u{2014}"; wrap: true; }
-                    }
-                }
-
-                // ── D. Single Error Card (human-readable only) ────────────
-                if root.show-error-card: DlCard {
-                    border-color: VayrenPalette.neg;
-                    background: VayrenPalette.bg2;
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            spacing: 6px;
-                            DlSection { label: "Error Summary"; }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            if root.status.failed-count > 0: Text {
-                                text: root.status.failed-count + " failed";
-                                color: VayrenPalette.neg;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-                        }
-                        if root.status.failed-symbols-text != "": DlKVRow {
-                            caption: "Symbols";
-                            value: root.status.failed-symbols-text;
-                            wrap: true;
-                        }
-                        if root.error-simple-text != "": Text {
-                            text: root.error-simple-text;
-                            color: VayrenPalette.neg;
-                            font-size: VayrenDesign.fs-label;
-                            font-weight: 600;
-                            wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            SmallButton {
-                                label: root.details-visible ? "Hide Details" : "View Details";
-                                picked => { root.error-details(); }
-                            }
-                            if root.can-retry-failed: SmallButton {
-                                label: root.retry-button-text;
-                                outlined: true;
-                                picked => { root.retry(); }
-                            }
-                        }
-                    }
-                }
-
-                // ── E. Symbol Status Table ────────────────────────────────
-                if root.details-visible: DlCard {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 4px;
-                        DlSection { label: "Symbol Status"; }
-                        Rectangle {
-                            height: 20px;
-                            background: VayrenPalette.bg2;
-                            HorizontalLayout {
-                                spacing: 4px;
-                                padding-left: 6px;
-                                padding-right: 6px;
-                                Text { width: 82px; text: "Symbol"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
-                                Text { width: 64px; text: "Status"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
-                                Text { width: 44px; text: "Rows"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
-                                Text { width: 44px; text: "Prog"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
-                                Text { horizontal-stretch: 1; text: "Last Message"; color: VayrenPalette.faint; font-size: VayrenDesign.fs-label; font-weight: 700; vertical-alignment: center; }
-                            }
-                        }
-                        if root.symbol-rows.length == 0: Text {
-                            text: "No symbols selected yet.";
-                            color: VayrenPalette.faint;
-                            font-size: VayrenDesign.fs-label;
-                        }
-                        if root.symbol-rows.length > 0: Rectangle {
-                            height: Math.min(200px, Math.max(48px, root.symbol-rows.length * 24px));
-                            ScrollView {
-                                viewport-width: self.width;
-                                VerticalLayout {
-                                    spacing: 0;
-                                    for sr in root.symbol-rows: DlSymbolStatusRow { entry: sr; }
-                                }
-                            }
-                        }
-                    }
-                }
-
-
-                // ── Technical Details & Engine Log (collapsible via View Details)
-                if root.details-visible: DlCard {
-                    VerticalLayout {
-                        padding: 10px;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            spacing: 6px;
-                            DlSection { label: "Technical Details & Engine Logs"; }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            SmallButton {
-                                label: "Clear Log";
-                                enabled: root.log.length > 0;
-                                picked => { root.request-clear-log(); }
-                            }
-                        }
-                        if root.clear-log-confirm-open: Rectangle {
-                            border-radius: VayrenDesign.radius-sm;
-                            border-width: 1px;
-                            border-color: VayrenPalette.amber;
-                            background: VayrenPalette.warn-dim;
-                            VerticalLayout {
-                                padding: 8px;
-                                spacing: 6px;
-                                Text {
-                                    text: "Clear UI engine logs only? Local DB candles and checkpoints will NOT be deleted.";
-                                    color: VayrenPalette.text-bright;
-                                    font-size: VayrenDesign.fs-label;
-                                    wrap: word-wrap;
-                                }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    SmallButton {
-                                        label: "Confirm Clear Log";
-                                        outlined: true;
-                                        picked => { root.confirm-clear-log(); }
-                                    }
-                                    SmallButton {
-                                        label: "Cancel";
-                                        picked => { root.cancel-clear-log(); }
-                                    }
-                                }
-                            }
-                        }
-                        if root.status.error-detail != "": VerticalLayout {
-                            spacing: 2px;
-                            Text {
-                                text: "HTTP / Broker Diagnostics (sanitized)";
-                                color: VayrenPalette.faint;
-                                font-size: VayrenDesign.fs-label;
-                                font-weight: 700;
-                            }
-                            Text {
-                                text: root.status.error-detail;
-                                color: VayrenPalette.muted;
-                                font-size: VayrenDesign.fs-label;
-                                wrap: word-wrap;
-                            }
-                        }
-                        Rectangle {
-                            height: 140px;
-                            border-radius: VayrenDesign.radius-sm;
-                            border-width: 1px;
-                            border-color: VayrenPalette.hairline;
-                            background: VayrenPalette.bg2;
-                            ScrollView {
-                                viewport-width: self.width;
-                                log-col := VerticalLayout {
-                                    spacing: 0;
-                                    if root.log.length == 0: Text {
-                                        x: 4px;
-                                        text: "Engine log \u{2014} no output yet.";
-                                        color: VayrenPalette.faint;
-                                        font-size: VayrenDesign.fs-label;
-                                    }
-                                    for line in root.log: Text {
-                                        text: line;
-                                        color: VayrenPalette.muted;
-                                        font-size: VayrenDesign.fs-label;
-                                        wrap: no-wrap;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ── Bottom Action Area (reserved space, always visible) ──────────
-        Rectangle { height: 1px; background: VayrenPalette.hairline; }
+        // ── 6. Bottom Contextual Action Bar (Primary action ALWAYS visible) ─
         Rectangle {
-            background: VayrenPalette.bg1;
+            vertical-stretch: 0;
+            background: VayrenPalette.surface;
             VerticalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 6px;
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 5px;
+                if root.show-error-card: Rectangle {
+                    border-radius: VayrenDesign.radius-sm;
+                    border-width: 1px;
+                    border-color: VayrenPalette.neg;
+                    background: VayrenPalette.neg-dim;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: (root.status.failed-symbols-text != "" ? ("Failed: " + root.status.failed-symbols-text + " \u{2014} ") : "") + (root.error-simple-text != "" ? root.error-simple-text : "Some symbols did not verify completely.");
+                            color: VayrenPalette.text-bright;
+                            font-size: VayrenDesign.fs-label;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
                 HorizontalLayout {
-                    spacing: 6px;
-                    if root.can-download: SmallButton {
-                        horizontal-stretch: 1;
-                        label: root.run-state == "AWAITING_APPROVAL" ? "Include missing period and download" : "Download Data";
+                    spacing: 8px;
+                    if !root.is-active && root.run-state != "PAUSED": DlActionButton {
+                        label: root.run-state == "AWAITING_APPROVAL" ? "Include Missing & Start" : "Start Download";
                         primary: true;
-                        enabled: root.can-download && root.selected-count > 0 && root.plan.error == "";
-                        picked => { root.download(); }
+                        enabled: root.can-start-primary;
+                        btn-height: 28px;
+                        clicked => { root.download(); }
                     }
-                    if root.can-cancel: SmallButton {
-                        horizontal-stretch: 1;
-                        label: root.cancel-button-text;
-                        outlined: true;
-                        enabled: root.cancel-button-enabled;
-                        picked => { root.cancel(); }
+                    if root.is-active && root.can-pause: DlActionButton {
+                        label: "Pause";
+                        warn: true;
+                        btn-height: 28px;
+                        clicked => { root.pause(); }
                     }
-                    if root.can-retry-failed: SmallButton {
-                        horizontal-stretch: 1;
+                    if !root.is-active && (root.run-state == "PAUSED" || root.can-resume): DlActionButton {
+                        label: root.run-state == "PAUSED" ? "Resume" : "Resume Incomplete";
+                        primary: root.run-state == "PAUSED";
+                        active: root.run-state != "PAUSED";
+                        btn-height: 28px;
+                        clicked => { root.resume(); }
+                    }
+                    if root.can-cancel || root.run-state == "PAUSED": DlActionButton {
+                        label: root.run-state == "PAUSED" ? "Cancel Checkpoint" : root.cancel-button-text;
+                        danger: true;
+                        enabled: root.run-state == "PAUSED" || root.cancel-button-enabled;
+                        btn-height: 28px;
+                        clicked => { root.cancel(); }
+                    }
+                    if !root.is-active && root.can-retry-failed: DlActionButton {
                         label: root.retry-button-text;
-                        outlined: true;
-                        enabled: !root.is-active;
-                        picked => { root.retry(); }
+                        warn: true;
+                        btn-height: 28px;
+                        clicked => { root.retry(); }
                     }
-                }
-                if root.action-hint != "": Text {
-                    text: root.action-hint;
-                    color: root.plan.error != "" ? VayrenPalette.amber : VayrenPalette.faint;
-                    font-size: VayrenDesign.fs-label;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    SmallButton {
-                        label: "Check Coverage";
-                        enabled: !root.is-active;
-                        picked => { root.coverage(); }
+                    if !root.is-active && root.run-state != "AWAITING_APPROVAL": DlActionButton {
+                        label: "Verify Data";
+                        enabled: root.can-verify && root.phase-label != "VERIFYING";
+                        btn-height: 28px;
+                        clicked => { root.verify(); }
                     }
+                    if root.start-disabled-reason != "" && !root.is-active: Text {
+                        horizontal-stretch: 1;
+                        text: root.start-disabled-reason;
+                        color: root.selected-count == 0 ? VayrenPalette.amber : VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if !(root.start-disabled-reason != "" && !root.is-active): Rectangle { horizontal-stretch: 1; background: transparent; }
                     SmallButton {
-                        label: root.details-visible ? "Hide Details" : "View Details";
+                        min-width: 114px;
+                        height: 24px;
+                        label: root.details-visible ? "Hide Logs" : "Advanced Logs \u{25b8}";
                         active: root.details-visible;
                         picked => { root.error-details(); }
                     }
-                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                }
+            }
+        }
+
+        // ── Collapsible Advanced Technical Logs Drawer ────────────────────
+        if root.details-visible: Rectangle { height: 1px; vertical-stretch: 0; background: VayrenPalette.hairline; }
+        if root.details-visible: Rectangle {
+            height: 146px;
+            vertical-stretch: 0;
+            background: VayrenPalette.bg1;
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 14px;
+                VerticalLayout {
+                    width: 280px;
+                    spacing: 3px;
+                    DlSection { label: "Diagnostics & Counters"; }
+                    DlKVRow { caption: "Requested"; value: root.requested-range; }
+                    DlKVRow { caption: "Saved Locally"; value: root.local-coverage; }
+                    DlKVRow { caption: "Counters"; value: root.counters-summary; }
+                    DlKVRow { caption: "Broker Info"; value: root.downloadable-from-broker; }
+                }
+                Rectangle { width: 1px; background: VayrenPalette.hairline; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        DlSection { label: "Worker Logs"; }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        SmallButton {
+                            label: "Check Coverage";
+                            enabled: !root.is-active;
+                            picked => { root.coverage(); }
+                        }
+                        SmallButton {
+                            label: "Clear Log";
+                            enabled: root.log.length > 0;
+                            picked => { root.request-clear-log(); }
+                        }
+                    }
+                    if root.clear-log-confirm-open: Rectangle {
+                        border-radius: VayrenDesign.radius-sm;
+                        border-width: 1px;
+                        border-color: VayrenPalette.amber;
+                        background: VayrenPalette.warn-dim;
+                        HorizontalLayout {
+                            padding: 5px;
+                            spacing: 6px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Clear UI engine logs only? Saved DB candles stay untouched.";
+                                color: VayrenPalette.text-bright;
+                                font-size: VayrenDesign.fs-label;
+                                vertical-alignment: center;
+                            }
+                            SmallButton { label: "Confirm"; outlined: true; picked => { root.confirm-clear-log(); } }
+                            SmallButton { label: "Cancel"; picked => { root.cancel-clear-log(); } }
+                        }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: VayrenDesign.radius-sm;
+                        border-width: 1px;
+                        border-color: VayrenPalette.hairline;
+                        background: VayrenPalette.bg2;
+                        ListView {
+                            width: 100%;
+                            height: 100%;
+                            for line in root.log: Rectangle {
+                                height: 18px;
+                                Text {
+                                    x: 6px;
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    text: line;
+                                    color: VayrenPalette.muted;
+                                    font-size: VayrenDesign.fs-label;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.source-menu-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: transparent;
+        TouchArea { clicked => { root.source-menu-open = false; } }
+    }
+    if root.source-menu-open: Rectangle {
+        x: 14px;
+        y: 78px;
+        width: Math.min(290px, root.width - 28px);
+        height: Math.min(340px, Math.max(44px, root.source-options.length * 28px + 14px));
+        background: VayrenPalette.bg2;
+        border-width: 1px;
+        border-color: VayrenPalette.accent;
+        border-radius: VayrenDesign.radius-sm;
+        TouchArea {}
+        ScrollView {
+            width: parent.width;
+            height: parent.height;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+                for opt in root.source-options: Rectangle {
+                    property <bool> is-current: !opt.is-header && opt.id == root.watchlist-name;
+                    height: opt.is-header ? 24px : 28px;
+                    border-radius: VayrenDesign.radius-sm;
+                    background: opt.is-header ? transparent
+                        : opt-ta.has-hover ? VayrenPalette.row-hover
+                        : is-current ? VayrenPalette.flash-info-bg
+                        : transparent;
+                    opt-ta := TouchArea {
+                        enabled: !opt.is-header;
+                        mouse-cursor: !opt.is-header ? pointer : default;
+                        clicked => {
+                            if !opt.is-header {
+                                root.source-menu-open = false;
+                                root.select-watchlist(opt.id);
+                            }
+                        }
+                    }
+                    if opt.is-header: HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 4px;
+                        Text {
+                            text: opt.label;
+                            color: VayrenPalette.muted;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    if !opt.is-header: HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: opt.label;
+                            color: is-current ? VayrenPalette.accent : VayrenPalette.text-bright;
+                            font-size: VayrenDesign.fs-body;
+                            font-weight: is-current ? 700 : 500;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if opt.count-text != "": Text {
+                            text: opt.count-text;
+                            color: is-current ? VayrenPalette.accent : VayrenPalette.muted;
+                            font-size: VayrenDesign.fs-label;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
                 }
             }
         }
@@ -2958,13 +3349,15 @@ component DownloadDock inherits Rectangle {
         ta := TouchArea { clicked => { root.close-cal(); } }
     }
     if root.cal-open: CalendarPopup {
-        x: root.width - 244px;
-        y: 160px;
+        x: Math.max(14px, Math.min(180px, root.width - 262px));
+        y: 80px;
         title: root.cal-title;
         days: root.cal-days;
         weekdays: root.weekdays;
+        prev-year() => { root.cal-prev-year(); }
         prev() => { root.cal-prev(); }
         next() => { root.cal-next(); }
+        next-year() => { root.cal-next-year(); }
         pick(d) => { root.pick-day(d); }
     }
 }
@@ -3135,10 +3528,14 @@ export component MarketScreen inherits Rectangle {
     in property <string> dl-cal-title;
     in property <[DlCalDay]> dl-cal-days;
     in property <[string]> dl-weekdays;
-    in property <string> dl-watchlist-name: "All Symbols";
+    in property <string> dl-watchlist-name: "NSE Symbols";
     in property <[string]> dl-watchlists;
     in property <int> dl-watchlist-index: 0;
     in property <string> dl-watchlist-label: "";
+    in property <[DlSourceItem]> dl-source-options;
+    in property <string> dl-active-source-display: "NSE Symbols";
+    in property <string> dl-active-source-kind: "nse";
+    in property <bool> dl-universe-loading: false;
     in property <string> dl-symbols-summary: "";
     in property <string> dl-requested-range: "";
     in property <string> dl-local-coverage: "";
@@ -3150,6 +3547,30 @@ export component MarketScreen inherits Rectangle {
     in property <string> dl-remaining-symbols: "";
     in property <string> dl-missing-symbols-text: "";
     in property <string> dl-symbols-completed-text: "";
+    in property <string> dl-download-mode: "missing";
+    in property <string> dl-stock-mode: "custom";
+    in property <bool> dl-broker-connected: false;
+    in property <string> dl-broker-label: "Broker disconnected";
+    in property <string> dl-last-successful-update: "Never";
+    in property <int> dl-requested-count: 0;
+    in property <int> dl-downloaded-rows: 0;
+    in property <int> dl-saved-rows-count: 0;
+    in property <int> dl-verified-count: 0;
+    in property <int> dl-remaining-count: 0;
+    in property <int> dl-failed-count: 0;
+    in property <string> dl-eta-text: "";
+    in property <bool> dl-can-pause: false;
+    in property <bool> dl-can-resume: false;
+    in property <bool> dl-can-verify: true;
+    in property <bool> dl-has-resumable-checkpoint: false;
+    in property <string> dl-counters-summary: "";
+    in property <string> dl-total-available-text: "\u{2014}";
+    in property <string> dl-selected-count-text: "0";
+    in property <string> dl-showing-count-text: "0";
+    in property <bool> dl-show-selected-only: false;
+    in property <bool> dl-sort-asc: true;
+    in property <int> dl-focused-index: -1;
+    in property <string> dl-start-disabled-reason: "";
 
     callback dl-toggle();
     callback dl-confirm-cancel-and-close();
@@ -3159,14 +3580,27 @@ export component MarketScreen inherits Rectangle {
     callback dl-toggle-symbol(string);
     callback dl-select-all();
     callback dl-clear-all();
+    callback dl-select-filtered();
+    callback dl-toggle-show-selected-only();
+    callback dl-toggle-sort-alpha();
+    callback dl-focus-move(int);
+    callback dl-toggle-focused();
     callback dl-filter-changed(string);
     callback dl-open-cal(string);
     callback dl-close-cal();
+    callback dl-cal-prev-year();
     callback dl-cal-prev();
     callback dl-cal-next();
+    callback dl-cal-next-year();
     callback dl-pick-day(int);
     callback dl-quick(string);
     callback dl-download();
+    callback dl-pause();
+    callback dl-resume();
+    callback dl-verify();
+    callback dl-mode(string);
+    callback dl-stock-mode-picked(string);
+    callback dl-symbol-action(string);
     callback dl-coverage();
     callback dl-cancel();
     callback dl-retry();
@@ -3563,7 +3997,7 @@ export component MarketScreen inherits Rectangle {
                 background: VayrenPalette.hairline;
             }
 
-            // â”€â”€ chart column â”€â”€
+            // ── chart column ──
             Rectangle {
                 horizontal-stretch: 1;
                 VerticalLayout {
@@ -4870,93 +5304,148 @@ export component MarketScreen inherits Rectangle {
                 }
             }
 
-            // â”€â”€ Historical-Download console (right dock; rail download icon toggles) â”€â”€
-            if root.dl-open: Rectangle {
-                width: 1px;
-                background: VayrenPalette.hairline;
-            }
-            if root.dl-open: DownloadDock {
-                width: 400px;
-                busy: root.dl-busy;
-                is-active: root.dl-is-active;
-                run-state: root.dl-run-state;
-                phase-label: root.dl-phase-label;
-                interval-index: root.dl-interval-index;
-                interval-label: root.dl-interval-label;
-                interval-items: root.dl-interval-items;
-                selected-count: root.dl-selected-count;
-                selected-text: root.dl-selected-text;
-                progress-text: root.dl-progress-text;
-                overall-pct: root.dl-overall-pct;
-                chunk-pct: root.dl-chunk-pct;
-                overall-progress-text: root.dl-overall-progress-text;
-                chunk-progress-text: root.dl-chunk-progress-text;
-                can-download: root.dl-can-download;
-                can-cancel: root.dl-can-cancel;
-                cancel-button-text: root.dl-cancel-button-text;
-                cancel-button-enabled: root.dl-cancel-button-enabled;
-                can-retry-failed: root.dl-can-retry-failed;
-                retry-button-text: root.dl-retry-button-text;
-                close-confirm-open: root.dl-close-confirm-open;
-                clear-log-confirm-open: root.dl-clear-log-confirm-open;
-                stock-rows: root.dl-stock-rows;
-                symbol-rows: root.dl-symbol-rows;
-                chips: root.dl-chips;
-                chips-note: root.dl-chips-note;
-                filter: root.dl-filter;
-                from-display: root.dl-from-display;
-                to-display: root.dl-to-display;
-                plan: root.dl-plan;
-                status: root.dl-status;
-                log: root.dl-log;
-                log-expanded: root.dl-log-expanded;
-                cal-open: root.dl-cal-open;
-                cal-title: root.dl-cal-title;
-                cal-days: root.dl-cal-days;
-                weekdays: root.dl-weekdays;
-                watchlist-name: root.dl-watchlist-name;
-                watchlists: root.dl-watchlists;
-                watchlist-index: root.dl-watchlist-index;
-                watchlist-label: root.dl-watchlist-label;
-                symbols-summary: root.dl-symbols-summary;
-                requested-range: root.dl-requested-range;
-                local-coverage: root.dl-local-coverage;
-                downloadable-from-broker: root.dl-downloadable-from-broker;
-                unavailable-from-broker: root.dl-unavailable-from-broker;
-                remaining-rows: root.dl-remaining-rows;
-                missing-range: root.dl-missing-range;
-                missing-rows: root.dl-missing-rows;
-                remaining-symbols: root.dl-remaining-symbols;
-                missing-symbols-text: root.dl-missing-symbols-text;
-                symbols-completed-text: root.dl-symbols-completed-text;
-                close() => { root.dl-toggle(); }
-                confirm-cancel-and-close() => { root.dl-confirm-cancel-and-close(); }
-                dismiss-close-confirm() => { root.dl-dismiss-close-confirm(); }
-                select-watchlist(w) => { root.dl-select-watchlist(w); }
-                interval-picked(i) => { root.dl-interval(i); }
-                toggle-symbol(s) => { root.dl-toggle-symbol(s); }
-                select-all() => { root.dl-select-all(); }
-                clear-all() => { root.dl-clear-all(); }
-                filter-changed(t) => { root.dl-filter-changed(t); }
-                editor-focus-changed(v) => { root.dl-text-focused = v; }
-                open-cal(which) => { root.dl-open-cal(which); }
-                close-cal() => { root.dl-close-cal(); }
-                cal-prev() => { root.dl-cal-prev(); }
-                cal-next() => { root.dl-cal-next(); }
-                pick-day(d) => { root.dl-pick-day(d); }
-                quick(c) => { root.dl-quick(c); }
-                download() => { root.dl-download(); }
-                coverage() => { root.dl-coverage(); }
-                cancel() => { root.dl-cancel(); }
-                retry() => { root.dl-retry(); }
-                view-coverage() => { root.dl-view-coverage(); }
-                error-details() => { root.dl-error-details(); }
-                log-toggle() => { root.dl-log-toggle(); }
-                request-clear-log() => { root.dl-request-clear-log(); }
-                confirm-clear-log() => { root.dl-confirm-clear-log(); }
-                cancel-clear-log() => { root.dl-cancel-clear-log(); }
-                log-clear() => { root.dl-log-clear(); }
-            }
+        }
+    }
+
+    // ── Historical-Download console (clean overlay over chart canvas; leaves Chart & Watchlist untouched when closed) ──
+    if root.dl-open: Rectangle {
+        x: 41px + ((root.panel-visible && root.medium) ? ((root.wide ? 296px : 236px) + 1px) : 0px);
+        y: 0px;
+        width: Math.max(360px, root.width - self.x);
+        height: root.height;
+        background: VayrenPalette.bg;
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 1px;
+            height: parent.height;
+            background: VayrenPalette.hairline;
+        }
+        DownloadDock {
+            x: 1px;
+            y: 0px;
+            width: parent.width - 1px;
+            height: parent.height;
+            busy: root.dl-busy;
+            is-active: root.dl-is-active;
+            run-state: root.dl-run-state;
+            phase-label: root.dl-phase-label;
+            interval-index: root.dl-interval-index;
+            interval-label: root.dl-interval-label;
+            interval-items: root.dl-interval-items;
+            selected-count: root.dl-selected-count;
+            selected-text: root.dl-selected-text;
+            progress-text: root.dl-progress-text;
+            overall-pct: root.dl-overall-pct;
+            chunk-pct: root.dl-chunk-pct;
+            overall-progress-text: root.dl-overall-progress-text;
+            chunk-progress-text: root.dl-chunk-progress-text;
+            can-download: root.dl-can-download;
+            can-cancel: root.dl-can-cancel;
+            cancel-button-text: root.dl-cancel-button-text;
+            cancel-button-enabled: root.dl-cancel-button-enabled;
+            can-retry-failed: root.dl-can-retry-failed;
+            retry-button-text: root.dl-retry-button-text;
+            close-confirm-open: root.dl-close-confirm-open;
+            clear-log-confirm-open: root.dl-clear-log-confirm-open;
+            stock-rows: root.dl-stock-rows;
+            symbol-rows: root.dl-symbol-rows;
+            chips: root.dl-chips;
+            chips-note: root.dl-chips-note;
+            filter: root.dl-filter;
+            from-display: root.dl-from-display;
+            to-display: root.dl-to-display;
+            plan: root.dl-plan;
+            status: root.dl-status;
+            log: root.dl-log;
+            log-expanded: root.dl-log-expanded;
+            cal-open: root.dl-cal-open;
+            cal-title: root.dl-cal-title;
+            cal-days: root.dl-cal-days;
+            weekdays: root.dl-weekdays;
+            watchlist-name: root.dl-watchlist-name;
+            watchlists: root.dl-watchlists;
+            watchlist-index: root.dl-watchlist-index;
+            watchlist-label: root.dl-watchlist-label;
+            source-options: root.dl-source-options;
+            active-source-display: root.dl-active-source-display;
+            active-source-kind: root.dl-active-source-kind;
+            universe-loading: root.dl-universe-loading;
+            symbols-summary: root.dl-symbols-summary;
+            requested-range: root.dl-requested-range;
+            local-coverage: root.dl-local-coverage;
+            downloadable-from-broker: root.dl-downloadable-from-broker;
+            unavailable-from-broker: root.dl-unavailable-from-broker;
+            remaining-rows: root.dl-remaining-rows;
+            missing-range: root.dl-missing-range;
+            missing-rows: root.dl-missing-rows;
+            remaining-symbols: root.dl-remaining-symbols;
+            missing-symbols-text: root.dl-missing-symbols-text;
+            symbols-completed-text: root.dl-symbols-completed-text;
+            download-mode: root.dl-download-mode;
+            stock-mode: root.dl-stock-mode;
+            broker-connected: root.dl-broker-connected;
+            broker-label: root.dl-broker-label;
+            last-successful-update: root.dl-last-successful-update;
+            requested-count: root.dl-requested-count;
+            downloaded-rows: root.dl-downloaded-rows;
+            saved-rows-count: root.dl-saved-rows-count;
+            verified-count: root.dl-verified-count;
+            remaining-count: root.dl-remaining-count;
+            failed-count: root.dl-failed-count;
+            eta-text: root.dl-eta-text;
+            can-pause: root.dl-can-pause;
+            can-resume: root.dl-can-resume;
+            can-verify: root.dl-can-verify;
+            has-resumable-checkpoint: root.dl-has-resumable-checkpoint;
+            counters-summary: root.dl-counters-summary;
+            total-available-text: root.dl-total-available-text;
+            selected-count-text: root.dl-selected-count-text;
+            showing-count-text: root.dl-showing-count-text;
+            show-selected-only: root.dl-show-selected-only;
+            sort-asc: root.dl-sort-asc;
+            focused-index: root.dl-focused-index;
+            start-disabled-reason: root.dl-start-disabled-reason;
+            close() => { root.dl-toggle(); }
+            confirm-cancel-and-close() => { root.dl-confirm-cancel-and-close(); }
+            dismiss-close-confirm() => { root.dl-dismiss-close-confirm(); }
+            select-watchlist(w) => { root.dl-select-watchlist(w); }
+            interval-picked(i) => { root.dl-interval(i); }
+            toggle-symbol(s) => { root.dl-toggle-symbol(s); }
+            select-all() => { root.dl-select-all(); }
+            clear-all() => { root.dl-clear-all(); }
+            select-filtered() => { root.dl-select-filtered(); }
+            toggle-show-selected-only() => { root.dl-toggle-show-selected-only(); }
+            toggle-sort-alpha() => { root.dl-toggle-sort-alpha(); }
+            focus-move(d) => { root.dl-focus-move(d); }
+            toggle-focused() => { root.dl-toggle-focused(); }
+            filter-changed(t) => { root.dl-filter-changed(t); }
+            editor-focus-changed(v) => { root.dl-text-focused = v; }
+            open-cal(which) => { root.dl-open-cal(which); }
+            close-cal() => { root.dl-close-cal(); }
+            cal-prev-year() => { root.dl-cal-prev-year(); }
+            cal-prev() => { root.dl-cal-prev(); }
+            cal-next() => { root.dl-cal-next(); }
+            cal-next-year() => { root.dl-cal-next-year(); }
+            pick-day(d) => { root.dl-pick-day(d); }
+            quick(c) => { root.dl-quick(c); }
+            download() => { root.dl-download(); }
+            pause() => { root.dl-pause(); }
+            resume() => { root.dl-resume(); }
+            verify() => { root.dl-verify(); }
+            set-download-mode(m) => { root.dl-mode(m); }
+            set-stock-mode(s) => { root.dl-stock-mode-picked(s); }
+            symbol-action(s) => { root.dl-symbol-action(s); }
+            coverage() => { root.dl-coverage(); }
+            cancel() => { root.dl-cancel(); }
+            retry() => { root.dl-retry(); }
+            view-coverage() => { root.dl-view-coverage(); }
+            error-details() => { root.dl-error-details(); }
+            log-toggle() => { root.dl-log-toggle(); }
+            request-clear-log() => { root.dl-request-clear-log(); }
+            confirm-clear-log() => { root.dl-confirm-clear-log(); }
+            cancel-clear-log() => { root.dl-cancel-clear-log(); }
+            log-clear() => { root.dl-log-clear(); }
         }
     }
 
@@ -5450,6 +5939,18 @@ export component MarketScreen inherits Rectangle {
                             Text {
                                 text: "Broker limit: " + (root.recovery-health.fyers-lookback-label != "" ? root.recovery-health.fyers-lookback-label : "366d (chunk <= 60d / 99d max)");
                                 color: VayrenPalette.muted;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "EC2 collector: " + (root.recovery-health.ec2-collector-state != "" ? root.recovery-health.ec2-collector-state : "Not polled yet") + " · Stocks: " + root.recovery-health.collection-stocks;
+                                color: root.recovery-health.ec2-collector-state == "HEALTHY" ? VayrenPalette.pos : VayrenPalette.amber;
+                                font-size: VayrenDesign.fs-label;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.recovery-health.api-day-limit > 0 ? "API today: " + root.recovery-health.api-day-used + " / " + root.recovery-health.api-day-limit + " (remaining " + root.recovery-health.api-remaining + ")" + (root.recovery-health.next-retry-seconds > 0 ? " · next retry " + root.recovery-health.next-retry-seconds + "s" : "") : "API today: not reported by EC2 yet";
+                                color: root.recovery-health.api-day-limit > 0 && root.recovery-health.api-remaining == 0 ? VayrenPalette.neg : VayrenPalette.text;
                                 font-size: VayrenDesign.fs-label;
                                 overflow: elide;
                             }

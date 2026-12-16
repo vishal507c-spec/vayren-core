@@ -955,7 +955,23 @@ class EC2CandleBufferService:
                 lowered = last_err.lower()
                 if any(
                     tok in lowered
-                    for tok in ("401", "403", "422", "auth", "token", "invalid", "unsupported")
+                    for tok in (
+                        "401",
+                        "403",
+                        "422",
+                        "auth",
+                        "token",
+                        "invalid",
+                        "unsupported",
+                        # Venue rate limiting / budget shedding must stop the
+                        # cycle at once: retrying every symbol would only
+                        # re-breach the FYERS minute window (15 Dec failure).
+                        "429",
+                        "rate limit",
+                        "circuit open",
+                        "too many requests",
+                        "budget shed",
+                    )
                 ):
                     return [], attempts, last_err
             if attempt < budget and retry_delay_s > 0.0:
@@ -1212,6 +1228,15 @@ class EC2CandleBufferService:
                     "conflict_count": conflict_count,
                     "error": sym_err,
                 }
+            # Venue rate limiting stops this cycle immediately: continuing to
+            # the next symbol would only re-hit the same 429/circuit wall
+            # hundreds of times (the 15 Dec 08:40 subscription-blast failure).
+            # Remaining symbols keep their gaps and retry next cycle.
+            if sym_err and any(
+                tok in sym_err.lower()
+                for tok in ("429", "rate limit", "circuit open", "too many requests", "budget shed")
+            ):
+                break
 
         if quarantined_this_cycle:
             append_quarantine_records(self._quarantine_path, quarantined_this_cycle)
@@ -1305,7 +1330,7 @@ class EC2CandleBufferService:
                 placeholders = ",".join("?" for _ in target_syms)
                 query += f"AND symbol IN ({placeholders}) "
                 params.extend(target_syms)
-            query += "ORDER BY symbol ASC, candle_time ASC LIMIT ?"
+            query += "ORDER BY candle_time ASC, symbol ASC LIMIT ?"
             params.append(max_rows + 1)
             fetched = con.execute(query, params).fetchall()
         finally:
