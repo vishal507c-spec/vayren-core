@@ -733,8 +733,9 @@ fn market_indicator_toolbar_buttons_queue_wires() {
     let mut got: Vec<String> = Vec::new();
     let mut eye: Option<(f32, f32)> = None;
     let mut tested: Vec<(i32, i32)> = Vec::new();
+    // Skip the 40px left tools rail so scan-clicks never toggle DownloadDock over the plot.
     for y in (0..(h as i32)).step_by(3) {
-        for x in (0..(w as i32)).step_by(3) {
+        for x in (48..(w as i32)).step_by(3) {
             let i = ((y as u32 * w + x as u32) * 3) as usize;
             let px = [out[i], out[i + 1], out[i + 2]];
             let is_accent = (px[0] as i16 - 0x00).abs() <= 24
