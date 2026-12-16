@@ -40,6 +40,7 @@ from app.services.ec2_candle_buffer_service import (
     FYERS_15M_MAX_LOOKBACK_DAYS,
     atomic_write_json,
 )
+from app.services.live_universe_authority import resolve_live_universe
 from data.candle_policy import VENUE_TZ
 from data.candle_store import (
     detect_symbol_ambiguity,
@@ -119,6 +120,45 @@ def _count_local_quarantine(path: Path) -> int:
     with contextlib.suppress(OSError):
         return sum(1 for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip())
     return 0
+
+
+def _count_quarantine_split(path: Path, now_dt: datetime, within_days: int) -> tuple[int, int]:
+    """Split quarantine records into (recent, historical) by ``recorded_at``.
+
+    Recent records (inside the checked window) are active evidence and can
+    drive alerts/ERROR. Historical records stay visible as a count but must
+    not pin a currently-healthy system in ERROR forever. Unparseable lines
+    count as recent (never silently dropped).
+    """
+    if not path.is_file():
+        return 0, 0
+    cutoff = now_dt - timedelta(days=max(1, int(within_days)))
+    recent = 0
+    historical = 0
+    with contextlib.suppress(OSError):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for ln in lines:
+            if not ln.strip():
+                continue
+            stamp = ""
+            with contextlib.suppress(ValueError):
+                rec = json.loads(ln)
+                if isinstance(rec, dict):
+                    stamp = str(rec.get("recorded_at") or "")
+            if not stamp:
+                recent += 1
+                continue
+            with contextlib.suppress(ValueError):
+                rec_dt = datetime.fromisoformat(stamp[:19])
+                if rec_dt.tzinfo is not None:
+                    rec_dt = rec_dt.replace(tzinfo=None)
+                if rec_dt >= cutoff:
+                    recent += 1
+                else:
+                    historical += 1
+                continue
+            recent += 1
+    return recent, historical
 
 
 class CandleDataHealthService:
@@ -296,12 +336,30 @@ class CandleDataHealthService:
         if symbols is not None:
             targets = tuple(sorted({str(s).strip().upper() for s in symbols if str(s).strip()}))
             sel_source = "explicit"
-        elif sel is not None and sel.symbols:
-            targets = sel.symbols
-            sel_source = "persisted"
         else:
-            targets = load_preview_strategy_symbols(self._dir)
-            sel_source = "strategy_preview" if targets else "none"
+            # Single source of truth = authoritative EC2 LIVE strategy
+            # universe (never the legacy collector-selection file, never a
+            # hardcoded list). The persisted 3162-symbol selection poisoned
+            # this panel for a day (Dec-16): it scanned thousands of stale
+            # DBs and reported non-LIVE corruption as LIVE health.
+            live_targets: tuple[str, ...] = ()
+            with contextlib.suppress(Exception):
+                resolution = resolve_live_universe(self._dir)
+                if resolution.ok and resolution.symbols:
+                    live_targets = tuple(
+                        sorted(
+                            {str(s).strip().upper() for s in resolution.symbols if str(s).strip()}
+                        )
+                    )
+            if live_targets:
+                targets = live_targets
+                sel_source = "live_universe"
+            elif sel is not None and sel.symbols:
+                targets = sel.symbols
+                sel_source = "persisted"
+            else:
+                targets = load_preview_strategy_symbols(self._dir)
+                sel_source = "strategy_preview" if targets else "none"
 
         iv_cache = self._load_interval_cache()
         iv_cache_dirty = False
@@ -530,15 +588,19 @@ class CandleDataHealthService:
                 "next_action": "Verify official exchange circular in settings; gaps never hidden.",
             }
 
-        quarantine_cnt = int(c_stat.get("quarantined_count") or 0) + _count_local_quarantine(
-            collector_quarantine_path(self._dir)
+        q_recent_local, quarantine_historical_cnt = _count_quarantine_split(
+            collector_quarantine_path(self._dir), now_dt, self._checked_days
         )
+        quarantine_cnt = int(c_stat.get("quarantined_count") or 0) + q_recent_local
         if quarantine_cnt >= self._reject_warn_threshold:
             pc_desired_alerts["REPEATED_REJECTS:GLOBAL"] = {
                 "code": "REPEATED_REJECTS",
                 "severity": "WARNING",
                 "symbol": "",
-                "evidence": f"{quarantine_cnt} rejected/quarantined 15m bars recorded",
+                "evidence": (
+                    f"{quarantine_cnt} recent rejected/quarantined 15m bars "
+                    f"(+{quarantine_historical_cnt} historical, aged out of checked window)"
+                ),
                 "next_action": "Review quarantine JSONL for malformed timestamps or OHLCV bounds.",
             }
 
@@ -748,8 +810,11 @@ class CandleDataHealthService:
             "overall_state": overall_state,
             "overall_tone": overall_tone,
             "zero_gaps_verified": zero_gaps_verified,
-            "collector_selection_active": sel is not None and bool(sel.symbols),
+            "collector_selection_active": bool(targets)
+            and sel_source in ("live_universe", "persisted"),
             "selection_source": sel_source,
+            "quarantine_recent_count": quarantine_cnt,
+            "quarantine_historical_count": quarantine_historical_cnt,
             "collector_status": str(ec2.get("state") or ("IDLE" if not targets else overall_state)),
             "ws_status": ws_status,
             "last_tick_at": last_tick_at,
@@ -760,7 +825,8 @@ class CandleDataHealthService:
             "scanned_db_count": len(targets),
             "selected_count": len(targets),
             "selected_summary": (
-                f"{len(targets)} selected ({'ACTIVE' if sel and sel.symbols else 'PREVIEW'})"
+                f"{len(targets)} selected "
+                f"({'ACTIVE' if sel_source in ('live_universe', 'persisted') else 'PREVIEW'})"
             ),
             "checked_from": checked_from_str,
             "checked_to": checked_to_str,

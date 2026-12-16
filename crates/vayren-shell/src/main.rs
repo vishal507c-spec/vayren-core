@@ -5237,6 +5237,60 @@ fn apply_health_payload_ui(
     } else {
         0
     });
+    // Exact worker failure reason (Dec-16 fix): current status_reason wins,
+    // persisted last_error_reason explains a restored STOPPED/"old ERROR".
+    // 429 governor cooldown is shown as a live countdown value, never hidden.
+    let worker_reason_cur = payload
+        .get("trading_worker_status_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let worker_reason_last = payload
+        .get("trading_worker_last_error_reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let worker_reason_last_at = payload
+        .get("trading_worker_last_error_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let cooldown_s = payload
+        .get("api_usage")
+        .and_then(|u| u.get("cooldown_remaining_s"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let mut worker_reason = String::new();
+    if worker_status == "ERROR" {
+        let base = if !worker_reason_cur.is_empty() {
+            worker_reason_cur
+        } else {
+            worker_reason_last
+        };
+        if !base.is_empty() {
+            worker_reason = format!("✕ {}", base);
+        }
+    } else if !worker_reason_last.is_empty() && worker_status == "STOPPED" {
+        let day = if worker_reason_last_at.len() >= 10 {
+            &worker_reason_last_at[..10]
+        } else {
+            worker_reason_last_at
+        };
+        worker_reason = if day.is_empty() {
+            format!("Last failure: {}", worker_reason_last)
+        } else {
+            format!("Last failure {}: {}", day, worker_reason_last)
+        };
+    }
+    if cooldown_s > 0.5 {
+        let cd = format!(" · API 429 cooldown {}s", cooldown_s.ceil() as u64);
+        worker_reason.push_str(&cd);
+    }
+    if worker_reason.chars().count() > 160 {
+        worker_reason = worker_reason.chars().take(159).collect();
+        worker_reason.push('…');
+    }
+    ui.set_worker_reason(slint::SharedString::from(worker_reason));
 
     if let Some(sc) = payload.get("server_code").and_then(|v| v.as_object()) {
         let sc_status = sc
@@ -5273,6 +5327,7 @@ fn apply_remote_link_header_ui(
             ui.set_server_status_tone(3);
             ui.set_worker_status(slint::SharedString::from("UNKNOWN"));
             ui.set_worker_status_tone(0);
+            ui.set_worker_reason(slint::SharedString::from(""));
             ui.set_server_code_status(slint::SharedString::from("SERVER CODE: UNKNOWN"));
             state.server_code_status = "SERVER CODE: UNKNOWN".to_string();
         }
@@ -5290,6 +5345,7 @@ fn apply_remote_link_header_ui(
             if state.snapshot_time.trim().is_empty() {
                 ui.set_worker_status(slint::SharedString::from("UNKNOWN"));
                 ui.set_worker_status_tone(0);
+                ui.set_worker_reason(slint::SharedString::from(""));
             } else if ui.get_worker_status().as_str() == "RUNNING" {
                 ui.set_worker_status(slint::SharedString::from("RUNNING (STALE)"));
                 ui.set_worker_status_tone(2);

@@ -199,6 +199,7 @@ export component BrokerConnectionWorkspace inherits Rectangle {
     in property <int> server-status-tone: 0;
     in property <string> worker-status: "UNKNOWN";
     in property <int> worker-status-tone: 0;
+    in property <string> worker-reason: "";
     in property <string> server-code-status: "SERVER CODE: UNKNOWN";
     in property <string> server-metrics: "RAM: — · Disk: — · Up: —";
     in property <string> server-host-label: "";
@@ -600,6 +601,16 @@ export component BrokerConnectionWorkspace inherits Rectangle {
                             vertical-alignment: center;
                             overflow: elide;
                         }
+                    }
+                    // Worker exact failure reason (persisted status_reason /
+                    // last_error_reason from the EC2 health payload).
+                    if root.worker-reason != "": Text {
+                        text: root.worker-reason;
+                        color: root.worker-status-tone == 3 ? VayrenPalette.neg
+                            : root.worker-status-tone == 2 ? VayrenPalette.amber
+                            : VayrenPalette.muted;
+                        font-size: VayrenDesign.fs-label;
+                        overflow: elide;
                     }
                     // Server Code Status Row (click to re-verify SHAs)
                     Rectangle {

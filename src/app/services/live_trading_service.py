@@ -629,6 +629,13 @@ class LiveTradingService:
         self._signals_blocked: int = 0
         self._status = "STOPPED"
         self._status_reason = ""
+        # Durable last-failure memory: the exact reason/timestamp of the
+        # most recent ERROR, kept separate from the current _status_reason
+        # so a restored STOPPED service still tells the operator WHY the
+        # last run failed (Dec-16: reason existed only in RAM and the
+        # health surface could not show it).
+        self._last_error_reason = ""
+        self._last_error_at = ""
         # Desired state is durable operator intent; observed status is what
         # this process is actually doing. They are persisted separately so a
         # gateway restart can never silently turn an interrupted LIVE run into
@@ -3795,6 +3802,8 @@ class LiveTradingService:
             "worker_alive": bool(self._worker_started and self._timer.is_running),
             "recovery": self.recovery_status(),
             "status_reason": self._status_reason,
+            "last_error_reason": self._last_error_reason,
+            "last_error_at": self._last_error_at,
             "as_of": now_iso,
             "websocket": {
                 "status": ws_status,
@@ -6088,6 +6097,12 @@ class LiveTradingService:
         else:
             self._status = "STOPPED"
 
+        # Historical failure memory survives restore even though the live
+        # status above is normalized to STOPPED/HALTED: old ERROR (what
+        # happened last time) stays distinguishable from current state.
+        self._last_error_reason = str(data.get("last_error_reason") or "")
+        self._last_error_at = str(data.get("last_error_at") or "")
+
         # Desired state is the durable operator intent. Legacy files have no
         # desired_state: a persisted RUNNING/STARTING status is read as an
         # interrupted run, never as a clean STOP.
@@ -6286,6 +6301,16 @@ class LiveTradingService:
         }
         data["desired_state"] = self._desired_state_dict()
         data["recovery"] = self.recovery_status()
+        data["status_reason"] = self._status_reason
+        if (
+            self._status == "ERROR"
+            and self._status_reason
+            and self._status_reason != self._last_error_reason
+        ):
+            self._last_error_reason = self._status_reason
+            self._last_error_at = _utcnow_iso()
+        data["last_error_reason"] = self._last_error_reason
+        data["last_error_at"] = self._last_error_at
         if self._last_reconciliation:
             data["reconciliation"] = dict(self._last_reconciliation)
             data["reconciled_positions"] = list(self._last_reconciled_positions)

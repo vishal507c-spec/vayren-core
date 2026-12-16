@@ -323,6 +323,8 @@ def test_headless_universal_source_separation_and_live_strategy_changes(tmp_path
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=str(root),
         env={**dict(os.environ), "PYTHONPATH": str(root / "src")},
     )

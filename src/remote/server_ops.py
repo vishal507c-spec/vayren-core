@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import tarfile
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -188,6 +189,25 @@ def _get_service_status(service_name: str = "vayren-remote") -> dict[str, Any]:
         return {"name": service_name, "active": False, "status": f"UNKNOWN: {exc}", "main_pid": 0}
 
 
+def _existing_api_usage_summary(data_dir: str) -> dict[str, Any]:
+    """Persisted governor counters for the selected broker (no venue calls).
+
+    Used by health payloads to show 429 cooldown countdown honestly.
+    Returns an empty dict when no shared manager/broker is available.
+    """
+    try:
+        manager = _existing_shared_broker_manager(data_dir)
+        if manager is None:
+            return {}
+        fn = getattr(manager, "api_usage_summary", None)
+        if not callable(fn):
+            return {}
+        summary = fn("fyers")
+        return dict(summary) if isinstance(summary, Mapping) else {}
+    except Exception:  # noqa: BLE001 - health surface must never fail on this
+        return {}
+
+
 def _existing_shared_broker_manager(data_dir: str) -> Any | None:
     """Return an already-initialized shared BrokerManager without spawning workers."""
     try:
@@ -228,6 +248,18 @@ def _get_worker_runtime_status(data_dir: str, strategy_dir: str) -> dict[str, An
             "broker_status": broker_status,
             "start_blockers": start_blockers,
             "uptime_seconds": snap.get("elapsed_seconds", 0),
+            # Exact current/past failure reasons (Dec-16 fix): previously
+            # dropped here, so the UI could only ever show a bare ERROR.
+            "desired_status": str(snap.get("desired_status", "") or ""),
+            "status_reason": str(snap.get("status_reason", "") or ""),
+            "last_error_reason": str(snap.get("last_error_reason", "") or ""),
+            "last_error_at": str(snap.get("last_error_at", "") or ""),
+            "worker_started": bool(snap.get("worker_started", False)),
+            "recovery_phase": str(
+                ((snap.get("recovery") or {}).get("phase") or "")
+                if isinstance(snap.get("recovery"), dict)
+                else ""
+            ),
         }
     except Exception as exc:
         return {
@@ -288,6 +320,13 @@ def op_health_check(data_dir: str, strategy_dir: str) -> dict[str, Any]:
         "gateway_instance_id": PROCESS_INSTANCE_ID,
         "trading_worker_status": worker_info.get("worker_status", "STOPPED"),
         "trading_worker_running": worker_info.get("running", False),
+        "trading_worker_desired_status": worker_info.get("desired_status", ""),
+        "trading_worker_status_reason": worker_info.get("status_reason", ""),
+        "trading_worker_last_error_reason": worker_info.get("last_error_reason", ""),
+        "trading_worker_last_error_at": worker_info.get("last_error_at", ""),
+        "trading_worker_start_blockers": worker_info.get("start_blockers", []),
+        "trading_worker_recovery_phase": worker_info.get("recovery_phase", ""),
+        "api_usage": _existing_api_usage_summary(data_dir),
         "selected_broker": broker_selection,
         "broker_live_status": worker_info.get("broker_status", "UNKNOWN") or "UNKNOWN",
         "uptime": uptime_str,

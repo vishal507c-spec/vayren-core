@@ -425,6 +425,8 @@ class EC2CandleBufferService:
         self._ws_status = "IDLE"
         self._ws_bars_inserted = 0
         self._ws_ticks_seen = 0
+        self._ws_ingest_skipped_unverified = 0
+        self._ws_ingest_quarantined = 0
         self._quarantined_total = 0
         self._quarantine_samples: list[dict[str, Any]] = []
         self._ensure_db()
@@ -682,12 +684,23 @@ class EC2CandleBufferService:
             self._min_free_disk + 64 * 1024 * 1024
         )
         if over_soft:
+            # Retention honoured: only ACKed rows older than the retention
+            # window are pruned (recently-acked rows stay auditable for the
+            # configured hours); unacked rows are NEVER deleted here.
+            cutoff = (now_ist - timedelta(hours=self._ack_retention_hours)).isoformat()
             con = self._connect()
             try:
                 with con:
-                    pruned_acked = con.execute(
-                        "DELETE FROM candle_buffer WHERE ack_at IS NOT NULL"
-                    ).rowcount
+                    if self._ack_retention_hours <= 0:
+                        # Explicit zero retention: prune every ACKed row now.
+                        pruned_acked = con.execute(
+                            "DELETE FROM candle_buffer WHERE ack_at IS NOT NULL"
+                        ).rowcount
+                    else:
+                        pruned_acked = con.execute(
+                            "DELETE FROM candle_buffer WHERE ack_at IS NOT NULL AND ack_at < ?",
+                            (cutoff,),
+                        ).rowcount
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             finally:
                 con.close()
@@ -841,6 +854,7 @@ class EC2CandleBufferService:
         norm_sym = normalize_store_symbol(symbol)
         now_naive = _to_naive_ist_dt(now_ist)
         if provisional or volume_unverified:
+            self._ws_ingest_skipped_unverified += len(rows)
             return {
                 "ok": True,
                 "symbol": norm_sym,
@@ -857,6 +871,7 @@ class EC2CandleBufferService:
         if batch.quarantined:
             append_quarantine_records(self._quarantine_path, batch.quarantined)
             self._quarantined_total += len(batch.quarantined)
+            self._ws_ingest_quarantined += len(batch.quarantined)
         if not batch.valid_rows:
             return {
                 "ok": True,
@@ -981,6 +996,8 @@ class EC2CandleBufferService:
             "last_ws_bar_at": self._last_ws_bar_at,
             "ws_bars_inserted": self._ws_bars_inserted,
             "ws_ticks_seen": self._ws_ticks_seen,
+            "ws_ingest_skipped_unverified": self._ws_ingest_skipped_unverified,
+            "ws_ingest_quarantined": self._ws_ingest_quarantined,
             "single_collector_owner": True,
             "server_sha": os.environ.get("VAYREN_SERVER_SHA", ""),
             **guard,
@@ -1653,6 +1670,161 @@ class EC2CandleBufferService:
         result["last_ack_at"] = last_ack_at
         atomic_write_json(self._status_path, result)
         return result
+
+    def _symbol_gap_snapshot(
+        self, sym: str, *, now_naive: datetime, lookback_days: int
+    ) -> dict[str, Any]:
+        """Calendar/buffer gap math for one symbol. Pure reads — no fetches."""
+        scan_from_day = now_naive.date() - timedelta(days=max(0, int(lookback_days)))
+        fyers_floor_day = now_naive.date() - timedelta(days=FYERS_15M_MAX_LOOKBACK_DAYS - 1)
+        scan_to_day = now_naive.date()
+        con_ro = self._connect(readonly=True)
+        try:
+            stored = {
+                str(r[0])
+                for r in con_ro.execute(
+                    "SELECT candle_time FROM candle_buffer WHERE symbol = ? AND candle_time >= ?",
+                    (sym, f"{scan_from_day.isoformat()} 00:00:00"),
+                ).fetchall()
+            }
+        finally:
+            con_ro.close()
+        missing: list[str] = []
+        recoverable: list[str] = []
+        unrecoverable: list[str] = []
+        uncertain: list[str] = []
+        cur_day = scan_from_day
+        while cur_day <= scan_to_day:
+            sp_status, _ = special_session_status(cur_day)
+            if sp_status == "UNVERIFIED":
+                uncertain.append(cur_day.isoformat())
+                cur_day += timedelta(days=1)
+                continue
+            if is_nse_trading_day(cur_day):
+                slots, _is_sp = expected_closed_15m_slots_for_day(
+                    cur_day,
+                    now_ist=now_naive,
+                    security_category=self._security_category,
+                )
+                for slot in slots:
+                    if slot not in stored:
+                        missing.append(slot)
+                        if cur_day >= fyers_floor_day:
+                            recoverable.append(slot)
+                        else:
+                            unrecoverable.append(slot)
+            cur_day += timedelta(days=1)
+        return {
+            "missing": missing,
+            "recoverable": recoverable,
+            "unrecoverable": unrecoverable,
+            "uncertain_days": uncertain,
+        }
+
+    def audit_backlog(self, *, now_ist: datetime | None = None) -> dict[str, Any]:
+        """Read-only LIVE vs non-LIVE backlog audit. Never ACKs/deletes.
+
+        Splits unacked buffer rows by whether the symbol belongs to the
+        current authoritative LIVE subscription, so legacy non-LIVE bulk
+        (e.g. the Dec-8 1753-symbol era) is visible separately from real
+        LIVE pending data. No broker calls are made.
+        """
+        now_naive = _to_naive_ist_dt(now_ist)
+        live_syms = tuple(self.get_subscription().symbols or ())
+        live_set = {normalize_store_symbol(s) for s in live_syms}
+        con_ro = self._connect(readonly=True)
+        try:
+            rows = con_ro.execute(
+                "SELECT symbol, substr(candle_time,1,10) AS d, COUNT(*), "
+                "SUM(CASE WHEN ack_at IS NULL THEN 1 ELSE 0 END) "
+                "FROM candle_buffer GROUP BY symbol, d"
+            ).fetchall()
+            distinct_syms = con_ro.execute(
+                "SELECT COUNT(DISTINCT symbol) FROM candle_buffer"
+            ).fetchone()[0]
+            max_candle = con_ro.execute("SELECT MAX(candle_time) FROM candle_buffer").fetchone()[0]
+        finally:
+            con_ro.close()
+        live_unacked = 0
+        nonlive_unacked = 0
+        live_acked = 0
+        nonlive_acked = 0
+        per_day: dict[str, dict[str, int]] = {}
+        oldest_live = ""
+        oldest_nonlive = ""
+        for sym_r, day_r, total_r, unacked_r in rows:
+            sym_s = str(sym_r)
+            day_s = str(day_r)
+            tot = int(total_r or 0)
+            una = int(unacked_r or 0)
+            ack = tot - una
+            bucket = per_day.setdefault(day_s, {"total": 0, "unacked": 0, "acked": 0})
+            bucket["total"] += tot
+            bucket["unacked"] += una
+            bucket["acked"] += ack
+            if normalize_store_symbol(sym_s) in live_set:
+                live_unacked += una
+                live_acked += ack
+                if una > 0 and (not oldest_live or day_s < oldest_live):
+                    oldest_live = day_s
+            else:
+                nonlive_unacked += una
+                nonlive_acked += ack
+                if una > 0 and (not oldest_nonlive or day_s < oldest_nonlive):
+                    oldest_nonlive = day_s
+        return {
+            "generated_at": now_naive.isoformat(),
+            "live_symbols": list(live_syms),
+            "live_symbol_count": len(live_syms),
+            "distinct_symbols_in_buffer": int(distinct_syms or 0),
+            "latest_buffered_candle": str(max_candle or ""),
+            "live_unacked_rows": live_unacked,
+            "live_acked_rows": live_acked,
+            "nonlive_unacked_rows": nonlive_unacked,
+            "nonlive_acked_rows": nonlive_acked,
+            "oldest_live_unacked_day": oldest_live,
+            "oldest_nonlive_unacked_day": oldest_nonlive,
+            "per_day": {k: per_day[k] for k in sorted(per_day)},
+            "note": "audit only — no ACK, delete or prune performed",
+        }
+
+    def build_recovery_plan(
+        self, *, now_ist: datetime | None = None, lookback_days: int = 7
+    ) -> dict[str, Any]:
+        """Dry-run recovery plan for subscribed symbols. Fetches nothing.
+
+        Computes exactly which closed-15m slots are missing per LIVE symbol
+        and which fetch ranges a real recovery cycle would request, so an
+        operator can verify scope before any broker call is spent.
+        """
+        now_naive = _to_naive_ist_dt(now_ist)
+        sub = self.get_subscription()
+        symbols_out: dict[str, Any] = {}
+        total_missing = 0
+        total_recoverable = 0
+        for sym in sub.symbols:
+            gap = self._symbol_gap_snapshot(sym, now_naive=now_naive, lookback_days=lookback_days)
+            ranges = _coalesce_missing_slots(gap["recoverable"])
+            total_missing += len(gap["missing"])
+            total_recoverable += len(gap["recoverable"])
+            symbols_out[sym] = {
+                "missing_count": len(gap["missing"]),
+                "recoverable_count": len(gap["recoverable"]),
+                "potentially_unrecoverable_count": len(gap["unrecoverable"]),
+                "first_missing": gap["missing"][0] if gap["missing"] else "",
+                "last_missing": gap["missing"][-1] if gap["missing"] else "",
+                "uncertain_days": gap["uncertain_days"],
+                "fetch_ranges": [{"start": str(a), "end": str(b)} for a, b in ranges],
+            }
+        return {
+            "generated_at": now_naive.isoformat(),
+            "lookback_days": int(lookback_days),
+            "symbol_count": len(sub.symbols),
+            "total_missing": total_missing,
+            "total_recoverable": total_recoverable,
+            "symbols": symbols_out,
+            "note": "dry-run only — no broker fetch performed",
+        }
 
     def pull_candles(
         self,

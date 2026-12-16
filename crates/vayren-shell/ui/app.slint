@@ -405,6 +405,7 @@ export component AppWindow inherits Window {
     in-out property <int> server-status-tone: 0;
     in-out property <string> worker-status: "UNKNOWN";
     in-out property <int> worker-status-tone: 0;
+    in-out property <string> worker-reason: "";
     in-out property <string> server-code-status: "SERVER CODE: UNKNOWN";
     in-out property <string> server-metrics: "RAM: — · Disk: — · Up: —";
     in-out property <string> server-host-label: "";
@@ -1287,6 +1288,7 @@ export component AppWindow inherits Window {
                     server-status-tone: root.server-status-tone;
                     worker-status: root.worker-status;
                     worker-status-tone: root.worker-status-tone;
+                    worker-reason: root.worker-reason;
                     server-metrics: root.server-metrics;
                     server-host-label: root.server-host-label;
                     server-op-feedback: root.server-op-feedback;

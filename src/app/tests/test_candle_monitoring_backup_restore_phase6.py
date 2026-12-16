@@ -698,7 +698,9 @@ def test_preview_strategy_universe_and_interval_cache_invalidation(
     monkeypatch.setattr(mod, "inspect_store_interval", counted_inspect)
     hsvc = CandleDataHealthService(pc_dir)
     s1 = hsvc.build_health_snapshot(now_ist=now_dt, ec2_status={}, broker_connected=True)
-    assert s1["selection_source"] == "strategy_preview"
+    # Dec-16 fix: authoritative LIVE universe is the health source of truth
+    # (previously the preview loader shadowed it with the same symbols).
+    assert s1["selection_source"] == "live_universe"
     assert s1["selected_count"] == 2
     assert calls == ["SBIN.db", "ZEEL.db"]
 

@@ -14,7 +14,7 @@ import contextlib
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -135,6 +135,22 @@ class HeadlessGateway(BackendGateway):
         self._ec2_ws_engine: Any | None = None
         self._ec2_ws_was_connected: bool = False
         self._daily_tick_last: float = 0.0
+        # Lightweight per-stage WS collection diagnostics (Dec-16 lesson: a
+        # silent contract mismatch dropped every tick with no trace). Counts
+        # are process-lifetime and surfaced via candle_buffer status.
+        self._ec2_ws_diag: dict[str, int] = {
+            "polled": 0,
+            "submitted": 0,
+            "accepted": 0,
+            "formation_rejected": 0,
+            "dropped_no_symbol": 0,
+            "dropped_no_price": 0,
+            "bars_emitted": 0,
+            "bars_inserted": 0,
+            "bars_quarantined": 0,
+            "bars_skipped_unverified": 0,
+        }
+        self._ec2_ws_last_alarm_mono: float = 0.0
 
     def daily_startup_tick(self) -> dict[str, Any]:
         """Claim EC2 daily-startup timer requests (throttled, never raises).
@@ -462,11 +478,18 @@ class HeadlessGateway(BackendGateway):
                 sym: str, bar: tuple[str, float, float, float, float, int, bool]
             ) -> None:
                 stamp, op, hi, lo, cl, vol, vol_unverified = bar
-                svc.ingest_closed_15m_bars(
+                self._ec2_ws_diag["bars_emitted"] += 1
+                res = svc.ingest_closed_15m_bars(
                     sym,
                     [(stamp, op, hi, lo, cl, vol)],
                     volume_unverified=bool(vol_unverified),
                 )
+                if isinstance(res, Mapping):
+                    self._ec2_ws_diag["bars_inserted"] += int(res.get("inserted") or 0)
+                    self._ec2_ws_diag["bars_quarantined"] += int(res.get("quarantined") or 0)
+                    self._ec2_ws_diag["bars_skipped_unverified"] += int(
+                        res.get("skipped_unverified") or 0
+                    )
 
             self._ec2_ws_engine = LiveMarketCandleService(
                 Path(self._data_dir) / "candle_buffer" / "ws_engine",
@@ -526,34 +549,90 @@ class HeadlessGateway(BackendGateway):
 
         now_naive = datetime.now(VENUE_TZ).replace(tzinfo=None)
         ticks: list[dict[str, Any]] = []
+        # poll() contract (ALL faces): returns quote DICTS
+        # {symbol, price, timestamp, volume, volume_kind, exchange_timestamp,
+        # raw_ltp_present}. The previous object-attribute conversion dropped
+        # every dict tick silently (Dec-16: ws_ticks_seen stuck at 0 while
+        # the feed decoded fine). Accept Mapping and legacy objects alike,
+        # pass volume_kind/raw_ltp_present through untouched, and count
+        # every drop reason — silent loss must never happen again.
         for q in raw_quotes or ():
-            raw_sym = str(getattr(q, "symbol", "") or "")
+            self._ec2_ws_diag["polled"] += 1
+            is_map = isinstance(q, Mapping)
+            raw_sym = str((q.get("symbol") if is_map else getattr(q, "symbol", "")) or "")
             bare = self._normalize_bare_symbol(raw_sym)
             if not bare:
+                self._ec2_ws_diag["dropped_no_symbol"] += 1
                 continue
-            ts_epoch = getattr(q, "timestamp", None)
-            if ts_epoch is None:
-                ts_epoch = getattr(q, "epoch", None)
-            ts_str = (
-                datetime.fromtimestamp(float(ts_epoch), VENUE_TZ).replace(tzinfo=None).isoformat()
-                if isinstance(ts_epoch, (int, float)) and float(ts_epoch) > 0
-                else now_naive.isoformat()
+            price_raw = (
+                q.get("price", q.get("last_price", q.get("ltp")))
+                if is_map
+                else (
+                    getattr(q, "price", None)
+                    or getattr(q, "last_price", None)
+                    or getattr(q, "ltp", None)
+                )
             )
-            ltp = getattr(q, "last_price", None)
-            if ltp is None:
-                ltp = getattr(q, "ltp", 0.0)
-            ticks.append(
-                {
-                    "symbol": bare,
-                    "price": float(ltp or 0.0),
-                    "timestamp": ts_str,
-                    "volume": getattr(q, "volume", None),
-                }
+            try:
+                price = float(price_raw or 0.0)
+            except (TypeError, ValueError):
+                price = 0.0
+            if not (price > 0.0 and price == price and price not in (float("inf"), float("-inf"))):
+                self._ec2_ws_diag["dropped_no_price"] += 1
+                continue
+            ts_val = (
+                q.get("exchange_timestamp") if is_map else getattr(q, "exchange_timestamp", None)
             )
+            if ts_val is None:
+                ts_val = (
+                    q.get("timestamp")
+                    if is_map
+                    else (getattr(q, "timestamp", None) or getattr(q, "epoch", None))
+                )
+            if isinstance(ts_val, str) and ts_val.strip():
+                ts_str = ts_val.strip()
+            elif (
+                isinstance(ts_val, (int, float))
+                and not isinstance(ts_val, bool)
+                and float(ts_val) > 0
+            ):
+                ts_str = (
+                    datetime.fromtimestamp(float(ts_val), VENUE_TZ).replace(tzinfo=None).isoformat()
+                )
+            else:
+                ts_str = now_naive.isoformat()
+            tick: dict[str, Any] = {
+                "symbol": bare,
+                "price": price,
+                "timestamp": ts_str,
+                "volume": q.get("volume") if is_map else getattr(q, "volume", None),
+            }
+            vkind = q.get("volume_kind") if is_map else getattr(q, "volume_kind", None)
+            if vkind:
+                tick["volume_kind"] = vkind
+            raw_ltp = q.get("raw_ltp_present") if is_map else getattr(q, "raw_ltp_present", None)
+            if raw_ltp is not None:
+                tick["raw_ltp_present"] = bool(raw_ltp)
+            ticks.append(tick)
         if ticks:
-            engine.ingest_ticks(ticks, now_ist=now_naive)
+            self._ec2_ws_diag["submitted"] += len(ticks)
+            ingest_res = engine.ingest_ticks(ticks, now_ist=now_naive)
+            if isinstance(ingest_res, Mapping):
+                self._ec2_ws_diag["accepted"] += int(ingest_res.get("accepted") or 0)
+                self._ec2_ws_diag["formation_rejected"] += int(ingest_res.get("rejected") or 0)
             svc.note_ws_tick(now_ist=now_naive, status="STREAMING", tick_count=len(ticks))
         else:
+            polled_now = self._ec2_ws_diag["polled"]
+            if polled_now > 0 and time.monotonic() - self._ec2_ws_last_alarm_mono >= 60.0:
+                # Anti-silent-drop alarm: feed delivered quotes but the
+                # conversion submitted none of them.
+                self._ec2_ws_last_alarm_mono = time.monotonic()
+                logger.warning(
+                    "ec2 ws collector: polled quotes submitted=0 "
+                    "(dropped_no_symbol=%s dropped_no_price=%s) — poll contract mismatch?",
+                    self._ec2_ws_diag["dropped_no_symbol"],
+                    self._ec2_ws_diag["dropped_no_price"],
+                )
             svc.note_ws_tick(now_ist=now_naive, status="AWAITING_TICKS", tick_count=0)
         engine.flush_closed(now_ist=now_naive)
         return reconnected
@@ -629,6 +708,8 @@ class HeadlessGateway(BackendGateway):
                         summary_fn = getattr(adapter, "api_usage_summary", None)
                         if callable(summary_fn):
                             status["api_usage"] = summary_fn()
+                with contextlib.suppress(Exception):
+                    status["ws_diagnostics"] = dict(self._ec2_ws_diag)
                 return {"ok": True, "status": status}
             if op == "set_subscription":
                 from app.services.live_universe_authority import NON_AUTHORITATIVE_CLIENT_SOURCES
@@ -693,6 +774,19 @@ class HeadlessGateway(BackendGateway):
                 now_dt = datetime.fromisoformat(now_raw) if now_raw else None
                 lookback = int(action.get("lookback_days") or 7)
                 return svc.collect_once(now_ist=now_dt, lookback_days=lookback)
+            if op == "audit_backlog":
+                # Read-only LIVE vs non-LIVE backlog audit. No broker calls,
+                # no ACK/prune — safe to run in production data dirs.
+                now_raw = str(action.get("now_iso") or "").strip()
+                now_dt = datetime.fromisoformat(now_raw) if now_raw else None
+                return {"ok": True, "audit": svc.audit_backlog(now_ist=now_dt)}
+            if op == "recovery_plan":
+                # Dry-run only: computes recoverable ranges, fetches nothing.
+                now_raw = str(action.get("now_iso") or "").strip()
+                now_dt = datetime.fromisoformat(now_raw) if now_raw else None
+                lookback = int(action.get("lookback_days") or 7)
+                plan = svc.build_recovery_plan(now_ist=now_dt, lookback_days=lookback)
+                return {"ok": True, "dry_run": True, "plan": plan}
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": str(exc)}
         return {"ok": False, "error": f"unknown candle_buffer op: {op!r}"}
