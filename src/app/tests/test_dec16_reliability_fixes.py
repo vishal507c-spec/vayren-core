@@ -279,6 +279,30 @@ def test_worker_last_error_persists_across_restore(tmp_path: Path) -> None:
     assert snap["last_error_at"] == restored._last_error_at
 
 
+def test_ws_alarm_only_fires_when_step_drops_quotes(
+    monkeypatch: Any, tmp_path: Path, caplog: Any
+) -> None:
+    """Anti-silent-drop alarm is per-step: an empty poll (market closed)
+    must stay silent; a step that drops every quote must warn once."""
+    import logging
+
+    ec2_data = tmp_path / "ec2_data"
+    _write_universes(ec2_data, ["KEC"])
+    fake_md = _DictMd([[{"symbol": "", "price": 1.0}]])
+    mgr = _FakeMgr(fake_md)
+    monkeypatch.setattr(HeadlessGateway, "_ensure_manager", lambda _self: mgr)
+    gw = HeadlessGateway(str(ec2_data), str(tmp_path / "strats"))
+    try:
+        svc = gw._get_candle_buffer_service()
+        with caplog.at_level(logging.WARNING, logger="remote.gateway"):
+            gw._step_ec2_ws_collector(svc)
+            gw._step_ec2_ws_collector(svc)  # empty poll: no second alarm
+        hits = [r for r in caplog.records if "poll contract mismatch" in r.getMessage()]
+        assert len(hits) == 1
+    finally:
+        gw.close()
+
+
 def test_buffer_audit_and_recovery_plan_are_readonly_dry_runs(tmp_path: Path) -> None:
     def _forbidden_fetch(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("dry-run must never call the broker")

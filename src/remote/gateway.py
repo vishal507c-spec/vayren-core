@@ -548,6 +548,7 @@ class HeadlessGateway(BackendGateway):
             raw_quotes = ()
 
         now_naive = datetime.now(VENUE_TZ).replace(tzinfo=None)
+        polled_before = self._ec2_ws_diag["polled"]
         ticks: list[dict[str, Any]] = []
         # poll() contract (ALL faces): returns quote DICTS
         # {symbol, price, timestamp, volume, volume_kind, exchange_timestamp,
@@ -622,14 +623,16 @@ class HeadlessGateway(BackendGateway):
                 self._ec2_ws_diag["formation_rejected"] += int(ingest_res.get("rejected") or 0)
             svc.note_ws_tick(now_ist=now_naive, status="STREAMING", tick_count=len(ticks))
         else:
-            polled_now = self._ec2_ws_diag["polled"]
-            if polled_now > 0 and time.monotonic() - self._ec2_ws_last_alarm_mono >= 60.0:
-                # Anti-silent-drop alarm: feed delivered quotes but the
-                # conversion submitted none of them.
+            # Anti-silent-drop alarm — PER-STEP delta only: quotes delivered
+            # THIS step but none submitted. An empty poll (market closed)
+            # must stay silent; the cumulative counter would alarm forever.
+            step_polled = self._ec2_ws_diag["polled"] - polled_before
+            if step_polled > 0 and time.monotonic() - self._ec2_ws_last_alarm_mono >= 60.0:
                 self._ec2_ws_last_alarm_mono = time.monotonic()
                 logger.warning(
-                    "ec2 ws collector: polled quotes submitted=0 "
+                    "ec2 ws collector: polled %s quotes this step submitted=0 "
                     "(dropped_no_symbol=%s dropped_no_price=%s) — poll contract mismatch?",
+                    step_polled,
                     self._ec2_ws_diag["dropped_no_symbol"],
                     self._ec2_ws_diag["dropped_no_price"],
                 )
