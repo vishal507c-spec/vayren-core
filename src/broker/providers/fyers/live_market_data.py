@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
 from broker.capabilities import CapabilitySet, Caps, Domain, capability_set
+from broker.market_state import MarketStateStore
 from broker.providers.fyers.socket_close import bounded_close_sdk_socket
 from broker.vocab import BrokerError, ErrorCode
 
@@ -372,6 +373,9 @@ class FyersLiveMarketData:
         self._consumer_idle_exclude_s = 15.0
         self._last_overflow_mono: float | None = None
         self._history_lock = threading.Lock()
+        # Single-writer market state: THIS face is the only writer (its
+        # socket thread calls update); consumers get immutable snapshots.
+        self._market_state = MarketStateStore()
         # Optional ingest-activity callback (event-driven wakeup): invoked
         # after each accepted tick batch is appended. Must be cheap and
         # non-blocking (typically sets an Event); exceptions suppressed.
@@ -567,6 +571,19 @@ class FyersLiveMarketData:
     def set_activity_callback(self, callback: Any) -> None:
         """Register the ingest-activity wakeup (see ``_activity_callback``)."""
         self._activity_callback = callback
+
+    @property
+    def market_state(self) -> MarketStateStore:
+        """The single-writer market state store (consumers: read-only)."""
+        return self._market_state
+
+    def market_snapshot(self, symbol: str) -> Any:
+        """Latest immutable market state for one symbol (read-only)."""
+        return self._market_state.snapshot(symbol)
+
+    def set_tick_size_source(self, tick_size_for: Any) -> None:
+        """Attach instrument metadata so states carry the exchange tick size."""
+        self._market_state.set_tick_size_source(tick_size_for)
 
     def register_consumer(self, consumer_id: str) -> None:
         """Register a delivery cursor starting at the current stream head.
@@ -1000,6 +1017,7 @@ class FyersLiveMarketData:
             return  # stale socket opened after a newer one took ownership
         self._cancel_pending_timers()
         self._state = STATE_CONNECTED
+        self._market_state.set_feed(generation=self._generation, healthy=True)
         self._last_error_reason = ""
         self._connected_at = time.monotonic()
         logger.info("MARKET_WS_CONNECTED broker=FYERS")
@@ -1020,6 +1038,7 @@ class FyersLiveMarketData:
         if _gen is not None and _gen != self._generation:
             return  # stale close from a socket that no longer owns the state
         logger.info("MARKET_WS_CLOSED broker=FYERS args=%s", args)
+        self._market_state.set_feed(generation=self._generation, healthy=False)
         if self._is_closed or self._reconnect_suspended:
             self._connected_at = None
             if not self._is_closed:
@@ -1040,6 +1059,7 @@ class FyersLiveMarketData:
         if _gen is not None and _gen != self._generation:
             return
         self._last_error_reason = str(message)
+        self._market_state.set_feed(generation=self._generation, healthy=False)
         logger.error("MARKET_WS_ERROR broker=FYERS error=%s", message)
         if not self._recovery_pending():
             self._state = STATE_ERROR
@@ -1082,6 +1102,20 @@ class FyersLiveMarketData:
             exch_ts = ev.get("exchange_timestamp")
             if isinstance(exch_ts, (int, float)) and exch_ts > 0:
                 self._last_latency_ms = max(0.0, (time.time() - float(exch_ts)) * 1000.0)
+        # Single-writer market state update (same ingest thread, no locks
+        # beyond the store's short one; ordered stream is untouched below).
+        for ev in normalized_events:
+            ex_ts = ev.get("exchange_timestamp")
+            px = ev.get("price")
+            if not isinstance(px, (int, float)):
+                continue
+            self._market_state.update(
+                str(ev.get("symbol") or ""),
+                float(px),
+                exchange_ts=float(ex_ts) if isinstance(ex_ts, (int, float)) else None,
+                last_trade_ts=str(ev.get("timestamp") or ""),
+                generation=self._generation,
+            )
         overflow_snapshot = 0
         buffer_snapshot = 0
         with self._history_lock:

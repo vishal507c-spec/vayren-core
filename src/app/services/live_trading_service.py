@@ -57,6 +57,7 @@ from risk.sizing import (
     BrokerCapital,
 )
 from strategy import StrategyDefinition, StrategyParameters
+from strategy.instrument_master import TickSizeRegistry, catalog_path
 from strategy.language.compiler import compile_strategy
 from strategy.language.storage import (
     StrategyRecord,
@@ -77,7 +78,7 @@ _ACTIVITY_CAP = 500
 # Market-data pump cadence. 1s let FYERS tick bursts overflow the 50k
 # upstream buffer (MARKET_QUEUE_OVERFLOW). 200ms keeps the fanout drained
 # without touching strategy logic (candles still evaluate on close only).
-_TICK_MS = 200
+_TICK_MS = 100
 #: Bounded START-time order-WebSocket proof (the adapter waits, never retries).
 _LIVE_ORDER_STREAM_VERIFY_TIMEOUT_S = 1.0
 #: A venue mark stays "live" only while ticks keep arriving. The window is
@@ -710,6 +711,16 @@ class LiveTradingService:
         self._elapsed_seconds: int = 0
         self._signals_generated: int = 0
         self._timer = IntervalTimer(_TICK_MS, self.tick)
+        # Exchange tick sizes for every LIVE symbol (single in-memory source;
+        # order dispatch never downloads the symbol master). Loaded from the
+        # existing cached NSE master; a missing/invalid tick blocks new
+        # entries for that symbol with an exact reason (fail-closed).
+        self._tick_registry = TickSizeRegistry(catalog_path(self._data_dir))
+        self._tick_registry.refresh()
+        # Optional shared-memory tick ring (Phase-3 IPC, opt-in via
+        # VAYREN_MARKET_RING=1): fanout mirrors pumped quotes here for the
+        # independent candle-engine process. Default off = no behavior change.
+        self._ring_producer: Any = None
         # Async lifecycle coordination (gateway worker thread + poll thread):
         # _lifecycle_gen increments on EVERY start/stop transition so a
         # STOP racing a START build wins deterministically (the loser sees a
@@ -722,6 +733,29 @@ class LiveTradingService:
         # Latest lifecycle progress (stage/detail) for snapshot readers.
         self._lifecycle_progress: dict[str, Any] = {}
         self._restore_config()
+
+    def _attach_market_ring(self, fanout: MarketDataFanout) -> None:
+        """Mirror fanout quotes into the shared-memory ring when enabled.
+
+        Opt-in (``VAYREN_MARKET_RING=1``) so default production behavior is
+        unchanged; failures degrade to in-process-only distribution with a
+        logged warning — never a trading-path failure.
+        """
+        if os.environ.get("VAYREN_MARKET_RING", "").strip() != "1":
+            return
+        if self._ring_producer is None:
+            try:
+                from broker.market_data_ring import RingProducer
+
+                name = os.environ.get("VAYREN_MARKET_RING_NAME", "").strip() or "vayren_tick_ring"
+                capacity = int(os.environ.get("VAYREN_MARKET_RING_CAPACITY", "65536") or 65536)
+                self._ring_producer = RingProducer(name, capacity=max(1024, capacity))
+            except Exception as exc:  # noqa: BLE001 - brief says degrade, never break trading
+                logging.getLogger(__name__).warning(
+                    "market ring unavailable, in-process only: %s", exc
+                )
+                return
+        fanout.set_ring_producer(self._ring_producer)
 
     def select_symbol(self, symbol: str) -> None:
         """Select a symbol for detailed inspection on the LIVE screen."""
@@ -4354,6 +4388,7 @@ class LiveTradingService:
                     request_id=f"live-{symbol}",
                     order_gate=self._session_order_gate(),
                     checkpoint_saver=lambda cp, sym=symbol: self._save_symbol_checkpoint(sym, cp),
+                    tick_size_for=self._tick_registry.tick_size,
                 )
                 with attempted_lock:
                     attempted_sessions[symbol] = session
@@ -4470,6 +4505,8 @@ class LiveTradingService:
         # from the venue-side deques.
         for fanout in self._market_fanouts:
             with contextlib.suppress(Exception):
+                self._attach_market_ring(fanout)
+                fanout.set_activity_callback(self._timer.wake)
                 fanout.start_background_pump(interval_s=0.1)
 
     def _probe_live_venue(self, venue_id: str) -> dict[str, Any]:
@@ -4553,6 +4590,12 @@ class LiveTradingService:
             "account_id": str(account.get("account_id", "")),
             "funds": dict(funds) if isinstance(funds, dict) else {},
         }
+        # Instrument metadata BEFORE the sessions exist: reload the cached
+        # NSE master (local file only, atomic swap) so today's tick sizes are
+        # current. A missing catalog leaves the registry empty and every new
+        # entry is blocked with an exact reason instead of assuming 0.01.
+        with contextlib.suppress(Exception):
+            self._tick_registry.refresh()
         md_faces: dict[str, Any] = {}
         faces: dict[str, Any] = {}
         try:
@@ -4584,6 +4627,11 @@ class LiveTradingService:
             # venue registration and must survive this run's teardown. A
             # provider closing a direct face would make the next START fail
             # with a permanently closed StaticPlugin adapter.
+            tick_source = getattr(face, "set_tick_size_source", None)
+            if callable(tick_source):
+                # Single-writer market state carries the exchange tick size
+                # (metadata only; never a network call here).
+                tick_source(self._tick_registry.tick_size)
             fanout = MarketDataFanout(face)
             self._market_fanouts.append(fanout)
             specs = [(symbol, (symbol,)) for symbol in grouped_symbols]
@@ -4591,6 +4639,8 @@ class LiveTradingService:
             # Start draining immediately: subscriptions happen during the
             # 22-symbol session build, long before the later backstop pump.
             # Idempotent, so the existing start after build stays harmless.
+            self._attach_market_ring(fanout)
+            fanout.set_activity_callback(self._timer.wake)
             fanout.start_background_pump(interval_s=0.1)
             md_faces.update(batch)
         return md_faces
@@ -5122,6 +5172,8 @@ class LiveTradingService:
             planned_risk = None
             risk_util = None
             signal = "--"
+            meta_gate = "NOT_READY"
+            entry_block_reason = ""
 
             if session is not None:
                 contexts = getattr(session, "_contexts", {})
@@ -5153,6 +5205,18 @@ class LiveTradingService:
                             # position is never mixed with planned prices.
                             if entry_price is None and stop_price is None and pos_qty == 0:
                                 entry_price, stop_price = _planned_short_levels(eng, ref_high)
+                            # MetaGate readiness (v5.3.0): NOT_READY until the
+                            # C4 bar is computed with a real prevDayClose;
+                            # then PASS/FAIL is sticky for the day.
+                            if (
+                                getattr(eng, "prevDayClose", None) is None
+                                or int(getattr(eng, "candleCount", 0) or 0) < 3
+                            ):
+                                meta_gate = "NOT_READY"
+                            elif getattr(eng, "metaLabelPass", False):
+                                meta_gate = "READY_PASS"
+                            else:
+                                meta_gate = "READY_FAIL"
 
             source_stamp = str(getattr(row, "as_of", "") or "") if row is not None else ""
             price_age_s: float | None = None
@@ -5270,6 +5334,45 @@ class LiveTradingService:
                                 break
                 except Exception:
                     pass
+                # v5.3.0 entry-state projection (display only; execution
+                # truth stays in the session): pending broker SL-M, filled,
+                # cancelled, blocked-with-reason, or conditions passed.
+                try:
+                    _today = _ist_session_date()
+                    _slm_pending = any(
+                        getattr(o, "symbol", "") == symbol
+                        and str(getattr(o, "order_type", "")).upper() == "STOP_MARKET"
+                        and str(getattr(o, "side", "")).upper() == "SELL"
+                        and (getattr(o, "session_date", "") or _today) == _today
+                        for o in session.engine.open_orders()
+                    )
+                except Exception:
+                    _slm_pending = False
+                _prot = getattr(session, "_stop_protection", {}).get(symbol) or {}
+                if pos_qty > 0:
+                    if str(_prot.get("state") or "").upper() in (
+                        "SENT",
+                        "ACKNOWLEDGED",
+                        "WORKING",
+                        "UNKNOWN",
+                    ):
+                        sym_order = "SL ACTIVE"
+                elif _slm_pending:
+                    watchlist_status = "SELL SL-M PENDING"
+                    sym_order = "WORKING"
+                else:
+                    _block = (getattr(session, "_last_entry_block", {}) or {}).get(symbol, "")
+                    if not _block and getattr(session, "_rebuild_pending", False):
+                        _block = str(getattr(session, "_entry_block_reason", "") or "")
+                    if _block:
+                        watchlist_status = "ENTRY BLOCKED"
+                        entry_block_reason = str(_block)
+                    elif sym_order == "CANCELLED":
+                        watchlist_status = "ORDER CANCELLED"
+                    elif sym_order == "FILLED":
+                        watchlist_status = "ORDER FILLED"
+                    elif meta_gate == "READY_PASS" and break_low is not None:
+                        watchlist_status = "CONDITIONS PASSED"
                 stop_levels = getattr(session, "_stop_levels", {})
                 if symbol in stop_levels:
                     stop_price = round(float(stop_levels[symbol]), 2)
@@ -5298,6 +5401,8 @@ class LiveTradingService:
                     "position": pos_side,
                     "signal": signal,
                     "order": sym_order,
+                    "meta_gate": meta_gate,
+                    "entry_block_reason": entry_block_reason,
                     "pnl": sym_pnl,
                     "last_update": last_update,
                 }

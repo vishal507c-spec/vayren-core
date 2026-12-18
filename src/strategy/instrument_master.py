@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -44,8 +45,12 @@ SOURCE_KITE = "kite-instruments-nse"
 SOURCE_SEED = "seed"
 
 _CACHE_KIND = "vayren.nse_equity_master"
-_CACHE_VERSION = 1
+#: v2 carries per-symbol tick sizes (v1 caches stay readable: ticks empty).
+_CACHE_VERSION = 2
 _CACHE_NAME = "nse_equity_master.json"
+#: Plausible NSE equity tick-size bounds (paise to rupees).
+MIN_PLAUSIBLE_TICK = 0.0001
+MAX_PLAUSIBLE_TICK = 10.0
 
 #: Valid NSE equity ticker grammar: letters, digits, ``&`` and ``-`` (real
 #: names such as BAJAJ-AUTO use a hyphen).
@@ -136,8 +141,24 @@ def classify_row(row: dict) -> str | None:
     return symbol
 
 
-def parse_instruments_csv(text: str) -> tuple[tuple[str, ...], int]:
-    """Parse the provider CSV into (sorted unique equity symbols, rejected rows).
+def _parse_tick(value: object) -> float | None:
+    """Validated tick size or None (never guesses a default)."""
+    try:
+        tick = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if tick != tick or not (MIN_PLAUSIBLE_TICK <= tick <= MAX_PLAUSIBLE_TICK):
+        return None
+    return tick
+
+
+def parse_instrument_rows(text: str) -> tuple[tuple[str, ...], dict[str, float], int]:
+    """Parse the provider CSV into (symbols, tick sizes, rejected rows).
+
+    Tick sizes come from the provider's own ``tick_size`` column; a row with
+    a missing/invalid tick keeps its symbol but contributes no tick entry
+    (consumers must treat that as "tick size unavailable" and fail closed for
+    new entries instead of assuming 0.01).
 
     Raises InstrumentMasterError when the payload is not the expected shape.
     """
@@ -146,6 +167,7 @@ def parse_instruments_csv(text: str) -> tuple[tuple[str, ...], int]:
     if reader.fieldnames is None or not required.issubset(set(reader.fieldnames)):
         raise InstrumentMasterError("instrument payload missing required columns")
     symbols: set[str] = set()
+    ticks: dict[str, float] = {}
     rejected = 0
     for row in reader:
         symbol = classify_row(row)
@@ -153,11 +175,20 @@ def parse_instruments_csv(text: str) -> tuple[tuple[str, ...], int]:
             rejected += 1
         else:
             symbols.add(symbol)
+            tick = _parse_tick(row.get("tick_size"))
+            if tick is not None:
+                ticks[symbol] = tick
     if len(symbols) < MIN_PLAUSIBLE_EQUITIES:
         raise InstrumentMasterError(
             f"only {len(symbols)} NSE equities parsed; refusing a partial catalog"
         )
-    return tuple(sorted(symbols)), rejected
+    return tuple(sorted(symbols)), ticks, rejected
+
+
+def parse_instruments_csv(text: str) -> tuple[tuple[str, ...], int]:
+    """Parse the provider CSV into (sorted unique equity symbols, rejected rows)."""
+    symbols, _ticks, rejected = parse_instrument_rows(text)
+    return symbols, rejected
 
 
 def fetch_instruments_csv(url: str = KITE_NSE_INSTRUMENTS_URL) -> str:
@@ -176,7 +207,13 @@ def _utcnow() -> datetime.datetime:
     return datetime.datetime.now(datetime.UTC)
 
 
-def _write_cache(path: Path, symbols: tuple[str, ...], fetched_at: str, rejected: int) -> None:
+def _write_cache(
+    path: Path,
+    symbols: tuple[str, ...],
+    fetched_at: str,
+    rejected: int,
+    ticks: dict[str, float] | None = None,
+) -> None:
     payload = {
         "kind": _CACHE_KIND,
         "version": _CACHE_VERSION,
@@ -184,6 +221,7 @@ def _write_cache(path: Path, symbols: tuple[str, ...], fetched_at: str, rejected
         "fetched_at": fetched_at,
         "rejected_rows": rejected,
         "symbols": list(symbols),
+        "ticks": dict(sorted((ticks or {}).items())),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".nse_master_", suffix=".tmp")
@@ -250,7 +288,7 @@ def refresh_catalog(
     """
     try:
         text = fetch()  # type: ignore[operator]
-        symbols, rejected = parse_instruments_csv(text)
+        symbols, ticks, rejected = parse_instrument_rows(text)
     except InstrumentMasterError as exc:
         logger.warning("NSE instrument refresh failed: %s", exc)
         previous = _read_cache(cache_path)
@@ -266,7 +304,7 @@ def refresh_catalog(
             )
         return CatalogSnapshot(error=str(exc))
     fetched_at = _utcnow().isoformat()
-    _write_cache(cache_path, symbols, fetched_at, rejected)
+    _write_cache(cache_path, symbols, fetched_at, rejected, ticks)
     return CatalogSnapshot(
         symbols=symbols,
         source=SOURCE_KITE,
@@ -301,6 +339,79 @@ def catalog_path(data_dir: Path | str) -> Path:
     return Path(data_dir) / "live" / _CACHE_NAME
 
 
+def load_tick_sizes(cache_path: Path | str) -> tuple[dict[str, float], str]:
+    """Validated per-symbol tick sizes from the cached master.
+
+    Returns ``(ticks, fetched_at)``; a missing/corrupt/legacy cache yields
+    an empty mapping (callers must fail closed for new entries, never
+    assume a default tick size).
+    """
+    path = Path(cache_path)
+    if not path.is_file():
+        return {}, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}, ""
+    if not isinstance(data, dict) or data.get("kind") != _CACHE_KIND:
+        return {}, ""
+    raw = data.get("ticks")
+    if not isinstance(raw, dict):
+        return {}, str(data.get("fetched_at") or "")
+    ticks: dict[str, float] = {}
+    for key, value in raw.items():
+        symbol = str(key).strip().upper()
+        tick = _parse_tick(value)
+        if symbol and tick is not None:
+            ticks[symbol] = tick
+    return ticks, str(data.get("fetched_at") or "")
+
+
+class TickSizeRegistry:
+    """In-memory, atomically refreshed symbol -> tick-size lookup.
+
+    Single writer (``refresh``) and many readers (``tick_size``). The reader
+    path is one dict lookup inside a short lock: no file IO, no network, so
+    order dispatch can never pay a symbol-master download. A refresh swaps
+    the whole mapping at once (readers see either the old or the new full
+    set, never a half-updated one).
+    """
+
+    def __init__(self, cache_path: Path | str) -> None:
+        self._path = Path(cache_path)
+        self._lock = threading.Lock()
+        self._ticks: dict[str, float] = {}
+        self._fetched_at = ""
+        self._version = 0
+
+    def refresh(self) -> int:
+        """Reload from the cached master; returns the loaded tick count."""
+        ticks, fetched_at = load_tick_sizes(self._path)
+        with self._lock:
+            self._ticks = ticks
+            self._fetched_at = fetched_at
+            self._version += 1
+            return len(ticks)
+
+    def tick_size(self, symbol: str) -> float | None:
+        """Exchange tick size for one symbol, or None when unavailable."""
+        sym = str(symbol or "").strip().upper()
+        if sym.startswith("NSE:"):
+            sym = sym[4:]
+        if sym.endswith("-EQ"):
+            sym = sym[:-3]
+        with self._lock:
+            return self._ticks.get(sym)
+
+    def status(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "symbols_with_tick_size": len(self._ticks),
+                "fetched_at": self._fetched_at,
+                "version": self._version,
+            }
+
+
 __all__ = [
     "CatalogSnapshot",
     "InstrumentMasterError",
@@ -312,6 +423,9 @@ __all__ = [
     "classify_row",
     "fetch_instruments_csv",
     "load_catalog",
+    "parse_instrument_rows",
     "parse_instruments_csv",
     "refresh_catalog",
+    "load_tick_sizes",
+    "TickSizeRegistry",
 ]

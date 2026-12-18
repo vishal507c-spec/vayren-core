@@ -1552,7 +1552,7 @@
       "to": "src/data"
     }
   ],
-  "entity_count": 8506,
+  "entity_count": 8570,
   "files": [
     {
       "domain": "CORE",
@@ -4271,6 +4271,26 @@
       "module": "src/broker",
       "owner": "BROKER_CONTRACT",
       "owner_source": "policy",
+      "path": "src/broker/market_data_ring.py",
+      "retention_state": null
+    },
+    {
+      "domain": "BROKER_CONTRACT",
+      "is_test": false,
+      "language": "PYTHON",
+      "module": "src/broker",
+      "owner": "BROKER_CONTRACT",
+      "owner_source": "policy",
+      "path": "src/broker/market_state.py",
+      "retention_state": null
+    },
+    {
+      "domain": "BROKER_CONTRACT",
+      "is_test": false,
+      "language": "PYTHON",
+      "module": "src/broker",
+      "owner": "BROKER_CONTRACT",
+      "owner_source": "policy",
       "path": "src/broker/order_tag.py",
       "retention_state": null
     },
@@ -4822,6 +4842,26 @@
       "owner": "BROKER_CONTRACT",
       "owner_source": "policy",
       "path": "src/broker/tests/test_market_data_fanout.py",
+      "retention_state": null
+    },
+    {
+      "domain": "BROKER_CONTRACT",
+      "is_test": true,
+      "language": "PYTHON",
+      "module": "src/broker",
+      "owner": "BROKER_CONTRACT",
+      "owner_source": "policy",
+      "path": "src/broker/tests/test_market_data_ring.py",
+      "retention_state": null
+    },
+    {
+      "domain": "BROKER_CONTRACT",
+      "is_test": true,
+      "language": "PYTHON",
+      "module": "src/broker",
+      "owner": "BROKER_CONTRACT",
+      "owner_source": "policy",
+      "path": "src/broker/tests/test_market_state.py",
       "retention_state": null
     },
     {
@@ -5912,6 +5952,16 @@
       "owner": "RUST_EXECUTION",
       "owner_source": "policy",
       "path": "src/execution/tests/test_eod_fno_exit.py",
+      "retention_state": null
+    },
+    {
+      "domain": "EXECUTION",
+      "is_test": true,
+      "language": "RUST",
+      "module": "src/execution",
+      "owner": "RUST_EXECUTION",
+      "owner_source": "policy",
+      "path": "src/execution/tests/test_fresh_ltp_gate.py",
       "retention_state": null
     },
     {
@@ -7411,6 +7461,16 @@
       "module": "src/strategy",
       "owner": "PYTHON_STRATEGY",
       "owner_source": "policy",
+      "path": "src/strategy/tests/test_tick_size_registry.py",
+      "retention_state": null
+    },
+    {
+      "domain": "STRATEGY",
+      "is_test": true,
+      "language": "PYTHON",
+      "module": "src/strategy",
+      "owner": "PYTHON_STRATEGY",
+      "owner_source": "policy",
       "path": "src/strategy/tests/test_unified_platform.py",
       "retention_state": null
     },
@@ -8671,6 +8731,8 @@
         "src/broker/interfaces/historical.py",
         "src/broker/management.py",
         "src/broker/market_data_fanout.py",
+        "src/broker/market_data_ring.py",
+        "src/broker/market_state.py",
         "src/broker/order_tag.py",
         "src/broker/registry.py",
         "src/broker/selection.py",
@@ -8703,6 +8765,8 @@
         "src/broker/tests/test_fyers_websocket.py",
         "src/broker/tests/test_market_data_diagnostics.py",
         "src/broker/tests/test_market_data_fanout.py",
+        "src/broker/tests/test_market_data_ring.py",
+        "src/broker/tests/test_market_state.py",
         "src/broker/tests/test_nse_market_session_regression.py",
         "src/broker/tests/test_order_tag.py",
         "src/broker/tests/test_selection_store.py",
@@ -9066,6 +9130,7 @@
         "src/execution/tests/test_checkpoint_ownership_and_intervals.py",
         "src/execution/tests/test_duplicate_candle_recovery.py",
         "src/execution/tests/test_eod_fno_exit.py",
+        "src/execution/tests/test_fresh_ltp_gate.py",
         "src/execution/tests/test_fyers_candle_alignment.py",
         "src/execution/tests/test_integer_quantity_contract.py",
         "src/execution/tests/test_live_pipeline.py",
@@ -9351,6 +9416,7 @@
         "src/strategy/tests/test_provider_mapping.py",
         "src/strategy/tests/test_research_pins.py",
         "src/strategy/tests/test_research_universe.py",
+        "src/strategy/tests/test_tick_size_registry.py",
         "src/strategy/tests/test_unified_platform.py",
         "src/strategy/tests/test_universe.py",
         "src/strategy/universe_store.py",
@@ -9614,7 +9680,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 22598,
+  "relationship_count": 22794,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -11943,7 +12009,7 @@
       "file": "src/app/observable.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 240,
+      "line": 252,
       "module": "src/app",
       "name": "pump_events",
       "public": true,
@@ -15895,7 +15961,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 438,
+      "line": 439,
       "module": "src/app/services",
       "name": "CapitalRiskEngine",
       "public": false,
@@ -15924,7 +15990,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 498,
+      "line": 499,
       "module": "src/app/services",
       "name": "LiveConfigError",
       "public": true,
@@ -15941,7 +16007,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 519,
+      "line": 520,
       "module": "src/app/services",
       "name": "LiveSessionStore",
       "public": true,
@@ -15961,7 +16027,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 503,
+      "line": 504,
       "module": "src/app/services",
       "name": "LiveTradeConfig",
       "public": true,
@@ -16162,6 +16228,7 @@
         "app.services.session_recovery:fetch_and_validate_session_candles",
         "broker.error_taxonomy:redact",
         "broker.market_data_fanout:MarketDataFanout",
+        "broker.market_data_ring:RingProducer",
         "broker.providers.fyers.live_market_data:get_nse_market_session",
         "broker.providers.fyers.live_market_data:is_nse_market_open",
         "broker.providers:ensure_live_venues",
@@ -16177,6 +16244,8 @@
         "execution.portfolio.reconcile:ReconciliationState",
         "market.native_timeframe:seconds_of",
         "risk.sizing:BrokerCapital",
+        "strategy.instrument_master:TickSizeRegistry",
+        "strategy.instrument_master:catalog_path",
         "strategy.language.compiler:compile_strategy",
         "strategy.language.storage:StrategyRecord",
         "strategy.language.storage:list_strategies",
@@ -16190,7 +16259,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 587,
+      "line": 588,
       "module": "src/app/services",
       "name": "LiveTradingService",
       "public": true,
@@ -16207,7 +16276,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 249,
+      "line": 250,
       "module": "src/app/services",
       "name": "_SharedReadOnlyBrokerView",
       "public": false,
@@ -16224,7 +16293,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 238,
+      "line": 239,
       "module": "src/app/services",
       "name": "_as_float",
       "public": false,
@@ -16241,7 +16310,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 217,
+      "line": 218,
       "module": "src/app/services",
       "name": "_category_for_event",
       "public": false,
@@ -16258,7 +16327,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 208,
+      "line": 209,
       "module": "src/app/services",
       "name": "_category_for_kind",
       "public": false,
@@ -16276,7 +16345,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 233,
+      "line": 234,
       "module": "src/app/services",
       "name": "_clean_symbol",
       "public": false,
@@ -16296,7 +16365,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 572,
+      "line": 573,
       "module": "src/app/services",
       "name": "_current_session_order",
       "public": false,
@@ -16315,7 +16384,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 567,
+      "line": 568,
       "module": "src/app/services",
       "name": "_ist_session_date",
       "public": false,
@@ -16332,7 +16401,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 121,
+      "line": 122,
       "module": "src/app/services",
       "name": "_planned_short_levels",
       "public": false,
@@ -16349,7 +16418,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 424,
+      "line": 425,
       "module": "src/app/services",
       "name": "_risk_limit_text",
       "public": false,
@@ -16366,7 +16435,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 561,
+      "line": 562,
       "module": "src/app/services",
       "name": "_utcnow_iso",
       "public": false,
@@ -16384,7 +16453,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 152,
+      "line": 153,
       "module": "src/app/services",
       "name": "_visible_reference_levels",
       "public": false,
@@ -16401,7 +16470,7 @@
       "file": "src/app/services/live_trading_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 429,
+      "line": 430,
       "module": "src/app/services",
       "name": "format_duration",
       "public": false,
@@ -40990,6 +41059,7 @@
         "broker.tests.test_market_data_fanout:test_unsubscribe_only_releases_symbols_no_consumer_needs",
         "broker.tests.test_market_data_fanout:test_upstream_drop_counter_is_proxied_to_subscriptions",
         "broker.tests.test_market_data_fanout:test_upstream_poll_failure_is_counted_and_not_fatal",
+        "broker.tests.test_market_data_ring:test_fanout_mirrors_quotes_into_ring",
         "execution.tests.test_eod_fno_exit:test_fanout_background_pump_no_loss",
         "execution.tests.test_live_reliability_hardening:test_fanout_venue_drops_reach_the_real_order_gate"
       ],
@@ -41025,7 +41095,7 @@
       "file": "src/broker/market_data_fanout.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 609,
+      "line": 624,
       "module": "src/broker",
       "name": "MarketDataSubscription",
       "public": true,
@@ -41074,6 +41144,152 @@
       "qualified": "broker.market_data_fanout:_symbol_matches",
       "tests": [
         "src/broker/tests/test_market_data_fanout.py"
+      ]
+    },
+    {
+      "called_by": [
+        "broker.tests.test_market_data_ring:test_corrupted_entry_skipped_not_delivered",
+        "broker.tests.test_market_data_ring:test_fanout_mirrors_quotes_into_ring",
+        "broker.tests.test_market_data_ring:test_foreign_segment_rejected",
+        "broker.tests.test_market_data_ring:test_overflow_gap_is_counted_never_silent",
+        "broker.tests.test_market_data_ring:test_second_producer_reinitializes_stale_segment",
+        "broker.tests.test_market_data_ring:test_stale_entries_rejected_on_restart",
+        "broker.tests.test_market_data_ring:test_write_read_in_order"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.market_data_ring.RingConsumer",
+      "file": "src/broker/market_data_ring.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 133,
+      "module": "src/broker",
+      "name": "RingConsumer",
+      "public": true,
+      "qualified": "broker.market_data_ring:RingConsumer",
+      "tests": [
+        "src/broker/tests/test_market_data_ring.py"
+      ]
+    },
+    {
+      "called_by": [
+        "app.services.live_trading_service:LiveTradingService",
+        "broker.tests.test_market_data_ring:test_corrupted_entry_skipped_not_delivered",
+        "broker.tests.test_market_data_ring:test_cross_process_consumer_reads_ring",
+        "broker.tests.test_market_data_ring:test_fanout_mirrors_quotes_into_ring",
+        "broker.tests.test_market_data_ring:test_overflow_gap_is_counted_never_silent",
+        "broker.tests.test_market_data_ring:test_second_producer_reinitializes_stale_segment",
+        "broker.tests.test_market_data_ring:test_stale_entries_rejected_on_restart",
+        "broker.tests.test_market_data_ring:test_write_read_in_order"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_ring:_entry_crc"
+      ],
+      "dotted": "broker.market_data_ring.RingProducer",
+      "file": "src/broker/market_data_ring.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 46,
+      "module": "src/broker",
+      "name": "RingProducer",
+      "public": true,
+      "qualified": "broker.market_data_ring:RingProducer",
+      "tests": [
+        "src/broker/tests/test_market_data_ring.py"
+      ]
+    },
+    {
+      "called_by": [
+        "broker.market_data_ring:RingProducer"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.market_data_ring._entry_crc",
+      "file": "src/broker/market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 41,
+      "module": "src/broker",
+      "name": "_entry_crc",
+      "public": false,
+      "qualified": "broker.market_data_ring:_entry_crc",
+      "tests": [
+        "src/broker/tests/test_market_data_ring.py"
+      ]
+    },
+    {
+      "called_by": [
+        "broker.providers.fyers.live_market_data:FyersLiveMarketData",
+        "broker.tests.test_market_state:test_feed_health_visible_in_state",
+        "broker.tests.test_market_state:test_generation_bump_accepts_post_reconnect_ticks",
+        "broker.tests.test_market_state:test_invalid_prices_rejected_never_overwrite",
+        "broker.tests.test_market_state:test_latest_price_lookup_is_fast",
+        "broker.tests.test_market_state:test_out_of_order_rejected_same_generation",
+        "broker.tests.test_market_state:test_prune_is_bounded",
+        "broker.tests.test_market_state:test_single_writer_updates_and_reads",
+        "broker.tests.test_market_state:test_snapshot_is_immutable"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:SymbolMarketState",
+        "broker.market_state:_Entry"
+      ],
+      "dotted": "broker.market_state.MarketStateStore",
+      "file": "src/broker/market_state.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 84,
+      "module": "src/broker",
+      "name": "MarketStateStore",
+      "public": true,
+      "qualified": "broker.market_state:MarketStateStore",
+      "tests": [
+        "src/broker/tests/test_market_state.py"
+      ]
+    },
+    {
+      "called_by": [
+        "broker.market_state:MarketStateStore",
+        "broker.market_state:_Entry",
+        "execution.tests.test_fresh_ltp_gate:_StateProvider",
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.market_state.SymbolMarketState",
+      "file": "src/broker/market_state.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 40,
+      "module": "src/broker",
+      "name": "SymbolMarketState",
+      "public": true,
+      "qualified": "broker.market_state:SymbolMarketState",
+      "tests": [
+        "src/broker/tests/test_market_state.py"
+      ]
+    },
+    {
+      "called_by": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:SymbolMarketState"
+      ],
+      "dotted": "broker.market_state._Entry",
+      "file": "src/broker/market_state.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 56,
+      "module": "src/broker",
+      "name": "_Entry",
+      "public": false,
+      "qualified": "broker.market_state:_Entry",
+      "tests": [
+        "src/broker/tests/test_market_state.py"
       ]
     },
     {
@@ -42053,11 +42269,13 @@
         "broker.tests.test_fyers_websocket:test_market_ws_reports_streaming_only_after_a_real_tick",
         "broker.tests.test_fyers_websocket:test_market_ws_tick_normalization_quote_and_candle",
         "broker.tests.test_fyers_websocket:test_market_ws_tick_normalization_trade",
-        "broker.tests.test_market_data_diagnostics:test_upstream_diagnostics_counts_are_per_symbol"
+        "broker.tests.test_market_data_diagnostics:test_upstream_diagnostics_counts_are_per_symbol",
+        "broker.tests.test_market_state:test_face_is_the_single_writer"
       ],
       "callers_complete": true,
       "calls": [
         "broker.capabilities:CapabilitySet",
+        "broker.market_state:MarketStateStore",
         "broker.providers.fyers.socket_close:bounded_close_sdk_socket",
         "broker.vocab:BrokerError",
         "broker.vocab:ErrorCode"
@@ -42066,7 +42284,7 @@
       "file": "src/broker/providers/fyers/live_market_data.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 335,
+      "line": 336,
       "module": "src/broker/providers",
       "name": "FyersLiveMarketData",
       "public": true,
@@ -42087,7 +42305,7 @@
       "file": "src/broker/providers/fyers/live_market_data.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 41,
+      "line": 42,
       "module": "src/broker/providers",
       "name": "get_nse_market_session",
       "public": false,
@@ -42114,7 +42332,7 @@
       "file": "src/broker/providers/fyers/live_market_data.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 289,
+      "line": 290,
       "module": "src/broker/providers",
       "name": "is_nse_market_open",
       "public": false,
@@ -51905,6 +52123,353 @@
       "name": "test_upstream_poll_failure_is_counted_and_not_fatal",
       "public": true,
       "qualified": "broker.tests.test_market_data_fanout:test_upstream_poll_failure_is_counted_and_not_fatal",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "broker.tests.test_market_data_ring._name",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 25,
+      "module": "src/broker",
+      "name": "_name",
+      "public": false,
+      "qualified": "broker.tests.test_market_data_ring:_name",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "broker.tests.test_market_data_ring:test_corrupted_entry_skipped_not_delivered",
+        "broker.tests.test_market_data_ring:test_cross_process_consumer_reads_ring",
+        "broker.tests.test_market_data_ring:test_fanout_mirrors_quotes_into_ring",
+        "broker.tests.test_market_data_ring:test_foreign_segment_rejected",
+        "broker.tests.test_market_data_ring:test_overflow_gap_is_counted_never_silent",
+        "broker.tests.test_market_data_ring:test_second_producer_reinitializes_stale_segment",
+        "broker.tests.test_market_data_ring:test_stale_entries_rejected_on_restart",
+        "broker.tests.test_market_data_ring:test_write_read_in_order"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.tests.test_market_data_ring:_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.ring_name",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 30,
+      "module": "src/broker",
+      "name": "ring_name",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:ring_name",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_ring:RingConsumer",
+        "broker.market_data_ring:RingProducer",
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.test_corrupted_entry_skipped_not_delivered",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 78,
+      "module": "src/broker",
+      "name": "test_corrupted_entry_skipped_not_delivered",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:test_corrupted_entry_skipped_not_delivered",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_ring:RingProducer",
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.test_cross_process_consumer_reads_ring",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 141,
+      "module": "src/broker",
+      "name": "test_cross_process_consumer_reads_ring",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:test_cross_process_consumer_reads_ring",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_fanout:MarketDataFanout",
+        "broker.market_data_ring:RingConsumer",
+        "broker.market_data_ring:RingProducer",
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.test_fanout_mirrors_quotes_into_ring",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 176,
+      "module": "src/broker",
+      "name": "test_fanout_mirrors_quotes_into_ring",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:test_fanout_mirrors_quotes_into_ring",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_ring:RingConsumer",
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.test_foreign_segment_rejected",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 114,
+      "module": "src/broker",
+      "name": "test_foreign_segment_rejected",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:test_foreign_segment_rejected",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_ring:RingConsumer",
+        "broker.market_data_ring:RingProducer",
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.test_overflow_gap_is_counted_never_silent",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 61,
+      "module": "src/broker",
+      "name": "test_overflow_gap_is_counted_never_silent",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:test_overflow_gap_is_counted_never_silent",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_ring:RingConsumer",
+        "broker.market_data_ring:RingProducer",
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.test_second_producer_reinitializes_stale_segment",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 126,
+      "module": "src/broker",
+      "name": "test_second_producer_reinitializes_stale_segment",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:test_second_producer_reinitializes_stale_segment",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_ring:RingConsumer",
+        "broker.market_data_ring:RingProducer",
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.test_stale_entries_rejected_on_restart",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 97,
+      "module": "src/broker",
+      "name": "test_stale_entries_rejected_on_restart",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:test_stale_entries_rejected_on_restart",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_data_ring:RingConsumer",
+        "broker.market_data_ring:RingProducer",
+        "broker.tests.test_market_data_ring:ring_name"
+      ],
+      "dotted": "broker.tests.test_market_data_ring.test_write_read_in_order",
+      "file": "src/broker/tests/test_market_data_ring.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 43,
+      "module": "src/broker",
+      "name": "test_write_read_in_order",
+      "public": true,
+      "qualified": "broker.tests.test_market_data_ring:test_write_read_in_order",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.providers.fyers.live_market_data:FyersLiveMarketData"
+      ],
+      "dotted": "broker.tests.test_market_state.test_face_is_the_single_writer",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 84,
+      "module": "src/broker",
+      "name": "test_face_is_the_single_writer",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_face_is_the_single_writer",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "dotted": "broker.tests.test_market_state.test_feed_health_visible_in_state",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 51,
+      "module": "src/broker",
+      "name": "test_feed_health_visible_in_state",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_feed_health_visible_in_state",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "dotted": "broker.tests.test_market_state.test_generation_bump_accepts_post_reconnect_ticks",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 40,
+      "module": "src/broker",
+      "name": "test_generation_bump_accepts_post_reconnect_ticks",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_generation_bump_accepts_post_reconnect_ticks",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "dotted": "broker.tests.test_market_state.test_invalid_prices_rejected_never_overwrite",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 21,
+      "module": "src/broker",
+      "name": "test_invalid_prices_rejected_never_overwrite",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_invalid_prices_rejected_never_overwrite",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "dotted": "broker.tests.test_market_state.test_latest_price_lookup_is_fast",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 120,
+      "module": "src/broker",
+      "name": "test_latest_price_lookup_is_fast",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_latest_price_lookup_is_fast",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "dotted": "broker.tests.test_market_state.test_out_of_order_rejected_same_generation",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 31,
+      "module": "src/broker",
+      "name": "test_out_of_order_rejected_same_generation",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_out_of_order_rejected_same_generation",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "dotted": "broker.tests.test_market_state.test_prune_is_bounded",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 61,
+      "module": "src/broker",
+      "name": "test_prune_is_bounded",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_prune_is_bounded",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "dotted": "broker.tests.test_market_state.test_single_writer_updates_and_reads",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 10,
+      "module": "src/broker",
+      "name": "test_single_writer_updates_and_reads",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_single_writer_updates_and_reads",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:MarketStateStore"
+      ],
+      "dotted": "broker.tests.test_market_state.test_snapshot_is_immutable",
+      "file": "src/broker/tests/test_market_state.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 70,
+      "module": "src/broker",
+      "name": "test_snapshot_is_immutable",
+      "public": true,
+      "qualified": "broker.tests.test_market_state:test_snapshot_is_immutable",
       "tests": []
     },
     {
@@ -95183,6 +95748,7 @@
         "execution.runtime.session:LiveSession",
         "execution.runtime.session:_normalize_fill_symbol",
         "execution.tests.test_eod_fno_exit:_Venue",
+        "execution.tests.test_fresh_ltp_gate:test_protective_stop_aligned_to_tick_and_journaled",
         "execution.tests.test_live_pipeline:_Venue",
         "execution.tests.test_live_pipeline:test_sl_trigger_closes_position_and_marks_safe",
         "execution.tests.test_live_reliability_hardening:test_unknown_order_reconciled_by_broker_fill",
@@ -98071,7 +98637,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "class",
       "language": "RUST",
-      "line": 587,
+      "line": 594,
       "module": "src/execution",
       "name": "LiveSession",
       "public": true,
@@ -98089,7 +98655,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "class",
       "language": "RUST",
-      "line": 517,
+      "line": 524,
       "module": "src/execution",
       "name": "ReadinessReport",
       "public": true,
@@ -98146,7 +98712,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "class",
       "language": "RUST",
-      "line": 498,
+      "line": 499,
       "module": "src/execution",
       "name": "SessionConfig",
       "public": true,
@@ -98165,7 +98731,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "class",
       "language": "RUST",
-      "line": 489,
+      "line": 490,
       "module": "src/execution",
       "name": "StrategyRegistration",
       "public": true,
@@ -98182,7 +98748,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "class",
       "language": "RUST",
-      "line": 124,
+      "line": 125,
       "module": "src/execution",
       "name": "_RealClock",
       "public": false,
@@ -98201,7 +98767,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "class",
       "language": "RUST",
-      "line": 459,
+      "line": 460,
       "module": "src/execution",
       "name": "_ReconcileReadOnlyView",
       "public": false,
@@ -98218,7 +98784,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 325,
+      "line": 326,
       "module": "src/execution",
       "name": "_build_broker_fill_id",
       "public": false,
@@ -98237,7 +98803,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 140,
+      "line": 141,
       "module": "src/execution",
       "name": "_candle_key",
       "public": false,
@@ -98254,7 +98820,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 265,
+      "line": 266,
       "module": "src/execution",
       "name": "_extract_broker_qty",
       "public": false,
@@ -98273,7 +98839,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 417,
+      "line": 418,
       "module": "src/execution",
       "name": "_find_journal_start_offset",
       "public": false,
@@ -98291,7 +98857,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 149,
+      "line": 150,
       "module": "src/execution",
       "name": "_interval_clock_label",
       "public": false,
@@ -98310,7 +98876,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 251,
+      "line": 252,
       "module": "src/execution",
       "name": "_is_uncertainty_error",
       "public": false,
@@ -98329,7 +98895,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 236,
+      "line": 237,
       "module": "src/execution",
       "name": "_normalize_fill_symbol",
       "public": false,
@@ -98347,7 +98913,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 299,
+      "line": 300,
       "module": "src/execution",
       "name": "_normalize_product",
       "public": false,
@@ -98364,7 +98930,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 117,
+      "line": 118,
       "module": "src/execution",
       "name": "_overflow_count",
       "public": false,
@@ -98382,7 +98948,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 344,
+      "line": 345,
       "module": "src/execution",
       "name": "_parse_broker_timestamp_date",
       "public": false,
@@ -98401,7 +98967,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 408,
+      "line": 409,
       "module": "src/execution",
       "name": "_probe_journal_line_date",
       "public": false,
@@ -98418,7 +98984,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 280,
+      "line": 281,
       "module": "src/execution",
       "name": "_reconciled_order_state",
       "public": false,
@@ -98437,7 +99003,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 311,
+      "line": 312,
       "module": "src/execution",
       "name": "_row_matches_scope",
       "public": false,
@@ -98454,7 +99020,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 210,
+      "line": 211,
       "module": "src/execution",
       "name": "_symbol_parts",
       "public": false,
@@ -98473,7 +99039,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 223,
+      "line": 224,
       "module": "src/execution",
       "name": "_symbols_equivalent",
       "public": false,
@@ -98490,7 +99056,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 364,
+      "line": 365,
       "module": "src/execution",
       "name": "_trade_sort_key",
       "public": false,
@@ -98514,7 +99080,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 160,
+      "line": 161,
       "module": "src/execution",
       "name": "_validated_session_history",
       "public": false,
@@ -98536,7 +99102,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 522,
+      "line": 529,
       "module": "src/execution",
       "name": "check_live_readiness",
       "public": true,
@@ -98550,6 +99116,7 @@
         "app.tests.test_system_download_live_reliability_e2e:test_vikran_mismatch_blocks_banner_positions_footer_until_manual_exit_healed",
         "execution.runtime.session:LiveSession",
         "execution.tests.test_eod_fno_exit:_session_bar_iso",
+        "execution.tests.test_fresh_ltp_gate:_today_epoch",
         "execution.tests.test_live_pipeline:_cid",
         "execution.tests.test_live_pipeline:_session_bar_iso",
         "execution.tests.test_manual_exit_and_uncertain_order:_seed_multi_symbol_short_session",
@@ -98576,7 +99143,7 @@
       "file": "src/execution/runtime/session.py",
       "kind": "function",
       "language": "RUST",
-      "line": 112,
+      "line": 113,
       "module": "src/execution",
       "name": "ist_session_date",
       "public": true,
@@ -100205,6 +100772,338 @@
       "name": "test_tick_invalidation_scans_every_subscribed_symbol",
       "public": true,
       "qualified": "execution.tests.test_eod_fno_exit:test_tick_invalidation_scans_every_subscribed_symbol",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_fresh_ltp_gate:_armed"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:SymbolMarketState"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate._StateProvider",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 53,
+      "module": "src/execution",
+      "name": "_StateProvider",
+      "public": false,
+      "qualified": "execution.tests.test_fresh_ltp_gate:_StateProvider",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_fresh_ltp_gate:test_disconnected_feed_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_fresh_ltp_places_slm",
+        "execution.tests.test_fresh_ltp_gate:test_future_exchange_ts_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_invalid_state_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_no_state_yet_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_offgrid_trigger_blocks_instead_of_silent_round",
+        "execution.tests.test_fresh_ltp_gate:test_ongrid_trigger_with_coarse_tick_places",
+        "execution.tests.test_fresh_ltp_gate:test_previous_session_exchange_ts_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_protective_stop_aligned_to_tick_and_journaled",
+        "execution.tests.test_fresh_ltp_gate:test_stale_ltp_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_tick_unavailable_blocks_entry"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:SymbolMarketState",
+        "execution.tests.test_fresh_ltp_gate:_StateProvider"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate._armed",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 66,
+      "module": "src/execution",
+      "name": "_armed",
+      "public": false,
+      "qualified": "execution.tests.test_fresh_ltp_gate:_armed",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_fresh_ltp_gate:test_protective_stop_aligned_to_tick_and_journaled",
+        "execution.tests.test_fresh_ltp_gate:test_stale_ltp_blocks_entry"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "execution.tests.test_fresh_ltp_gate._kinds",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 79,
+      "module": "src/execution",
+      "name": "_kinds",
+      "public": false,
+      "qualified": "execution.tests.test_fresh_ltp_gate:_kinds",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_fresh_ltp_gate:test_disconnected_feed_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_fresh_ltp_places_slm",
+        "execution.tests.test_fresh_ltp_gate:test_future_exchange_ts_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_invalid_state_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_offgrid_trigger_blocks_instead_of_silent_round",
+        "execution.tests.test_fresh_ltp_gate:test_ongrid_trigger_with_coarse_tick_places",
+        "execution.tests.test_fresh_ltp_gate:test_previous_session_exchange_ts_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_protective_stop_aligned_to_tick_and_journaled",
+        "execution.tests.test_fresh_ltp_gate:test_stale_ltp_blocks_entry",
+        "execution.tests.test_fresh_ltp_gate:test_tick_unavailable_blocks_entry"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "broker.market_state:SymbolMarketState",
+        "execution.tests.test_fresh_ltp_gate:_today_epoch"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate._state",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 36,
+      "module": "src/execution",
+      "name": "_state",
+      "public": false,
+      "qualified": "execution.tests.test_fresh_ltp_gate:_state",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_fresh_ltp_gate:_state",
+        "execution.tests.test_fresh_ltp_gate:test_previous_session_exchange_ts_blocks_entry"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.runtime.session:ist_session_date"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate._today_epoch",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 31,
+      "module": "src/execution",
+      "name": "_today_epoch",
+      "public": false,
+      "qualified": "execution.tests.test_fresh_ltp_gate:_today_epoch",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_disconnected_feed_blocks_entry",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 100,
+      "module": "src/execution",
+      "name": "test_disconnected_feed_blocks_entry",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_disconnected_feed_blocks_entry",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_fresh_ltp_places_slm",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 83,
+      "module": "src/execution",
+      "name": "test_fresh_ltp_places_slm",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_fresh_ltp_places_slm",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_future_exchange_ts_blocks_entry",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 116,
+      "module": "src/execution",
+      "name": "test_future_exchange_ts_blocks_entry",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_future_exchange_ts_blocks_entry",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_invalid_state_blocks_entry",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 132,
+      "module": "src/execution",
+      "name": "test_invalid_state_blocks_entry",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_invalid_state_blocks_entry",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_no_capability_keeps_reference_semantics",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 140,
+      "module": "src/execution",
+      "name": "test_no_capability_keeps_reference_semantics",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_no_capability_keeps_reference_semantics",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_no_state_yet_blocks_entry",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 124,
+      "module": "src/execution",
+      "name": "test_no_state_yet_blocks_entry",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_no_state_yet_blocks_entry",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_offgrid_trigger_blocks_instead_of_silent_round",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 158,
+      "module": "src/execution",
+      "name": "test_offgrid_trigger_blocks_instead_of_silent_round",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_offgrid_trigger_blocks_instead_of_silent_round",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_ongrid_trigger_with_coarse_tick_places",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 166,
+      "module": "src/execution",
+      "name": "test_ongrid_trigger_with_coarse_tick_places",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_ongrid_trigger_with_coarse_tick_places",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state",
+        "execution.tests.test_fresh_ltp_gate:_today_epoch"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_previous_session_exchange_ts_blocks_entry",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 108,
+      "module": "src/execution",
+      "name": "test_previous_session_exchange_ts_blocks_entry",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_previous_session_exchange_ts_blocks_entry",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.models.order:Fill",
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_kinds",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_protective_stop_aligned_to_tick_and_journaled",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 175,
+      "module": "src/execution",
+      "name": "test_protective_stop_aligned_to_tick_and_journaled",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_protective_stop_aligned_to_tick_and_journaled",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_kinds",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_stale_ltp_blocks_entry",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 91,
+      "module": "src/execution",
+      "name": "test_stale_ltp_blocks_entry",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_stale_ltp_blocks_entry",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_fresh_ltp_gate:_armed",
+        "execution.tests.test_fresh_ltp_gate:_state"
+      ],
+      "dotted": "execution.tests.test_fresh_ltp_gate.test_tick_unavailable_blocks_entry",
+      "file": "src/execution/tests/test_fresh_ltp_gate.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 150,
+      "module": "src/execution",
+      "name": "test_tick_unavailable_blocks_entry",
+      "public": true,
+      "qualified": "execution.tests.test_fresh_ltp_gate:test_tick_unavailable_blocks_entry",
       "tests": []
     },
     {
@@ -117923,7 +118822,7 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 76,
+      "line": 81,
       "module": "src/strategy",
       "name": "CatalogSnapshot",
       "public": true,
@@ -117935,7 +118834,7 @@
     {
       "called_by": [
         "strategy.instrument_master:fetch_instruments_csv",
-        "strategy.instrument_master:parse_instruments_csv",
+        "strategy.instrument_master:parse_instrument_rows",
         "strategy.instrument_master:refresh_catalog",
         "strategy.tests.test_instrument_master:test_failed_refresh_keeps_last_good_cache",
         "strategy.tests.test_instrument_master:test_failed_refresh_without_cache_reports_empty",
@@ -117948,11 +118847,36 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 71,
+      "line": 76,
       "module": "src/strategy",
       "name": "InstrumentMasterError",
       "public": true,
       "qualified": "strategy.instrument_master:InstrumentMasterError",
+      "tests": [
+        "src/strategy/tests/test_instrument_master.py"
+      ]
+    },
+    {
+      "called_by": [
+        "app.services.live_trading_service:LiveTradingService",
+        "strategy.tests.test_tick_size_registry:test_legacy_cache_without_ticks_yields_empty_map",
+        "strategy.tests.test_tick_size_registry:test_refresh_persists_ticks_and_registry_serves_them",
+        "strategy.tests.test_tick_size_registry:test_registry_atomic_replacement_on_tick_change",
+        "strategy.tests.test_tick_size_registry:test_tick_lookup_is_fast"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:load_tick_sizes"
+      ],
+      "dotted": "strategy.instrument_master.TickSizeRegistry",
+      "file": "src/strategy/instrument_master.py",
+      "kind": "class",
+      "language": "PYTHON",
+      "line": 370,
+      "module": "src/strategy",
+      "name": "TickSizeRegistry",
+      "public": true,
+      "qualified": "strategy.instrument_master:TickSizeRegistry",
       "tests": [
         "src/strategy/tests/test_instrument_master.py"
       ]
@@ -117969,11 +118893,31 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 231,
+      "line": 269,
       "module": "src/strategy",
       "name": "_is_stale",
       "public": false,
       "qualified": "strategy.instrument_master:_is_stale",
+      "tests": [
+        "src/strategy/tests/test_instrument_master.py"
+      ]
+    },
+    {
+      "called_by": [
+        "strategy.instrument_master:load_tick_sizes",
+        "strategy.instrument_master:parse_instrument_rows"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "strategy.instrument_master._parse_tick",
+      "file": "src/strategy/instrument_master.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 144,
+      "module": "src/strategy",
+      "name": "_parse_tick",
+      "public": false,
+      "qualified": "strategy.instrument_master:_parse_tick",
       "tests": [
         "src/strategy/tests/test_instrument_master.py"
       ]
@@ -117992,7 +118936,7 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 202,
+      "line": 240,
       "module": "src/strategy",
       "name": "_read_cache",
       "public": false,
@@ -118012,7 +118956,7 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 175,
+      "line": 206,
       "module": "src/strategy",
       "name": "_utcnow",
       "public": false,
@@ -118031,7 +118975,7 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 179,
+      "line": 210,
       "module": "src/strategy",
       "name": "_write_cache",
       "public": false,
@@ -118044,6 +118988,7 @@
       "called_by": [
         "app.services.download_universe_service:DownloadUniverseService",
         "app.services.lab_universe_service:LabUniverseService",
+        "app.services.live_trading_service:LiveTradingService",
         "app.tests.test_download_universe_service:test_catalog_is_authoritative_and_cached",
         "app.tests.test_download_universe_service:test_failed_refresh_without_cache_fails_closed",
         "app.tests.test_download_universe_service:test_stale_cache_is_kept_with_honest_error",
@@ -118057,7 +119002,7 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 299,
+      "line": 337,
       "module": "src/strategy",
       "name": "catalog_path",
       "public": true,
@@ -118068,7 +119013,7 @@
     },
     {
       "called_by": [
-        "strategy.instrument_master:parse_instruments_csv",
+        "strategy.instrument_master:parse_instrument_rows",
         "strategy.tests.test_instrument_master:test_classify_keeps_plain_equity_and_drops_non_equity",
         "strategy.tests.test_instrument_master:test_debt_series_and_bond_names_are_excluded",
         "strategy.tests.test_instrument_master:test_hyphenated_real_equity_is_kept"
@@ -118079,7 +119024,7 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 104,
+      "line": 109,
       "module": "src/strategy",
       "name": "classify_row",
       "public": true,
@@ -118101,7 +119046,7 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 163,
+      "line": 194,
       "module": "src/strategy",
       "name": "fetch_instruments_csv",
       "public": true,
@@ -118128,7 +119073,7 @@
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 279,
+      "line": 317,
       "module": "src/strategy",
       "name": "load_catalog",
       "public": true,
@@ -118139,20 +119084,67 @@
     },
     {
       "called_by": [
+        "strategy.instrument_master:TickSizeRegistry",
+        "strategy.tests.test_tick_size_registry:test_legacy_cache_without_ticks_yields_empty_map",
+        "strategy.tests.test_tick_size_registry:test_refresh_persists_ticks_and_registry_serves_them"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:_parse_tick"
+      ],
+      "dotted": "strategy.instrument_master.load_tick_sizes",
+      "file": "src/strategy/instrument_master.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 342,
+      "module": "src/strategy",
+      "name": "load_tick_sizes",
+      "public": true,
+      "qualified": "strategy.instrument_master:load_tick_sizes",
+      "tests": [
+        "src/strategy/tests/test_instrument_master.py"
+      ]
+    },
+    {
+      "called_by": [
+        "strategy.instrument_master:parse_instruments_csv",
         "strategy.instrument_master:refresh_catalog",
+        "strategy.tests.test_tick_size_registry:test_missing_or_invalid_tick_is_absent_never_defaulted",
+        "strategy.tests.test_tick_size_registry:test_parse_reads_tick_sizes_from_master"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:InstrumentMasterError",
+        "strategy.instrument_master:_parse_tick",
+        "strategy.instrument_master:classify_row"
+      ],
+      "dotted": "strategy.instrument_master.parse_instrument_rows",
+      "file": "src/strategy/instrument_master.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 155,
+      "module": "src/strategy",
+      "name": "parse_instrument_rows",
+      "public": true,
+      "qualified": "strategy.instrument_master:parse_instrument_rows",
+      "tests": [
+        "src/strategy/tests/test_instrument_master.py"
+      ]
+    },
+    {
+      "called_by": [
         "strategy.tests.test_instrument_master:test_parse_rejects_partial_payload",
         "strategy.tests.test_instrument_master:test_parse_rejects_wrong_shape"
       ],
       "callers_complete": true,
       "calls": [
-        "strategy.instrument_master:InstrumentMasterError",
-        "strategy.instrument_master:classify_row"
+        "strategy.instrument_master:parse_instrument_rows"
       ],
       "dotted": "strategy.instrument_master.parse_instruments_csv",
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 139,
+      "line": 188,
       "module": "src/strategy",
       "name": "parse_instruments_csv",
       "public": true,
@@ -118173,7 +119165,10 @@
         "app.tests.test_live_strategy_sync_and_watchlist:lab",
         "strategy.tests.test_instrument_master:test_failed_refresh_keeps_last_good_cache",
         "strategy.tests.test_instrument_master:test_failed_refresh_without_cache_reports_empty",
-        "strategy.tests.test_instrument_master:test_refresh_writes_cache_and_loads_back"
+        "strategy.tests.test_instrument_master:test_refresh_writes_cache_and_loads_back",
+        "strategy.tests.test_tick_size_registry:test_refresh_persists_ticks_and_registry_serves_them",
+        "strategy.tests.test_tick_size_registry:test_registry_atomic_replacement_on_tick_change",
+        "strategy.tests.test_tick_size_registry:test_tick_lookup_is_fast"
       ],
       "callers_complete": true,
       "calls": [
@@ -118183,13 +119178,13 @@
         "strategy.instrument_master:_utcnow",
         "strategy.instrument_master:_write_cache",
         "strategy.instrument_master:fetch_instruments_csv",
-        "strategy.instrument_master:parse_instruments_csv"
+        "strategy.instrument_master:parse_instrument_rows"
       ],
       "dotted": "strategy.instrument_master.refresh_catalog",
       "file": "src/strategy/instrument_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 241,
+      "line": 279,
       "module": "src/strategy",
       "name": "refresh_catalog",
       "public": true,
@@ -129854,6 +130849,158 @@
       "name": "test_tampered_revision_is_detected_by_fingerprint",
       "public": true,
       "qualified": "strategy.tests.test_research_universe:test_tampered_revision_is_detected_by_fingerprint",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "strategy.tests.test_tick_size_registry:_payload_of_rows",
+        "strategy.tests.test_tick_size_registry:test_missing_or_invalid_tick_is_absent_never_defaulted",
+        "strategy.tests.test_tick_size_registry:test_parse_reads_tick_sizes_from_master",
+        "strategy.tests.test_tick_size_registry:test_refresh_persists_ticks_and_registry_serves_them",
+        "strategy.tests.test_tick_size_registry:test_registry_atomic_replacement_on_tick_change"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "strategy.tests.test_tick_size_registry._payload",
+      "file": "src/strategy/tests/test_tick_size_registry.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 27,
+      "module": "src/strategy",
+      "name": "_payload",
+      "public": false,
+      "qualified": "strategy.tests.test_tick_size_registry:_payload",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "strategy.tests.test_tick_size_registry:test_tick_lookup_is_fast"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "strategy.tests.test_tick_size_registry:_payload"
+      ],
+      "dotted": "strategy.tests.test_tick_size_registry._payload_of_rows",
+      "file": "src/strategy/tests/test_tick_size_registry.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 121,
+      "module": "src/strategy",
+      "name": "_payload_of_rows",
+      "public": false,
+      "qualified": "strategy.tests.test_tick_size_registry:_payload_of_rows",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:TickSizeRegistry",
+        "strategy.instrument_master:load_tick_sizes"
+      ],
+      "dotted": "strategy.tests.test_tick_size_registry.test_legacy_cache_without_ticks_yields_empty_map",
+      "file": "src/strategy/tests/test_tick_size_registry.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 85,
+      "module": "src/strategy",
+      "name": "test_legacy_cache_without_ticks_yields_empty_map",
+      "public": true,
+      "qualified": "strategy.tests.test_tick_size_registry:test_legacy_cache_without_ticks_yields_empty_map",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:parse_instrument_rows",
+        "strategy.tests.test_tick_size_registry:_payload"
+      ],
+      "dotted": "strategy.tests.test_tick_size_registry.test_missing_or_invalid_tick_is_absent_never_defaulted",
+      "file": "src/strategy/tests/test_tick_size_registry.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 41,
+      "module": "src/strategy",
+      "name": "test_missing_or_invalid_tick_is_absent_never_defaulted",
+      "public": true,
+      "qualified": "strategy.tests.test_tick_size_registry:test_missing_or_invalid_tick_is_absent_never_defaulted",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:parse_instrument_rows",
+        "strategy.tests.test_tick_size_registry:_payload"
+      ],
+      "dotted": "strategy.tests.test_tick_size_registry.test_parse_reads_tick_sizes_from_master",
+      "file": "src/strategy/tests/test_tick_size_registry.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 32,
+      "module": "src/strategy",
+      "name": "test_parse_reads_tick_sizes_from_master",
+      "public": true,
+      "qualified": "strategy.tests.test_tick_size_registry:test_parse_reads_tick_sizes_from_master",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:TickSizeRegistry",
+        "strategy.instrument_master:load_tick_sizes",
+        "strategy.instrument_master:refresh_catalog",
+        "strategy.tests.test_tick_size_registry:_payload"
+      ],
+      "dotted": "strategy.tests.test_tick_size_registry.test_refresh_persists_ticks_and_registry_serves_them",
+      "file": "src/strategy/tests/test_tick_size_registry.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 55,
+      "module": "src/strategy",
+      "name": "test_refresh_persists_ticks_and_registry_serves_them",
+      "public": true,
+      "qualified": "strategy.tests.test_tick_size_registry:test_refresh_persists_ticks_and_registry_serves_them",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:TickSizeRegistry",
+        "strategy.instrument_master:refresh_catalog",
+        "strategy.tests.test_tick_size_registry:_payload"
+      ],
+      "dotted": "strategy.tests.test_tick_size_registry.test_registry_atomic_replacement_on_tick_change",
+      "file": "src/strategy/tests/test_tick_size_registry.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 72,
+      "module": "src/strategy",
+      "name": "test_registry_atomic_replacement_on_tick_change",
+      "public": true,
+      "qualified": "strategy.tests.test_tick_size_registry:test_registry_atomic_replacement_on_tick_change",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "strategy.instrument_master:TickSizeRegistry",
+        "strategy.instrument_master:refresh_catalog",
+        "strategy.tests.test_tick_size_registry:_payload_of_rows"
+      ],
+      "dotted": "strategy.tests.test_tick_size_registry.test_tick_lookup_is_fast",
+      "file": "src/strategy/tests/test_tick_size_registry.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 107,
+      "module": "src/strategy",
+      "name": "test_tick_lookup_is_fast",
+      "public": true,
+      "qualified": "strategy.tests.test_tick_size_registry:test_tick_lookup_is_fast",
       "tests": []
     },
     {
@@ -153080,6 +154227,22 @@
       ]
     },
     {
+      "granularity": "file",
+      "module": "src/broker",
+      "path": "src/broker/tests/test_market_data_ring.py",
+      "targets": [
+        "src/broker/market_data_ring.py"
+      ]
+    },
+    {
+      "granularity": "file",
+      "module": "src/broker",
+      "path": "src/broker/tests/test_market_state.py",
+      "targets": [
+        "src/broker/market_state.py"
+      ]
+    },
+    {
       "granularity": "module",
       "module": "src/broker",
       "path": "src/broker/tests/test_nse_market_session_regression.py",
@@ -153245,6 +154408,12 @@
       "granularity": "module",
       "module": "src/execution",
       "path": "src/execution/tests/test_eod_fno_exit.py",
+      "targets": []
+    },
+    {
+      "granularity": "module",
+      "module": "src/execution",
+      "path": "src/execution/tests/test_fresh_ltp_gate.py",
       "targets": []
     },
     {
@@ -153646,6 +154815,12 @@
       "targets": [
         "src/strategy/research_universe.py"
       ]
+    },
+    {
+      "granularity": "module",
+      "module": "src/strategy",
+      "path": "src/strategy/tests/test_tick_size_registry.py",
+      "targets": []
     },
     {
       "granularity": "module",

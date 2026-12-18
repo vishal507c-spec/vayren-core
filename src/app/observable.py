@@ -170,9 +170,17 @@ class IntervalTimer:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._pending = threading.Event()
+        # Event-driven wakeup (Phase-3): producers with fresh data call
+        # wake() to fire the next tick immediately; the interval remains a
+        # fallback cadence for heartbeat/reconciliation work.
+        self._wake = threading.Event()
         self._on_tick = on_tick
         self._fired = _BoundSignal()
         self._fired.connect(self._deliver_tick)
+
+    def wake(self) -> None:
+        """Fire the next tick as soon as the loop wakes (coalesced)."""
+        self._wake.set()
 
     def _deliver_tick(self) -> None:
         try:
@@ -230,8 +238,12 @@ class IntervalTimer:
 
     def _loop(self, stop: threading.Event) -> None:
         while not stop.is_set():
-            if stop.wait(self._interval_s):
+            # Wait for interval expiry OR an external wake() (fresh data).
+            woke = self._wake.wait(self._interval_s)
+            if stop.is_set():
                 return
+            if woke:
+                self._wake.clear()
             if not self._pending.is_set():
                 self._pending.set()
                 self._fired.emit()

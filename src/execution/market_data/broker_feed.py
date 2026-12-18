@@ -198,6 +198,20 @@ class BrokerFeedProvider(MarketDataProvider):
         except (TypeError, ValueError):
             return 0
 
+    def market_snapshot(self, symbol: str) -> Any:
+        """Latest immutable market state from the face's single-writer store.
+
+        None when this face has no market-state capability (replay,
+        SQLite, test faces) — distinct from "no data yet".
+        """
+        snapshot = getattr(self._face, "market_snapshot", None)
+        if not callable(snapshot):
+            return None
+        try:
+            return snapshot(symbol)
+        except Exception:  # noqa: BLE001 - readers never break on state errors
+            return None
+
     def set_last_emitted(self, symbol: str, timestamp: str) -> None:
         """Seed the emitted watermark from startup historical recovery."""
         self._emitted[symbol] = timestamp

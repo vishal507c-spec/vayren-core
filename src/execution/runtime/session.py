@@ -14,12 +14,13 @@ registration, isolated state, shared deterministic clock sequence.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from math import floor
 from pathlib import Path
 from typing import Any, cast
@@ -511,6 +512,12 @@ class SessionConfig:
     shared_account_symbols: tuple[str, ...] = ()  # sibling sessions' symbols on shared broker
     account_id: str = ""
     product: str = ""
+    #: Max local receive age (seconds) for a dispatch-time LTP. Configurable
+    #: and documented: the LIVE feed normally delivers several ticks/minute;
+    #: 120s tolerates quiet illiquid stretches without treating an old last
+    #: trade as a WebSocket failure, while still refusing genuinely stale
+    #: prices for NEW entries. Protective SL/exit paths are never gated.
+    fresh_ltp_max_age_s: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -595,6 +602,7 @@ class LiveSession:
         request_id: str = "live-1",
         order_gate: Callable[[Any, Any], str | None] | None = None,
         checkpoint_saver: Callable[[dict[str, Any]], None] | None = None,
+        tick_size_for: Callable[[str], float | None] | None = None,
     ) -> None:
         if risk_policy is None:
             risk_policy = RiskPolicy()
@@ -627,6 +635,9 @@ class LiveSession:
         # fails closed at the call site — the tick loop never sees it.
         self._order_gate = order_gate
         self._checkpoint_saver = checkpoint_saver
+        # Instrument metadata (composition root injects; None = no tick-size
+        # knowledge, in which case no tick-based blocking happens).
+        self._tick_size_for = tick_size_for
         self._mode = ExecutionMode.BACKTEST
         self._armed = LiveArm.DISARMED
         # Dispatch guard: the final armed+submit sequence holds this lock so
@@ -1438,23 +1449,65 @@ class LiveSession:
             trigger = round(float(trigger_value), 2)
             if trigger <= 0:
                 return
+            # Tick-size compatibility: the trigger must sit exactly on the
+            # symbol's exchange tick grid. It is NEVER silently re-rounded
+            # (that would change the strategy trigger) — an off-grid price
+            # blocks the new entry with the exact reason instead.
+            tick = self._tick_size(event.symbol)
+            if self._tick_size_for is not None and tick is None:
+                self._journal.record(
+                    "ENTRY_BLOCKED_TICK",
+                    symbol=event.symbol,
+                    trigger=trigger,
+                    reason="tick size unavailable for symbol",
+                )
+                self._last_entry_block[event.symbol] = "tick size unavailable for symbol"
+                return
+            if tick is not None and not self._price_on_tick(trigger, tick):
+                self._journal.record(
+                    "ENTRY_BLOCKED_TICK",
+                    symbol=event.symbol,
+                    trigger=trigger,
+                    tick=tick,
+                    reason="trigger not aligned to exchange tick size",
+                )
+                self._last_entry_block[event.symbol] = (
+                    f"trigger {trigger} not aligned to tick {tick}"
+                )
+                return
             # Crossed-trigger guard on DISPATCH-TIME price. FYERS spec: a
             # SELL stop is placement-valid iff stopPrice <= LTP (equal is
             # valid and triggers on the next tick); trigger > LTP would be
             # rejected by the venue risk check. So only a dispatch price
             # strictly BELOW the trigger skips — never a blind entry, and
-            # never a silent MARKET conversion. Fresh last tick (within
-            # the break bar) is the dispatch reference; otherwise the
-            # candle close is. Equality places (reference parity).
-            dispatch_price = float(event.close)
-            last_px = self._last_tick_price.get(event.symbol)
-            last_ep = self._last_tick_epoch.get(event.symbol)
-            if (
-                last_px is not None
-                and last_ep is not None
-                and (now_epoch - 1800.0) <= last_ep <= now_epoch + 60.0
-            ):
-                dispatch_price = float(last_px)
+            # never a silent MARKET conversion. On the live broker feed the
+            # price MUST come from the fresh single-writer market state; a
+            # candle close is never substituted (offline reference faces
+            # without market-state capability keep reference semantics).
+            fresh_px, fresh_reason = self._fresh_dispatch_price(event.symbol, now_epoch)
+            if fresh_px is None and fresh_reason != "no_market_state_capability":
+                self._journal.record(
+                    "ENTRY_BLOCKED_STALE_LTP",
+                    symbol=event.symbol,
+                    reason=fresh_reason,
+                )
+                self._last_entry_block[event.symbol] = f"fresh LTP unavailable: {fresh_reason}"
+                return
+            if fresh_px is not None:
+                dispatch_price = fresh_px
+            else:
+                # Reference faces without market-state capability: keep the
+                # reference semantics (last tick inside this bar, else the
+                # candle close). Live broker feeds never reach this branch.
+                dispatch_price = float(event.close)
+                last_px = self._last_tick_price.get(event.symbol)
+                last_ep = self._last_tick_epoch.get(event.symbol)
+                if (
+                    last_px is not None
+                    and last_ep is not None
+                    and (now_epoch - 1800.0) <= last_ep <= now_epoch + 60.0
+                ):
+                    dispatch_price = float(last_px)
             if dispatch_price < trigger:
                 self._journal.record(
                     "ENTRY_SLm_SKIPPED_CROSSED",
@@ -1510,6 +1563,79 @@ class LiveSession:
             self._journal.record(
                 "ENTRY_SLm_ERROR", symbol=getattr(event, "symbol", ""), reason=str(exc)
             )
+
+    # ── fresh LTP + tick size (Phase-3 balanced market data) ───────────
+
+    def _market_state(self, symbol: str) -> Any:
+        """Immutable market snapshot from the provider, or None."""
+        state_fn = getattr(self._provider, "market_snapshot", None)
+        if not callable(state_fn):
+            return None
+        try:
+            return state_fn(symbol)
+        except Exception:  # noqa: BLE001 - readers never break the tick loop
+            return None
+
+    def _tick_size(self, symbol: str) -> float | None:
+        if self._tick_size_for is None:
+            return None
+        try:
+            tick = self._tick_size_for(symbol)
+        except Exception:  # noqa: BLE001 - metadata errors never crash ticks
+            return None
+        if tick is None:
+            return None
+        try:
+            value = float(tick)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0.0 else None
+
+    @staticmethod
+    def _price_on_tick(price: float, tick: float) -> bool:
+        steps = price / tick
+        return abs(steps - round(steps)) <= 1e-6
+
+    def _fresh_dispatch_price(self, symbol: str, now_epoch: float) -> tuple[float | None, str]:
+        """Latest CONSISTENT LTP for the final dispatch decision.
+
+        Returns ``(price, "")`` when fresh, else ``(None, reason)``. The
+        reason ``"no_market_state_capability"`` means the provider is not a
+        live broker feed (replay/SQLite/test) and the caller keeps its
+        reference semantics; every other reason must block a NEW entry.
+        A candle close is never treated as a fresh LTP here.
+        """
+        state_fn = getattr(self._provider, "market_snapshot", None)
+        if not callable(state_fn):
+            return None, "no_market_state_capability"
+        state = self._market_state(symbol)
+        if state is None:
+            return None, "no market state for symbol yet"
+        if not bool(getattr(state, "valid", False)):
+            return None, "market state marked invalid"
+        if not bool(getattr(state, "feed_healthy", False)):
+            return None, "market feed not healthy (disconnected/reconnecting)"
+        price = float(getattr(state, "price", 0.0) or 0.0)
+        if not math.isfinite(price) or price <= 0.0:
+            return None, "market state price invalid"
+        ex_ts = getattr(state, "exchange_ts", None)
+        if ex_ts is None:
+            return None, "no exchange timestamp"
+        ex_ts_f = float(ex_ts)
+        if ex_ts_f > now_epoch + 60.0:
+            return None, "exchange timestamp in the future (clock anomaly)"
+        today = date.fromisoformat(ist_session_date())
+        ex_day = datetime.fromtimestamp(ex_ts_f, VENUE_TZ).date()
+        if ex_day != today:
+            return None, f"exchange timestamp not in today's session ({ex_day})"
+        recv_mono = getattr(state, "recv_mono", None)
+        if recv_mono is None:
+            return None, "no local receive timestamp"
+        age = time.monotonic() - float(recv_mono)
+        max_age = float(getattr(self._config, "fresh_ltp_max_age_s", 120.0) or 120.0)
+        if age > max_age:
+            return None, f"stale LTP ({age:.1f}s old > {max_age:.0f}s)"
+        return price, ""
 
     def _meta_gate_ready(self, eng: Any) -> bool:
         """MetaLabel readiness: C4 verified-processed and no rebuild lag.
@@ -1576,14 +1702,28 @@ class LiveSession:
                 )
                 continue
             trigger = float(cand["trigger"])
-            last_px = self._last_tick_price.get(csym)
-            if last_px is not None and float(last_px) < trigger:
+            fresh_px, fresh_reason = self._fresh_dispatch_price(csym, time.time())
+            if fresh_px is None and fresh_reason != "no_market_state_capability":
+                # Freshness recovery ke baad expired signal ko late order
+                # me convert never: one full bar (30m) ke baad discard.
+                with suppress(Exception):
+                    cand_epoch = parse_iso_epoch(str(cand.get("timestamp") or ""))
+                    if time.time() - float(cand_epoch) > 1800.0:
+                        self._meta_candidates.pop(key, None)
+                        self._journal.record(
+                            "META_CANDIDATE_EXPIRED",
+                            symbol=csym,
+                            reason=f"signal older than one bar ({fresh_reason})",
+                        )
+                continue
+            dispatch_px = fresh_px if fresh_px is not None else self._last_tick_price.get(csym)
+            if dispatch_px is not None and float(dispatch_px) < trigger:
                 self._slm_done.add(key)
                 self._journal.record(
                     "META_CANDIDATE_CROSSED",
                     symbol=csym,
                     trigger=trigger,
-                    dispatch_price=float(last_px),
+                    dispatch_price=float(dispatch_px),
                 )
                 continue
             signal = StrategySignal(
@@ -2965,6 +3105,23 @@ class LiveSession:
         self._sl_seq += 1
         intent_id = f"sl:{symbol}:{self._sl_seq}"
         client_order_id = f"{intent_id}:o1"
+        # Protective stop tick alignment: a protective order MUST reach the
+        # venue, so an off-grid stop is floored to the tick grid (toward the
+        # market = earlier trigger = at least as protective) and the change
+        # is journaled explicitly, never silent. Unknown tick keeps the
+        # original price (protection is never delayed by metadata).
+        tick = self._tick_size(symbol)
+        if tick is not None and not self._price_on_tick(stop, tick):
+            aligned = floor(stop / tick) * tick
+            aligned = round(aligned, 10)
+            self._journal.record(
+                "SL_TICK_ALIGNED",
+                symbol=symbol,
+                original=stop,
+                aligned=aligned,
+                tick=tick,
+            )
+            stop = aligned
         plan = OrderPlan(
             intent_id=intent_id,
             symbol=symbol,

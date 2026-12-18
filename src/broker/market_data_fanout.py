@@ -487,6 +487,21 @@ class MarketDataFanout:
         except Exception as exc:  # noqa: BLE001
             return False, f"upstream health failed: {exc}"
 
+    def market_snapshot(self, symbol: str) -> Any:
+        """Latest market state from the upstream single-writer store.
+
+        None when the upstream face exposes no market state (replay,
+        SQLite and test faces) — callers must treat that as "capability
+        absent", not as stale data.
+        """
+        snapshot = getattr(self._upstream, "market_snapshot", None)
+        if not callable(snapshot):
+            return None
+        try:
+            return snapshot(symbol)
+        except Exception:  # noqa: BLE001 - readers never break on state errors
+            return None
+
     @property
     def upstream_overflow_dropped(self) -> int:
         """Venue-side tick drops, proxied for downstream fail-closed gates."""
@@ -660,6 +675,15 @@ class MarketDataSubscription:
         with self._fanout._state_lock:
             state = self._fanout._consumers.get(self.consumer_id)
             return state.last_drop_mono if state is not None else None
+
+    def market_snapshot(self, symbol: str) -> Any:
+        """Read-only latest market state (single-writer store on the face).
+
+        Returns None when the upstream face has no market-state store
+        (replay/SQLite/test faces), so callers can distinguish "no
+        capability" from "no data yet for this symbol".
+        """
+        return self._fanout.market_snapshot(symbol)
 
     def disconnect(self) -> None:
         """Pause this consumer without disconnecting every other consumer."""
