@@ -83,6 +83,58 @@ def test_active_consumer_never_counts_false_overflow() -> None:
     md.close()
 
 
+def test_idle_consumer_never_counts_as_global_overflow() -> None:
+    """Dec-17 regression: an idle registered consumer (e.g. chart consumer
+    while the user is on the LIVE tab) must not pin the shared history
+    prune floor and manufacture global overflow drops. Its gap is counted
+    per-consumer on its next poll instead."""
+    import time
+
+    md = FyersLiveMarketData(app_id="APP123", access_token="TOKEN456", max_queue_size=5)
+    md.register_consumer("slow")
+    md.register_consumer("fast")
+    # Simulate the slow consumer going idle long ago.
+    md._consumer_last_poll["slow"] = time.monotonic() - 3600.0
+    for index in range(50):
+        md._on_message(_tick("A", 100.0 + index, index + 1))
+        assert len(md.poll("fast")) == 1
+    assert md.overflow_dropped == 0, "active pipeline must never see false overflow"
+    assert md.buffered_quotes == 0
+    stats = md.consumer_stats()
+    assert stats["fast"]["delivered"] == 50
+    assert stats["slow"]["idle_excluded"] == 1
+    # Slow consumer resumes: its own gap is accounted honestly per-consumer.
+    received = md.poll("slow")
+    assert received == ()
+    assert md.consumer_stats()["slow"]["dropped"] >= 45
+    md.close()
+
+
+def test_100k_ticks_with_idle_consumer_no_false_overflow() -> None:
+    """Full-session stress: 100k ticks, one idle chart consumer, one active
+    trading consumer. Global overflow must stay 0; the idle consumer's gap
+    is accounted on ITS OWN dropped counter when it resumes."""
+    import time
+
+    md = FyersLiveMarketData(app_id="APP123", access_token="TOKEN456", max_queue_size=1000)
+    md.register_consumer("chart")
+    md.register_consumer("trading")
+    md._consumer_last_poll["chart"] = time.monotonic() - 3600.0
+    total = 0
+    for index in range(100_000):
+        md._on_message(_tick("A", 100.0 + (index % 50), index + 1))
+        if index % 250 == 249:
+            total += len(md.poll("trading"))
+    total += len(md.poll("trading"))
+    assert total == 100_000
+    assert md.overflow_dropped == 0
+    assert md.consumer_stats()["trading"]["delivered"] == 100_000
+    assert md.consumer_stats()["trading"]["dropped"] == 0
+    md.poll("chart")
+    assert md.consumer_stats()["chart"]["dropped"] >= 99_000
+    md.close()
+
+
 def test_close_is_safe_and_clears_cursors() -> None:
     md = FyersLiveMarketData(app_id="APP123", access_token="TOKEN456")
     md.register_consumer("A")

@@ -726,8 +726,50 @@ class LiveSession:
         self._freshness_epoch: dict[str, float] = {}
         self._stale_symbols: set[str] = set()
         # Venue ticks dropped before the provider can see them. Baseline is
-        # captured at start(); any increase fails the live order gate closed.
+        # captured at start(); any increase fails the live order gate closed
+        # UNTIL verified recovery (clean window + reconciliation SAFE) below.
         self._overflow_baseline: int | None = None
+        # v5.3.0 SLM entries already consumed for today (placed, filled,
+        # cancelled-on-invalidation, or skipped-crossed), keyed
+        # "SYMBOL|YYYYMMDD". Persisted in checkpoint so a restart can never
+        # duplicate-place an entry the broker already holds.
+        self._slm_done: set[str] = set()
+        # Symbols with a working broker SL-M entry right now. Their ticks
+        # are execution-critical (REF-HIGH invalidation) and must never be
+        # shed by the attention filter under load.
+        self._slm_pending_symbols: set[str] = set()
+        # Pre-arm first-touch order per symbol|day (v5.3.0 parity): the
+        # reference invalidates when price first goes DOWN below REF LOW
+        # and only THEN reaches REF HIGH — even before any close arms the
+        # SLM. Candle-only engines cannot see intrabar order, so the tick
+        # path records it here ("UP"/"DOWN"); a DOWN→>=REF HIGH sequence
+        # blocks placement exactly like the reference _quote() rule.
+        self._first_touch: dict[str, str] = {}
+        # Deferred-MetaLabel candidate queue (v5.3.0 parity): a break arms
+        # a candidate that is HELD until the MetaGate reports READY, then
+        # released exactly once through the full placement path. Queued
+        # candidates are memory-only by design — a restart can never
+        # submit a stale candidate built on pre-restart ticks.
+        self._meta_candidates: dict[str, dict[str, Any]] = {}
+        # Simulation/production lag switch: when True the MetaGate is not
+        # ready yet even though candles are verified (external MetaLabel
+        # latency). Production wiring leaves this False; verified-candle
+        # readiness (candleCount>=3, no rebuild) is the normal gate.
+        self._meta_force_pending: bool = False
+        # Last tick price/epoch per symbol for dispatch-time crossed checks.
+        self._last_tick_price: dict[str, float] = {}
+        self._last_tick_epoch: dict[str, float] = {}
+        self._last_tick_ts: dict[str, str] = {}
+        # Bounded backoff for deferred SL-clear retries (venue cancel calls
+        # at most every 2s per symbol, never per 100ms step).
+        self._sl_retry_after: dict[str, float] = {}
+        # This consumer's own fanout dropped-count baseline (Phase-2 data
+        # safety): the global venue counter alone cannot see trading-path
+        # loss, so the gate also tracks this provider's consumer_dropped.
+        self._trading_drop_baseline: int | None = None
+        # Last entry-block reason per symbol (pre-order gate / risk), surfaced
+        # verbatim in the LIVE snapshot as ENTRY BLOCKED + reason.
+        self._last_entry_block: dict[str, str] = {}
         self._last_health_sweep_epoch = 0.0
         self._last_rebase_day: dict[str, Any] = {}
         self._subscribed_symbols: tuple[str, ...] = ()
@@ -896,6 +938,9 @@ class LiveSession:
             return ReadinessReport(ready=False, reasons=reasons)
         self._provider.open(symbols, timeframe)
         self._overflow_baseline = _overflow_count(getattr(self._provider, "overflow_dropped", 0))
+        self._trading_drop_baseline = _overflow_count(
+            getattr(self._provider, "consumer_dropped", 0)
+        )
         self._lifecycle.transition(LifecycleState.WARMING_UP, reason="warming strategies")
         for context in self._contexts.values():
             context.lifecycle.transition(LifecycleState.WARMING_UP, reason="warming")
@@ -1132,12 +1177,27 @@ class LiveSession:
                     )
                 decision = self._attention.observe(event, under_load=under_load)
                 if not decision.process:
+                    # Lossless critical path (Phase-2 audit case C): a tick
+                    # for a symbol with a working SL-M entry is NEVER shed —
+                    # it may be the REF-HIGH invalidation touch. Run only the
+                    # cheap invalidation check, not the full event pipeline.
+                    # The same cheap path now also covers pre-arm first-touch
+                    # tracking and dispatch-price recording for EVERY tick:
+                    # a shed tick can still be the DOWN→REF-HIGH sequence or
+                    # the crossed-dispatch price the parity rules depend on
+                    # (verified by the deferred-meta/invalidation tests).
+                    if not isinstance(event, CandleEvent):
+                        self._update_market_state(event)
                     continue
                 self._working_memory.note_event(type(event).__name__, event.symbol, event.seq)
                 self._on_event(event, now_epoch)
                 delivered += 1
                 self._strategy_events_delivered += 1
         self._drain_broker(now_epoch)
+        self._retry_flat_stop_clears()
+        self._release_meta_candidates()
+        # Step-end group commit: ACK/FILL/etc. fsync once per step.
+        self._sync_journal_durable()
         return delivered
 
     def _on_event(self, event: MarketEvent, now_epoch: float) -> None:
@@ -1192,6 +1252,9 @@ class LiveSession:
                 )
                 self._long_term_memory_record(context.strategy_id, str(exc), event.timestamp)
                 continue
+            # v5.3.0 SLM: place the pending stop order the moment the break
+            # candle arms it (same closed bar), not at a later bar close.
+            self._maybe_place_slm_entry(context, event, now_epoch)
             if signal is None:
                 continue
             self._journal.record(
@@ -1241,6 +1304,316 @@ class LiveSession:
         if price and self._broker is not None:
             self._broker.on_market_price(event.symbol, float(price), event.timestamp)
         self._maybe_cancel_invalidated_entry(event.symbol, float(price) if price else None)
+        self._note_first_touch(event.symbol, float(price) if price else None, event)
+        # MetaGate release runs AFTER invalidation handling on the same
+        # tick: a touch that invalidates always wins over a queued release.
+        self._release_meta_candidates(event.symbol, str(getattr(event, "timestamp", "") or ""))
+
+    def _note_first_touch(self, symbol: str, price: float | None, event: Any = None) -> None:
+        """Record intrabar first-touch order; block pre-arm DOWN→REF-HIGH.
+
+        Mirrors the v5.3.0 reference tick rule: the first touch decides —
+        UP (price > REF HIGH) blocks via the normal close invalidation,
+        DOWN (price < REF LOW) arms the sequence, and a later touch at or
+        above REF HIGH invalidates BEFORE any candle close can arm the
+        SLM. When a broker SLM is already working, the existing cancel
+        path above owns the exit and this tracking stays out of the way.
+        """
+        if not price or self._mode != ExecutionMode.LIVE:
+            return
+        if symbol not in self._subscribed_symbols:
+            return
+        self._last_tick_price[symbol] = float(price)
+        self._last_tick_ts[symbol] = str(getattr(event, "timestamp", "") or "")
+        with suppress(Exception):
+            self._last_tick_epoch[symbol] = parse_iso_epoch(
+                str(getattr(event, "timestamp", "") or "")
+            )
+        key = f"{symbol}|{ist_session_date()}"
+        for ctx in self._contexts.values():
+            instruments = tuple(getattr(ctx.contract, "instruments", ()) or ())
+            if instruments and symbol not in instruments:
+                continue
+            eng = getattr(ctx.logic, "engine", None)
+            if eng is None:
+                continue
+            ref_high = getattr(eng, "refHigh", None)
+            ref_low = getattr(eng, "refLow", None)
+            if ref_high is None or ref_low is None:
+                continue
+            first = self._first_touch.get(key)
+            if first is None:
+                if float(price) > float(ref_high):
+                    self._first_touch[key] = "UP"
+                elif float(price) < float(ref_low):
+                    self._first_touch[key] = "DOWN"
+                return
+            if first == "DOWN" and float(price) >= float(ref_high):
+                # Queued (unreleased) candidate: discard silently — no
+                # broker order exists yet, so there is nothing to cancel.
+                if key in self._meta_candidates:
+                    self._meta_candidates.pop(key, None)
+                    self._journal.record(
+                        "META_CANDIDATE_INVALIDATED",
+                        symbol=symbol,
+                        reason="ref_high touched while queued",
+                    )
+                # Working broker SLM? The cancel path owns it — do nothing.
+                for order in self._engine.open_orders():
+                    if (
+                        order.symbol == symbol
+                        and order.side == "SELL"
+                        and str(order.order_type).upper() == "STOP_MARKET"
+                    ):
+                        return
+                with suppress(Exception):
+                    eng.ccSellSet = False
+                    eng.ccInvalidated = True
+                    eng.dayDone = True
+                self._slm_done.add(key)
+                self._journal.record(
+                    "ENTRY_PREARM_INVALIDATED",
+                    symbol=symbol,
+                    reason="ref_high touched after down-touch, before any close",
+                )
+            return
+
+    def _slm_key(self, symbol: str) -> str:
+        return f"{symbol}|{ist_session_date()}"
+
+    def _maybe_place_slm_entry(
+        self, context: StrategyContext, event: Any, now_epoch: float
+    ) -> None:
+        """Original v5.3.0 SLM placement at break-candle close.
+
+        When the engine has just armed a pending SELL (ccSellSet) with the
+        MetaLabel gate passed, place the broker-side STOP_MARKET SELL at the
+        break-candle low IMMEDIATELY instead of waiting for a later bar
+        close to market-enter. Runs every closed bar while armed, so a
+        gate-blocked attempt retries on later bars (candidate queue) until
+        placed, invalidated, or trigger already crossed (then skipped —
+        never a blind market fallback). Duplicate placement is impossible:
+        _slm_done (persisted) + open-order scan guard every attempt.
+        """
+        try:
+            if self._rebuild_pending:
+                self._last_entry_block[event.symbol] = (
+                    self._entry_block_reason or "strategy candle state rebuild pending"
+                )
+                return
+            logic = getattr(context, "logic", None)
+            eng = getattr(logic, "engine", None)
+            if eng is None or not getattr(eng, "ccSellSet", False):
+                return
+            if getattr(eng, "ccInvalidated", False) or not getattr(eng, "metaLabelPass", False):
+                return
+            if not eng.isIdle():
+                return
+            key = self._slm_key(event.symbol)
+            if key in self._slm_done:
+                return
+            ledger_qty, _, _ = self._ledger.strategy_state_for(event.symbol)
+            if ledger_qty != 0:
+                return
+            today = ist_session_date()
+            for open_order in self._engine.open_orders():
+                if (
+                    open_order.symbol == event.symbol
+                    and open_order.side == "SELL"
+                    and str(open_order.order_type).upper() == "STOP_MARKET"
+                    and (open_order.session_date or today) == today
+                ):
+                    self._slm_done.add(key)
+                    self._slm_pending_symbols.add(event.symbol)
+                    return
+            trigger_raw = getattr(eng, "ccSellLow", None)
+            ref_high = getattr(eng, "refHigh", None)
+            if trigger_raw is None or ref_high is None:
+                return
+            price_fn = getattr(eng, "_sell_entry_price", None)
+            slippage = float(getattr(getattr(eng, "cfg", None), "sellSlippagePct", 0.0) or 0.0)
+            trigger_value: Any = (
+                price_fn(float(trigger_raw), slippage) if callable(price_fn) else trigger_raw
+            )
+            trigger = round(float(trigger_value), 2)
+            if trigger <= 0:
+                return
+            # Crossed-trigger guard on DISPATCH-TIME price. FYERS spec: a
+            # SELL stop is placement-valid iff stopPrice <= LTP (equal is
+            # valid and triggers on the next tick); trigger > LTP would be
+            # rejected by the venue risk check. So only a dispatch price
+            # strictly BELOW the trigger skips — never a blind entry, and
+            # never a silent MARKET conversion. Fresh last tick (within
+            # the break bar) is the dispatch reference; otherwise the
+            # candle close is. Equality places (reference parity).
+            dispatch_price = float(event.close)
+            last_px = self._last_tick_price.get(event.symbol)
+            last_ep = self._last_tick_epoch.get(event.symbol)
+            if (
+                last_px is not None
+                and last_ep is not None
+                and (now_epoch - 1800.0) <= last_ep <= now_epoch + 60.0
+            ):
+                dispatch_price = float(last_px)
+            if dispatch_price < trigger:
+                self._journal.record(
+                    "ENTRY_SLm_SKIPPED_CROSSED",
+                    symbol=event.symbol,
+                    trigger=trigger,
+                    close=float(event.close),
+                    dispatch_price=dispatch_price,
+                )
+                self._slm_done.add(key)
+                return
+            if not self._meta_gate_ready(eng):
+                # Deferred MetaLabel: hold the candidate until the gate
+                # reports ready; release re-runs every safety check below.
+                if key not in self._meta_candidates:
+                    self._meta_candidates[key] = {
+                        "symbol": event.symbol,
+                        "trigger": trigger,
+                        "ref_high": float(ref_high),
+                        "timestamp": str(event.timestamp),
+                        "seq": int(getattr(event, "seq", 0) or 0),
+                    }
+                    self._journal.record(
+                        "META_QUEUED",
+                        symbol=event.symbol,
+                        trigger=trigger,
+                        ref_high=float(ref_high),
+                    )
+                return
+            signal = StrategySignal(
+                signal_id=f"{context.strategy_id}:slm:{event.seq}",
+                strategy_id=context.strategy_id,
+                strategy_version=context.strategy_version,
+                timestamp=event.timestamp,
+                event_seq=event.seq,
+                symbol=event.symbol,
+                side="SELL",
+                price=trigger,
+                stop_loss=float(ref_high),
+                reason="v5.3.0 SLM arm at break-candle close",
+            )
+            self._handle_signal(context, signal, now_epoch, force_stop_market=True)
+            for open_order in self._engine.open_orders():
+                if (
+                    open_order.symbol == event.symbol
+                    and open_order.side == "SELL"
+                    and str(open_order.order_type).upper() == "STOP_MARKET"
+                    and (open_order.session_date or today) == today
+                ):
+                    self._slm_done.add(key)
+                    self._slm_pending_symbols.add(event.symbol)
+                    break
+        except Exception as exc:  # noqa: BLE001 - placement must never crash ticks
+            self._journal.record(
+                "ENTRY_SLm_ERROR", symbol=getattr(event, "symbol", ""), reason=str(exc)
+            )
+
+    def _meta_gate_ready(self, eng: Any) -> bool:
+        """MetaLabel readiness: C4 verified-processed and no rebuild lag.
+
+        The engine computes metaLabelPass synchronously at the C4 close;
+        readiness additionally requires that computation to have happened
+        (candleCount>=3) and no history rebuild to be pending. The
+        force-pending switch models an external MetaLabel arriving late
+        (reference deferral); production leaves it off.
+        """
+        if self._meta_force_pending or self._rebuild_pending:
+            return False
+        return int(getattr(eng, "candleCount", 99) or 99) >= 3
+
+    def _release_meta_candidates(self, symbol: str | None = None, ts_str: str = "") -> None:
+        """Release queued SL-M candidates exactly once when the gate is ready.
+
+        Runs after invalidation handling on ticks and at step end, so an
+        invalidating touch always wins. Every release re-validates from
+        live state (engine not invalidated, meta passed, idle, flat,
+        dispatch price not crossed) and goes through the normal
+        _handle_signal → _submit path with all armed/risk gates intact.
+        """
+        if not self._meta_candidates:
+            return
+        for key, cand in list(self._meta_candidates.items()):
+            csym = str(cand.get("symbol") or "")
+            if symbol is not None and csym != symbol:
+                continue
+            ctx = next(
+                (
+                    c
+                    for c in self._contexts.values()
+                    if getattr(c.logic, "engine", None) is not None
+                ),
+                None,
+            )
+            if ctx is None:
+                continue
+            eng = getattr(ctx.logic, "engine", None)
+            if eng is None:
+                continue
+            if not self._meta_gate_ready(eng):
+                continue
+            # Gate ready: the candidate now lives or dies on fresh checks.
+            self._meta_candidates.pop(key, None)
+            if (
+                getattr(eng, "ccInvalidated", False)
+                or not getattr(eng, "metaLabelPass", False)
+                or not getattr(eng, "ccSellSet", False)
+                or not eng.isIdle()
+                or key in self._slm_done
+            ):
+                self._journal.record(
+                    "META_CANDIDATE_DISCARDED",
+                    symbol=csym,
+                    reason="engine invalidated/meta-fail/not-idle at release",
+                )
+                continue
+            ledger_qty, _, _ = self._ledger.strategy_state_for(csym)
+            if ledger_qty != 0:
+                self._journal.record(
+                    "META_CANDIDATE_DISCARDED", symbol=csym, reason="position open at release"
+                )
+                continue
+            trigger = float(cand["trigger"])
+            last_px = self._last_tick_price.get(csym)
+            if last_px is not None and float(last_px) < trigger:
+                self._slm_done.add(key)
+                self._journal.record(
+                    "META_CANDIDATE_CROSSED",
+                    symbol=csym,
+                    trigger=trigger,
+                    dispatch_price=float(last_px),
+                )
+                continue
+            signal = StrategySignal(
+                signal_id=f"{ctx.strategy_id}:slm-meta:{cand.get('seq', 0)}",
+                strategy_id=ctx.strategy_id,
+                strategy_version=ctx.strategy_version,
+                timestamp=ts_str or str(cand.get("timestamp") or ""),
+                event_seq=int(cand.get("seq", 0) or 0),
+                symbol=csym,
+                side="SELL",
+                price=trigger,
+                stop_loss=float(cand["ref_high"]),
+                reason="v5.3.0 SLM meta-gate release",
+            )
+            self._journal.record("META_RELEASED", symbol=csym, trigger=trigger)
+            release_epoch = time.time()
+            with suppress(Exception):
+                parsed = parse_iso_epoch(signal.timestamp)
+                if parsed and parsed > 0:
+                    release_epoch = float(parsed)
+            self._handle_signal(ctx, signal, release_epoch, force_stop_market=True)
+            for open_order in self._engine.open_orders():
+                if (
+                    open_order.symbol == csym
+                    and open_order.side == "SELL"
+                    and str(open_order.order_type).upper() == "STOP_MARKET"
+                ):
+                    self._slm_done.add(key)
+                    self._slm_pending_symbols.add(csym)
+                    break
 
     def _maybe_cancel_invalidated_entry(self, symbol: str, price: float | None) -> None:
         """Original v5.3.0: an unfilled SELL SLM is cancelled the moment live
@@ -1272,6 +1645,17 @@ class LiveSession:
             ref_high = getattr(eng, "refHigh", None)
             if ref_high is None or float(price) < float(ref_high):
                 continue
+            # Queued MetaGate candidate touched at REF HIGH: discard it —
+            # no broker order exists yet, so nothing to cancel at the venue.
+            qkey = f"{symbol}|{ist_session_date()}"
+            if qkey in self._meta_candidates:
+                self._meta_candidates.pop(qkey, None)
+                self._journal.record(
+                    "META_CANDIDATE_INVALIDATED",
+                    symbol=symbol,
+                    reason="ref_high touched while queued",
+                )
+                return
             for order in self._engine.open_orders():
                 if order.symbol != symbol or order.side != "SELL":
                     continue
@@ -1291,6 +1675,7 @@ class LiveSession:
                     confirmed = False
                     self._journal.record("ENTRY_CANCEL_FAILED", symbol=symbol, reason=str(exc))
                 if confirmed:
+                    self._slm_done.add(f"{symbol}|{order.session_date or ist_session_date()}")
                     with suppress(Exception):
                         self._engine.reconcile(
                             order.client_order_id,
@@ -1367,6 +1752,10 @@ class LiveSession:
             if minute < cutoff or symbol in self._eod_done:
                 continue
             reason = "fno_exit_time" if is_fno else "eod_exit_time"
+            qkey = f"{symbol}|{day}"
+            if qkey in self._meta_candidates:
+                self._meta_candidates.pop(qkey, None)
+                self._journal.record("META_CANDIDATE_EXPIRED", symbol=symbol, reason=reason)
             exit_client_id = self._eod_exit_order.get(symbol)
             if exit_client_id is not None:
                 tracked = self._engine.get(exit_client_id)
@@ -1419,6 +1808,7 @@ class LiveSession:
                     reason="no broker order id",
                 )
                 return False
+            self._sync_journal_durable()
             try:
                 confirmed = bool(self._broker.cancel_order(broker_id))
             except Exception as exc:  # noqa: BLE001 - cancellation is risk reducing
@@ -1483,6 +1873,7 @@ class LiveSession:
         try:
             self._engine.create(order)
             self._engine.transition(client_order_id, OrderState.VALIDATED, reason=reason)
+            self._sync_journal_durable()
             broker_id = self._broker.place_order(plan, client_order_id)
             if not broker_id:
                 # A venue that returns no id cannot be proven submitted. Keep
@@ -1528,7 +1919,12 @@ class LiveSession:
         return True
 
     def _handle_signal(
-        self, context: StrategyContext, signal: StrategySignal, now_epoch: float
+        self,
+        context: StrategyContext,
+        signal: StrategySignal,
+        now_epoch: float,
+        *,
+        force_stop_market: bool = False,
     ) -> None:
         sig_key = (signal.strategy_id, signal.event_seq)
         if sig_key in self._processed_signals:
@@ -1580,6 +1976,17 @@ class LiveSession:
                 "ENTRY_BLOCKED_RECOVERY",
                 symbol=signal.symbol,
                 reason=self._entry_block_reason,
+            )
+            return
+
+        # v5.3.0 SLM duplicate guard: once today's SLM entry for this symbol
+        # has been placed/consumed, the bar-close confirmation signal must
+        # never create a second (market) entry order.
+        if is_entry and not force_stop_market and self._slm_key(signal.symbol) in self._slm_done:
+            self._journal.record(
+                "ENTRY_DUPLICATE_SUPPRESSED",
+                symbol=signal.symbol,
+                reason="SLM entry already placed/consumed for session",
             )
             return
 
@@ -1672,7 +2079,22 @@ class LiveSession:
             prefer_limit=bool(preferences.get("prefer_limit")),
             size_multiplier=1.0,
         )
-        plan = self._planner.plan(intent, signal.price, prefs)
+        if force_stop_market:
+            # Original v5.3.0 execution: pending SELL SL-M at the break-candle
+            # low, placed NOW (break-candle close) — never a market order at
+            # confirmation-bar close. Stop (refHigh) attaches after fill via
+            # the existing protective-stop machinery.
+            plan = OrderPlan(
+                intent_id=intent.intent_id,
+                symbol=intent.symbol,
+                side=intent.side,
+                quantity=intent.quantity,
+                order_type="STOP_MARKET",
+                stop_price=float(signal.price),
+                price=float(signal.price),
+            )
+        else:
+            plan = self._planner.plan(intent, signal.price, prefs)
         # Risk re-validates the FINAL planned quantity (adaptive shrink applied).
         final_request = RiskRequest(
             intent_id=intent.intent_id + ":final",
@@ -1856,10 +2278,94 @@ class LiveSession:
                 return ("ORDER_BLOCKED", f"market data stale for {plan.symbol}")
             dropped_now = _overflow_count(getattr(self._provider, "overflow_dropped", 0))
             baseline = _overflow_count(self._overflow_baseline)
-            if dropped_now > baseline:
-                lost = dropped_now - baseline
-                reason = f"market data unreliable: {lost} ticks dropped since session start"
-                return ("ORDER_BLOCKED", reason)
+            trading_now = _overflow_count(getattr(self._provider, "consumer_dropped", 0))
+            trading_base = _overflow_count(self._trading_drop_baseline)
+            if dropped_now > baseline or trading_now > trading_base:
+                # Verified recovery (never a blind reset): rebaseline ONLY
+                # when ALL continuity evidence holds together —
+                #   1. sustained clean window (>=120s, no new genuine drops
+                #      on EITHER the venue-global or this-consumer counter)
+                #   2. broker reconciliation SAFE (positions/orders proven)
+                #   3. candle/strategy state trusted (no rebuild pending,
+                #      no alignment/entry block active)
+                #   4. this symbol's feed is fresh right now
+                #   5. no UNKNOWN orders awaiting reconciliation
+                # Broker-recon SAFE alone does NOT prove market-data
+                # completeness; the timer alone never recovers anything.
+                # Phase-2 audit: the global counter alone was blind to
+                # trading-consumer loss (idle-excluded consumers account
+                # their gap per-consumer) — both counters gate here now.
+                last_ov = getattr(self._provider, "last_overflow_mono", None)
+                clean_global_s = (
+                    (time.monotonic() - float(last_ov))
+                    if isinstance(last_ov, (int, float))
+                    else None
+                )
+                last_tdrop = getattr(self._provider, "last_drop_mono", None)
+                clean_trading_s = (
+                    (time.monotonic() - float(last_tdrop))
+                    if isinstance(last_tdrop, (int, float))
+                    else None
+                )
+                fresh_epoch = float(self._freshness_epoch.get(plan.symbol, 0.0) or 0.0)
+                symbol_fresh = fresh_epoch > 0 and (time.time() - fresh_epoch) <= 120.0
+                unknown_pending = any(
+                    str(getattr(getattr(o, "state", ""), "value", getattr(o, "state", "")))
+                    .upper()
+                    .endswith("UNKNOWN")
+                    for o in self._engine.open_orders()
+                )
+                state_trusted = not self._rebuild_pending and not self._entry_block_reason
+                global_ok = clean_global_s is not None and clean_global_s >= 120.0
+                trading_ok = clean_trading_s is not None and clean_trading_s >= 120.0
+                if (
+                    (dropped_now <= baseline or global_ok)
+                    and (trading_now <= trading_base or trading_ok)
+                    and not self._reconciliation.blocks_live
+                    and state_trusted
+                    and symbol_fresh
+                    and not unknown_pending
+                ):
+                    if dropped_now > baseline:
+                        self._overflow_baseline = dropped_now
+                        self._journal.record(
+                            "DATA_RECOVERED",
+                            dropped_total=dropped_now,
+                            clean_seconds=round(clean_global_s or 0.0, 1),
+                        )
+                    if trading_now > trading_base:
+                        self._trading_drop_baseline = trading_now
+                        self._journal.record(
+                            "DATA_RECOVERED_TRADING",
+                            trading_dropped_total=trading_now,
+                            clean_seconds=round(clean_trading_s or 0.0, 1),
+                        )
+                else:
+                    unmet = []
+                    if dropped_now > baseline and not global_ok:
+                        unmet.append("drop-clean window not yet proven")
+                    if trading_now > trading_base and not trading_ok:
+                        unmet.append("trading-consumer clean window not yet proven")
+                    if self._reconciliation.blocks_live:
+                        unmet.append("reconciliation not SAFE")
+                    if not state_trusted:
+                        unmet.append("strategy candle state not trusted (rebuild/blocked)")
+                    if not symbol_fresh:
+                        unmet.append(f"no fresh ticks for {plan.symbol}")
+                    if unknown_pending:
+                        unmet.append("UNKNOWN orders pending reconciliation")
+                    if trading_now > trading_base:
+                        return (
+                            "ORDER_BLOCKED",
+                            f"trading ticks lost: {trading_now - trading_base} missed by this"
+                            f" consumer since session start (recovery unmet: {'; '.join(unmet)})",
+                        )
+                    lost = dropped_now - baseline
+                    return (
+                        "ORDER_BLOCKED",
+                        f"market data unreliable: {lost} ticks dropped since session start"
+                        f" (recovery unmet: {'; '.join(unmet)})",
+                    )
         if self._reconciliation.blocks_live:
             return ("ORDER_BLOCKED", "reconciliation blocks live")
         if not plan.symbol:
@@ -1894,7 +2400,18 @@ class LiveSession:
 
                 funds_fn = getattr(self._broker, "funds", None)
                 avail_funds: float | None = None
-                if callable(funds_fn):
+                # Same-placement dedupe (Phase-3.0 profiling): sizing just
+                # read broker funds milliseconds ago in this very call chain;
+                # a second funds() round-trip measured ~50ms on slow links.
+                # Only the LIVE sized verdict is reused (fetched this
+                # placement); anything else still reads the venue fresh.
+                sized_verdict = self._sized_risk.get(intent.intent_id)
+                verdict_capital = getattr(sized_verdict, "broker_capital", None)
+                if isinstance(verdict_capital, (int, float)) and not isinstance(
+                    verdict_capital, bool
+                ):
+                    avail_funds = float(verdict_capital)
+                elif callable(funds_fn):
                     try:
                         f_data: Any = funds_fn() or {}
                         if isinstance(f_data, dict):
@@ -1975,6 +2492,7 @@ class LiveSession:
         if blocked is not None:
             kind, reason = blocked
             self._journal.record(kind, intent_id=intent.intent_id, reason=reason)
+            self._last_entry_block[plan.symbol] = reason
             return
         client_order_id = f"{intent.intent_id}:o1"
         order = BrokerOrder(
@@ -2051,6 +2569,9 @@ class LiveSession:
                     reason="live not armed (disarm won the race)",
                 )
                 return
+            # Durability gate: ORDER_PLANNED (+ risk records) fsynced NOW,
+            # before the broker ever sees this intent (group commit).
+            self._sync_journal_durable()
             try:
                 broker_id = self._broker.place_order(plan, tracked.client_order_id)
             except Exception as exc:
@@ -2195,6 +2716,7 @@ class LiveSession:
         )
         normalized_fill = _normalize_fill_symbol(fill, canonical_symbol)
         position = self._ledger.apply_fill(normalized_fill, fill_id=dedup_fill_id)
+        self._slm_pending_symbols.discard(canonical_symbol)
         if dedup_fill_id:
             self._recorded_fill_ids.add(dedup_fill_id)
         if tracked.intent_id.startswith("sl:"):
@@ -2466,6 +2988,7 @@ class LiveSession:
         except Exception as exc:
             self._fail_stop_protection(symbol, stop, required_qty, client_order_id, str(exc))
             return
+        self._sync_journal_durable()
         try:
             broker_id = self._broker.place_order(plan, client_order_id)
         except Exception as exc:
@@ -2599,15 +3122,26 @@ class LiveSession:
         client_id = str(prot.get("client_order_id", ""))
         broker_id = str(prot.get("broker_order_id") or "")
         cancel = getattr(self._broker, "cancel_order", None) if self._broker is not None else None
-        if not broker_id or not callable(cancel):
-            # No order is working at the venue under this id: there is no
-            # cancellation left to prove.
+        if not callable(cancel):
+            # Venue exposes no cancel surface at all: nothing can be proven,
+            # so defer (retry next step) instead of claiming cancellation.
+            return False
+        if not broker_id:
+            if client_id:
+                # Sent but not yet acknowledged (no venue id locally yet):
+                # the order IS working at the venue — deferring is the only
+                # honest state. The per-step retry in step() re-attempts
+                # once the ack lands. (Pre-fix this returned True and marked
+                # CANCELLED without ever cancelling at the venue.)
+                return False
+            # Nothing was ever sent under this record: nothing to prove.
             self._record_stop_state(symbol, "CANCELLED")
             return True
 
         confirmed = False
         outcome_unknown = False
         failure = ""
+        self._sync_journal_durable()
         try:
             confirmed = bool(cancel(broker_id))
         except Exception as exc:  # noqa: BLE001 - unknown outcome, never a success
@@ -2788,6 +3322,36 @@ class LiveSession:
             return None
         return state
 
+    def _retry_flat_stop_clears(self) -> None:
+        """Retry deferred SL clears for flat symbols (runs every step).
+
+        A clear deferred because the venue cancel was unconfirmed (or the
+        SL ack had not landed yet) must complete on a later step — a
+        leftover working stop on a flat position could otherwise open a
+        reversed position. Bounded: only symbols still carrying a
+        protection record while flat (normally none).
+        """
+        if not self._stop_protection:
+            return
+        now_mono = time.monotonic()
+        for symbol in list(self._stop_protection):
+            # Terminal records (SL filled -> SAFE, or already CANCELLED) are
+            # history, not work to redo — only deferred clears retry here.
+            if str(self._stop_protection[symbol].get("state") or "").upper() in (
+                "SAFE",
+                "CANCELLED",
+            ):
+                continue
+            # Bounded retry with backoff: step cadence is 100ms, but a venue
+            # cancel attempt per step would storm the broker API governor.
+            if now_mono < self._sl_retry_after.get(symbol, 0.0):
+                continue
+            with suppress(Exception):
+                if self._ledger.position(symbol).flat:
+                    self._clear_stop_protection(symbol, "flat retry")
+            if symbol in self._stop_protection:
+                self._sl_retry_after[symbol] = now_mono + 2.0
+
     def _clear_stop_protection(self, symbol: str, reason: str) -> None:
         """Drop protection bookkeeping once the position is flat."""
         if symbol not in self._stop_protection:
@@ -2936,6 +3500,15 @@ class LiveSession:
                 break
         except Exception:
             return
+
+    def _sync_journal_durable(self) -> None:
+        """Group-commit sync point: durable journal records (incl. the
+        pending order intent) hit disk BEFORE any broker mutation.
+        Duck-typed so memory/fake journals without the method are fine."""
+        sync = getattr(self._journal, "sync_durable", None)
+        if callable(sync):
+            with suppress(Exception):
+                sync()
 
     def _persist_checkpoint_now(self) -> None:
         """Persist current checkpoint immediately if a durable writer is attached."""
@@ -3336,6 +3909,8 @@ class LiveSession:
             "stop_levels": dict(self._stop_levels),
             "entry_stop_prices": dict(self._entry_stop_prices),
             "entry_intents": dict(self._entry_intents),
+            "slm_done": sorted(self._slm_done),
+            "last_entry_block": dict(self._last_entry_block),
             "positions": [
                 {
                     "symbol": p.symbol,
@@ -3941,6 +4516,14 @@ class LiveSession:
                 for sym, eid in raw_entry_intents.items():
                     if sym and eid:
                         self._entry_intents[self._canonical_symbol(str(sym))] = str(eid)
+            raw_slm_done = checkpoint.get("slm_done", ())
+            if isinstance(raw_slm_done, (list, tuple, set)):
+                self._slm_done = {str(x) for x in raw_slm_done}
+            raw_last_block = checkpoint.get("last_entry_block", {})
+            if isinstance(raw_last_block, dict):
+                self._last_entry_block = {
+                    str(k): str(v) for k, v in raw_last_block.items() if k and v
+                }
             raw_positions = checkpoint.get("positions", ())
             if isinstance(raw_positions, (list, tuple)):
                 for raw_pos in raw_positions:
@@ -3977,6 +4560,8 @@ class LiveSession:
             self._stop_levels.clear()
             self._entry_stop_prices.clear()
             self._entry_intents.clear()
+            self._slm_done.clear()
+            self._last_entry_block.clear()
             self._stop_protection.clear()
             self._sl_seq = 0
             self._eod_date = ""
@@ -4521,6 +5106,10 @@ class LiveSession:
             if self._armed != LiveArm.DISARMED:
                 self._armed = arm_transition(self._armed, LiveArm.DISARMED)
                 self._journal.record("LIVE_DISARMED", reason=reason)
+            if self._meta_candidates:
+                cleared = len(self._meta_candidates)
+                self._meta_candidates.clear()
+                self._journal.record("META_CANDIDATES_CLEARED", reason=reason, count=cleared)
         return self._armed
 
     @property

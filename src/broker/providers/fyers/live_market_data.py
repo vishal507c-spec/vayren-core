@@ -11,6 +11,7 @@ this adapter (single flight, bounded backoff), never by the vendor socket.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import threading
@@ -361,7 +362,20 @@ class FyersLiveMarketData:
         self._consumer_cursors: dict[str, int] = {}
         self._consumer_delivered: dict[str, int] = {}
         self._consumer_dropped: dict[str, int] = {}
+        # Per-consumer liveness (monotonic last-poll). A consumer idle longer
+        # than this window no longer pins the shared history prune floor —
+        # its gap is counted as ITS dropped ticks on its next poll, never as
+        # global overflow. (Dec-17: an idle chart consumer pinned the floor
+        # for hours, filled the 50k buffer, and the resulting "overflow"
+        # blocked valid orders all session.)
+        self._consumer_last_poll: dict[str, float] = {}
+        self._consumer_idle_exclude_s = 15.0
+        self._last_overflow_mono: float | None = None
         self._history_lock = threading.Lock()
+        # Optional ingest-activity callback (event-driven wakeup): invoked
+        # after each accepted tick batch is appended. Must be cheap and
+        # non-blocking (typically sets an Event); exceptions suppressed.
+        self._activity_callback: Any = None
         self._overflow_dropped = 0
         self._subscriptions: set[str] = set()
         self._venue_to_requested: dict[str, str] = {}
@@ -550,6 +564,10 @@ class FyersLiveMarketData:
             except Exception as exc:
                 logger.error("MARKET_WS_UNSUBSCRIBE_FAILED broker=FYERS reason=%s", exc)
 
+    def set_activity_callback(self, callback: Any) -> None:
+        """Register the ingest-activity wakeup (see ``_activity_callback``)."""
+        self._activity_callback = callback
+
     def register_consumer(self, consumer_id: str) -> None:
         """Register a delivery cursor starting at the current stream head.
 
@@ -564,6 +582,7 @@ class FyersLiveMarketData:
             self._consumer_cursors.setdefault(consumer_id, self._history_seq)
             self._consumer_delivered.setdefault(consumer_id, 0)
             self._consumer_dropped.setdefault(consumer_id, 0)
+            self._consumer_last_poll.setdefault(consumer_id, time.monotonic())
 
     def unregister_consumer(self, consumer_id: str) -> None:
         """Drop one consumer cursor; other consumers are untouched."""
@@ -571,19 +590,39 @@ class FyersLiveMarketData:
             self._consumer_cursors.pop(consumer_id, None)
             self._consumer_delivered.pop(consumer_id, None)
             self._consumer_dropped.pop(consumer_id, None)
+            self._consumer_last_poll.pop(consumer_id, None)
 
     def _prune_consumed_locked(self) -> None:
-        """Drop history every registered cursor has already advanced past.
+        """Drop history every ACTIVE consumer has already advanced past.
 
         ``poll()`` is a cursor read, not a destructive drain. Without this,
         a filled bounded history stays at max_queue_size forever and every
-        later tick is falsely counted as overflow. A consumer that is
-        registered but never polls keeps its cursor low, so genuine loss is
-        still counted.
+        later tick is falsely counted as overflow. Consumers idle longer
+        than the exclusion window (e.g. a chart consumer while the user is
+        on the LIVE tab, or a disconnected desktop) no longer pin the
+        floor: their gap is accounted per-consumer on their next poll
+        (``_consumer_dropped``), never as global ``overflow_dropped``.
+        Genuine loss — buffer full while all active consumers still lag —
+        still increments the global counter at append time.
         """
-        if not self._history or not self._consumer_cursors:
+        if not self._history:
             return
-        floor = min(self._consumer_cursors.values())
+        now_mono = time.monotonic()
+        active_cursors = [
+            cursor
+            for cid, cursor in self._consumer_cursors.items()
+            if now_mono - self._consumer_last_poll.get(cid, 0.0) <= self._consumer_idle_exclude_s
+        ]
+        if not self._consumer_cursors:
+            # Nobody registered yet: retain (legacy first-poll replay).
+            return
+        if not active_cursors:
+            # Registered consumers exist but ALL are idle: nothing needs the
+            # retained history. Idle consumers account their own gap on
+            # their next poll; this eviction is not global overflow.
+            self._history.clear()
+            return
+        floor = min(active_cursors)
         while self._history and self._history[0][0] <= floor:
             self._history.popleft()
 
@@ -602,6 +641,7 @@ class FyersLiveMarketData:
                 self._consumer_cursors[cid] = 0
                 self._consumer_delivered[cid] = 0
                 self._consumer_dropped[cid] = 0
+            self._consumer_last_poll[cid] = time.monotonic()
             cursor = self._consumer_cursors[cid]
             oldest_seq = self._history[0][0] if self._history else self._history_seq + 1
             if cursor < oldest_seq - 1:
@@ -628,14 +668,25 @@ class FyersLiveMarketData:
         with self._history_lock:
             return self._overflow_dropped
 
+    @property
+    def last_overflow_mono(self) -> float | None:
+        """Monotonic timestamp of the last genuine overflow increment."""
+        with self._history_lock:
+            return self._last_overflow_mono
+
     def consumer_stats(self) -> dict[str, dict[str, int]]:
         """Per-consumer cursors/loss counters for the remote snapshot."""
+        now_mono = time.monotonic()
         with self._history_lock:
             return {
                 cid: {
                     "cursor": cursor,
                     "delivered": self._consumer_delivered.get(cid, 0),
                     "dropped": self._consumer_dropped.get(cid, 0),
+                    "idle_excluded": int(
+                        now_mono - self._consumer_last_poll.get(cid, 0.0)
+                        > self._consumer_idle_exclude_s
+                    ),
                 }
                 for cid, cursor in self._consumer_cursors.items()
             }
@@ -1038,10 +1089,15 @@ class FyersLiveMarketData:
                 self._prune_consumed_locked()
                 if len(self._history) >= self._max_queue_size:
                     self._overflow_dropped += 1
+                    self._last_overflow_mono = time.monotonic()
                 self._history_seq += 1
                 self._history.append((self._history_seq, ev))
             overflow_snapshot = self._overflow_dropped
             buffer_snapshot = len(self._history)
+        callback = self._activity_callback
+        if callback is not None:
+            with contextlib.suppress(Exception):
+                callback()
         if overflow_snapshot and overflow_snapshot % 1000 == 0:
             logger.warning(
                 "MARKET_QUEUE_OVERFLOW broker=FYERS dropped=%d buffer=%d",

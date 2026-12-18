@@ -340,7 +340,10 @@ def test_graph_has_no_canonical_prose() -> None:
     # 2026-12-16: +~12 KB for Zero-Laptop-Dependency Phases 1-12 (EC2 universe
     # authority, gateway WS+REST 15m collector, persistent governor, app sync,
     # P1-P10 regression fixes, and read-only audit tool; per-entity still < 700 B).
-    assert size < 5_480_000, f"graph artifact grew past the cap: {size} B"
+    # 2026-12-17: +~4 KB across 8,490 entities / 22,470 relationships for the
+    # market-chart switch-clearing fix, v5.3.0 SLM entry placement, tick-drop
+    # gate recovery, and their regression suites (~646 B/entity < 700).
+    assert size < 5_560_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0

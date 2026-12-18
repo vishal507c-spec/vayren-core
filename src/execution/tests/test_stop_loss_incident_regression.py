@@ -424,13 +424,17 @@ def test_nov26_ifci_incident_reproduction_places_and_protects_sl_end_to_end(
         feed.feed(candle)
         session.step(time.time())
 
-    # Entry SELL submitted as NSE:IFCI-EQ LIMIT @ 57.80
+    # Entry SELL submitted at the BREAK-candle close as a broker-side SL-M
+    # (original v5.3.0): STOP_MARKET type 3, trigger = break low 57.80,
+    # limitPrice 0.0 per FYERS stop-order contract. The later fill-bar
+    # confirmation must NOT place a second (market/limit) entry.
     assert len(transport.placed_payloads) == 1
     entry_req = transport.placed_payloads[0]
     assert entry_req["symbol"] == "NSE:IFCI-EQ"
     assert entry_req["side"] == -1
-    assert entry_req["type"] == 1
-    assert entry_req["limitPrice"] == 57.80
+    assert entry_req["type"] == 3  # STOP_MARKET (SL-M), placed at break close
+    assert entry_req["stopPrice"] == 57.80
+    assert entry_req["limitPrice"] == 0.0
     assert entry_req["qty"] == 1
 
     # Broker sends fill on WS carrying venue symbol "NSE:IFCI-EQ" (exact 26 Nov bug trigger)

@@ -33,6 +33,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,7 @@ class ConsumerState:
     delivered_by_symbol: dict[str, int] = field(default_factory=dict)
     dropped: int = 0
     last_delivery_epoch: float | None = None
+    last_drop_mono: float | None = None
     paused: bool = False
 
 
@@ -109,6 +111,33 @@ class MarketDataFanout:
         self._resubscribe_cooldown_s = 60.0
         self._max_resubscribe_per_symbol = 3
         self._pump_thread: threading.Thread | None = None
+        # Optional activity callback (event-driven wakeup): invoked from
+        # the pump thread after new quotes are appended. Must be cheap and
+        # non-blocking (e.g. set an Event); exceptions are suppressed.
+        self._activity_callback: Any = None
+        # Optional cross-process mirror (Phase-3 IPC): when set, every
+        # pumped quote is also written to the shared-memory tick ring for
+        # independent consumer processes (candle engine). Default None =
+        # in-process distribution only, zero behavior change.
+        self._ring_producer: Any = None
+        # Wakeable pump sleep: the upstream face signals ingest activity
+        # here, so the pump drains immediately instead of waiting out the
+        # full poll interval. The interval stays as a heartbeat fallback.
+        self._pump_wake = threading.Event()
+        register = getattr(upstream, "set_activity_callback", None)
+        if callable(register):
+            with contextlib.suppress(Exception):
+                register(self.wake_pump)
+
+    def wake_pump(self) -> None:
+        """Interrupt the pump sleep (called by the face on ingest)."""
+        self._pump_wake.set()
+
+    def set_activity_callback(self, callback: Any) -> None:
+        self._activity_callback = callback
+
+    def set_ring_producer(self, producer: Any) -> None:
+        self._ring_producer = producer
 
     def start_background_pump(self, interval_s: float = 0.1) -> None:
         """Continuous pump of the upstream face into the shared history.
@@ -138,7 +167,8 @@ class MarketDataFanout:
                     return
             with contextlib.suppress(Exception):
                 self._pump()
-            time.sleep(interval_s)
+            if self._pump_wake.wait(timeout=interval_s):
+                self._pump_wake.clear()
 
     # ── consumer lifecycle ──────────────────────────────────────────────
 
@@ -378,9 +408,16 @@ class MarketDataFanout:
             if state.cursor < oldest_seq - 1:
                 missed = oldest_seq - 1 - state.cursor
                 state.dropped += missed
+                state.last_drop_mono = time.monotonic()
                 state.cursor = oldest_seq - 1
             quotes: list[dict[str, Any]] = []
-            for seq, quote, received_at in self._history:
+            # Index-sliced read: history seqs are consecutive, so this
+            # consumer's window starts at a computable deque offset instead
+            # of scanning the whole 50k buffer on every poll (Phase-1 audit:
+            # per-poll O(buffer) scan measured ~4.3ms; sliced read visits
+            # only this consumer's undelivered tail).
+            start_idx = max(0, state.cursor - (oldest_seq - 1))
+            for seq, quote, received_at in islice(self._history, start_idx, None):
                 if seq <= state.cursor:
                     continue
                 symbol = str(quote.get("symbol", "") or "")
@@ -422,6 +459,24 @@ class MarketDataFanout:
                         self._overflow_dropped += 1
                     self._seq += 1
                     self._history.append((self._seq, quote, received_at))
+            ring = self._ring_producer
+            if ring is not None:
+                for quote in quotes:
+                    if not isinstance(quote, dict):
+                        continue
+                    with contextlib.suppress(Exception):
+                        exch = quote.get("exchange_timestamp")
+                        ring.write(
+                            str(quote.get("symbol", "") or ""),
+                            float(quote.get("price") or 0.0),
+                            float(quote.get("volume") or 0.0),
+                            int(float(exch)) if exch else int(received_at),
+                            flags=1 if quote.get("volume_kind") == "cumulative_day" else 0,
+                        )
+            callback = self._activity_callback
+            if callback is not None:
+                with contextlib.suppress(Exception):
+                    callback()
 
     # ── health / observability ──────────────────────────────────────────
 
@@ -518,6 +573,7 @@ class MarketDataFanout:
                     "cursor": state.cursor,
                     "delivered": state.delivered,
                     "dropped": state.dropped,
+                    "last_drop_mono": state.last_drop_mono,
                     "paused": state.paused,
                     "last_delivery_epoch": state.last_delivery_epoch,
                 }
@@ -590,6 +646,20 @@ class MarketDataSubscription:
     def overflow_dropped(self) -> int:
         """Venue drops seen by BrokerFeedProvider's fail-closed order gate."""
         return self._fanout.upstream_overflow_dropped
+
+    @property
+    def consumer_dropped(self) -> int:
+        """Ticks THIS consumer missed (its own cursor gap since subscribe)."""
+        with self._fanout._state_lock:
+            state = self._fanout._consumers.get(self.consumer_id)
+            return int(state.dropped) if state is not None else 0
+
+    @property
+    def last_drop_mono(self) -> float | None:
+        """Monotonic time of this consumer's most recent counted gap."""
+        with self._fanout._state_lock:
+            state = self._fanout._consumers.get(self.consumer_id)
+            return state.last_drop_mono if state is not None else None
 
     def disconnect(self) -> None:
         """Pause this consumer without disconnecting every other consumer."""

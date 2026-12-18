@@ -689,13 +689,12 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
         for sym in _SYMBOLS:
             feeds[sym].feed(bars[sym][bar_idx])
             sessions[sym].step(now)
-        # Fill each newly placed SELL entry (type != 3) and acknowledge its canonical BUY SL-M.
+        # Fill each newly placed SELL entry (now broker-side SL-M type 3,
+        # placed at break-candle close) and acknowledge its canonical BUY SL-M.
         new_entries = [
             row
             for row in list(transport.order_book)
-            if int(row.get("type", 0)) != 3
-            and int(row.get("side", 0)) == -1
-            and str(row["id"]) not in entry_fills_done
+            if int(row.get("side", 0)) == -1 and str(row["id"]) not in entry_fills_done
         ]
         for row in new_entries:
             oid = str(row["id"])
@@ -737,7 +736,11 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
     }
 
     assert entries_by_sym["NSE:IFCI-EQ"]["qty"] == 1
-    assert entries_by_sym["NSE:IFCI-EQ"]["limitPrice"] == 57.8
+    # v5.3.0 SLM entry: STOP_MARKET (type 3) at break close, trigger in
+    # stopPrice, limitPrice must be 0.0 per FYERS stop-order contract.
+    assert entries_by_sym["NSE:IFCI-EQ"]["type"] == 3
+    assert entries_by_sym["NSE:IFCI-EQ"]["stopPrice"] == 57.8
+    assert entries_by_sym["NSE:IFCI-EQ"]["limitPrice"] == 0.0
     assert sls_by_sym["NSE:IFCI-EQ"]["qty"] == 1
     assert sls_by_sym["NSE:IFCI-EQ"]["stopPrice"] == 58.40
 
@@ -751,7 +754,9 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
 
     # ZEEL: budget 1.0296 / (66.17 - 65.75) = 2.45 -> qty 2, trigger = break low.
     assert entries_by_sym["NSE:ZEEL-EQ"]["qty"] == 2
-    assert entries_by_sym["NSE:ZEEL-EQ"]["limitPrice"] == 65.75
+    assert entries_by_sym["NSE:ZEEL-EQ"]["type"] == 3
+    assert entries_by_sym["NSE:ZEEL-EQ"]["stopPrice"] == 65.75
+    assert entries_by_sym["NSE:ZEEL-EQ"]["limitPrice"] == 0.0
     assert sls_by_sym["NSE:ZEEL-EQ"]["qty"] == 2
     assert sls_by_sym["NSE:ZEEL-EQ"]["stopPrice"] == 66.17
 
@@ -834,7 +839,11 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
     assert exit_reqs["NSE:VIKRAN-EQ"]["qty"] == 2
     assert exit_reqs["NSE:ZEEL-EQ"]["qty"] == 2
 
-    sl_oids = {str(r["id"]) for r in transport.order_book if int(r.get("type", 0)) == 3}
+    sl_oids = {
+        str(r["id"])
+        for r in transport.order_book
+        if int(r.get("type", 0)) == 3 and int(r.get("side", 0)) == 1
+    }
     for row in list(transport.order_book):
         if int(row.get("type", 0)) in (1, 2) and int(row.get("side", 0)) == 1:
             csym = sym_from_venue[str(row["symbol"])]
@@ -844,6 +853,12 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
                 fill_qty=int(row["qty"]),
                 fill_price=float(bars[csym][13].close),
             )
+            sessions[csym].step(time.time())
+    # Bounded settle: deferred SL clears retry on following steps (real
+    # ticks keep arriving in production). Step each traded session up to
+    # 3 more times so ack/cancel evidence can land deterministically.
+    for _ in range(3):
+        for csym in ("NSE:IFCI", "NSE:SAGILITY", "NSE:VIKRAN", "NSE:ZEEL"):
             sessions[csym].step(time.time())
     assert sl_oids.issubset(set(transport.cancelled_ids))
     for csym in ("NSE:IFCI", "NSE:SAGILITY", "NSE:VIKRAN", "NSE:ZEEL"):

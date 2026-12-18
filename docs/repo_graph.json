@@ -1552,7 +1552,7 @@
       "to": "src/data"
     }
   ],
-  "entity_count": 8468,
+  "entity_count": 8506,
   "files": [
     {
       "domain": "CORE",
@@ -6125,6 +6125,16 @@
       "retention_state": null
     },
     {
+      "domain": "EXECUTION",
+      "is_test": true,
+      "language": "RUST",
+      "module": "src/execution",
+      "owner": "RUST_EXECUTION",
+      "owner_source": "policy",
+      "path": "src/execution/tests/test_v53_slm_entry.py",
+      "retention_state": null
+    },
+    {
       "domain": "MARKET_DATA",
       "is_test": false,
       "language": "RUST",
@@ -9076,7 +9086,8 @@
         "src/execution/tests/test_readonly_broker.py",
         "src/execution/tests/test_session_order_identity.py",
         "src/execution/tests/test_short_entry.py",
-        "src/execution/tests/test_stop_loss_incident_regression.py"
+        "src/execution/tests/test_stop_loss_incident_regression.py",
+        "src/execution/tests/test_v53_slm_entry.py"
       ],
       "id": "src/execution",
       "language": "RUST",
@@ -9603,7 +9614,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 22342,
+  "relationship_count": 22598,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -33297,7 +33308,7 @@
       "file": "src/app/tests/test_nov26_full_session_replay.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 855,
+      "line": 870,
       "module": "src/app",
       "name": "test_nov26_midday_restart_requires_consent_and_adopts_open_ifci_sl",
       "public": true,
@@ -33321,7 +33332,7 @@
       "file": "src/app/tests/test_nov26_full_session_replay.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 970,
+      "line": 985,
       "module": "src/app",
       "name": "test_nov26_nocil_late_recovery_catchup_expires_post_close",
       "public": true,
@@ -40949,7 +40960,7 @@
       "file": "src/broker/market_data_fanout.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 56,
+      "line": 57,
       "module": "src/broker",
       "name": "ConsumerState",
       "public": true,
@@ -40992,7 +41003,7 @@
       "file": "src/broker/market_data_fanout.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 69,
+      "line": 71,
       "module": "src/broker",
       "name": "MarketDataFanout",
       "public": true,
@@ -41014,7 +41025,7 @@
       "file": "src/broker/market_data_fanout.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 553,
+      "line": 609,
       "module": "src/broker",
       "name": "MarketDataSubscription",
       "public": true,
@@ -41033,7 +41044,7 @@
       "file": "src/broker/market_data_fanout.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 41,
+      "line": 42,
       "module": "src/broker",
       "name": "_normalize_bare_ticker",
       "public": false,
@@ -41056,7 +41067,7 @@
       "file": "src/broker/market_data_fanout.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 48,
+      "line": 49,
       "module": "src/broker",
       "name": "_symbol_matches",
       "public": false,
@@ -42023,10 +42034,12 @@
         "broker.providers.fyers.live_activation:_get_shared_market_data_face",
         "broker.providers.fyers.live_activation:register_fyers_live_instance",
         "broker.providers.fyers.spec:fyers_management_spec",
+        "broker.tests.test_fyers_market_data_consumers:test_100k_ticks_with_idle_consumer_no_false_overflow",
         "broker.tests.test_fyers_market_data_consumers:test_22_consumers_each_see_every_quote_once_in_any_order",
         "broker.tests.test_fyers_market_data_consumers:test_active_consumer_never_counts_false_overflow",
         "broker.tests.test_fyers_market_data_consumers:test_bounded_history_reports_overflow_and_consumer_lag",
         "broker.tests.test_fyers_market_data_consumers:test_close_is_safe_and_clears_cursors",
+        "broker.tests.test_fyers_market_data_consumers:test_idle_consumer_never_counts_as_global_overflow",
         "broker.tests.test_fyers_market_data_consumers:test_polling_without_registration_preserves_legacy_single_consumer_shape",
         "broker.tests.test_fyers_market_ws_reconnect:_Harness",
         "broker.tests.test_fyers_websocket:test_fyers_extract_timestamp_epoch_seconds_and_millis",
@@ -42053,7 +42066,7 @@
       "file": "src/broker/providers/fyers/live_market_data.py",
       "kind": "class",
       "language": "PYTHON",
-      "line": 334,
+      "line": 335,
       "module": "src/broker/providers",
       "name": "FyersLiveMarketData",
       "public": true,
@@ -42074,7 +42087,7 @@
       "file": "src/broker/providers/fyers/live_market_data.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 40,
+      "line": 41,
       "module": "src/broker/providers",
       "name": "get_nse_market_session",
       "public": false,
@@ -42101,7 +42114,7 @@
       "file": "src/broker/providers/fyers/live_market_data.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 288,
+      "line": 289,
       "module": "src/broker/providers",
       "name": "is_nse_market_open",
       "public": false,
@@ -48249,10 +48262,12 @@
     },
     {
       "called_by": [
+        "broker.tests.test_fyers_market_data_consumers:test_100k_ticks_with_idle_consumer_no_false_overflow",
         "broker.tests.test_fyers_market_data_consumers:test_22_consumers_each_see_every_quote_once_in_any_order",
         "broker.tests.test_fyers_market_data_consumers:test_active_consumer_never_counts_false_overflow",
         "broker.tests.test_fyers_market_data_consumers:test_bounded_history_reports_overflow_and_consumer_lag",
         "broker.tests.test_fyers_market_data_consumers:test_close_is_safe_and_clears_cursors",
+        "broker.tests.test_fyers_market_data_consumers:test_idle_consumer_never_counts_as_global_overflow",
         "broker.tests.test_fyers_market_data_consumers:test_polling_without_registration_preserves_legacy_single_consumer_shape"
       ],
       "callers_complete": true,
@@ -48266,6 +48281,24 @@
       "name": "_tick",
       "public": false,
       "qualified": "broker.tests.test_fyers_market_data_consumers:_tick",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.providers.fyers.live_market_data:FyersLiveMarketData",
+        "broker.tests.test_fyers_market_data_consumers:_tick"
+      ],
+      "dotted": "broker.tests.test_fyers_market_data_consumers.test_100k_ticks_with_idle_consumer_no_false_overflow",
+      "file": "src/broker/tests/test_fyers_market_data_consumers.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 113,
+      "module": "src/broker",
+      "name": "test_100k_ticks_with_idle_consumer_no_false_overflow",
+      "public": true,
+      "qualified": "broker.tests.test_fyers_market_data_consumers:test_100k_ticks_with_idle_consumer_no_false_overflow",
       "tests": []
     },
     {
@@ -48333,11 +48366,29 @@
       "file": "src/broker/tests/test_fyers_market_data_consumers.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 86,
+      "line": 138,
       "module": "src/broker",
       "name": "test_close_is_safe_and_clears_cursors",
       "public": true,
       "qualified": "broker.tests.test_fyers_market_data_consumers:test_close_is_safe_and_clears_cursors",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "broker.providers.fyers.live_market_data:FyersLiveMarketData",
+        "broker.tests.test_fyers_market_data_consumers:_tick"
+      ],
+      "dotted": "broker.tests.test_fyers_market_data_consumers.test_idle_consumer_never_counts_as_global_overflow",
+      "file": "src/broker/tests/test_fyers_market_data_consumers.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 86,
+      "module": "src/broker",
+      "name": "test_idle_consumer_never_counts_as_global_overflow",
+      "public": true,
+      "qualified": "broker.tests.test_fyers_market_data_consumers:test_idle_consumer_never_counts_as_global_overflow",
       "tests": []
     },
     {
@@ -93787,7 +93838,11 @@
         "execution.tests.test_stop_loss_incident_regression:test_partial_fills_resize_sl_and_prevent_duplicate_protection",
         "execution.tests.test_stop_loss_incident_regression:test_sl_rejection_and_missing_stop_escalate_as_unprotected_live_position",
         "execution.tests.test_stop_loss_incident_regression:test_sl_submit_timeout_marks_unknown_blocks_duplicate_and_recovers_on_reconcile",
-        "execution.tests.test_stop_loss_incident_regression:test_ws_sl_ack_clears_attention_and_ws_reject_escalates_immediately"
+        "execution.tests.test_stop_loss_incident_regression:test_ws_sl_ack_clears_attention_and_ws_reject_escalates_immediately",
+        "execution.tests.test_v53_slm_entry:_Provider",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:test_prearm_down_then_ref_high_touch_blocks_slm",
+        "execution.tests.test_v53_slm_entry:test_stale_tick_below_trigger_does_not_block_placement"
       ],
       "callers_complete": true,
       "calls": [
@@ -94067,7 +94122,13 @@
     },
     {
       "called_by": [
-        "execution.adaptive.attention:AttentionFilter"
+        "execution.adaptive.attention:AttentionFilter",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_invalidated_by_ref_touch",
+        "execution.tests.test_v53_slm_entry:test_dispatch_tick_below_trigger_skips_even_if_close_above",
+        "execution.tests.test_v53_slm_entry:test_prearm_down_then_ref_high_touch_blocks_slm",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_detected_in_10000_tick_burst",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_in_large_batch_still_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_stale_tick_below_trigger_does_not_block_placement"
       ],
       "callers_complete": true,
       "calls": [
@@ -94103,7 +94164,9 @@
         "execution.tests.test_phase5_reconciliation:test_unknown_broker_order_non_destructive_registration",
         "execution.tests.test_phase6_disaster_recovery:test_failover_aborts_if_primary_still_alive",
         "execution.tests.test_phase6_disaster_recovery:test_lease_acquisition_and_monotonic_epoch",
-        "execution.tests.test_phase6_disaster_recovery:test_ten_step_failover_clean_flow_armed"
+        "execution.tests.test_phase6_disaster_recovery:test_ten_step_failover_clean_flow_armed",
+        "execution.tests.test_v53_slm_entry:test_journal_durable_records_group_commit_on_sync",
+        "execution.tests.test_v53_slm_entry:test_order_intent_on_disk_before_broker_submit"
       ],
       "callers_complete": true,
       "calls": [
@@ -94114,7 +94177,7 @@
       "file": "src/execution/journal.py",
       "kind": "class",
       "language": "RUST",
-      "line": 29,
+      "line": 48,
       "module": "src/execution",
       "name": "ExecutionJournal",
       "public": true,
@@ -94132,7 +94195,7 @@
       "file": "src/execution/journal.py",
       "kind": "class",
       "language": "RUST",
-      "line": 23,
+      "line": 42,
       "module": "src/execution",
       "name": "JournalEntry",
       "public": true,
@@ -94151,7 +94214,7 @@
       "file": "src/execution/journal.py",
       "kind": "class",
       "language": "RUST",
-      "line": 57,
+      "line": 112,
       "module": "src/execution",
       "name": "LatencyTracker",
       "public": true,
@@ -94168,7 +94231,7 @@
       "file": "src/execution/journal.py",
       "kind": "function",
       "language": "RUST",
-      "line": 18,
+      "line": 37,
       "module": "src/execution",
       "name": "utcnow_iso",
       "public": true,
@@ -94950,7 +95013,8 @@
         "execution.tests.test_live_pipeline:_session",
         "execution.tests.test_live_sizing_gate:test_dynamic_uncapped_quantities_from_1_to_1000_and_margin_block",
         "execution.tests.test_phase1_safety:test_session_reconciliation_mismatch_blocks_readiness",
-        "execution.tests.test_short_entry:_setup_session"
+        "execution.tests.test_short_entry:_setup_session",
+        "execution.tests.test_v53_slm_entry:_session"
       ],
       "callers_complete": true,
       "calls": [],
@@ -95094,7 +95158,8 @@
         "execution.tests.test_phase2_recovery:test_recovery_restores_partial_fills_and_positions",
         "execution.tests.test_phase2_recovery:test_recovery_restores_unknown_orders_reconcile_only",
         "execution.tests.test_phase5_reconciliation:_make_sample_order",
-        "execution.tests.test_session_order_identity:test_duplicate_order_within_same_session_still_blocked"
+        "execution.tests.test_session_order_identity:test_duplicate_order_within_same_session_still_blocked",
+        "execution.tests.test_v53_slm_entry:test_recovery_blocked_with_unknown_order_pending"
       ],
       "callers_complete": true,
       "calls": [
@@ -95196,7 +95261,9 @@
         "execution.tests.test_readonly_broker:test_mutations_still_blocked_with_funds_available",
         "execution.tests.test_short_entry:_MockVenue",
         "execution.tests.test_short_entry:test_fyers_adapter_intraday_mapping_for_short_orders",
-        "execution.tests.test_stop_loss_incident_regression:test_live_trading_service_activity_and_snapshot_surface_unprotected_position"
+        "execution.tests.test_stop_loss_incident_regression:test_live_trading_service_activity_and_snapshot_surface_unprotected_position",
+        "execution.tests.test_v53_slm_entry:_Venue",
+        "execution.tests.test_v53_slm_entry:test_order_intent_on_disk_before_broker_submit"
       ],
       "callers_complete": true,
       "calls": [],
@@ -95368,7 +95435,8 @@
         "execution.tests.test_short_entry:_setup_session",
         "execution.tests.test_short_entry:test_backtest_mode_short_entry_handles_sizing",
         "execution.tests.test_stop_loss_incident_regression:_build_session",
-        "execution.tests.test_stop_loss_incident_regression:test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl"
+        "execution.tests.test_stop_loss_incident_regression:test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl",
+        "execution.tests.test_v53_slm_entry:_session"
       ],
       "callers_complete": true,
       "calls": [],
@@ -95420,7 +95488,8 @@
         "execution.tests.test_live_sizing_gate:test_dynamic_uncapped_quantities_from_1_to_1000_and_margin_block",
         "execution.tests.test_protective_cancel_state:_session",
         "execution.tests.test_short_entry:_setup_session",
-        "execution.tests.test_short_entry:test_short_entry_blocked_when_unarmed"
+        "execution.tests.test_short_entry:test_short_entry_blocked_when_unarmed",
+        "execution.tests.test_v53_slm_entry:_session"
       ],
       "callers_complete": true,
       "calls": [],
@@ -97801,7 +97870,8 @@
         "execution.tests.test_live_reliability_hardening:_make_live_session",
         "execution.tests.test_live_sizing_gate:_session",
         "execution.tests.test_live_sizing_gate:test_dynamic_uncapped_quantities_from_1_to_1000_and_margin_block",
-        "execution.tests.test_short_entry:_setup_session"
+        "execution.tests.test_short_entry:_setup_session",
+        "execution.tests.test_v53_slm_entry:_session"
       ],
       "callers_complete": true,
       "calls": [],
@@ -97892,7 +97962,10 @@
         "execution.tests.test_short_entry:_kinds",
         "execution.tests.test_short_entry:_setup_session",
         "execution.tests.test_stop_loss_incident_regression:_build_session",
-        "execution.tests.test_stop_loss_incident_regression:test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl"
+        "execution.tests.test_stop_loss_incident_regression:test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_kinds",
+        "execution.tests.test_v53_slm_entry:_session"
       ],
       "callers_complete": true,
       "calls": [
@@ -98061,7 +98134,8 @@
         "execution.tests.test_protective_cancel_state:_session",
         "execution.tests.test_short_entry:_setup_session",
         "execution.tests.test_stop_loss_incident_regression:_build_session",
-        "execution.tests.test_stop_loss_incident_regression:test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl"
+        "execution.tests.test_stop_loss_incident_regression:test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl",
+        "execution.tests.test_v53_slm_entry:_session"
       ],
       "callers_complete": true,
       "calls": [
@@ -98490,7 +98564,11 @@
         "execution.tests.test_manual_exit_and_uncertain_order:test_vikran_manual_exit_reconciled_once_across_sync_and_restart",
         "execution.tests.test_short_entry:_session_bar_iso",
         "execution.tests.test_short_entry:test_short_position_lifecycle_protective_stop_and_exit",
-        "execution.tests.test_stop_loss_incident_regression:test_live_trading_service_activity_and_snapshot_surface_unprotected_position"
+        "execution.tests.test_stop_loss_incident_regression:test_live_trading_service_activity_and_snapshot_surface_unprotected_position",
+        "execution.tests.test_v53_slm_entry:_Venue",
+        "execution.tests.test_v53_slm_entry:_bar_iso",
+        "execution.tests.test_v53_slm_entry:test_recovery_blocked_with_unknown_order_pending",
+        "execution.tests.test_v53_slm_entry:test_slm_done_survives_checkpoint_recover"
       ],
       "callers_complete": true,
       "calls": [],
@@ -98545,7 +98623,8 @@
         "execution.tests.test_live_pipeline:_session",
         "execution.tests.test_live_reliability_hardening:test_duplicate_signal_deduplication",
         "execution.tests.test_live_sizing_gate:test_dynamic_uncapped_quantities_from_1_to_1000_and_margin_block",
-        "execution.tests.test_short_entry:_setup_session"
+        "execution.tests.test_short_entry:_setup_session",
+        "execution.tests.test_v53_slm_entry:_session"
       ],
       "callers_complete": true,
       "calls": [
@@ -108325,7 +108404,7 @@
       "file": "src/execution/tests/test_stop_loss_incident_regression.py",
       "kind": "function",
       "language": "RUST",
-      "line": 814,
+      "line": 818,
       "module": "src/execution",
       "name": "test_live_trading_service_activity_and_snapshot_surface_unprotected_position",
       "public": true,
@@ -108351,7 +108430,7 @@
       "file": "src/execution/tests/test_stop_loss_incident_regression.py",
       "kind": "function",
       "language": "RUST",
-      "line": 730,
+      "line": 734,
       "module": "src/execution",
       "name": "test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl",
       "public": true,
@@ -108374,7 +108453,7 @@
       "file": "src/execution/tests/test_stop_loss_incident_regression.py",
       "kind": "function",
       "language": "RUST",
-      "line": 503,
+      "line": 507,
       "module": "src/execution",
       "name": "test_nov26_ifci_eod_sweep_cancels_working_sl_and_exits",
       "public": true,
@@ -108422,7 +108501,7 @@
       "file": "src/execution/tests/test_stop_loss_incident_regression.py",
       "kind": "function",
       "language": "RUST",
-      "line": 529,
+      "line": 533,
       "module": "src/execution",
       "name": "test_partial_fills_resize_sl_and_prevent_duplicate_protection",
       "public": true,
@@ -108447,7 +108526,7 @@
       "file": "src/execution/tests/test_stop_loss_incident_regression.py",
       "kind": "function",
       "language": "RUST",
-      "line": 593,
+      "line": 597,
       "module": "src/execution",
       "name": "test_sl_rejection_and_missing_stop_escalate_as_unprotected_live_position",
       "public": true,
@@ -108473,7 +108552,7 @@
       "file": "src/execution/tests/test_stop_loss_incident_regression.py",
       "kind": "function",
       "language": "RUST",
-      "line": 671,
+      "line": 675,
       "module": "src/execution",
       "name": "test_sl_submit_timeout_marks_unknown_blocks_duplicate_and_recovers_on_reconcile",
       "public": true,
@@ -108498,11 +108577,781 @@
       "file": "src/execution/tests/test_stop_loss_incident_regression.py",
       "kind": "function",
       "language": "RUST",
-      "line": 872,
+      "line": 876,
       "module": "src/execution",
       "name": "test_ws_sl_ack_clears_attention_and_ws_reject_escalates_immediately",
       "public": true,
       "qualified": "execution.tests.test_stop_loss_incident_regression:test_ws_sl_ack_clears_attention_and_ws_reject_escalates_immediately",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_session"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "strategy.models.signal:Signal",
+        "strategy.models.signal:SignalKind"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._ArmLogic",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 134,
+      "module": "src/execution",
+      "name": "_ArmLogic",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_ArmLogic",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_session"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.events:CandleEvent"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._Provider",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 113,
+      "module": "src/execution",
+      "name": "_Provider",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_Provider",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_session"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.models.order:OrderPlan",
+        "execution.runtime.session:ist_session_date"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._Venue",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 45,
+      "module": "src/execution",
+      "name": "_Venue",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_Venue",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:test_close_equal_trigger_places_slm",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_expires_at_disarm",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_invalidated_by_ref_touch",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_queues_releases_once",
+        "execution.tests.test_v53_slm_entry:test_dispatch_tick_below_trigger_skips_even_if_close_above",
+        "execution.tests.test_v53_slm_entry:test_fill_bar_signal_does_not_duplicate_slm",
+        "execution.tests.test_v53_slm_entry:test_gate_recovery_rebaselines_after_clean_window",
+        "execution.tests.test_v53_slm_entry:test_meta_fail_places_no_order",
+        "execution.tests.test_v53_slm_entry:test_order_intent_on_disk_before_broker_submit",
+        "execution.tests.test_v53_slm_entry:test_prearm_down_then_ref_high_touch_blocks_slm",
+        "execution.tests.test_v53_slm_entry:test_recovery_blocked_while_rebuild_pending",
+        "execution.tests.test_v53_slm_entry:test_recovery_blocked_with_unknown_order_pending",
+        "execution.tests.test_v53_slm_entry:test_ref_high_touch_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_detected_in_10000_tick_burst",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_in_large_batch_still_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_sl_cancel_deferred_until_ack_then_cancelled_exactly_once_100_runs",
+        "execution.tests.test_v53_slm_entry:test_sl_cancel_retry_backoff_blocks_venue_storm",
+        "execution.tests.test_v53_slm_entry:test_slm_done_survives_checkpoint_recover",
+        "execution.tests.test_v53_slm_entry:test_slm_placed_at_break_candle_close",
+        "execution.tests.test_v53_slm_entry:test_slm_placement_reads_broker_funds_once",
+        "execution.tests.test_v53_slm_entry:test_stale_tick_below_trigger_does_not_block_placement",
+        "execution.tests.test_v53_slm_entry:test_trading_consumer_loss_blocks_even_when_global_overflow_zero",
+        "execution.tests.test_v53_slm_entry:test_trading_loss_recovers_after_verified_clean_window",
+        "execution.tests.test_v53_slm_entry:test_trigger_already_crossed_skips_without_blind_entry"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.runtime.session:LiveSession",
+        "execution.tests.test_v53_slm_entry:_ArmLogic",
+        "execution.tests.test_v53_slm_entry:_Provider",
+        "execution.tests.test_v53_slm_entry:_Venue",
+        "execution.tests.test_v53_slm_entry:_session"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._armed_session",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 234,
+      "module": "src/execution",
+      "name": "_armed_session",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_armed_session",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:test_close_equal_trigger_places_slm",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_expires_at_disarm",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_invalidated_by_ref_touch",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_queues_releases_once",
+        "execution.tests.test_v53_slm_entry:test_dispatch_tick_below_trigger_skips_even_if_close_above",
+        "execution.tests.test_v53_slm_entry:test_fill_bar_signal_does_not_duplicate_slm",
+        "execution.tests.test_v53_slm_entry:test_gate_recovery_rebaselines_after_clean_window",
+        "execution.tests.test_v53_slm_entry:test_meta_fail_places_no_order",
+        "execution.tests.test_v53_slm_entry:test_order_intent_on_disk_before_broker_submit",
+        "execution.tests.test_v53_slm_entry:test_recovery_blocked_while_rebuild_pending",
+        "execution.tests.test_v53_slm_entry:test_recovery_blocked_with_unknown_order_pending",
+        "execution.tests.test_v53_slm_entry:test_ref_high_touch_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_detected_in_10000_tick_burst",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_in_large_batch_still_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_slm_done_survives_checkpoint_recover",
+        "execution.tests.test_v53_slm_entry:test_slm_placed_at_break_candle_close",
+        "execution.tests.test_v53_slm_entry:test_slm_placement_reads_broker_funds_once",
+        "execution.tests.test_v53_slm_entry:test_stale_tick_below_trigger_does_not_block_placement",
+        "execution.tests.test_v53_slm_entry:test_trading_consumer_loss_blocks_even_when_global_overflow_zero",
+        "execution.tests.test_v53_slm_entry:test_trading_loss_recovers_after_verified_clean_window",
+        "execution.tests.test_v53_slm_entry:test_trigger_already_crossed_skips_without_blind_entry"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_bar_iso"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._bar_epoch",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 41,
+      "module": "src/execution",
+      "name": "_bar_epoch",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_bar_epoch",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_invalidated_by_ref_touch",
+        "execution.tests.test_v53_slm_entry:test_dispatch_tick_below_trigger_skips_even_if_close_above",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_detected_in_10000_tick_burst",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_in_large_batch_still_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_stale_tick_below_trigger_does_not_block_placement"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.runtime.session:ist_session_date"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._bar_iso",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 35,
+      "module": "src/execution",
+      "name": "_bar_iso",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_bar_iso",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:test_close_equal_trigger_places_slm",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_expires_at_disarm",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_invalidated_by_ref_touch",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_queues_releases_once",
+        "execution.tests.test_v53_slm_entry:test_dispatch_tick_below_trigger_skips_even_if_close_above",
+        "execution.tests.test_v53_slm_entry:test_fill_bar_signal_does_not_duplicate_slm",
+        "execution.tests.test_v53_slm_entry:test_gate_recovery_rebaselines_after_clean_window",
+        "execution.tests.test_v53_slm_entry:test_meta_fail_places_no_order",
+        "execution.tests.test_v53_slm_entry:test_order_intent_on_disk_before_broker_submit",
+        "execution.tests.test_v53_slm_entry:test_recovery_blocked_while_rebuild_pending",
+        "execution.tests.test_v53_slm_entry:test_recovery_blocked_with_unknown_order_pending",
+        "execution.tests.test_v53_slm_entry:test_ref_high_touch_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_detected_in_10000_tick_burst",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_in_large_batch_still_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_slm_done_survives_checkpoint_recover",
+        "execution.tests.test_v53_slm_entry:test_slm_placed_at_break_candle_close",
+        "execution.tests.test_v53_slm_entry:test_slm_placement_reads_broker_funds_once",
+        "execution.tests.test_v53_slm_entry:test_trading_consumer_loss_blocks_even_when_global_overflow_zero",
+        "execution.tests.test_v53_slm_entry:test_trading_loss_recovers_after_verified_clean_window",
+        "execution.tests.test_v53_slm_entry:test_trigger_already_crossed_skips_without_blind_entry"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.events:CandleEvent",
+        "execution.tests.test_v53_slm_entry:_bar_iso"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._candle",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 179,
+      "module": "src/execution",
+      "name": "_candle",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_candle",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_expires_at_disarm",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_invalidated_by_ref_touch",
+        "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_queues_releases_once",
+        "execution.tests.test_v53_slm_entry:test_dispatch_tick_below_trigger_skips_even_if_close_above",
+        "execution.tests.test_v53_slm_entry:test_fill_bar_signal_does_not_duplicate_slm",
+        "execution.tests.test_v53_slm_entry:test_gate_recovery_rebaselines_after_clean_window",
+        "execution.tests.test_v53_slm_entry:test_prearm_down_then_ref_high_touch_blocks_slm",
+        "execution.tests.test_v53_slm_entry:test_ref_high_touch_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_detected_in_10000_tick_burst",
+        "execution.tests.test_v53_slm_entry:test_ref_touch_in_large_batch_still_cancels_pending_slm",
+        "execution.tests.test_v53_slm_entry:test_slm_placed_at_break_candle_close",
+        "execution.tests.test_v53_slm_entry:test_trading_loss_recovers_after_verified_clean_window",
+        "execution.tests.test_v53_slm_entry:test_trigger_already_crossed_skips_without_blind_entry"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.runtime.session:LiveSession"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._kinds",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 230,
+      "module": "src/execution",
+      "name": "_kinds",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_kinds",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:test_prearm_down_then_ref_high_touch_blocks_slm"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "execution.models.contract:StrategyRuntimeContract",
+        "execution.modes:ExecutionMode",
+        "execution.modes:LiveArm",
+        "execution.runtime.lifecycle:LifecycleState",
+        "execution.runtime.session:LiveSession",
+        "execution.runtime.session:SessionConfig",
+        "execution.runtime.strategy_runtime:StrategyContext",
+        "execution.tests.test_v53_slm_entry:_ArmLogic",
+        "execution.tests.test_v53_slm_entry:_Provider",
+        "execution.tests.test_v53_slm_entry:_Venue"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry._session",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 195,
+      "module": "src/execution",
+      "name": "_session",
+      "public": false,
+      "qualified": "execution.tests.test_v53_slm_entry:_session",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_close_equal_trigger_places_slm",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 676,
+      "module": "src/execution",
+      "name": "test_close_equal_trigger_places_slm",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_close_equal_trigger_places_slm",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_deferred_meta_candidate_expires_at_disarm",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 836,
+      "module": "src/execution",
+      "name": "test_deferred_meta_candidate_expires_at_disarm",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_expires_at_disarm",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.events:TradeEvent",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_bar_iso",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_deferred_meta_candidate_invalidated_by_ref_touch",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 768,
+      "module": "src/execution",
+      "name": "test_deferred_meta_candidate_invalidated_by_ref_touch",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_invalidated_by_ref_touch",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_deferred_meta_candidate_queues_releases_once",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 748,
+      "module": "src/execution",
+      "name": "test_deferred_meta_candidate_queues_releases_once",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_deferred_meta_candidate_queues_releases_once",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.events:TradeEvent",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_bar_iso",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_dispatch_tick_below_trigger_skips_even_if_close_above",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 687,
+      "module": "src/execution",
+      "name": "test_dispatch_tick_below_trigger_skips_even_if_close_above",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_dispatch_tick_below_trigger_skips_even_if_close_above",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_fill_bar_signal_does_not_duplicate_slm",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 280,
+      "module": "src/execution",
+      "name": "test_fill_bar_signal_does_not_duplicate_slm",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_fill_bar_signal_does_not_duplicate_slm",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_gate_recovery_rebaselines_after_clean_window",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 307,
+      "module": "src/execution",
+      "name": "test_gate_recovery_rebaselines_after_clean_window",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_gate_recovery_rebaselines_after_clean_window",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.journal:ExecutionJournal"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_journal_durable_records_group_commit_on_sync",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 457,
+      "module": "src/execution",
+      "name": "test_journal_durable_records_group_commit_on_sync",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_journal_durable_records_group_commit_on_sync",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_meta_fail_places_no_order",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 262,
+      "module": "src/execution",
+      "name": "test_meta_fail_places_no_order",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_meta_fail_places_no_order",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.journal:ExecutionJournal",
+        "execution.models.order:OrderPlan",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_order_intent_on_disk_before_broker_submit",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 489,
+      "module": "src/execution",
+      "name": "test_order_intent_on_disk_before_broker_submit",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_order_intent_on_disk_before_broker_submit",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.events:CandleEvent",
+        "execution.events:TradeEvent",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_kinds",
+        "execution.tests.test_v53_slm_entry:_session",
+        "strategy.obr_c1c4_engine:Strategy"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_prearm_down_then_ref_high_touch_blocks_slm",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 581,
+      "module": "src/execution",
+      "name": "test_prearm_down_then_ref_high_touch_blocks_slm",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_prearm_down_then_ref_high_touch_blocks_slm",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_recovery_blocked_while_rebuild_pending",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 327,
+      "module": "src/execution",
+      "name": "test_recovery_blocked_while_rebuild_pending",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_recovery_blocked_while_rebuild_pending",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.models.order:BrokerOrder",
+        "execution.runtime.session:ist_session_date",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_recovery_blocked_with_unknown_order_pending",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 343,
+      "module": "src/execution",
+      "name": "test_recovery_blocked_with_unknown_order_pending",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_recovery_blocked_with_unknown_order_pending",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_ref_high_touch_cancels_pending_slm",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 294,
+      "module": "src/execution",
+      "name": "test_ref_high_touch_cancels_pending_slm",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_ref_high_touch_cancels_pending_slm",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.events:TradeEvent",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_bar_iso",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_ref_touch_detected_in_10000_tick_burst",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 796,
+      "module": "src/execution",
+      "name": "test_ref_touch_detected_in_10000_tick_burst",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_ref_touch_detected_in_10000_tick_burst",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.events:TradeEvent",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_bar_iso",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_ref_touch_in_large_batch_still_cancels_pending_slm",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 413,
+      "module": "src/execution",
+      "name": "test_ref_touch_in_large_batch_still_cancels_pending_slm",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_ref_touch_in_large_batch_still_cancels_pending_slm",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_sl_cancel_deferred_until_ack_then_cancelled_exactly_once_100_runs",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 550,
+      "module": "src/execution",
+      "name": "test_sl_cancel_deferred_until_ack_then_cancelled_exactly_once_100_runs",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_sl_cancel_deferred_until_ack_then_cancelled_exactly_once_100_runs",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_sl_cancel_retry_backoff_blocks_venue_storm",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 654,
+      "module": "src/execution",
+      "name": "test_sl_cancel_retry_backoff_blocks_venue_storm",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_sl_cancel_retry_backoff_blocks_venue_storm",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.runtime.session:ist_session_date",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_slm_done_survives_checkpoint_recover",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 365,
+      "module": "src/execution",
+      "name": "test_slm_done_survives_checkpoint_recover",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_slm_done_survives_checkpoint_recover",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_slm_placed_at_break_candle_close",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 241,
+      "module": "src/execution",
+      "name": "test_slm_placed_at_break_candle_close",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_slm_placed_at_break_candle_close",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_slm_placement_reads_broker_funds_once",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 528,
+      "module": "src/execution",
+      "name": "test_slm_placement_reads_broker_funds_once",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_slm_placement_reads_broker_funds_once",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.events:CandleEvent",
+        "execution.events:TradeEvent",
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_bar_iso"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_stale_tick_below_trigger_does_not_block_placement",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 711,
+      "module": "src/execution",
+      "name": "test_stale_tick_below_trigger_does_not_block_placement",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_stale_tick_below_trigger_does_not_block_placement",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_trading_consumer_loss_blocks_even_when_global_overflow_zero",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 384,
+      "module": "src/execution",
+      "name": "test_trading_consumer_loss_blocks_even_when_global_overflow_zero",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_trading_consumer_loss_blocks_even_when_global_overflow_zero",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_trading_loss_recovers_after_verified_clean_window",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 400,
+      "module": "src/execution",
+      "name": "test_trading_loss_recovers_after_verified_clean_window",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_trading_loss_recovers_after_verified_clean_window",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "execution.tests.test_v53_slm_entry:_armed_session",
+        "execution.tests.test_v53_slm_entry:_bar_epoch",
+        "execution.tests.test_v53_slm_entry:_candle",
+        "execution.tests.test_v53_slm_entry:_kinds"
+      ],
+      "dotted": "execution.tests.test_v53_slm_entry.test_trigger_already_crossed_skips_without_blind_entry",
+      "file": "src/execution/tests/test_v53_slm_entry.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 271,
+      "module": "src/execution",
+      "name": "test_trigger_already_crossed_skips_without_blind_entry",
+      "public": true,
+      "qualified": "execution.tests.test_v53_slm_entry:test_trigger_already_crossed_skips_without_blind_entry",
       "tests": []
     },
     {
@@ -119291,6 +120140,7 @@
         "execution.tests.test_phase1_safety:_LiveSma",
         "execution.tests.test_short_entry:_SignalLogic",
         "execution.tests.test_stop_loss_incident_regression:_OneShotSignalLogic",
+        "execution.tests.test_v53_slm_entry:_ArmLogic",
         "strategy.obr_c1c4_engine:Strategy",
         "strategy.runtime:StrategyLogic",
         "strategy.runtime:StrategyRuntime",
@@ -119336,6 +120186,7 @@
         "execution.tests.test_stop_loss_incident_regression:test_sl_rejection_and_missing_stop_escalate_as_unprotected_live_position",
         "execution.tests.test_stop_loss_incident_regression:test_sl_submit_timeout_marks_unknown_blocks_duplicate_and_recovers_on_reconcile",
         "execution.tests.test_stop_loss_incident_regression:test_ws_sl_ack_clears_attention_and_ws_reject_escalates_immediately",
+        "execution.tests.test_v53_slm_entry:_ArmLogic",
         "strategy.market_runtime:MarketStrategyRuntime",
         "strategy.models.signal:Signal",
         "strategy.obr_c1c4_engine:Strategy",
@@ -119500,6 +120351,7 @@
         "execution.tests.test_stop_loss_incident_regression:test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl",
         "execution.tests.test_stop_loss_incident_regression:test_nov26_ifci_eod_sweep_cancels_working_sl_and_exits",
         "execution.tests.test_stop_loss_incident_regression:test_nov26_ifci_incident_reproduction_places_and_protects_sl_end_to_end",
+        "execution.tests.test_v53_slm_entry:test_prearm_down_then_ref_high_touch_blocks_slm",
         "strategy.tests.test_obr_v53_preservation:test_break_candle_arms_pending_sell_without_same_bar_entry",
         "strategy.tests.test_obr_v53_preservation:test_c1_captured_even_when_day_preseeded_by_snapshot",
         "strategy.tests.test_obr_v53_preservation:test_metalabel_fail_blocks_signal",
@@ -152523,6 +153375,12 @@
       "granularity": "module",
       "module": "src/execution",
       "path": "src/execution/tests/test_stop_loss_incident_regression.py",
+      "targets": []
+    },
+    {
+      "granularity": "module",
+      "module": "src/execution",
+      "path": "src/execution/tests/test_v53_slm_entry.py",
       "targets": []
     },
     {
