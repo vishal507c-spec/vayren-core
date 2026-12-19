@@ -1676,7 +1676,11 @@ def test_complete_local_db_causes_zero_broker_requests(
         preserve_custom=False,
     )
     svc.handle_wire("dl:select-all")
-    _set_range_days(svc, 30)
+    # Pin the range to the FROZEN clock (18 Nov 2026): the real-today default
+    # would cross the user-excluded 2026-12-05 session once the run date
+    # passes it, turning a zero-request completeness check into an approval
+    # gate — a calendar accident, not product behaviour.
+    _set_range_days(svc, 30, today=today.date())
     plan_snap = svc.snapshot()
     assert plan_snap["plan"]["range"] == plan_snap["requested_range"]
     assert plan_snap["remaining_rows"] == "0"

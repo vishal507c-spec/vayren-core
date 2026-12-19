@@ -11,7 +11,12 @@ mode, capital/risk validation, broker health, or reconciliation.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
+import os
+import queue
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -99,6 +104,137 @@ def new_entries(
     return fresh[-cap:], False
 
 
+class _LiveEngineClient:
+    """JSON-lines pipe client to the dedicated LIVE engine process.
+
+    Lockstep request/response over the child's stdin/stdout with request
+    ids, a background reader thread, and hard timeouts. A failed call
+    raises — the parent NEVER falls back to local execution (that would
+    create a second order owner). The NEXT call after a crash restarts
+    the child, which re-acquires the owner lock and reconciles from its
+    persisted checkpoint before serving entries.
+    """
+
+    def __init__(self, data_dir: str, strategy_dir: str, *, mock: bool = False) -> None:
+        self._data_dir = str(data_dir)
+        self._strategy_dir = str(strategy_dir)
+        self._mock = bool(mock)
+        self._proc: subprocess.Popen | None = None
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._lock = threading.Lock()
+        self._seq = 0
+
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
+    @property
+    def alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def start(self) -> None:
+        if self.alive:
+            return
+        src_dir = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ)
+        env.pop("VAYREN_LIVE_ENGINE_PROCESS", None)
+        env["VAYREN_LIVE_ENGINE_CHILD"] = "1"
+        env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONUNBUFFERED"] = "1"
+        argv = [
+            sys.executable,
+            "-u",
+            "-m",
+            "remote.live_engine_process",
+            "--data-dir",
+            self._data_dir,
+            "--strategy-dir",
+            self._strategy_dir,
+        ]
+        if self._mock:
+            argv.append("--mock")
+        self._proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        proc = self._proc
+        # Fresh queue per spawn: a killed child's reader thread may still
+        # deliver its EOF sentinel; it must never poison the new child.
+        lines: queue.Queue[str | None] = queue.Queue()
+        self._lines = lines
+
+        def _reader() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    lines.put(line)
+            except Exception:  # noqa: BLE001 - reader EOF is the signal
+                pass
+            lines.put(None)
+
+        threading.Thread(target=_reader, name="live-engine-reader", daemon=True).start()
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            try:
+                line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if line is None:
+                raise RuntimeError("live engine process exited during startup")
+            with contextlib.suppress(ValueError):
+                payload = json.loads(line)
+                if payload.get("ready"):
+                    return
+        raise TimeoutError("live engine process startup timed out")
+
+    def call(self, op: str, action: dict[str, Any] | None = None, *, timeout: float = 60.0) -> Any:
+        with self._lock:
+            if not self.alive:
+                self._proc = None
+                self.start()
+            assert self._proc is not None and self._proc.stdin is not None
+            self._seq += 1
+            req_id = self._seq
+            self._proc.stdin.write(
+                json.dumps({"v": 1, "id": req_id, "op": op, "action": action or {}}) + "\n"
+            )
+            self._proc.stdin.flush()
+            deadline = time.monotonic() + timeout
+            lines = self._lines
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"live engine {op} timed out")
+                try:
+                    line = lines.get(timeout=remaining)
+                except queue.Empty:
+                    raise TimeoutError(f"live engine {op} timed out") from None
+                if line is None:
+                    raise RuntimeError("live engine process exited mid-request")
+                with contextlib.suppress(ValueError):
+                    payload = json.loads(line)
+                    if payload.get("id") != req_id or payload.get("v") != 1:
+                        continue
+                    if payload.get("ok"):
+                        return payload.get("result")
+                    raise RuntimeError(str(payload.get("error") or "live engine error"))
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=5.0)
+                if proc.poll() is None:
+                    proc.kill()
+
+
 class HeadlessGateway(BackendGateway):
     """Production binding over the existing headless backend.
 
@@ -126,6 +262,11 @@ class HeadlessGateway(BackendGateway):
         self._candle_buffer_service: Any | None = None
         self._buffer_stop = threading.Event()
         self._buffer_thread: threading.Thread | None = None
+        self._buffer_rest_thread: threading.Thread | None = None
+        self._buffer_reconnect_event = threading.Event()
+        self._buffer_process: subprocess.Popen | None = None
+        self._live_client: _LiveEngineClient | None = None
+        self._live_client_lock = threading.Lock()
         self._market_stream_lock = threading.Lock()
         self._market_stream_symbol: str = ""
         self._market_stream_last_poll: float = 0.0
@@ -150,7 +291,9 @@ class HeadlessGateway(BackendGateway):
             "bars_quarantined": 0,
             "bars_skipped_unverified": 0,
         }
-        self._ec2_ws_last_alarm_mono: float = 0.0
+        # -inf so the first dropping step always alarms (a fresh runner's
+        # monotonic clock can be <60s since boot).
+        self._ec2_ws_last_alarm_mono: float = float("-inf")
 
     def daily_startup_tick(self) -> dict[str, Any]:
         """Claim EC2 daily-startup timer requests (throttled, never raises).
@@ -160,6 +303,15 @@ class HeadlessGateway(BackendGateway):
         owns the shared broker manager — on a dedicated thread. Called from
         the server poll loop, including with zero clients connected.
         """
+        if self._live_process_enabled():
+            # Daily-startup requests execute ONLY in the owner process.
+            try:
+                result = self._ensure_live_client().call("daily_tick", timeout=120.0)
+                if isinstance(result, dict):
+                    return result
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("delegated daily startup tick failed: %s", exc)
+            return {"consumed": False, "executing": False}
         now = time.monotonic()
         if now - self._daily_tick_last < 2.0:
             return {"consumed": False, "executing": False}
@@ -196,6 +348,69 @@ class HeadlessGateway(BackendGateway):
             self._snapshot_cache = None
             self._snapshot_cached_at = 0.0
 
+    # ── dedicated LIVE engine process (Phase-3 isolation, opt-in) ───────
+
+    def _live_process_enabled(self) -> bool:
+        return (
+            os.environ.get("VAYREN_LIVE_ENGINE_PROCESS", "").strip() == "1"
+            and os.environ.get("VAYREN_LIVE_ENGINE_CHILD", "").strip() != "1"
+        )
+
+    def _ensure_live_client(self) -> _LiveEngineClient:
+        with self._live_client_lock:
+            if self._live_client is None:
+                self._live_client = _LiveEngineClient(
+                    self._data_dir,
+                    self._strategy_dir,
+                    mock=os.environ.get("VAYREN_LIVE_ENGINE_MOCK", "").strip() == "1",
+                )
+            return self._live_client
+
+    def engines_status(self) -> dict[str, Any]:
+        """Engine topology for the health UI (truthful, never fake-healthy)."""
+        if self._live_process_enabled():
+            client = self._live_client
+            live: dict[str, Any] = {
+                "mode": "process",
+                "pid": client.pid if client else None,
+                "alive": bool(client and client.alive),
+            }
+        else:
+            live = {"mode": "inprocess", "pid": os.getpid(), "alive": True}
+        buf_proc = self._buffer_process
+        if buf_proc is not None:
+            candle: dict[str, Any] = {
+                "mode": "process",
+                "pid": buf_proc.pid,
+                "alive": buf_proc.poll() is None,
+            }
+        elif self._buffer_thread is not None and self._buffer_thread.is_alive():
+            candle = {"mode": "thread", "pid": os.getpid(), "alive": True}
+        else:
+            candle = {"mode": "inprocess", "pid": os.getpid(), "alive": False}
+        return {"live_engine": live, "candle_engine": candle}
+
+    def _inject_engines(self, snap: dict[str, Any]) -> dict[str, Any]:
+        """Attach engine topology only in process modes (default shape kept)."""
+        if self._live_process_enabled() or self._buffer_process is not None:
+            snap["engines"] = self.engines_status()
+        return snap
+
+    def _delegated_snapshot(self) -> dict[str, Any]:
+        try:
+            result = self._ensure_live_client().call("snapshot", timeout=60.0)
+            if isinstance(result, dict):
+                return self._inject_engines(result)
+            raise RuntimeError("live engine returned a non-dict snapshot")
+        except Exception as exc:  # noqa: BLE001 - fail-closed, never fake-healthy
+            logger.warning("live engine snapshot unavailable: %s", exc)
+            return {
+                "live_engine_unavailable": True,
+                "error": str(exc),
+                "sessions": [],
+                "engines": self.engines_status(),
+            }
+
     def get_snapshot(self) -> dict[str, Any]:
         """Fresh live-service snapshot (same source as the native UI).
 
@@ -208,6 +423,8 @@ class HeadlessGateway(BackendGateway):
         build, and concurrent misses wait on the in-flight owner instead of
         stampeding into simultaneous builds.
         """
+        if self._live_process_enabled():
+            return self._delegated_snapshot()
         inflight: threading.Event | None = None
         owner_event: threading.Event | None = None
         now = time.monotonic()
@@ -258,6 +475,7 @@ class HeadlessGateway(BackendGateway):
                 with self._snapshot_lock:
                     self._snapshot_cache = live
                     self._snapshot_cached_at = time.monotonic()
+                return self._inject_engines(live)
             return live
         finally:
             if need_cleanup and owner_event is not None:
@@ -271,6 +489,18 @@ class HeadlessGateway(BackendGateway):
         from app.headless import _live_action
 
         act = dict(action)
+        if self._live_process_enabled():
+            # Single-owner rule: EVERY command executes in the child only.
+            # On failure we return a refusal — never a local fallback.
+            try:
+                result = self._ensure_live_client().call("command", act, timeout=180.0)
+                return result if isinstance(result, dict) else {"ok": True, "result": result}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("live engine command unavailable: %s", exc)
+                return {
+                    "ok": False,
+                    "reason": f"live engine process unavailable: {exc}",
+                }
         name = str(act.get("action", "") or "").strip().lower()
         if name != "market_stream":
             self._invalidate_snapshot_cache()
@@ -641,49 +871,120 @@ class HeadlessGateway(BackendGateway):
         return reconnected
 
     def start_candle_buffer_loop(self, *, interval_s: float = 60.0) -> None:
-        """Start the independent EC2 WS+REST 15m candle collector loop."""
+        """Start EC2 WS tick collection and REST recovery on SEPARATE threads.
+
+        Phase-2 isolation: the WS step must never wait for a REST history
+        cycle. Previously both ran on one thread, so a slow/429-throttled
+        collect_once() starved WS polling for its whole duration and the
+        shared face buffer filled behind it. The service's own
+        single-collector guard keeps REST cycles single-flight.
+        """
         with self._candle_buffer_lock:
             if self._buffer_thread is not None and self._buffer_thread.is_alive():
                 return
+            if self._buffer_process is not None and self._buffer_process.poll() is None:
+                return
+            if os.environ.get("VAYREN_CANDLE_ENGINE_PROCESS", "").strip() == "1":
+                # Dedicated candle-engine OS process (Phase-3 isolation,
+                # opt-in): the child owns WS+REST collection against the
+                # same buffer DB; this gateway keeps in-process loops OFF.
+                # Rollback is simply unsetting the env var + restart.
+                src_dir = str(Path(__file__).resolve().parents[1])
+                env = dict(os.environ)
+                env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
+                argv = [
+                    sys.executable,
+                    "-m",
+                    "remote.candle_engine_process",
+                    "--data-dir",
+                    str(self._data_dir),
+                    "--strategy-dir",
+                    str(self._strategy_dir),
+                ]
+                if os.environ.get("VAYREN_MARKET_RING", "").strip() == "1":
+                    # Ring transport: the candle child forms candles from
+                    # the shared-memory ring the live fanout writes into.
+                    argv += [
+                        "--ring-name",
+                        os.environ.get("VAYREN_MARKET_RING_NAME", "").strip() or "vayren_tick_ring",
+                    ]
+                self._buffer_process = subprocess.Popen(argv, env=env)
+                logger.info("candle engine process started pid=%s", self._buffer_process.pid)
+                return
             self._buffer_stop.clear()
+            self._buffer_reconnect_event.clear()
             poll_s = max(5.0, float(interval_s))
             ws_tick_interval_s = min(2.0, poll_s)
 
-            def _loop() -> None:
-                # Short delay lets the gateway broker manager finish warming up.
+            def _ws_loop() -> None:
                 if self._buffer_stop.wait(timeout=1.5):
                     return
-                next_rest_at = 0.0
                 while not self._buffer_stop.is_set():
                     try:
                         svc = self._get_candle_buffer_service()
-                        reconnected = self._step_ec2_ws_collector(svc)
-                        now_mono = time.monotonic()
-                        if reconnected or now_mono >= next_rest_at:
-                            svc.collect_once()
-                            wait_rest = min(poll_s, _seconds_to_next_bar_close() + 2.0)
-                            next_rest_at = time.monotonic() + max(5.0, wait_rest)
+                        if self._step_ec2_ws_collector(svc):
+                            self._buffer_reconnect_event.set()
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning("ec2 candle buffer cycle failed: %s", exc)
-                        next_rest_at = time.monotonic() + poll_s
+                        logger.warning("ec2 ws candle step failed: %s", exc)
                     if self._buffer_stop.wait(timeout=ws_tick_interval_s):
                         break
 
+            def _rest_loop() -> None:
+                if self._buffer_stop.wait(timeout=2.5):
+                    return
+                next_rest_at = 0.0
+                while not self._buffer_stop.is_set():
+                    due_in = max(0.0, next_rest_at - time.monotonic())
+                    signalled = self._buffer_reconnect_event.wait(timeout=due_in)
+                    if self._buffer_stop.is_set():
+                        break
+                    if not signalled and time.monotonic() < next_rest_at:
+                        continue
+                    self._buffer_reconnect_event.clear()
+                    try:
+                        svc = self._get_candle_buffer_service()
+                        svc.collect_once()
+                        wait_rest = min(poll_s, _seconds_to_next_bar_close() + 2.0)
+                        next_rest_at = time.monotonic() + max(5.0, wait_rest)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("ec2 candle buffer cycle failed: %s", exc)
+                        next_rest_at = time.monotonic() + poll_s
+
             thread = threading.Thread(
-                target=_loop,
+                target=_ws_loop,
                 name="ec2-candle-buffer",
                 daemon=True,
             )
             self._buffer_thread = thread
             thread.start()
+            rest_thread = threading.Thread(
+                target=_rest_loop,
+                name="ec2-candle-rest",
+                daemon=True,
+            )
+            self._buffer_rest_thread = rest_thread
+            rest_thread.start()
 
     def stop_candle_buffer_loop(self) -> None:
         """Stop the background 15m candle buffer collector loop cleanly."""
+        proc = self._buffer_process
+        if proc is not None:
+            self._buffer_process = None
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.wait(timeout=5.0)
+                if proc.poll() is None:
+                    proc.kill()
         self._buffer_stop.set()
+        self._buffer_reconnect_event.set()
         thread = self._buffer_thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=3.0)
         self._buffer_thread = None
+        rest_thread = self._buffer_rest_thread
+        if rest_thread is not None and rest_thread is not threading.current_thread():
+            rest_thread.join(timeout=3.0)
+        self._buffer_rest_thread = None
         md, _bid, _ok = self._active_market_data_face()
         if md is not None and hasattr(md, "unregister_consumer"):
             with contextlib.suppress(Exception):
@@ -1080,6 +1381,9 @@ class HeadlessGateway(BackendGateway):
         would kill the desktop session's broker checks. Ownership stays with
         the process, so close only drops our reference.
         """
+        if self._live_client is not None:
+            self._live_client.close()
+            self._live_client = None
         self.stop_candle_buffer_loop()
         self._release_market_stream_consumer()
         self._broker_manager = None

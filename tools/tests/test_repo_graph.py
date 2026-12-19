@@ -343,7 +343,15 @@ def test_graph_has_no_canonical_prose() -> None:
     # 2026-12-17: +~4 KB across 8,490 entities / 22,470 relationships for the
     # market-chart switch-clearing fix, v5.3.0 SLM entry placement, tick-drop
     # gate recovery, and their regression suites (~646 B/entity < 700).
-    assert size < 5_560_000, f"graph artifact grew past the cap: {size} B"
+    # 2026-12-18: +~38 KB across 8,649 entities / 22,971 relationships for the
+    # single-writer market state, dynamic tick sizes from the symbol master,
+    # fresh-LTP dispatch gate, and their suites (~647 B/entity, still < 700).
+    # 2026-12-19: +~70 KB across 8,723 entities / 23,233 relationships for the
+    # precomputed protection plans, exchange-age freshness, order-WS wakeup,
+    # FYERS symbol master ticker source, and their suites (~642 B/entity).
+    # NOTE: Linux measures the artifact ~1% larger than Windows (LF vs CRLF),
+    # which this step absorbs; the <700 B/entity budget below is the real guard.
+    assert size < 5_720_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0
