@@ -74,6 +74,27 @@ def test_eq_series_preferred_over_trade_to_trade() -> None:
     assert be_only["XYZ"].trading_status == "TRADE_TO_TRADE"
 
 
+def test_literal_none_last_update_never_becomes_instrument_date(tmp_path: Path) -> None:
+    """Regression (EC2 post-deploy): rows with the literal text ``None`` in
+    the date column must not win the string sort and poison the cache date."""
+    text = _payload(
+        [
+            _row("KEC", "0.05"),  # carries today's date (helper default)
+            "9,NODATE LTD,0,1,0.01,INE999A01001,0915-1530:,None,,"
+            "NSE:NODATE-EQ,10,10,1,NODATE,1,-1.0,XX,9,None,1,0.0",
+        ]
+    )
+    instruments, _rej, _conf = parse_symbol_master(text)
+    assert instruments["NODATE"].last_update == ""
+    cache = tmp_path / "master.json"
+    report = refresh_symbol_master(cache, fetch=lambda *_a, **_k: (text, {}))
+    assert report["ok"] is True
+    data = load_tick_master(cache)
+    assert data is not None
+    assert data["instrument_date"] != "None"
+    assert data["instrument_date"] >= "2026-01-01"
+
+
 def test_partial_payload_refused_not_cached(tmp_path: Path) -> None:
     cache = tmp_path / "master.json"
     report = refresh_symbol_master(cache, fetch=lambda *_a, **_k: ("only,one,row\n", {}))

@@ -132,15 +132,20 @@ def parse_symbol_master(text: str) -> tuple[dict[str, MasterInstrument], int, tu
         if not bare or tick is None:
             rejected += 1
             continue
+        raw_last_update = (
+            str(row[_LAST_UPDATE_INDEX]).strip() if len(row) > _LAST_UPDATE_INDEX else ""
+        )
+        # FYERS writes the literal text "None" for never-updated rows; that is
+        # absence of evidence, not a date (and string-sorting it would win).
+        if raw_last_update == "None":
+            raw_last_update = ""
         inst = MasterInstrument(
             symbol=bare,
             ticker=ticker,
             series=series,
             tick_size=tick,
             isin=str(row[5]).strip() if len(row) > 5 else "",
-            last_update=str(row[_LAST_UPDATE_INDEX]).strip()
-            if len(row) > _LAST_UPDATE_INDEX
-            else "",
+            last_update=raw_last_update,
             trading_status=_series_status(series),
         )
         by_symbol.setdefault(bare, []).append(inst)
@@ -304,8 +309,16 @@ def refresh_symbol_master(
         report["error"] = f"validation failed: {exc}"
         return report
     payload = {sym: inst.to_payload() for sym, inst in instruments.items()}
+    # Only real ISO dates count (defends against literal "None" sentinels and
+    # any other non-date text the vendor may emit).
+    import re as _re
+
     dates = sorted(
-        {str(v.get("last_update") or "") for v in payload.values() if v.get("last_update")}
+        {
+            str(v.get("last_update") or "")
+            for v in payload.values()
+            if _re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(v.get("last_update") or ""))
+        }
     )
     instrument_date = dates[-1] if dates else ""
     cache = {
