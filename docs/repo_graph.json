@@ -1554,7 +1554,7 @@
       "to": "src/data"
     }
   ],
-  "entity_count": 8646,
+  "entity_count": 8647,
   "files": [
     {
       "domain": "CORE",
@@ -9759,7 +9759,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 23059,
+  "relationship_count": 23069,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -43434,7 +43434,7 @@
       "file": "src/broker/providers/fyers/symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 166,
+      "line": 171,
       "module": "src/broker/providers",
       "name": "_atomic_write_json",
       "public": false,
@@ -43469,7 +43469,7 @@
       "file": "src/broker/providers/fyers/symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 161,
+      "line": 166,
       "module": "src/broker/providers",
       "name": "_sha256",
       "public": false,
@@ -43504,7 +43504,7 @@
       "file": "src/broker/providers/fyers/symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 232,
+      "line": 237,
       "module": "src/broker/providers",
       "name": "cache_is_stale",
       "public": true,
@@ -43521,7 +43521,7 @@
       "file": "src/broker/providers/fyers/symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 181,
+      "line": 186,
       "module": "src/broker/providers",
       "name": "fetch_symbol_master",
       "public": true,
@@ -43533,6 +43533,7 @@
         "app.services.tick_master_service:apply_to_registry",
         "broker.providers.fyers.symbol_master:refresh_symbol_master",
         "broker.tests.test_fyers_symbol_master:test_corrupt_cache_rejected_and_staleness_reported",
+        "broker.tests.test_fyers_symbol_master:test_literal_none_last_update_never_becomes_instrument_date",
         "broker.tests.test_fyers_symbol_master:test_refresh_writes_verified_cache_and_304_keeps_it"
       ],
       "callers_complete": true,
@@ -43543,7 +43544,7 @@
       "file": "src/broker/providers/fyers/symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 211,
+      "line": 216,
       "module": "src/broker/providers",
       "name": "load_tick_master",
       "public": true,
@@ -43556,6 +43557,7 @@
         "broker.tests.test_fyers_symbol_master:test_conflicting_duplicate_eq_rows_excluded",
         "broker.tests.test_fyers_symbol_master:test_eq_series_preferred_over_trade_to_trade",
         "broker.tests.test_fyers_symbol_master:test_invalid_rows_rejected_never_defaulted",
+        "broker.tests.test_fyers_symbol_master:test_literal_none_last_update_never_becomes_instrument_date",
         "broker.tests.test_fyers_symbol_master:test_parse_keeps_tick_and_identity"
       ],
       "callers_complete": true,
@@ -43580,6 +43582,7 @@
         "app.services.tick_master_service:refresh_tick_master",
         "broker.tests.test_fyers_symbol_master:test_corrupt_cache_rejected_and_staleness_reported",
         "broker.tests.test_fyers_symbol_master:test_download_failure_keeps_previous_cache",
+        "broker.tests.test_fyers_symbol_master:test_literal_none_last_update_never_becomes_instrument_date",
         "broker.tests.test_fyers_symbol_master:test_partial_payload_refused_not_cached",
         "broker.tests.test_fyers_symbol_master:test_refresh_writes_verified_cache_and_304_keeps_it"
       ],
@@ -43595,7 +43598,7 @@
       "file": "src/broker/providers/fyers/symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 244,
+      "line": 249,
       "module": "src/broker/providers",
       "name": "refresh_symbol_master",
       "public": true,
@@ -51142,6 +51145,7 @@
         "broker.tests.test_fyers_symbol_master:test_download_failure_keeps_previous_cache",
         "broker.tests.test_fyers_symbol_master:test_eq_series_preferred_over_trade_to_trade",
         "broker.tests.test_fyers_symbol_master:test_invalid_rows_rejected_never_defaulted",
+        "broker.tests.test_fyers_symbol_master:test_literal_none_last_update_never_becomes_instrument_date",
         "broker.tests.test_fyers_symbol_master:test_parse_keeps_tick_and_identity",
         "broker.tests.test_fyers_symbol_master:test_refresh_writes_verified_cache_and_304_keeps_it"
       ],
@@ -51166,6 +51170,7 @@
         "broker.tests.test_fyers_symbol_master:test_conflicting_duplicate_eq_rows_excluded",
         "broker.tests.test_fyers_symbol_master:test_eq_series_preferred_over_trade_to_trade",
         "broker.tests.test_fyers_symbol_master:test_invalid_rows_rejected_never_defaulted",
+        "broker.tests.test_fyers_symbol_master:test_literal_none_last_update_never_becomes_instrument_date",
         "broker.tests.test_fyers_symbol_master:test_parse_keeps_tick_and_identity",
         "broker.tests.test_fyers_symbol_master:test_refresh_writes_verified_cache_and_304_keeps_it"
       ],
@@ -51214,7 +51219,7 @@
       "file": "src/broker/tests/test_fyers_symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 132,
+      "line": 153,
       "module": "src/broker",
       "name": "test_corrupt_cache_rejected_and_staleness_reported",
       "public": true,
@@ -51232,7 +51237,7 @@
       "file": "src/broker/tests/test_fyers_symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 118,
+      "line": 139,
       "module": "src/broker",
       "name": "test_download_failure_keeps_previous_cache",
       "public": true,
@@ -51281,6 +51286,27 @@
       "called_by": [],
       "callers_complete": true,
       "calls": [
+        "broker.providers.fyers.symbol_master:load_tick_master",
+        "broker.providers.fyers.symbol_master:parse_symbol_master",
+        "broker.providers.fyers.symbol_master:refresh_symbol_master",
+        "broker.tests.test_fyers_symbol_master:_payload",
+        "broker.tests.test_fyers_symbol_master:_row"
+      ],
+      "dotted": "broker.tests.test_fyers_symbol_master.test_literal_none_last_update_never_becomes_instrument_date",
+      "file": "src/broker/tests/test_fyers_symbol_master.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 77,
+      "module": "src/broker",
+      "name": "test_literal_none_last_update_never_becomes_instrument_date",
+      "public": true,
+      "qualified": "broker.tests.test_fyers_symbol_master:test_literal_none_last_update_never_becomes_instrument_date",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
         "broker.providers.fyers.symbol_master:parse_symbol_master",
         "broker.tests.test_fyers_symbol_master:_payload",
         "broker.tests.test_fyers_symbol_master:_row"
@@ -51306,7 +51332,7 @@
       "file": "src/broker/tests/test_fyers_symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 77,
+      "line": 98,
       "module": "src/broker",
       "name": "test_partial_payload_refused_not_cached",
       "public": true,
@@ -51326,7 +51352,7 @@
       "file": "src/broker/tests/test_fyers_symbol_master.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 85,
+      "line": 106,
       "module": "src/broker",
       "name": "test_refresh_writes_verified_cache_and_304_keeps_it",
       "public": true,
