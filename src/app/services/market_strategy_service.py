@@ -773,6 +773,15 @@ class MarketStrategyService:
                 row["error"] = res.last_error
 
         self._last_status = runtime_status
+        # Universal performance table: the primary strategy's own backtest
+        # result (never LIVE P&L, positions or broker order history).
+        primary_performance: dict[str, Any] | None = None
+        if run_results:
+            primary_perf_res = next(
+                (r for r in run_results if r.strategy_id == primary_id),
+                run_results[-1],
+            )
+            primary_performance = primary_perf_res.performance
         status_payload = {
             "visible": True,
             "strategy": primary_name,
@@ -804,6 +813,7 @@ class MarketStrategyService:
             "plot_segments": compiled.plot_segments,
             "markers": compiled.markers,
             "strategy_status": status_payload,
+            "strategy_performance": primary_performance or {},
             "run_record": last_record.to_dict() if last_record is not None else None,
             "plot_revision": self._plot_revision,
             "plots_unchanged": False,
