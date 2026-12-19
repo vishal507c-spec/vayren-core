@@ -17,6 +17,7 @@ Latency & honesty guarantees:
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import sqlite3
@@ -180,6 +181,9 @@ class CandleDataHealthService:
         self._lookback_warn_days = max(1, int(lookback_warn_days))
         self._reject_warn_threshold = max(1, int(reject_warn_threshold))
         self._security_category = security_category
+        # Opt-in TTL cache for the poll path (cache_ttl_s>0): repeated UI
+        # polls inside the window reuse one build instead of rescanning.
+        self._snapshot_cache: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
 
     def _load_interval_cache(self) -> dict[str, dict[str, Any]]:
         p = _interval_cache_path(self._dir)
@@ -310,9 +314,27 @@ class CandleDataHealthService:
         broker_connected: bool | None = None,
         broker_status_label: str = "",
         backup_service: CandleBackupService | None = None,
+        cache_ttl_s: float = 0.0,
     ) -> dict[str, Any]:
-        """Build bounded fast Candle Data Health report without scanning all 530 DBs."""
+        """Build bounded fast Candle Data Health report without scanning all 530 DBs.
+
+        ``cache_ttl_s`` (opt-in, poll path only): within the TTL, a call
+        with the same key returns a copy of the previous build. Default
+        0 = always rebuild (existing behavior, used by action paths).
+        """
         t0 = time.monotonic()
+        cache_key: tuple[Any, ...] = (
+            tuple(str(s) for s in symbols) if symbols is not None else None,
+            broker_connected,
+            broker_status_label,
+            str(ec2_status.get("state") or "") if isinstance(ec2_status, Mapping) else "",
+            str(ec2_status.get("last_tick_at") or "") if isinstance(ec2_status, Mapping) else "",
+            str(ec2_status.get("server_sha") or "") if isinstance(ec2_status, Mapping) else "",
+        )
+        if cache_ttl_s > 0 and self._snapshot_cache is not None:
+            cached_key, cached_at, cached_snap = self._snapshot_cache
+            if cached_key == cache_key and (t0 - cached_at) < cache_ttl_s:
+                return copy.deepcopy(cached_snap)
         now_dt = now_ist if now_ist is not None else datetime.now(VENUE_TZ).replace(tzinfo=None)
         now_iso = now_dt.isoformat()
 
@@ -802,7 +824,7 @@ class CandleDataHealthService:
             broker_feed_rich += f" | Tick: {last_tick_at}"
         if ec2_sha:
             broker_feed_rich += f" | EC2: {ec2_sha[:7]}"
-        return {
+        snapshot: dict[str, Any] = {
             "ok": True,
             "domain": "CANDLE_DATA_MONITORING",
             "live_trading_isolated": True,
@@ -855,6 +877,9 @@ class CandleDataHealthService:
             "backup_plan": bk_plan,
             "stages": stages,
         }
+        if cache_ttl_s > 0:
+            self._snapshot_cache = (cache_key, time.monotonic(), copy.deepcopy(snapshot))
+        return snapshot
 
 
 __all__ = [

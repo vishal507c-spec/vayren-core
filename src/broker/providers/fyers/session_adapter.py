@@ -332,6 +332,11 @@ class FyersSessionAdapter:
         #: FYERS ``to_venue_symbol`` expansion ("NSE:IFCI-EQ"). Restores the
         #: caller's canonical symbol on fill events even across -EQ suffixing.
         self._order_symbols: dict[str, str] = {}
+        #: Optional wakeup invoked (cheaply) when order-WS events arrive, so
+        #: the single execution owner processes fills/rejections immediately
+        #: instead of waiting for its next timer tick. Never executes work
+        #: on the WS thread itself.
+        self._order_event_callback: Callable[[], None] | None = None
         self._cached_snapshot: tuple[dict[str, Any], ...] = ()
         self._history_capability_cache: dict[
             tuple[str, date], tuple[HistoryRangeCapability, bool]
@@ -914,6 +919,21 @@ class FyersSessionAdapter:
                     self._order_event_queue.put_nowait(ev)
                 except queue.Full:
                     logger.warning("ORDER_EVENT_QUEUE_FULL dropping event")
+        if events:
+            self._notify_order_event()
+
+    def set_order_event_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register the execution-owner wakeup for incoming order events."""
+        self._order_event_callback = callback
+
+    def _notify_order_event(self) -> None:
+        callback = self._order_event_callback
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:  # noqa: BLE001 - wakeup must never break the WS thread
+            logger.debug("order event wakeup failed", exc_info=True)
 
     def _on_ws_trades(self, msg: Any) -> None:
         """Handle normalized trade update from FyersOrderSocket."""
@@ -940,6 +960,7 @@ class FyersSessionAdapter:
                     self._order_event_queue.put_nowait(ev)
                 except queue.Full:
                     logger.warning("ORDER_EVENT_QUEUE_FULL dropping trade event")
+            self._notify_order_event()
 
     def _parse_ws_order_event(self, order: dict[str, Any]) -> list[dict[str, Any]]:
         """Parse FYERS WebSocket order dict into VAYREN events."""

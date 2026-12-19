@@ -50,6 +50,9 @@ class SymbolMarketState:
     update_seq: int
     valid: bool
     feed_healthy: bool
+    #: Last WS message (any frame) monotonic time. Proof the FEED is alive
+    #: only — never proof that the traded price is fresh.
+    feed_heartbeat_mono: float = 0.0
 
 
 @dataclass(slots=True)
@@ -65,6 +68,7 @@ class _Entry:
     generation: int
     update_seq: int
     feed_healthy: bool
+    heartbeat_mono: float = 0.0
 
     def snapshot(self) -> SymbolMarketState:
         return SymbolMarketState(
@@ -78,6 +82,7 @@ class _Entry:
             update_seq=self.update_seq,
             valid=True,
             feed_healthy=self.feed_healthy,
+            feed_heartbeat_mono=self.heartbeat_mono,
         )
 
 
@@ -143,6 +148,7 @@ class MarketStateStore:
         last_trade_ts: str = "",
         generation: int | None = None,
         now_mono: float | None = None,
+        heartbeat_mono: float | None = None,
     ) -> bool:
         """Apply one ingested tick. Returns True when accepted.
 
@@ -201,6 +207,7 @@ class MarketStateStore:
                 except Exception:  # noqa: BLE001 - metadata never breaks ingest
                     pass
             self._seq += 1
+            beat = float(heartbeat_mono) if heartbeat_mono is not None else recv
             if entry is None:
                 self._entries[sym] = _Entry(
                     symbol=sym,
@@ -212,6 +219,7 @@ class MarketStateStore:
                     generation=gen,
                     update_seq=self._seq,
                     feed_healthy=self._feed_healthy,
+                    heartbeat_mono=beat,
                 )
             else:
                 entry.price = px
@@ -223,6 +231,7 @@ class MarketStateStore:
                 entry.generation = gen
                 entry.update_seq = self._seq
                 entry.feed_healthy = self._feed_healthy
+                entry.heartbeat_mono = beat
             self._updates += 1
             return True
 

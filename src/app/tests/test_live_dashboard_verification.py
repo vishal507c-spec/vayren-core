@@ -231,8 +231,11 @@ def test_5_ui_latency_measurement_and_idle_stability(tmp_path: Path) -> None:
     assert p95_ms < 10.0, f"P95 latency too high: {p95_ms:.2f}ms"
 
     # Idle screen stability: snapshot contents should be deterministic
+    # (volatile wall-clock fields like last_updated naturally advance).
     snap1 = svc.snapshot()
     snap2 = svc.snapshot()
-    assert snap1["capital"] == snap2["capital"]
+    cap1 = {k: v for k, v in snap1["capital"].items() if k != "last_updated"}
+    cap2 = {k: v for k, v in snap2["capital"].items() if k != "last_updated"}
+    assert cap1 == cap2
     assert snap1["websocket"]["status"] == snap2["websocket"]["status"]
     assert snap1["market_data"]["status"] == snap2["market_data"]["status"]

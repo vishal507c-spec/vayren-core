@@ -20,7 +20,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from math import floor
 from pathlib import Path
 from typing import Any, cast
@@ -79,6 +79,12 @@ from execution.portfolio.reconcile import (
     ReconciliationState,
     reconcile_orders,
     reconcile_positions,
+)
+from execution.protection import (
+    ProtectionPlan,
+    ProtectionState,
+    advance,
+    prepare_plan,
 )
 from execution.recovery import RecoveryCoordinator
 from execution.regime import StatisticalRegimeDetector
@@ -518,6 +524,13 @@ class SessionConfig:
     #: trade as a WebSocket failure, while still refusing genuinely stale
     #: prices for NEW entries. Protective SL/exit paths are never gated.
     fresh_ltp_max_age_s: float = 120.0
+    #: Max age of the EXCHANGE timestamp for dispatch-time entries. A tick
+    #: received now with an old exchange stamp is NOT fresh (the 11:13 price
+    #: at 11:15 problem). 120s matches the receive-age limit and is
+    #: configurable; exceeding it blocks the entry with a "no recent trade"
+    #: reason (distinct from a disconnected feed), never a candle-close
+    #: substitute. Illiquid symbols may therefore block: fail-closed by design.
+    fresh_ltp_max_exchange_age_s: float = 120.0
 
 
 @dataclass(frozen=True)
@@ -603,6 +616,7 @@ class LiveSession:
         order_gate: Callable[[Any, Any], str | None] | None = None,
         checkpoint_saver: Callable[[dict[str, Any]], None] | None = None,
         tick_size_for: Callable[[str], float | None] | None = None,
+        tick_metadata_version: Callable[[], int] | None = None,
     ) -> None:
         if risk_policy is None:
             risk_policy = RiskPolicy()
@@ -638,6 +652,14 @@ class LiveSession:
         # Instrument metadata (composition root injects; None = no tick-size
         # knowledge, in which case no tick-based blocking happens).
         self._tick_size_for = tick_size_for
+        self._tick_metadata_version = tick_metadata_version
+        # Precomputed protection plans (one immutable plan per symbol/day,
+        # built when the REF candle is final at 10:45) + lifecycle states +
+        # supplementary protective orders for partial-fill deltas.
+        self._protection_plans: dict[str, ProtectionPlan] = {}
+        self._protection_lifecycle: dict[str, str] = {}
+        self._protection_retry_after: dict[str, float] = {}
+        self._day_key_cache: tuple[float, str] = (0.0, "")
         self._mode = ExecutionMode.BACKTEST
         self._armed = LiveArm.DISARMED
         # Dispatch guard: the final armed+submit sequence holds this lock so
@@ -756,6 +778,9 @@ class LiveSession:
         # path records it here ("UP"/"DOWN"); a DOWN→>=REF HIGH sequence
         # blocks placement exactly like the reference _quote() rule.
         self._first_touch: dict[str, str] = {}
+        # Symbols whose recovered interval proved both REF HIGH and trigger
+        # touches without an order: entry blocked for the day (never guessed).
+        self._ambiguous_entries: set[str] = set()
         # Deferred-MetaLabel candidate queue (v5.3.0 parity): a break arms
         # a candidate that is HELD until the MetaGate reports READY, then
         # released exactly once through the full placement path. Queued
@@ -1206,6 +1231,7 @@ class LiveSession:
                 self._strategy_events_delivered += 1
         self._drain_broker(now_epoch)
         self._retry_flat_stop_clears()
+        self._retry_missing_protection()
         self._release_meta_candidates()
         # Step-end group commit: ACK/FILL/etc. fsync once per step.
         self._sync_journal_durable()
@@ -1263,8 +1289,13 @@ class LiveSession:
                 )
                 self._long_term_memory_record(context.strategy_id, str(exc), event.timestamp)
                 continue
-            # v5.3.0 SLM: place the pending stop order the moment the break
-            # candle arms it (same closed bar), not at a later bar close.
+            # A REST-recovered candle can prove BOTH levels were touched but
+            # never their order: never invent a sequence, block safely.
+            self._note_recovery_ambiguity(context, event)
+            # Precompute the immutable protection plan the moment REF is
+            # final (10:45), then place the pending stop order the moment
+            # the break candle arms it (same closed bar).
+            self._prepare_protection_plans(context, event)
             self._maybe_place_slm_entry(context, event, now_epoch)
             if signal is None:
                 continue
@@ -1423,6 +1454,15 @@ class LiveSession:
             key = self._slm_key(event.symbol)
             if key in self._slm_done:
                 return
+            plan_block = self._plan_entry_block(event.symbol)
+            if plan_block:
+                self._journal.record(
+                    "ENTRY_BLOCKED_PROTECTION_PLAN",
+                    symbol=event.symbol,
+                    reason=plan_block,
+                )
+                self._last_entry_block[event.symbol] = plan_block
+                return
             ledger_qty, _, _ = self._ledger.strategy_state_for(event.symbol)
             if ledger_qty != 0:
                 return
@@ -1576,6 +1616,13 @@ class LiveSession:
         except Exception:  # noqa: BLE001 - readers never break the tick loop
             return None
 
+    def _metadata_version(self) -> int:
+        if self._tick_metadata_version is None:
+            return 0
+        with suppress(Exception):
+            return int(self._tick_metadata_version() or 0)
+        return 0
+
     def _tick_size(self, symbol: str) -> float | None:
         if self._tick_size_for is None:
             return None
@@ -1595,6 +1642,27 @@ class LiveSession:
     def _price_on_tick(price: float, tick: float) -> bool:
         steps = price / tick
         return abs(steps - round(steps)) <= 1e-6
+
+    def _priced_entry_block(self, plan: Any) -> tuple[str, str] | None:
+        """(field, exact reason) when a priced entry is not tick-valid.
+
+        Validates limit and stop prices against the exchange tick. Returns
+        None when the order has no price (market), when no tick metadata is
+        wired (offline reference faces), or when every price is on-grid.
+        """
+        limit_price = getattr(plan, "limit_price", None)
+        stop_price = getattr(plan, "stop_price", None)
+        if limit_price is None and stop_price is None:
+            return None
+        tick = self._tick_size(str(getattr(plan, "symbol", "") or ""))
+        if self._tick_size_for is not None and tick is None:
+            return ("tick", "tick size unavailable for symbol")
+        if tick is None:
+            return None
+        for field_name, value in (("limit_price", limit_price), ("stop_price", stop_price)):
+            if value is not None and not self._price_on_tick(float(value), tick):
+                return (field_name, f"{field_name} {float(value)} not aligned to tick {tick}")
+        return None
 
     def _fresh_dispatch_price(self, symbol: str, now_epoch: float) -> tuple[float | None, str]:
         """Latest CONSISTENT LTP for the final dispatch decision.
@@ -1624,10 +1692,12 @@ class LiveSession:
         ex_ts_f = float(ex_ts)
         if ex_ts_f > now_epoch + 60.0:
             return None, "exchange timestamp in the future (clock anomaly)"
-        today = date.fromisoformat(ist_session_date())
+        # Same-session check relative to the DISPATCH bar's trading day (in
+        # production that is today; offline replay keeps its own day).
+        bar_day = datetime.fromtimestamp(now_epoch, VENUE_TZ).date()
         ex_day = datetime.fromtimestamp(ex_ts_f, VENUE_TZ).date()
-        if ex_day != today:
-            return None, f"exchange timestamp not in today's session ({ex_day})"
+        if ex_day != bar_day:
+            return None, f"exchange timestamp not in the dispatch session ({ex_day})"
         recv_mono = getattr(state, "recv_mono", None)
         if recv_mono is None:
             return None, "no local receive timestamp"
@@ -1635,7 +1705,194 @@ class LiveSession:
         max_age = float(getattr(self._config, "fresh_ltp_max_age_s", 120.0) or 120.0)
         if age > max_age:
             return None, f"stale LTP ({age:.1f}s old > {max_age:.0f}s)"
+        # An OLD exchange print received just now is not a fresh price: the
+        # traded price itself must be recent (distinct from feed health).
+        ex_age = now_epoch - ex_ts_f
+        max_ex_age = float(getattr(self._config, "fresh_ltp_max_exchange_age_s", 120.0) or 120.0)
+        if ex_age > max_ex_age:
+            return None, (
+                f"no recent trade: exchange timestamp {ex_age:.0f}s old "
+                f"> {max_ex_age:.0f}s (feed may be healthy; price is not fresh)"
+            )
         return price, ""
+
+    # ── precomputed protection plans (Phase 3 SL) ─────────────────────
+
+    def _today_key(self) -> str:
+        """Session date cached for 1s (hot-path lookups stay microseconds)."""
+        now = time.monotonic()
+        cached_at, day = self._day_key_cache
+        if day and (now - cached_at) < 1.0:
+            return day
+        day = ist_session_date()
+        self._day_key_cache = (now, day)
+        return day
+
+    def _protection_key(self, symbol: str) -> str:
+        return f"{symbol}|{self._today_key()}"
+
+    def _protection_plan(self, symbol: str) -> ProtectionPlan | None:
+        return self._protection_plans.get(self._protection_key(symbol))
+
+    def _set_protection_state(self, symbol: str, target: ProtectionState) -> str:
+        """Advance the lifecycle deterministically (idempotent, journaled)."""
+        key = self._protection_key(symbol)
+        current_raw = self._protection_lifecycle.get(key, ProtectionState.WAITING_FOR_REFERENCE)
+        try:
+            current = ProtectionState(current_raw)
+        except ValueError:
+            current = ProtectionState.WAITING_FOR_REFERENCE
+        nxt = advance(current, target)
+        if nxt != current:
+            self._protection_lifecycle[key] = str(nxt)
+            self._journal.record(
+                "PROTECTION_STATE",
+                symbol=symbol,
+                old=str(current),
+                new=str(nxt),
+            )
+        return str(nxt)
+
+    def _prepare_protection_plans(self, context: StrategyContext, event: Any) -> None:
+        """Build the immutable plan ONCE when the REF candle is final.
+
+        Called on every closed candle; the dict key short-circuits after the
+        first build, so nothing is recomputed per tick. New trading days use
+        new keys (old plans pruned), so stale plans can never be reused.
+        """
+        eng = getattr(context.logic, "engine", None)
+        if eng is None:
+            return
+        ref_high = getattr(eng, "refHigh", None)
+        ref_low = getattr(eng, "refLow", None)
+        if ref_high is None or ref_low is None:
+            return
+        symbol = str(event.symbol)
+        key = self._protection_key(symbol)
+        current_version = self._metadata_version()
+        existing_plan = self._protection_plans.get(key)
+        if existing_plan is not None and existing_plan.instrument_master_version == current_version:
+            return
+        revalidating = existing_plan is not None
+        # Prune yesterday's plans/lifecycle (bounded memory, no stale reuse).
+        for stale in [k for k in self._protection_plans if not k.endswith(ist_session_date())]:
+            self._protection_plans.pop(stale, None)
+        for stale in [k for k in self._protection_lifecycle if not k.endswith(ist_session_date())]:
+            self._protection_lifecycle.pop(stale, None)
+        tick = self._tick_size(symbol)
+        generation = 0
+        state = self._market_state(symbol)
+        if state is not None:
+            with suppress(Exception):
+                generation = int(getattr(state, "generation", 0) or 0)
+        master_version = current_version
+        plan = prepare_plan(
+            trading_date=ist_session_date(),
+            strategy_id=str(context.strategy_id),
+            session_id=str(self._request_id),
+            instrument_id=symbol,
+            exchange="NSE",
+            symbol=symbol,
+            ref_high=float(ref_high),
+            ref_low=float(ref_low),
+            tick_size=tick,
+            market_state_generation=generation,
+            instrument_master_version=master_version,
+        )
+        self._protection_plans[key] = plan
+        if revalidating:
+            # Registry version changed: replace metadata ONLY. Working
+            # protective orders are never cancelled/modified here; an
+            # invalid revalidation merely blocks NEW entries.
+            self._journal.record(
+                "PROTECTION_PLAN_REVALIDATED",
+                symbol=symbol,
+                old_valid=bool(existing_plan and existing_plan.valid),
+                new_valid=plan.valid,
+                tick_size=plan.tick_size,
+                master_version=master_version,
+                reason=plan.validation_reason,
+            )
+            if plan.valid:
+                self._set_protection_state(symbol, ProtectionState.PROTECTION_PREPARED)
+            return
+        if plan.valid:
+            self._set_protection_state(symbol, ProtectionState.PROTECTION_PREPARED)
+        else:
+            self._journal.record(
+                "PROTECTION_PLAN_INVALID",
+                symbol=symbol,
+                ref_high=plan.ref_high,
+                ref_low=plan.ref_low,
+                tick_size=plan.tick_size,
+                reason=plan.validation_reason,
+            )
+        self._journal.record(
+            "PROTECTION_PLAN_PREPARED",
+            symbol=symbol,
+            ref_high=plan.ref_high,
+            ref_low=plan.ref_low,
+            tick_size=plan.tick_size,
+            trigger=plan.protective_trigger,
+            valid=plan.valid,
+        )
+
+    def _plan_entry_block(self, symbol: str) -> str:
+        """Exact blocker when the protection plan cannot vouch for a symbol."""
+        if self._tick_size_for is None:
+            return ""
+        plan = self._protection_plan(symbol)
+        if plan is None:
+            return "protection plan not prepared (REF candle not final)"
+        if not plan.valid:
+            return f"protection plan invalid: {plan.validation_reason}"
+        return ""
+
+    def _note_recovery_ambiguity(self, context: StrategyContext, event: Any) -> None:
+        """Both REF HIGH and the entry trigger inside a RECOVERED candle.
+
+        OHLC proves a touch happened, never which came first. With no tick
+        sequence available for the missed interval the setup is AMBIGUOUS:
+        the day's entry is blocked and any pending broker entry is cancelled
+        through the confirmed invalidation path (never assumed cancelled).
+        """
+        if str(getattr(event, "source", "") or "") != "session_recovery":
+            return
+        eng = getattr(context.logic, "engine", None)
+        if eng is None:
+            return
+        ref_high = getattr(eng, "refHigh", None)
+        sell_low = getattr(eng, "ccSellLow", None)
+        if ref_high is None or sell_low is None:
+            return
+        if not getattr(eng, "isIdle", lambda: True)():
+            return  # position open: the protective SL owns the exit
+        if not (float(event.high) >= float(ref_high) and float(event.low) <= float(sell_low)):
+            return
+        key = self._slm_key(event.symbol)
+        if key in self._ambiguous_entries:
+            return
+        self._ambiguous_entries.add(key)
+        self._journal.record(
+            "ENTRY_SEQUENCE_AMBIGUOUS",
+            symbol=event.symbol,
+            bar_high=float(event.high),
+            bar_low=float(event.low),
+            ref_high=float(ref_high),
+            trigger=float(sell_low),
+            reason="recovered candle spans REF HIGH and entry trigger; touch order unknowable",
+        )
+        # Confirmed cancellation first (uses current ccSellSet state), then
+        # block the setup exactly like a REF-HIGH invalidation.
+        self._maybe_cancel_invalidated_entry(event.symbol, float(ref_high))
+        with suppress(Exception):
+            eng.ccSellSet = False
+            eng.ccInvalidated = True
+            eng.dayDone = True
+        self._slm_done.add(key)
+        self._last_entry_block[event.symbol] = (
+            "ambiguous touch sequence in recovered interval (blocks today's entry)"
+        )
 
     def _meta_gate_ready(self, eng: Any) -> bool:
         """MetaLabel readiness: C4 verified-processed and no rebuild lag.
@@ -2622,6 +2879,23 @@ class LiveSession:
                 quantity=float(whole_shares),
             )
             plan = replace(plan, quantity=float(whole_shares))
+        # Exact tick-grid validation for every priced ENTRY order (limit or
+        # stop). Market orders carry no price and need no tick. Strategy
+        # prices are never silently re-rounded: an off-grid value blocks the
+        # entry with the exact field and reason.
+        if intent.target_position_qty != 0.0:
+            priced_block = self._priced_entry_block(plan)
+            if priced_block is not None:
+                field_name, reason = priced_block
+                self._journal.record(
+                    "ENTRY_BLOCKED_TICK",
+                    intent_id=intent.intent_id,
+                    symbol=plan.symbol,
+                    field=field_name,
+                    reason=reason,
+                )
+                self._last_entry_block[plan.symbol] = reason
+                return
         # The pre-order check and the broker call run as ONE atomic step
         # under the dispatch lock: disarm() takes the same lock, so STOP
         # cannot land between "checks passed" and "order handed to broker".
@@ -3056,7 +3330,13 @@ class LiveSession:
         if position.flat:
             return
         required_qty = abs(position.quantity)
-        stop = self._resolve_stop_level(symbol)
+        # Precomputed plan (built at 10:45) is authoritative for the short
+        # side: trigger is EXACTLY REF HIGH, never re-derived or rounded.
+        plan = self._protection_plan(symbol)
+        if plan is not None and plan.valid and position.quantity < 0:
+            stop = plan.protective_trigger
+        else:
+            stop = self._resolve_stop_level(symbol)
         if stop is None or stop <= 0:
             self._journal.record("SL_SKIPPED", symbol=symbol, reason="no strategy stop known")
             if self._mode == ExecutionMode.LIVE:
@@ -3082,13 +3362,46 @@ class LiveSession:
                 )
             return
         existing = self._stop_protection.get(symbol)
+        covered = self._working_protection_qty(symbol)
+        # Working protection already in flight:
         if (
             existing is not None
             and existing.get("state") in ("SENT", "ACKNOWLEDGED", "WORKING", "UNKNOWN")
             and self._sl_order_open(str(existing.get("client_order_id", "")))
-            and (existing.get("state") == "UNKNOWN" or existing.get("quantity") == required_qty)
         ):
-            return  # correctly sized or unresolved protection already in flight
+            if existing.get("state") == "UNKNOWN":
+                return  # never touch an order whose state is unproven
+            if covered == required_qty:
+                return  # exactly covered
+            # Coverage mismatch (partial fill grew OR manual reduction shrank
+            # the position): prefer a broker-native MODIFY of the working stop
+            # (no cancel window, no second order). Only a bounded number of
+            # attempts; then the confirmed cancel+replace path below.
+            if self._try_modify_protection(symbol, required_qty, stop):
+                return
+        # Price already beyond the stop with NO working protection: a stop
+        # order at this trigger would be invalid at the venue. Emergency exit
+        # (existing risk-reducing machinery) instead of a blind invalid SL.
+        if (
+            self._mode == ExecutionMode.LIVE
+            and covered == 0
+            and not self._protection_state_uncertain(symbol)
+        ):
+            last_px = self._last_tick_price.get(symbol)
+            if last_px is not None and (
+                (position.quantity < 0 and float(last_px) > stop)
+                or (position.quantity > 0 and float(last_px) < stop)
+            ):
+                self._set_protection_state(symbol, ProtectionState.EMERGENCY_EXIT_PENDING)
+                self._journal.record(
+                    "EMERGENCY_PROTECTION_EXIT",
+                    symbol=symbol,
+                    last_price=float(last_px),
+                    stop=stop,
+                    reason="price beyond stop with no working protection",
+                )
+                self._eod_place_exit(symbol, "emergency_protection")
+                return
         # A replacement is only placed after the old stop's cancellation is
         # CONFIRMED. An unconfirmed cancel would leave the venue working the
         # old stop while a new one goes on top — the position hedged twice —
@@ -3145,6 +3458,7 @@ class LiveSession:
         except Exception as exc:
             self._fail_stop_protection(symbol, stop, required_qty, client_order_id, str(exc))
             return
+        self._set_protection_state(symbol, ProtectionState.SL_SUBMITTING)
         self._sync_journal_durable()
         try:
             broker_id = self._broker.place_order(plan, client_order_id)
@@ -3176,6 +3490,7 @@ class LiveSession:
             reason="stop sent",
             broker_order_id=str(broker_id),
         )
+        self._set_protection_state(symbol, ProtectionState.SL_CONFIRMATION_PENDING)
         self._stop_protection[symbol] = {
             "stop_price": stop,
             "quantity": required_qty,
@@ -3206,6 +3521,176 @@ class LiveSession:
         )
         self._persist_checkpoint_now()
 
+    def _working_protection_qty(self, symbol: str) -> float:
+        """Working protective quantity, mirroring broker-confirmed state.
+
+        For a SENT/ACKNOWLEDGED/WORKING record the record's quantity is the
+        local mirror of the broker order (updated on confirmed modifies); a
+        still-live engine order covers its requested quantity otherwise.
+        """
+        record = self._stop_protection.get(symbol) or {}
+        state = str(record.get("state") or "").upper()
+        if state in ("SENT", "ACKNOWLEDGED", "WORKING"):
+            try:
+                return max(0.0, float(record.get("quantity") or 0.0))
+            except (TypeError, ValueError):
+                return 0.0
+        cid = str(record.get("client_order_id") or "")
+        if cid:
+            tracked = self._engine.get(cid)
+            if tracked is not None and tracked.state not in TERMINAL_STATES:
+                return float(tracked.quantity)
+        return 0.0
+
+    def _try_modify_protection(self, symbol: str, target_qty: float, stop: float) -> bool:
+        """Broker-native resize of the working protective stop (no gap).
+
+        Returns True when handled (modified OR modify-unconfirmed): the caller
+        must NOT stack another order while a modification may be in flight.
+        Returns False only when modification is unavailable or attempts are
+        exhausted, letting the tested confirmed cancel+replace path proceed.
+        """
+        record = self._stop_protection.get(symbol)
+        if record is None:
+            return False
+        broker_id = str(record.get("broker_order_id") or "")
+        modify = getattr(self._broker, "modify_order", None)
+        if not broker_id or not callable(modify):
+            return False
+        if str(record.get("state") or "").upper() not in ("ACKNOWLEDGED", "WORKING"):
+            return False  # only a venue-live acknowledged stop can be modified
+        attempts = int(record.get("modify_attempts") or 0)
+        if attempts >= 3:
+            self._journal.record("SL_MODIFY_EXHAUSTED", symbol=symbol, attempts=attempts)
+            return False
+        record["modify_attempts"] = attempts + 1
+        ok = False
+        try:
+            ok = bool(modify(broker_id, float(target_qty), None))
+        except Exception as exc:  # noqa: BLE001 - unconfirmed, never assumed
+            self._journal.record("SL_MODIFY_ERROR", symbol=symbol, reason=str(exc))
+        if ok:
+            record["quantity"] = float(target_qty)
+            record["modify_attempts"] = 0
+            self._set_protection_state(
+                symbol,
+                ProtectionState.PROTECTED
+                if target_qty >= abs(self._ledger.position(symbol).quantity)
+                else ProtectionState.PARTIALLY_PROTECTED,
+            )
+            self._journal.record(
+                "SL_MODIFIED",
+                symbol=symbol,
+                quantity=float(target_qty),
+                stop_price=stop,
+                broker_order_id=broker_id,
+            )
+        else:
+            self._journal.record(
+                "SL_MODIFY_UNCONFIRMED",
+                symbol=symbol,
+                attempts=attempts + 1,
+                broker_order_id=broker_id,
+            )
+        self._persist_checkpoint_now()
+        return True
+
+    def _protection_state_uncertain(self, symbol: str) -> bool:
+        """True when the venue may hold a protective order we cannot rule out.
+
+        In that case an emergency market exit could double-close (reverse
+        position), so it must wait for broker evidence instead.
+        """
+        record = self._stop_protection.get(symbol) or {}
+        state = str(record.get("state") or "").upper()
+        return state in (
+            "PENDING",
+            "SENT",
+            "ACKNOWLEDGED",
+            "WORKING",
+            "UNKNOWN",
+            "CANCEL_UNCONFIRMED",
+            "PARTIALLY_FILLED",
+            "PARTIALLY_FILLED_UNPROTECTED",
+        )
+
+    @staticmethod
+    def _protection_backoff_s(record: dict[str, Any]) -> float:
+        """Failure-kind-specific bounded backoff (never one policy for all).
+
+        Metadata problems cannot heal by retrying fast; transport blips can.
+        A rate-limited venue respects the governor cooldown.
+        """
+        kind = str(record.get("last_failure_kind") or "").lower()
+        if kind in ("metadata", "tick", "validation"):
+            return 60.0
+        if kind == "margin":
+            return 30.0
+        if kind in ("rate_limited", "rate_limit"):
+            return 15.0
+        if kind == "rejected":
+            return 5.0
+        return 2.0
+
+    def _retry_missing_protection(self) -> None:
+        """Per-step bounded retry for unprotected LIVE exposure.
+
+        Closes the old up-to-30s window (reconcile cadence): a FAILED or
+        missing protective stop is retried with a failure-kind backoff,
+        never every 100ms step (broker governor). A confirmed unprotected
+        position with price already beyond the stop is retried IMMEDIATELY
+        (emergency evaluation is P0, no artificial wait).
+        """
+        if self._mode != ExecutionMode.LIVE or self._reconciliation.blocks_live:
+            return
+        now_mono = time.monotonic()
+        for pos in self._ledger.all_positions():
+            if pos.flat:
+                continue
+            symbol = pos.symbol
+            record = self._stop_protection.get(symbol) or {}
+            state = str(record.get("state") or "").upper()
+            price = self._last_tick_price.get(symbol)
+            stop = record.get("stop_price")
+            beyond = (
+                price is not None
+                and stop is not None
+                and (
+                    (pos.quantity < 0 and float(price) > float(stop))
+                    or (pos.quantity > 0 and float(price) < float(stop))
+                )
+            )
+            if beyond and state in ("FAILED", ""):
+                self._place_protective_stop(symbol)
+                continue
+            # CANCEL_UNCONFIRMED is retried here (bounded 2s backoff) so an
+            # unconfirmed cancel resolves quickly instead of waiting for the
+            # 30s reconcile cadence; the cancel path itself never stacks a
+            # second stop on an order the venue may still be working. A
+            # pending MODIFY (modify_attempts > 0) is retried the same way.
+            if state in ("SENT", "ACKNOWLEDGED", "WORKING", "UNKNOWN") and not int(
+                record.get("modify_attempts") or 0
+            ):
+                continue
+            if now_mono < self._protection_retry_after.get(symbol, 0.0):
+                continue
+            self._place_protective_stop(symbol)
+            self._protection_retry_after[symbol] = now_mono + self._protection_backoff_s(record)
+
+    @staticmethod
+    def _classify_protection_failure(reason: str) -> str:
+        """Map an exact failure reason to a bounded-retry policy bucket."""
+        r = str(reason or "").lower()
+        if "tick" in r or "trigger" in r or "price" in r:
+            return "metadata"
+        if "margin" in r or "fund" in r or "buying power" in r:
+            return "margin"
+        if "429" in r or "rate limit" in r or "rate_limit" in r:
+            return "rate_limited"
+        if "timeout" in r or "timed out" in r or "network" in r or "unreachable" in r:
+            return "transport"
+        return "rejected"
+
     def _unknown_stop_protection(
         self, symbol: str, stop: float, quantity: float, client_order_id: str, reason: str
     ) -> None:
@@ -3218,6 +3703,7 @@ class LiveSession:
             "broker_order_id": None,
         }
         self._sl_attention.add(symbol)
+        self._set_protection_state(symbol, ProtectionState.RECONCILIATION_REQUIRED)
         entry_intent = self._entry_intents.get(symbol, "")
         if entry_intent:
             with suppress(Exception):
@@ -3242,8 +3728,10 @@ class LiveSession:
             "state": "FAILED",
             "client_order_id": client_order_id,
             "broker_order_id": None,
+            "last_failure_kind": self._classify_protection_failure(reason),
         }
         self._sl_attention.add(symbol)
+        self._set_protection_state(symbol, ProtectionState.PROTECTION_FAILED)
         entry_intent = self._entry_intents.get(symbol, "")
         if entry_intent:
             with suppress(Exception):
@@ -3512,6 +4000,7 @@ class LiveSession:
     def _clear_stop_protection(self, symbol: str, reason: str) -> None:
         """Drop protection bookkeeping once the position is flat."""
         if symbol not in self._stop_protection:
+            self._set_protection_state(symbol, ProtectionState.POSITION_CLOSED)
             return
         if not self._cancel_stop_protection(symbol, reason):
             # The venue may still work this stop on a FLAT position: a
@@ -3525,6 +4014,7 @@ class LiveSession:
             with suppress(Exception):
                 self._sl_tracker.close_position(entry_intent)
         self._sl_attention.discard(symbol)
+        self._set_protection_state(symbol, ProtectionState.POSITION_CLOSED)
         self._journal.record("SL_CLEARED", symbol=symbol, reason=reason)
 
     def _note_sl_event(self, client_order_id: str, kind: str, event: dict) -> None:
@@ -3567,11 +4057,21 @@ class LiveSession:
                                 entry_intent,
                                 str(prot.get("broker_order_id") or client_order_id),
                             )
+                    position_qty = abs(self._ledger.position(symbol).quantity)
+                    covered_qty = self._working_protection_qty(symbol)
+                    self._set_protection_state(
+                        symbol,
+                        ProtectionState.PROTECTED
+                        if covered_qty >= position_qty
+                        else ProtectionState.PARTIALLY_PROTECTED,
+                    )
                     self._journal.record(
                         "SL_ACKNOWLEDGED",
                         symbol=symbol,
                         client_order_id=client_order_id,
                         broker_order_id=prot.get("broker_order_id"),
+                        covered_qty=covered_qty,
+                        position_qty=position_qty,
                     )
                     self._persist_checkpoint_now()
                 elif kind == "fill":
@@ -4067,6 +4567,13 @@ class LiveSession:
             "entry_stop_prices": dict(self._entry_stop_prices),
             "entry_intents": dict(self._entry_intents),
             "slm_done": sorted(self._slm_done),
+            # Precomputed protection plans + lifecycle survive restarts so a
+            # recovered session never rebuilds (or loses) REF-HIGH protection
+            # metadata; orders themselves still re-arm only after reconcile.
+            "protection_plans": {
+                key: plan.to_checkpoint() for key, plan in self._protection_plans.items()
+            },
+            "protection_lifecycle": dict(self._protection_lifecycle),
             "last_entry_block": dict(self._last_entry_block),
             "positions": [
                 {
@@ -4676,6 +5183,18 @@ class LiveSession:
             raw_slm_done = checkpoint.get("slm_done", ())
             if isinstance(raw_slm_done, (list, tuple, set)):
                 self._slm_done = {str(x) for x in raw_slm_done}
+            raw_plans = checkpoint.get("protection_plans", {})
+            if isinstance(raw_plans, dict):
+                self._protection_plans = {}
+                for pkey, praw in raw_plans.items():
+                    if not isinstance(praw, dict):
+                        continue
+                    parsed_plan = ProtectionPlan.from_checkpoint(praw)
+                    if parsed_plan is not None:
+                        self._protection_plans[str(pkey)] = parsed_plan
+            raw_lifecycle = checkpoint.get("protection_lifecycle", {})
+            if isinstance(raw_lifecycle, dict):
+                self._protection_lifecycle = {str(k): str(v) for k, v in raw_lifecycle.items()}
             raw_last_block = checkpoint.get("last_entry_block", {})
             if isinstance(raw_last_block, dict):
                 self._last_entry_block = {

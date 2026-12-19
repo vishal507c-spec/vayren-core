@@ -32,8 +32,22 @@ REF_HIGH = 122.0
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 
-def _bar_iso(seq: int) -> str:
+def _session_day() -> datetime.date:
+    """Most recent weekday for the simulated trading session.
+
+    The harness simulates a real NSE session; on weekends the venue-clock
+    gate would (correctly) refuse every order, making these tests
+    time-of-day dependent. Pinning the SIMULATED session to a weekday keeps
+    the assertions identical and the run deterministic on any day.
+    """
     day = datetime.date.fromisoformat(ist_session_date())
+    while day.weekday() >= 5:
+        day -= datetime.timedelta(days=1)
+    return day
+
+
+def _bar_iso(seq: int) -> str:
+    day = _session_day()
     base = datetime.datetime.combine(day, datetime.time(9, 45), tzinfo=IST)
     return (base + datetime.timedelta(minutes=30 * seq)).isoformat()
 
@@ -104,9 +118,9 @@ class _Venue:
         return None
 
     def now_epoch(self) -> float:
-        # In-session clock (10:00 IST today) so the market-open gate passes
-        # regardless of when the test suite runs on the wall clock.
-        day = datetime.date.fromisoformat(ist_session_date())
+        # In-session clock (10:00 IST on the simulated weekday) so the
+        # market-open gate passes regardless of when the suite runs.
+        day = _session_day()
         return datetime.datetime.combine(day, datetime.time(10, 0), tzinfo=IST).timestamp()
 
 

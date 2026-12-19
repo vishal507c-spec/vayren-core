@@ -3651,6 +3651,7 @@ def _dispatch_candle_health_command(
             broker_connected=b_ok,
             broker_status_label=b_msg,
             backup_service=backup_svc,
+            cache_ttl_s=15.0,
         )
         return {"type": "candle_data_health", "data": snap}
 

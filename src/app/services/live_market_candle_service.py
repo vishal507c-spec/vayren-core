@@ -253,6 +253,12 @@ class LiveMarketCandleService:
         self._series_generation: int = 0
         self._formation_symbols: set[str] = set()
         self._runtimes: dict[str, _SymbolRuntime] = {}
+        # Per-day calendar cache (Phase-2 perf): session windows, allowed
+        # 15m slots and special-session verdict are pure functions of
+        # (date, security_category) for the whole day; recomputing them per
+        # tick measured 0.43ms/tick. TTL-bounded so a mid-session calendar
+        # edit still lands within a minute; date rollover keys naturally.
+        self._day_meta_cache: dict[tuple[Any, Any], tuple[float, Any, Any, Any, Any]] = {}
         self._revisions_dir = self._data_dir / "live" / "candle_revisions"
 
     def set_formation_symbols(self, symbols: Any) -> tuple[str, ...]:
@@ -461,6 +467,32 @@ class LiveMarketCandleService:
 
         return {"accepted": accepted, "rejected": rejected, "stale_generation": False}
 
+    def _day_meta(self, tick_day) -> tuple[Any, Any, Any, Any]:
+        """(special_status, special_reason, windows, allowed_slots) per day.
+
+        Cached with a 60s TTL (calendar edits land within a minute; the
+        date key itself rolls over at midnight). Caller holds self._lock.
+        """
+        key = (tick_day, self._security_category)
+        now_mono = time.monotonic()
+        hit = self._day_meta_cache.get(key)
+        if hit is not None and hit[0] > now_mono:
+            return hit[1], hit[2], hit[3], hit[4]
+        sp_status, sp_reason = special_session_status(tick_day)
+        windows = session_windows_for_day(tick_day, security_category=self._security_category)
+        slots = frozenset(
+            allowed_closed_15m_slots_for_day(
+                tick_day,
+                now_ist=datetime(tick_day.year, tick_day.month, tick_day.day, 23, 59, 59),
+                security_category=self._security_category,
+                provider="FYERS",
+            )
+        )
+        if len(self._day_meta_cache) > 16:
+            self._day_meta_cache.clear()
+        self._day_meta_cache[key] = (now_mono + 60.0, sp_status, sp_reason, windows, slots)
+        return sp_status, sp_reason, windows, slots
+
     def _ingest_one_locked(
         self,
         rt: _SymbolRuntime,
@@ -496,7 +528,7 @@ class LiveMarketCandleService:
             return False
 
         tick_day = tick_dt.date()
-        sp_status, sp_reason = special_session_status(tick_day)
+        sp_status, sp_reason, windows, allowed_slots = self._day_meta(tick_day)
         if sp_status == "UNVERIFIED":
             rt.last_error = sp_reason
             if tick_day.isoformat() not in rt.unverified_special_days:
@@ -505,7 +537,6 @@ class LiveMarketCandleService:
         if not is_nse_trading_day(tick_day):
             return False
 
-        windows = session_windows_for_day(tick_day, security_category=self._security_category)
         if not any(w_start <= tick_dt < w_end for w_start, w_end in windows):
             # Pre-open or post-close tick must never extend/create regular trading candles.
             return False
@@ -514,14 +545,6 @@ class LiveMarketCandleService:
         if not bucket_stamp:
             return False
 
-        allowed_slots = set(
-            allowed_closed_15m_slots_for_day(
-                tick_day,
-                now_ist=datetime(tick_day.year, tick_day.month, tick_day.day, 23, 59, 59),
-                security_category=self._security_category,
-                provider="FYERS",
-            )
-        )
         if bucket_stamp not in allowed_slots:
             return False
 

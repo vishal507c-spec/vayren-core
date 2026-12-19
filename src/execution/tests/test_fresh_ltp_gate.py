@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from broker.market_state import SymbolMarketState
-from execution.runtime.session import ist_session_date
 
 IST = timezone(timedelta(hours=5, minutes=30))
 _SPEC = importlib.util.spec_from_file_location(
@@ -29,7 +28,8 @@ TRIGGER = slm.TRIGGER
 
 
 def _today_epoch(hour: int = 10, minute: int = 0) -> float:
-    day = datetime.fromisoformat(ist_session_date())
+    # Same simulated weekday as the harness session (weekend-safe).
+    day = datetime.combine(slm._session_day(), datetime.min.time())
     return day.replace(hour=hour, minute=minute, tzinfo=IST).timestamp()
 
 
@@ -38,7 +38,8 @@ def _state(**overrides: Any) -> SymbolMarketState:
         "symbol": SYMBOL,
         "price": 121.80,
         "tick_size": 0.01,
-        "exchange_ts": _today_epoch(),
+        # Recent exchange print relative to the 10:15 break bar (60s old).
+        "exchange_ts": _today_epoch(10, 14),
         "last_trade_ts": "t",
         "recv_mono": time.monotonic(),
         "generation": 1,
@@ -110,7 +111,7 @@ def test_previous_session_exchange_ts_blocks_entry() -> None:
     p.feed(slm._candle(1, 121.60))
     session.step(slm._bar_epoch(1))
     assert venue.placed == []
-    assert "not in today" in session._last_entry_block[SYMBOL]
+    assert "not in the dispatch session" in session._last_entry_block[SYMBOL]
 
 
 def test_future_exchange_ts_blocks_entry() -> None:
@@ -119,6 +120,43 @@ def test_future_exchange_ts_blocks_entry() -> None:
     session.step(slm._bar_epoch(1))
     assert venue.placed == []
     assert "future" in session._last_entry_block[SYMBOL]
+
+
+def test_old_exchange_print_received_now_is_not_fresh() -> None:
+    """The 11:13 price at 11:15 problem: local receive is NOW (fresh) but the
+    exchange print is 130s old -> entry blocked with the distinct
+    'no recent trade' reason (not treated as a WS failure, not replaced by
+    the candle close)."""
+    venue, p, _l, session = _armed(_state(exchange_ts=_today_epoch(10, 12) + 50))
+    p.feed(slm._candle(1, 121.60))
+    session.step(slm._bar_epoch(1))  # 10:15
+    assert venue.placed == []
+    reason = session._last_entry_block[SYMBOL]
+    assert "no recent trade" in reason
+    assert "exchange timestamp" in reason
+
+
+def test_heartbeat_alone_is_not_fresh_price_proof() -> None:
+    """A live feed heartbeat with an old traded price still blocks: heartbeat
+    proves the FEED is alive, never that the price is fresh."""
+    venue, p, _l, session = _armed(
+        _state(
+            exchange_ts=_today_epoch(10, 5),
+            feed_heartbeat_mono=time.monotonic(),  # heartbeat is now
+        )
+    )
+    p.feed(slm._candle(1, 121.60))
+    session.step(slm._bar_epoch(1))
+    assert venue.placed == []
+    assert "no recent trade" in session._last_entry_block[SYMBOL]
+
+
+def test_120s_receive_age_policy_is_the_documented_default() -> None:
+    from execution.runtime.session import SessionConfig
+
+    cfg = SessionConfig()
+    assert cfg.fresh_ltp_max_age_s == 120.0
+    assert cfg.fresh_ltp_max_exchange_age_s == 120.0
 
 
 def test_no_state_yet_blocks_entry() -> None:
@@ -156,7 +194,8 @@ def test_tick_unavailable_blocks_entry() -> None:
 
 
 def test_offgrid_trigger_blocks_instead_of_silent_round() -> None:
-    venue, p, _l, session = _armed(_state(), tick=0.05)
+    venue, p, logic, session = _armed(_state(), tick=0.05)
+    logic.engine.refLow = 121.55  # on-grid REF so the plan itself is VALID
     p.feed(slm._candle(1, 121.60))  # trigger 121.41 is off a 0.05 grid
     session.step(slm._bar_epoch(1))
     assert venue.placed == []
@@ -165,11 +204,23 @@ def test_offgrid_trigger_blocks_instead_of_silent_round() -> None:
 
 def test_ongrid_trigger_with_coarse_tick_places() -> None:
     venue, p, logic, session = _armed(_state(), tick=0.05)
+    logic.engine.refLow = 121.55  # on-grid REF so the plan itself is VALID
     logic.engine.ccSellLow = 121.40  # exactly on the 0.05 grid
     p.feed(slm._candle(1, 121.60))
     session.step(slm._bar_epoch(1))
     assert len(venue.placed) == 1
     assert venue.placed[0].stop_price == 121.40
+
+
+def test_invalid_protection_plan_blocks_entry_exactly() -> None:
+    """Off-grid REF candle (master mismatch) blocks the NEW entry with the
+    plan's exact reason instead of assuming a tick size."""
+    venue, p, _l, session = _armed(_state(), tick=0.05)
+    p.feed(slm._candle(1, 121.60))
+    session.step(slm._bar_epoch(1))
+    assert venue.placed == []
+    assert "protection plan invalid" in session._last_entry_block[SYMBOL]
+    assert "REF LOW 121.54 off tick grid 0.05" in session._last_entry_block[SYMBOL]
 
 
 def test_protective_stop_aligned_to_tick_and_journaled() -> None:

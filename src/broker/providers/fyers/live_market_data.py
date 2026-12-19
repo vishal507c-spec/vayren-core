@@ -1115,6 +1115,7 @@ class FyersLiveMarketData:
                 exchange_ts=float(ex_ts) if isinstance(ex_ts, (int, float)) else None,
                 last_trade_ts=str(ev.get("timestamp") or ""),
                 generation=self._generation,
+                heartbeat_mono=self._last_message_at,
             )
         overflow_snapshot = 0
         buffer_snapshot = 0

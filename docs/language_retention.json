@@ -350,6 +350,12 @@
       "migration_target": "crates/vayren-core/src/execution_engine.rs",
       "migration_condition": "Rust session runtime (session lifecycle, journal, ledger, reconcile, arming) exists and is proven by the restored parity/safety suite; until then this file is the only live path."
     },
+    "src/execution/protection.py": {
+      "state": "TEMPORARILY_RETAINED",
+      "reason": "Protection metadata + lifecycle only: immutable per-symbol plan dataclass, Decimal tick-grid validation (exact, no binary-float epsilon) and a deterministic transition table. No broker IO and no numeric hot path (measured plan lookup ~1us); it is declarative execution state consumed by the session, not an engine. File role: domain state (no strategy authority).",
+      "migration_target": "crates/vayren-core/src/execution.rs",
+      "migration_condition": "Migrate the lifecycle table + tick validation to Rust when the execution engine's protection state machine is next moved natively."
+    },
     "src/execution/reconciliation.py": {
       "state": "TEMPORARILY_RETAINED",
       "reason": "Phase 5 institutional reconciliation + self-healing engine: broker truth authoritative comparison, fail-closed mismatch detection, bounded self-healing, stop-loss protection verification, and periodic reconciliation.",

@@ -34,6 +34,7 @@ import tempfile
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -383,6 +384,10 @@ class TickSizeRegistry:
         self._ticks: dict[str, float] = {}
         self._fetched_at = ""
         self._version = 0
+        # Source/validation metadata of the applied snapshot (single writer:
+        # apply_snapshot/refresh; readers see the whole snapshot or none).
+        self._meta: dict[str, object] = {}
+        self._invalid = False
 
     def refresh(self) -> int:
         """Reload from the cached master; returns the loaded tick count."""
@@ -390,8 +395,45 @@ class TickSizeRegistry:
         with self._lock:
             self._ticks = ticks
             self._fetched_at = fetched_at
+            self._meta = {"source": "legacy-catalog", "instrument_date": ""}
+            self._invalid = False
             self._version += 1
             return len(ticks)
+
+    def apply_snapshot(
+        self,
+        ticks: Mapping[str, float],
+        *,
+        meta: Mapping[str, object] | None = None,
+        invalid: bool = False,
+    ) -> int:
+        """Atomically replace the whole mapping (validated upstream).
+
+        ``invalid`` marks the snapshot unusable (stale master / source
+        conflict): lookups then fail closed (None) while the metadata stays
+        readable for exact UI/journal reasons. Existing protective orders are
+        never touched - callers keep their original stop prices.
+        """
+        clean: dict[str, float] = {}
+        for sym, value in ticks.items():
+            try:
+                tick = float(value)
+            except (TypeError, ValueError):
+                continue
+            if tick > 0.0 and tick == tick and tick != float("inf"):
+                clean[str(sym).strip().upper()] = tick
+        with self._lock:
+            self._ticks = clean
+            self._meta = dict(meta or {})
+            self._fetched_at = str(self._meta.get("fetched_at") or "")
+            self._invalid = bool(invalid)
+            self._version += 1
+            return len(clean)
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
 
     def tick_size(self, symbol: str) -> float | None:
         """Exchange tick size for one symbol, or None when unavailable."""
@@ -401,6 +443,8 @@ class TickSizeRegistry:
         if sym.endswith("-EQ"):
             sym = sym[:-3]
         with self._lock:
+            if self._invalid:
+                return None
             return self._ticks.get(sym)
 
     def status(self) -> dict[str, object]:
@@ -409,6 +453,8 @@ class TickSizeRegistry:
                 "symbols_with_tick_size": len(self._ticks),
                 "fetched_at": self._fetched_at,
                 "version": self._version,
+                "invalid": self._invalid,
+                **self._meta,
             }
 
 

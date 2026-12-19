@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from app.observable import IntervalTimer, Signal
+from app.services.tick_master_service import apply_to_registry
 from broker.error_taxonomy import redact
 from broker.market_data_fanout import MarketDataFanout
 from execution import (
@@ -716,7 +717,9 @@ class LiveTradingService:
         # existing cached NSE master; a missing/invalid tick blocks new
         # entries for that symbol with an exact reason (fail-closed).
         self._tick_registry = TickSizeRegistry(catalog_path(self._data_dir))
-        self._tick_registry.refresh()
+        # Local cache read only (no network on the trading path): the FYERS
+        # tick master is refreshed pre-market by the daily startup phase.
+        apply_to_registry(self._tick_registry, self._data_dir)
         # Optional shared-memory tick ring (Phase-3 IPC, opt-in via
         # VAYREN_MARKET_RING=1): fanout mirrors pumped quotes here for the
         # independent candle-engine process. Default off = no behavior change.
@@ -733,6 +736,17 @@ class LiveTradingService:
         # Latest lifecycle progress (stage/detail) for snapshot readers.
         self._lifecycle_progress: dict[str, Any] = {}
         self._restore_config()
+
+    def _journal_tick_readiness(self) -> None:
+        """START-time tick-master readiness (independent of Auto-Start)."""
+        status = self._tick_registry.status()
+        logging.getLogger(__name__).info(
+            "TICK_MASTER_READINESS source=%s symbols=%s invalid=%s instrument_date=%s",
+            status.get("source", ""),
+            status.get("symbols_with_tick_size", 0),
+            status.get("invalid", False),
+            status.get("instrument_date", ""),
+        )
 
     def _attach_market_ring(self, fanout: MarketDataFanout) -> None:
         """Mirror fanout quotes into the shared-memory ring when enabled.
@@ -4389,6 +4403,9 @@ class LiveTradingService:
                     order_gate=self._session_order_gate(),
                     checkpoint_saver=lambda cp, sym=symbol: self._save_symbol_checkpoint(sym, cp),
                     tick_size_for=self._tick_registry.tick_size,
+                    tick_metadata_version=lambda: int(
+                        str(self._tick_registry.status().get("version") or 0)
+                    ),
                 )
                 with attempted_lock:
                     attempted_sessions[symbol] = session
@@ -4590,12 +4607,22 @@ class LiveTradingService:
             "account_id": str(account.get("account_id", "")),
             "funds": dict(funds) if isinstance(funds, dict) else {},
         }
-        # Instrument metadata BEFORE the sessions exist: reload the cached
-        # NSE master (local file only, atomic swap) so today's tick sizes are
-        # current. A missing catalog leaves the registry empty and every new
-        # entry is blocked with an exact reason instead of assuming 0.01.
+        # Instrument metadata BEFORE the sessions exist: re-read the local
+        # verified tick master (atomic snapshot swap, no network). A missing
+        # master leaves the registry invalid and every new entry is blocked
+        # with an exact reason instead of assuming 0.01.
         with contextlib.suppress(Exception):
-            self._tick_registry.refresh()
+            apply_to_registry(self._tick_registry, self._data_dir)
+            self._journal_tick_readiness()
+        # Event-driven execution: order-WS events wake the single execution
+        # owner immediately (fills, rejections, partial fills). The 100ms
+        # timer stays only as maintenance/fallback.
+        with contextlib.suppress(Exception):
+            from broker.providers.fyers.live_activation import _shared_adapter
+
+            setter = getattr(_shared_adapter, "set_order_event_callback", None)
+            if callable(setter):
+                setter(self._timer.wake)
         md_faces: dict[str, Any] = {}
         faces: dict[str, Any] = {}
         try:

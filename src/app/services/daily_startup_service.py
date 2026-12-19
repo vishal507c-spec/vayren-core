@@ -801,11 +801,28 @@ class DailyStartupService:
             return res
 
         if phase == "health":
+            # One bulk FYERS symbol-master refresh (conditional download) so
+            # the day starts with verified tick sizes. Non-blocking: a failed
+            # refresh keeps the last verified cache and only the affected
+            # symbols' new entries fail closed later.
+            tick_report: dict[str, Any] = {}
+            try:
+                from app.services.tick_master_service import refresh_tick_master
+
+                tick_report = refresh_tick_master(self._live_dir.parent)
+            except Exception as exc:  # noqa: BLE001 - startup must not die here
+                tick_report = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             checks = {
                 "host": host,
                 "live_dir_writable": self._live_dir.is_dir() or self._probe_writable(),
                 "calendar": classification.kind,
                 "calendar_stale": classification.stale_calendar,
+                "tick_master": {
+                    "ok": bool(tick_report.get("ok")),
+                    "instruments": int(tick_report.get("instruments") or 0),
+                    "source_last_update": str(tick_report.get("source_last_update") or ""),
+                    "error": str(tick_report.get("error") or "")[:200],
+                },
             }
             result.update(
                 state="SCHEDULED",
