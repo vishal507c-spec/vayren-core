@@ -63,7 +63,8 @@ from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, cast
 
 from broker.interfaces.historical import AbortController
-from data.candle_policy import clip_excluded, filter_excluded_candles, is_excluded
+from data.candle_policy import EXCLUDED_SESSIONS, clip_excluded, filter_excluded_candles, is_excluded
+from data.nse_calendar import get_smart_nse_calendar
 from data.settings import NSE_HOLIDAYS as _SETTINGS_NSE_HOLIDAYS
 from data.settings import NSE_SPECIAL_SESSIONS
 
@@ -271,9 +272,16 @@ def is_trading_day(d: datetime) -> bool:
     if is_excluded(d):
         return False
     iso = d.strftime("%Y-%m-%d")
-    if iso in NSE_SPECIAL_SESSIONS:
+    cal = get_smart_nse_calendar()
+    if iso in NSE_SPECIAL_SESSIONS or cal.is_special_session(d):
         return True
-    return d.weekday() < 5 and iso not in NSE_HOLIDAYS
+    return d.weekday() < 5 and iso not in NSE_HOLIDAYS and iso not in cal.holidays_set()
+
+
+def next_trading_day(d: datetime) -> datetime:
+    """Return the next NSE CM trading datetime (respecting holidays & special sessions)."""
+    nxt = get_smart_nse_calendar().next_trading_day(d)
+    return datetime(nxt.year, nxt.month, nxt.day, d.hour, d.minute, d.second)
 
 
 def target_start_dt(min_history_dt: Optional[datetime] = None) -> datetime:
@@ -1236,6 +1244,20 @@ class DownloadQueue:
                 dl_from = max(gap_from, _bf) if _bf is not None else gap_from
                 dl_to = min(gap_to, _bt) if _bt is not None else gap_to
                 if dl_from <= dl_to:
+                    # Zero broker candle requests for ranges containing only confirmed
+                    # holidays, closed weekends (without special sessions), and exclusions.
+                    # UNKNOWN future dates are never skipped as holidays.
+                    cal = get_smart_nse_calendar()
+                    if not cal.range_has_possible_trading_session(
+                        dl_from, dl_to, excluded_dates=EXCLUDED_SESSIONS
+                    ):
+                        log.info(
+                            "[Queue] Skipping closed-only range %s %s -> %s (0 broker requests).",
+                            _sym,
+                            dl_from.strftime("%Y-%m-%d"),
+                            dl_to.strftime("%Y-%m-%d"),
+                        )
+                        return
                     self._jobs.append(
                         DownloadJob(
                             symbol=_sym,
@@ -2478,6 +2500,16 @@ class HistoricalDownloadEngine:
             self._run_inner_bound()
 
     def _run_inner_bound(self):
+        # Lazy daily catch-up check against official NSE calendar (max once per IST day,
+        # non-blocking daemon thread, never calls broker candle APIs or blocks startup).
+        if (
+            os.environ.get("VAYREN_DISABLE_CALENDAR_AUTO_UPDATE") != "1"
+            and "PYTEST_CURRENT_TEST" not in os.environ
+        ):
+            try:
+                get_smart_nse_calendar().maybe_check_for_update_async()
+            except Exception:
+                pass
         if is_market_open():
             now = ist_now()
             _print_box(

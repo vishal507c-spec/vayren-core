@@ -130,7 +130,7 @@ def test_classify_weekend_holiday_special() -> None:
     special = classify_day(_ist(2026, 11, 8, 9, 0))  # Sunday Muhurat, verified
     assert special.kind == "SPECIAL"
     assert special.window_start_minute == 14 * 60 + 20
-    assert classify_day(_ist(2024, 11, 1, 9, 0)).kind == "UNVERIFIED"  # legacy, no metadata
+    assert classify_day(_ist(2024, 11, 1, 9, 0)).kind == "SPECIAL"  # CMTR64628 verified
     assert classify_day(_ist(2026, 12, 10, 9, 20)).is_open is True
     assert classify_day(_ist(2026, 12, 10, 9, 0)).is_open is False  # pre-open
 
@@ -229,8 +229,15 @@ def test_weekend_and_holiday_skip_without_auth(tmp_path: Path) -> None:
         assert live.start_calls == 0
 
 
-def test_unverified_special_session_fails_closed(tmp_path: Path) -> None:
-    service, auth, _live, _clock = _service(tmp_path, now=_ist(2024, 11, 1, 9, 0))
+def test_unverified_special_session_fails_closed(tmp_path: Path, monkeypatch: Any) -> None:
+    from data import settings as _settings
+
+    patched = {
+        **_settings.NSE_SPECIAL_SESSIONS,
+        "2027-10-29": ({"start": "18:00", "end": "19:00", "name": "Unverified Muhurat"},),
+    }
+    monkeypatch.setattr(_settings, "NSE_SPECIAL_SESSIONS", patched)
+    service, auth, _live, _clock = _service(tmp_path, now=_ist(2027, 10, 29, 9, 0))
     done = service.run_phase("auth", "a1")
     assert done["outcome"] == "BLOCKED_CALENDAR_UNVERIFIED"
     assert auth.calls == 0

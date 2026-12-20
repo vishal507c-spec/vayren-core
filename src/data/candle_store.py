@@ -42,6 +42,7 @@ from typing import Any
 
 from data.candle_policy import EXCLUDED_SESSIONS, is_excluded
 from data.native_download import candle_time_for, filename_token
+from data.nse_calendar import get_smart_nse_calendar
 from data.settings import (
     NSE_HOLIDAYS,
     NSE_SPECIAL_SESSIONS,
@@ -1010,9 +1011,10 @@ def is_nse_trading_day(day: date) -> bool:
     if is_excluded(day):
         return False
     iso = day.isoformat()
-    if iso in NSE_SPECIAL_SESSIONS:
+    cal = get_smart_nse_calendar()
+    if iso in NSE_SPECIAL_SESSIONS or cal.is_special_session(day):
         return True
-    return day.weekday() < 5 and iso not in NSE_HOLIDAYS
+    return day.weekday() < 5 and iso not in NSE_HOLIDAYS and iso not in cal.holidays_set()
 
 
 def session_windows_for_day(
@@ -1411,16 +1413,26 @@ def inspect_range_coverage(
         req_end_hm = (req_end.hour, req_end.minute)
         today_now = now_naive.date()
         one_day = timedelta(days=1)
+        cal = get_smart_nse_calendar()
+        cal_holidays = cal.holidays_set()
         while day <= scan_end_day:
             if should_abort is not None and should_abort():
                 break
             day_iso = day.isoformat()
+            is_unknown_cal_day = cal.is_unknown_date(day)
+            if is_unknown_cal_day:
+                special_uncertain.append(f"{day_iso}:unknown_calendar_date")
+            is_review = cal.is_review_day(day)
             # Fast-path for complete regular NSE trading days (single C set-subset check).
             if (
-                day < today_now
+                not is_unknown_cal_day
+                and not is_review
+                and day < today_now
                 and day.weekday() < 5
                 and day_iso not in NSE_HOLIDAYS
+                and day_iso not in cal_holidays
                 and day_iso not in NSE_SPECIAL_SESSIONS
+                and not cal.is_special_session(day)
                 and day not in EXCLUDED_SESSIONS
                 and (day > eff_start_d or (day == eff_start_d and eff_start_hm <= (9, 15)))
                 and (day < req_end_d or (day == req_end_d and req_end_hm >= (15, 30)))
@@ -1444,6 +1456,20 @@ def inspect_range_coverage(
                 security_category=security_category,
                 provider=provider,
             )
+            # Verified exchange trading interruptions (e.g., 2017-07-10 NSE halt,
+            # 2020-03-13/23 circuit breakers, 2021-02-24 outage): keep existing real
+            # candles intact and flag for review instead of queueing broken halt chunks.
+            if is_review and day_slots:
+                valid_set = valid_by_day.get(day_iso, set())
+                if valid_set:
+                    present_in_day = sum(1 for s in day_slots if s[11:] in valid_set)
+                    expected_slots += present_in_day
+                    present_valid_slots += present_in_day
+                    if present_in_day < len(day_slots):
+                        special_uncertain.append(f"{day_iso}:verified_trading_interruption")
+                    _flush()
+                    day += one_day
+                    continue
             if is_special:
                 wins = resolve_special_session_windows(day, security_category=security_category)
                 valid_set = valid_by_day.get(day_iso, set())

@@ -1554,7 +1554,7 @@
       "to": "src/data"
     }
   ],
-  "entity_count": 8647,
+  "entity_count": 8684,
   "files": [
     {
       "domain": "CORE",
@@ -5307,6 +5307,16 @@
       "retention_state": "TEMPORARILY_RETAINED"
     },
     {
+      "domain": "DATA_PROCESSING",
+      "is_test": false,
+      "language": "RUST",
+      "module": "src/data",
+      "owner": "RUST_DATA",
+      "owner_source": "policy",
+      "path": "src/data/nse_calendar.py",
+      "retention_state": "TEMPORARILY_RETAINED"
+    },
+    {
       "domain": "PROVIDER_BOUNDARY",
       "is_test": false,
       "language": "PYTHON",
@@ -5424,6 +5434,16 @@
       "owner": "RUST_DATA",
       "owner_source": "policy",
       "path": "src/data/tests/test_historical_download_integration.py",
+      "retention_state": null
+    },
+    {
+      "domain": "DATA_PROCESSING",
+      "is_test": true,
+      "language": "RUST",
+      "module": "src/data",
+      "owner": "RUST_DATA",
+      "owner_source": "policy",
+      "path": "src/data/tests/test_nse_calendar.py",
       "retention_state": null
     },
     {
@@ -8157,7 +8177,7 @@
       "retention_state": null
     }
   ],
-  "inputs_hash": "18020832cf50845da54791436b175736983b5f3516bff49da86383831cabcc43",
+  "inputs_hash": "4d0e3dc8ca1147c632cd03432faa537e660dd174de54f66f925dc5512eceb698",
   "languages": [
     {
       "id": "RUST"
@@ -9082,6 +9102,7 @@
         "src/data/download_schema_compat.py",
         "src/data/historical_download_engine.py",
         "src/data/native_download.py",
+        "src/data/nse_calendar.py",
         "src/data/settings.py",
         "src/data/tests/__init__.py",
         "src/data/tests/conftest.py",
@@ -9091,6 +9112,7 @@
         "src/data/tests/test_download_tail_truthfulness.py",
         "src/data/tests/test_fyers_history_seam.py",
         "src/data/tests/test_historical_download_integration.py",
+        "src/data/tests/test_nse_calendar.py",
         "src/data/tests/test_provider.py",
         "src/data/tests/test_settings.py"
       ],
@@ -9759,7 +9781,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 23069,
+  "relationship_count": 23181,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -22262,7 +22284,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 327,
+      "line": 334,
       "module": "src/app",
       "name": "test_account_mismatch_blocks_start",
       "public": true,
@@ -22280,7 +22302,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 379,
+      "line": 386,
       "module": "src/app",
       "name": "test_already_running_is_verified_not_restarted",
       "public": true,
@@ -22298,7 +22320,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 318,
+      "line": 325,
       "module": "src/app",
       "name": "test_auto_status_disabled_by_default_then_enabled",
       "public": true,
@@ -22335,7 +22357,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 364,
+      "line": 371,
       "module": "src/app",
       "name": "test_duplicate_phase_ignored_and_recovery_single_start",
       "public": true,
@@ -22372,7 +22394,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 283,
+      "line": 290,
       "module": "src/app",
       "name": "test_explicit_disable_blocks_future_scheduled_starts",
       "public": true,
@@ -22389,7 +22411,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 482,
+      "line": 489,
       "module": "src/app",
       "name": "test_file_credential_store_atomic_and_private",
       "public": true,
@@ -22407,7 +22429,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 411,
+      "line": 418,
       "module": "src/app",
       "name": "test_late_auth_late_start_at_verify",
       "public": true,
@@ -22443,7 +22465,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 250,
+      "line": 257,
       "module": "src/app",
       "name": "test_manual_stop_is_never_overridden",
       "public": true,
@@ -22461,7 +22483,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 352,
+      "line": 359,
       "module": "src/app",
       "name": "test_order_stream_deferred_pre_open",
       "public": true,
@@ -22498,7 +22520,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 435,
+      "line": 442,
       "module": "src/app",
       "name": "test_preference_pinning_and_revoke",
       "public": true,
@@ -22516,7 +22538,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 394,
+      "line": 401,
       "module": "src/app",
       "name": "test_preopen_start_then_verify_at_open",
       "public": true,
@@ -22534,7 +22556,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 339,
+      "line": 346,
       "module": "src/app",
       "name": "test_reconciliation_blocker_surfaces_at_start",
       "public": true,
@@ -22551,7 +22573,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 498,
+      "line": 505,
       "module": "src/app",
       "name": "test_remote_translate_set_daily_auto_start",
       "public": true,
@@ -22571,7 +22593,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 448,
+      "line": 455,
       "module": "src/app",
       "name": "test_request_result_roundtrip",
       "public": true,
@@ -22589,7 +22611,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 420,
+      "line": 427,
       "module": "src/app",
       "name": "test_runtime_auth_expiry_alerts_once_per_episode",
       "public": true,
@@ -22607,7 +22629,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 469,
+      "line": 476,
       "module": "src/app",
       "name": "test_timer_pidlock_rejects_live_holder",
       "public": true,
@@ -22625,7 +22647,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 296,
+      "line": 303,
       "module": "src/app",
       "name": "test_today_stop_blocks_start_and_late_retry",
       "public": true,
@@ -22695,7 +22717,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 239,
+      "line": 246,
       "module": "src/app",
       "name": "test_verified_evening_special_session_not_started_in_morning",
       "public": true,
@@ -22731,7 +22753,7 @@
       "file": "src/app/tests/test_daily_startup_service.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 265,
+      "line": 272,
       "module": "src/app",
       "name": "test_yesterdays_evening_stop_keeps_tomorrow_scheduled_start",
       "public": true,
@@ -88527,7 +88549,7 @@
       "file": "src/data/candle_store.py",
       "kind": "class",
       "language": "RUST",
-      "line": 131,
+      "line": 132,
       "module": "src/data",
       "name": "AmbiguityIssue",
       "public": true,
@@ -88546,7 +88568,7 @@
       "file": "src/data/candle_store.py",
       "kind": "class",
       "language": "RUST",
-      "line": 1247,
+      "line": 1249,
       "module": "src/data",
       "name": "RangeCoverage",
       "public": true,
@@ -88565,7 +88587,7 @@
       "file": "src/data/candle_store.py",
       "kind": "class",
       "language": "RUST",
-      "line": 117,
+      "line": 118,
       "module": "src/data",
       "name": "StoreIntervalReport",
       "public": true,
@@ -88590,7 +88612,7 @@
       "file": "src/data/candle_store.py",
       "kind": "class",
       "language": "RUST",
-      "line": 1589,
+      "line": 1615,
       "module": "src/data",
       "name": "StoreWriteLockBusyError",
       "public": true,
@@ -88609,7 +88631,7 @@
       "file": "src/data/candle_store.py",
       "kind": "class",
       "language": "RUST",
-      "line": 684,
+      "line": 685,
       "module": "src/data",
       "name": "WriteReport",
       "public": true,
@@ -88631,7 +88653,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1651,
+      "line": 1677,
       "module": "src/data",
       "name": "_active_engine_lock_holder",
       "public": false,
@@ -88651,7 +88673,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 878,
+      "line": 879,
       "module": "src/data",
       "name": "_as_float",
       "public": false,
@@ -88671,7 +88693,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 889,
+      "line": 890,
       "module": "src/data",
       "name": "_as_int",
       "public": false,
@@ -88690,7 +88712,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 661,
+      "line": 662,
       "module": "src/data",
       "name": "_ensure_checkpoint_15m",
       "public": false,
@@ -88710,7 +88732,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1208,
+      "line": 1210,
       "module": "src/data",
       "name": "_fast_parse_stamp",
       "public": false,
@@ -88730,7 +88752,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 732,
+      "line": 733,
       "module": "src/data",
       "name": "_fold_ambiguity_stem",
       "public": false,
@@ -88750,7 +88772,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 902,
+      "line": 903,
       "module": "src/data",
       "name": "_is_valid",
       "public": false,
@@ -88769,7 +88791,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 151,
+      "line": 152,
       "module": "src/data",
       "name": "_normalize_meta_interval",
       "public": false,
@@ -88788,7 +88810,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 158,
+      "line": 159,
       "module": "src/data",
       "name": "_parse_store_stamp",
       "public": false,
@@ -88807,7 +88829,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1630,
+      "line": 1656,
       "module": "src/data",
       "name": "_pid_is_alive",
       "public": false,
@@ -88830,7 +88852,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1052,
+      "line": 1054,
       "module": "src/data",
       "name": "_special_15m_slots_for_day",
       "public": false,
@@ -88851,7 +88873,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1002,
+      "line": 1003,
       "module": "src/data",
       "name": "_to_naive_ist",
       "public": false,
@@ -88880,7 +88902,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1164,
+      "line": 1166,
       "module": "src/data",
       "name": "allowed_closed_15m_slots_for_day",
       "public": true,
@@ -88908,7 +88930,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1678,
+      "line": 1704,
       "module": "src/data",
       "name": "current_store_writer",
       "public": true,
@@ -88931,7 +88953,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 788,
+      "line": 789,
       "module": "src/data",
       "name": "detect_store_ambiguities",
       "public": true,
@@ -88965,7 +88987,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 739,
+      "line": 740,
       "module": "src/data",
       "name": "detect_symbol_ambiguity",
       "public": true,
@@ -88993,7 +89015,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1106,
+      "line": 1108,
       "module": "src/data",
       "name": "expected_closed_15m_slots_for_day",
       "public": true,
@@ -89010,7 +89032,8 @@
         "app.services.candle_sync_client_service:CandleCollectorSyncService",
         "app.services.live_market_candle_service:LiveMarketCandleService",
         "data.historical_download_engine:DatabaseScanner",
-        "data.tests.test_candle_store:test_nov08_special_session_slots_cas_non_cas_unknown_and_open_cutoff"
+        "data.tests.test_candle_store:test_nov08_special_session_slots_cas_non_cas_unknown_and_open_cutoff",
+        "data.tests.test_nse_calendar:test_verified_interruption_partial_db_skips_broken_morning_chunk"
       ],
       "callers_complete": true,
       "calls": [
@@ -89020,13 +89043,14 @@
         "data.candle_store:_to_naive_ist",
         "data.candle_store:expected_closed_15m_slots_for_day",
         "data.candle_store:is_valid_15m_ohlcv_row",
+        "data.nse_calendar:get_smart_nse_calendar",
         "data.settings:resolve_special_session_windows"
       ],
       "dotted": "data.candle_store.inspect_range_coverage",
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1261,
+      "line": 1263,
       "module": "src/data",
       "name": "inspect_range_coverage",
       "public": true,
@@ -89061,7 +89085,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 200,
+      "line": 201,
       "module": "src/data",
       "name": "inspect_store_interval",
       "public": true,
@@ -89081,7 +89105,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 189,
+      "line": 190,
       "module": "src/data",
       "name": "invalidate_store_interval_cache",
       "public": false,
@@ -89101,13 +89125,14 @@
       ],
       "callers_complete": true,
       "calls": [
-        "data.candle_policy:is_excluded"
+        "data.candle_policy:is_excluded",
+        "data.nse_calendar:get_smart_nse_calendar"
       ],
       "dotted": "data.candle_store.is_nse_trading_day",
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1008,
+      "line": 1009,
       "module": "src/data",
       "name": "is_nse_trading_day",
       "public": true,
@@ -89135,7 +89160,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1222,
+      "line": 1224,
       "module": "src/data",
       "name": "is_valid_15m_ohlcv_row",
       "public": true,
@@ -89169,7 +89194,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1561,
+      "line": 1587,
       "module": "src/data",
       "name": "latest_candle",
       "public": true,
@@ -89202,7 +89227,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 698,
+      "line": 699,
       "module": "src/data",
       "name": "normalize_store_symbol",
       "public": true,
@@ -89223,7 +89248,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1617,
+      "line": 1643,
       "module": "src/data",
       "name": "release_advisory_file_lock",
       "public": true,
@@ -89250,7 +89275,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 844,
+      "line": 845,
       "module": "src/data",
       "name": "resolve_store_read_path",
       "public": true,
@@ -89275,7 +89300,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1018,
+      "line": 1020,
       "module": "src/data",
       "name": "session_windows_for_day",
       "public": true,
@@ -89315,7 +89340,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 863,
+      "line": 864,
       "module": "src/data",
       "name": "store_path",
       "public": true,
@@ -89350,7 +89375,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1706,
+      "line": 1732,
       "module": "src/data",
       "name": "store_write_lock",
       "public": true,
@@ -89371,7 +89396,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1597,
+      "line": 1623,
       "module": "src/data",
       "name": "try_advisory_file_lock",
       "public": true,
@@ -89392,7 +89417,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 630,
+      "line": 631,
       "module": "src/data",
       "name": "validate_15m_timestamps",
       "public": true,
@@ -89418,7 +89443,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 140,
+      "line": 141,
       "module": "src/data",
       "name": "validate_base_write_interval",
       "public": true,
@@ -89483,7 +89508,7 @@
       "file": "src/data/candle_store.py",
       "kind": "function",
       "language": "RUST",
-      "line": 910,
+      "line": 911,
       "module": "src/data",
       "name": "write_candles",
       "public": true,
@@ -89786,7 +89811,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 2143,
+      "line": 2165,
       "module": "src/data",
       "name": "AuthEngine",
       "public": true,
@@ -89819,7 +89844,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 555,
+      "line": 563,
       "module": "src/data",
       "name": "CandleDB",
       "public": true,
@@ -89835,7 +89860,8 @@
         "data.historical_download_engine:_print_download_status",
         "data.historical_download_engine:_print_live_download_summary",
         "data.historical_download_engine:cleanup_candle_dbs",
-        "data.tests.test_candle_policy:test_download_queue_never_plans_the_excluded_day"
+        "data.tests.test_candle_policy:test_download_queue_never_plans_the_excluded_day",
+        "data.tests.test_nse_calendar:test_holiday_only_queue_has_zero_jobs_and_multiday_preserves_batching"
       ],
       "callers_complete": true,
       "calls": [],
@@ -89843,7 +89869,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 380,
+      "line": 388,
       "module": "src/data",
       "name": "DLState",
       "public": true,
@@ -89871,7 +89897,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 894,
+      "line": 902,
       "module": "src/data",
       "name": "DatabaseScanner",
       "public": true,
@@ -89888,7 +89914,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 1125,
+      "line": 1133,
       "module": "src/data",
       "name": "DownloadJob",
       "public": true,
@@ -89898,7 +89924,8 @@
     {
       "called_by": [
         "data.historical_download_engine:HistoricalDownloadEngine",
-        "data.tests.test_candle_policy:test_download_queue_never_plans_the_excluded_day"
+        "data.tests.test_candle_policy:test_download_queue_never_plans_the_excluded_day",
+        "data.tests.test_nse_calendar:test_holiday_only_queue_has_zero_jobs_and_multiday_preserves_batching"
       ],
       "callers_complete": true,
       "calls": [
@@ -89908,13 +89935,14 @@
         "data.historical_download_engine:DownloadJob",
         "data.historical_download_engine:SymbolInfo",
         "data.historical_download_engine:target_start_dt",
-        "data.historical_download_engine:today_end_dt"
+        "data.historical_download_engine:today_end_dt",
+        "data.nse_calendar:get_smart_nse_calendar"
       ],
       "dotted": "data.historical_download_engine.DownloadQueue",
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 1139,
+      "line": 1147,
       "module": "src/data",
       "name": "DownloadQueue",
       "public": true,
@@ -89933,7 +89961,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 416,
+      "line": 424,
       "module": "src/data",
       "name": "EngineLock",
       "public": true,
@@ -89956,7 +89984,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 1336,
+      "line": 1358,
       "module": "src/data",
       "name": "FetchEngine",
       "public": true,
@@ -89996,13 +90024,14 @@
         "data.historical_download_engine:ist_now",
         "data.historical_download_engine:load_symbols",
         "data.historical_download_engine:target_start_dt",
-        "data.historical_download_engine:today_end_dt"
+        "data.historical_download_engine:today_end_dt",
+        "data.nse_calendar:get_smart_nse_calendar"
       ],
       "dotted": "data.historical_download_engine.HistoricalDownloadEngine",
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 2330,
+      "line": 2352,
       "module": "src/data",
       "name": "HistoricalDownloadEngine",
       "public": true,
@@ -90022,7 +90051,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 2035,
+      "line": 2057,
       "module": "src/data",
       "name": "InstrumentResolver",
       "public": true,
@@ -90042,7 +90071,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 77,
+      "line": 78,
       "module": "src/data",
       "name": "KiteConnect",
       "public": true,
@@ -90057,7 +90086,8 @@
         "data.historical_download_engine:_print_download_status",
         "data.historical_download_engine:_print_live_download_summary",
         "data.historical_download_engine:cleanup_candle_dbs",
-        "data.tests.test_candle_policy:test_download_queue_never_plans_the_excluded_day"
+        "data.tests.test_candle_policy:test_download_queue_never_plans_the_excluded_day",
+        "data.tests.test_nse_calendar:test_holiday_only_queue_has_zero_jobs_and_multiday_preserves_batching"
       ],
       "callers_complete": true,
       "calls": [
@@ -90067,7 +90097,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 392,
+      "line": 400,
       "module": "src/data",
       "name": "SymbolInfo",
       "public": true,
@@ -90084,7 +90114,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "class",
       "language": "RUST",
-      "line": 214,
+      "line": 215,
       "module": "src/data",
       "name": "_Throttle",
       "public": false,
@@ -90103,7 +90133,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1725,
+      "line": 1747,
       "module": "src/data",
       "name": "_extract_naive_ist_dt",
       "public": false,
@@ -90127,7 +90157,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1745,
+      "line": 1767,
       "module": "src/data",
       "name": "_filter_closed_eligible_candles",
       "public": false,
@@ -90147,7 +90177,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 2184,
+      "line": 2206,
       "module": "src/data",
       "name": "_jitter_sleep",
       "public": false,
@@ -90164,7 +90194,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 500,
+      "line": 508,
       "module": "src/data",
       "name": "_pid_alive",
       "public": false,
@@ -90182,7 +90212,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 2177,
+      "line": 2199,
       "module": "src/data",
       "name": "_print_box",
       "public": false,
@@ -90199,7 +90229,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 2192,
+      "line": 2214,
       "module": "src/data",
       "name": "_print_current_symbol_header",
       "public": false,
@@ -90219,7 +90249,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 2205,
+      "line": 2227,
       "module": "src/data",
       "name": "_print_download_status",
       "public": false,
@@ -90237,7 +90267,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 2245,
+      "line": 2267,
       "module": "src/data",
       "name": "_print_live_download_summary",
       "public": false,
@@ -90252,7 +90282,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 162,
+      "line": 163,
       "module": "src/data",
       "name": "_setup_logger",
       "public": false,
@@ -90271,7 +90301,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 189,
+      "line": 190,
       "module": "src/data",
       "name": "_sleep_interruptible",
       "public": false,
@@ -90295,7 +90325,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 2271,
+      "line": 2293,
       "module": "src/data",
       "name": "cleanup_candle_dbs",
       "public": true,
@@ -90310,7 +90340,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 2137,
+      "line": 2159,
       "module": "src/data",
       "name": "configure_broker_context",
       "public": true,
@@ -90330,7 +90360,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 292,
+      "line": 300,
       "module": "src/data",
       "name": "count_trading_days",
       "public": true,
@@ -90352,7 +90382,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 367,
+      "line": 375,
       "module": "src/data",
       "name": "db_path",
       "public": true,
@@ -90367,7 +90397,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 336,
+      "line": 344,
       "module": "src/data",
       "name": "dt_str",
       "public": true,
@@ -90390,7 +90420,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1810,
+      "line": 1832,
       "module": "src/data",
       "name": "forward_sweep",
       "public": true,
@@ -90411,7 +90441,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 239,
+      "line": 240,
       "module": "src/data",
       "name": "is_market_open",
       "public": true,
@@ -90420,17 +90450,19 @@
     },
     {
       "called_by": [
-        "data.historical_download_engine:count_trading_days"
+        "data.historical_download_engine:count_trading_days",
+        "data.tests.test_nse_calendar:test_friday_to_monday_continuity_and_timezone_ist"
       ],
       "callers_complete": true,
       "calls": [
-        "data.candle_policy:is_excluded"
+        "data.candle_policy:is_excluded",
+        "data.nse_calendar:get_smart_nse_calendar"
       ],
       "dotted": "data.historical_download_engine.is_trading_day",
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 268,
+      "line": 269,
       "module": "src/data",
       "name": "is_trading_day",
       "public": true,
@@ -90452,7 +90484,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 235,
+      "line": 236,
       "module": "src/data",
       "name": "ist_now",
       "public": true,
@@ -90469,7 +90501,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 2101,
+      "line": 2123,
       "module": "src/data",
       "name": "load_symbols",
       "public": true,
@@ -90486,7 +90518,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 3290,
+      "line": 3322,
       "module": "src/data",
       "name": "main",
       "public": true,
@@ -90509,11 +90541,30 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 301,
+      "line": 309,
       "module": "src/data",
       "name": "missing_tail_trading_days",
       "public": true,
       "qualified": "data.historical_download_engine:missing_tail_trading_days",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "data.tests.test_nse_calendar:test_friday_to_monday_continuity_and_timezone_ist"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:get_smart_nse_calendar"
+      ],
+      "dotted": "data.historical_download_engine.next_trading_day",
+      "file": "src/data/historical_download_engine.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 281,
+      "module": "src/data",
+      "name": "next_trading_day",
+      "public": true,
+      "qualified": "data.historical_download_engine:next_trading_day",
       "tests": []
     },
     {
@@ -90526,7 +90577,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 353,
+      "line": 361,
       "module": "src/data",
       "name": "normalise_ts_dt",
       "public": true,
@@ -90544,7 +90595,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 345,
+      "line": 353,
       "module": "src/data",
       "name": "normalise_ts_str",
       "public": true,
@@ -90564,7 +90615,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 357,
+      "line": 365,
       "module": "src/data",
       "name": "parse_dt",
       "public": true,
@@ -90583,7 +90634,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 279,
+      "line": 287,
       "module": "src/data",
       "name": "target_start_dt",
       "public": true,
@@ -90602,7 +90653,7 @@
       "file": "src/data/historical_download_engine.py",
       "kind": "function",
       "language": "RUST",
-      "line": 288,
+      "line": 296,
       "module": "src/data",
       "name": "today_end_dt",
       "public": true,
@@ -91068,6 +91119,409 @@
     },
     {
       "called_by": [
+        "data.nse_calendar:CalendarUpdateResult",
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar.CalendarConflict",
+      "file": "src/data/nse_calendar.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 134,
+      "module": "src/data",
+      "name": "CalendarConflict",
+      "public": true,
+      "qualified": "data.nse_calendar:CalendarConflict",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar.CalendarDayInfo",
+      "file": "src/data/nse_calendar.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 146,
+      "module": "src/data",
+      "name": "CalendarDayInfo",
+      "public": true,
+      "qualified": "data.nse_calendar:CalendarDayInfo",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:CalendarConflict"
+      ],
+      "dotted": "data.nse_calendar.CalendarUpdateResult",
+      "file": "src/data/nse_calendar.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 188,
+      "module": "src/data",
+      "name": "CalendarUpdateResult",
+      "public": true,
+      "qualified": "data.nse_calendar:CalendarUpdateResult",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar.CalendarYearSummary",
+      "file": "src/data/nse_calendar.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 165,
+      "module": "src/data",
+      "name": "CalendarYearSummary",
+      "public": true,
+      "qualified": "data.nse_calendar:CalendarYearSummary",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar.HolidayRecord",
+      "file": "src/data/nse_calendar.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 90,
+      "module": "src/data",
+      "name": "HolidayRecord",
+      "public": true,
+      "qualified": "data.nse_calendar:HolidayRecord",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar.ReviewDayRecord",
+      "file": "src/data/nse_calendar.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 120,
+      "module": "src/data",
+      "name": "ReviewDayRecord",
+      "public": true,
+      "qualified": "data.nse_calendar:ReviewDayRecord",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:get_smart_nse_calendar",
+        "data.tests.test_nse_calendar:_make_isolated_calendar",
+        "data.tests.test_nse_calendar:test_offline_failure_corruption_recovery_and_atomic_rollback"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:CalendarConflict",
+        "data.nse_calendar:CalendarDayInfo",
+        "data.nse_calendar:CalendarUpdateResult",
+        "data.nse_calendar:CalendarYearSummary",
+        "data.nse_calendar:HolidayRecord",
+        "data.nse_calendar:ReviewDayRecord",
+        "data.nse_calendar:SpecialSessionRecord",
+        "data.nse_calendar:_atomic_write_json",
+        "data.nse_calendar:_extract_cm_holidays_from_nse_api",
+        "data.nse_calendar:_now_ist",
+        "data.nse_calendar:_validate_calendar_payload",
+        "data.nse_calendar:fetch_official_nse_holidays",
+        "data.nse_calendar:to_ist_date"
+      ],
+      "dotted": "data.nse_calendar.SmartNseCalendar",
+      "file": "src/data/nse_calendar.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 425,
+      "module": "src/data",
+      "name": "SmartNseCalendar",
+      "public": true,
+      "qualified": "data.nse_calendar:SmartNseCalendar",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar.SpecialSessionRecord",
+      "file": "src/data/nse_calendar.py",
+      "kind": "class",
+      "language": "RUST",
+      "line": 104,
+      "module": "src/data",
+      "name": "SpecialSessionRecord",
+      "public": true,
+      "qualified": "data.nse_calendar:SpecialSessionRecord",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar._atomic_write_json",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 334,
+      "module": "src/data",
+      "name": "_atomic_write_json",
+      "public": false,
+      "qualified": "data.nse_calendar:_atomic_write_json",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:_parse_nse_date"
+      ],
+      "dotted": "data.nse_calendar._extract_cm_holidays_from_nse_api",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 396,
+      "module": "src/data",
+      "name": "_extract_cm_holidays_from_nse_api",
+      "public": false,
+      "qualified": "data.nse_calendar:_extract_cm_holidays_from_nse_api",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar._now_ist",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 262,
+      "module": "src/data",
+      "name": "_now_ist",
+      "public": false,
+      "qualified": "data.nse_calendar:_now_ist",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:_validate_window_dict"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar._parse_hhmm",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 235,
+      "module": "src/data",
+      "name": "_parse_hhmm",
+      "public": false,
+      "qualified": "data.nse_calendar:_parse_hhmm",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:_parse_nse_date",
+        "data.nse_calendar:_validate_calendar_payload",
+        "data.nse_calendar:to_ist_date"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar._parse_iso_date",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 203,
+      "module": "src/data",
+      "name": "_parse_iso_date",
+      "public": false,
+      "qualified": "data.nse_calendar:_parse_iso_date",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:_extract_cm_holidays_from_nse_api"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:_parse_iso_date"
+      ],
+      "dotted": "data.nse_calendar._parse_nse_date",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 213,
+      "module": "src/data",
+      "name": "_parse_nse_date",
+      "public": false,
+      "qualified": "data.nse_calendar:_parse_nse_date",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:_parse_iso_date",
+        "data.nse_calendar:_validate_window_dict"
+      ],
+      "dotted": "data.nse_calendar._validate_calendar_payload",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 286,
+      "module": "src/data",
+      "name": "_validate_calendar_payload",
+      "public": false,
+      "qualified": "data.nse_calendar:_validate_calendar_payload",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:_validate_calendar_payload"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:_parse_hhmm"
+      ],
+      "dotted": "data.nse_calendar._validate_window_dict",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 266,
+      "module": "src/data",
+      "name": "_validate_window_dict",
+      "public": false,
+      "qualified": "data.nse_calendar:_validate_window_dict",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "data.nse_calendar.fetch_official_nse_holidays",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 377,
+      "module": "src/data",
+      "name": "fetch_official_nse_holidays",
+      "public": true,
+      "qualified": "data.nse_calendar:fetch_official_nse_holidays",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.candle_store:inspect_range_coverage",
+        "data.candle_store:is_nse_trading_day",
+        "data.historical_download_engine:DownloadQueue",
+        "data.historical_download_engine:HistoricalDownloadEngine",
+        "data.historical_download_engine:is_trading_day",
+        "data.historical_download_engine:next_trading_day",
+        "data.settings:refresh_nse_calendar_exports",
+        "data.tests.test_nse_calendar:test_universal_shared_calendar_scale_no_per_symbol_load"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "dotted": "data.nse_calendar.get_smart_nse_calendar",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 1172,
+      "module": "src/data",
+      "name": "get_smart_nse_calendar",
+      "public": true,
+      "qualified": "data.nse_calendar:get_smart_nse_calendar",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
+        "data.nse_calendar:SmartNseCalendar",
+        "data.tests.test_nse_calendar:test_friday_to_monday_continuity_and_timezone_ist"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:_parse_iso_date"
+      ],
+      "dotted": "data.nse_calendar.to_ist_date",
+      "file": "src/data/nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 248,
+      "module": "src/data",
+      "name": "to_ist_date",
+      "public": true,
+      "qualified": "data.nse_calendar:to_ist_date",
+      "tests": [
+        "src/data/tests/test_nse_calendar.py"
+      ]
+    },
+    {
+      "called_by": [
         "data.provider.factory:build_provider"
       ],
       "callers_complete": true,
@@ -91129,7 +91583,7 @@
       "file": "src/data/settings.py",
       "kind": "class",
       "language": "RUST",
-      "line": 436,
+      "line": 238,
       "module": "src/data",
       "name": "DownloadSettings",
       "public": true,
@@ -91148,7 +91602,7 @@
       "file": "src/data/settings.py",
       "kind": "class",
       "language": "RUST",
-      "line": 278,
+      "line": 80,
       "module": "src/data",
       "name": "SpecialSessionWindow",
       "public": true,
@@ -91168,11 +91622,30 @@
       "file": "src/data/settings.py",
       "kind": "function",
       "language": "RUST",
-      "line": 297,
+      "line": 99,
       "module": "src/data",
       "name": "_parse_hhmm",
       "public": false,
       "qualified": "data.settings:_parse_hhmm",
+      "tests": [
+        "src/data/tests/test_settings.py"
+      ]
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:get_smart_nse_calendar"
+      ],
+      "dotted": "data.settings.refresh_nse_calendar_exports",
+      "file": "src/data/settings.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 60,
+      "module": "src/data",
+      "name": "refresh_nse_calendar_exports",
+      "public": true,
+      "qualified": "data.settings:refresh_nse_calendar_exports",
       "tests": [
         "src/data/tests/test_settings.py"
       ]
@@ -91198,7 +91671,7 @@
       "file": "src/data/settings.py",
       "kind": "function",
       "language": "RUST",
-      "line": 369,
+      "line": 171,
       "module": "src/data",
       "name": "resolve_special_session_windows",
       "public": true,
@@ -91229,7 +91702,7 @@
       "file": "src/data/settings.py",
       "kind": "function",
       "language": "RUST",
-      "line": 351,
+      "line": 153,
       "module": "src/data",
       "name": "special_session_status",
       "public": true,
@@ -91252,7 +91725,7 @@
       "file": "src/data/settings.py",
       "kind": "function",
       "language": "RUST",
-      "line": 310,
+      "line": 112,
       "module": "src/data",
       "name": "validate_special_session_entry",
       "public": true,
@@ -92291,6 +92764,241 @@
       "name": "test_zerodha_routes_symbols_and_candles_via_active_kite_session",
       "public": true,
       "qualified": "data.tests.test_historical_download_integration:test_zerodha_routes_symbols_and_candles_via_active_kite_session",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "data.tests.test_nse_calendar:test_all_years_2016_through_2026_and_leap_years",
+        "data.tests.test_nse_calendar:test_daily_check_runs_once_per_day_and_catches_up",
+        "data.tests.test_nse_calendar:test_friday_to_monday_continuity_and_timezone_ist",
+        "data.tests.test_nse_calendar:test_future_year_addition_revisions_cancellations_duplicates_and_conflicts",
+        "data.tests.test_nse_calendar:test_regular_and_weekend_holidays_and_false_holidays_removed",
+        "data.tests.test_nse_calendar:test_special_sessions_override_holidays_and_weekends_and_multi_windows",
+        "data.tests.test_nse_calendar:test_unknown_future_dates_never_become_confirmed_holidays",
+        "data.tests.test_nse_calendar:test_user_exclusion_remains_separate_from_exchange_holidays"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar._make_isolated_calendar",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 40,
+      "module": "src/data",
+      "name": "_make_isolated_calendar",
+      "public": false,
+      "qualified": "data.tests.test_nse_calendar:_make_isolated_calendar",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.tests.test_nse_calendar:_make_isolated_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_all_years_2016_through_2026_and_leap_years",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 47,
+      "module": "src/data",
+      "name": "test_all_years_2016_through_2026_and_leap_years",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_all_years_2016_through_2026_and_leap_years",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.tests.test_nse_calendar:_make_isolated_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_daily_check_runs_once_per_day_and_catches_up",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 364,
+      "module": "src/data",
+      "name": "test_daily_check_runs_once_per_day_and_catches_up",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_daily_check_runs_once_per_day_and_catches_up",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.historical_download_engine:is_trading_day",
+        "data.historical_download_engine:next_trading_day",
+        "data.nse_calendar:to_ist_date",
+        "data.tests.test_nse_calendar:_make_isolated_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_friday_to_monday_continuity_and_timezone_ist",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 140,
+      "module": "src/data",
+      "name": "test_friday_to_monday_continuity_and_timezone_ist",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_friday_to_monday_continuity_and_timezone_ist",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.tests.test_nse_calendar:_make_isolated_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_future_year_addition_revisions_cancellations_duplicates_and_conflicts",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 262,
+      "module": "src/data",
+      "name": "test_future_year_addition_revisions_cancellations_duplicates_and_conflicts",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_future_year_addition_revisions_cancellations_duplicates_and_conflicts",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.historical_download_engine:DLState",
+        "data.historical_download_engine:DownloadQueue",
+        "data.historical_download_engine:SymbolInfo"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_holiday_only_queue_has_zero_jobs_and_multiday_preserves_batching",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 174,
+      "module": "src/data",
+      "name": "test_holiday_only_queue_has_zero_jobs_and_multiday_preserves_batching",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_holiday_only_queue_has_zero_jobs_and_multiday_preserves_batching",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:SmartNseCalendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_offline_failure_corruption_recovery_and_atomic_rollback",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 310,
+      "module": "src/data",
+      "name": "test_offline_failure_corruption_recovery_and_atomic_rollback",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_offline_failure_corruption_recovery_and_atomic_rollback",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.tests.test_nse_calendar:_make_isolated_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_regular_and_weekend_holidays_and_false_holidays_removed",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 70,
+      "module": "src/data",
+      "name": "test_regular_and_weekend_holidays_and_false_holidays_removed",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_regular_and_weekend_holidays_and_false_holidays_removed",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.tests.test_nse_calendar:_make_isolated_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_special_sessions_override_holidays_and_weekends_and_multi_windows",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 112,
+      "module": "src/data",
+      "name": "test_special_sessions_override_holidays_and_weekends_and_multi_windows",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_special_sessions_override_holidays_and_weekends_and_multi_windows",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.nse_calendar:get_smart_nse_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_universal_shared_calendar_scale_no_per_symbol_load",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 392,
+      "module": "src/data",
+      "name": "test_universal_shared_calendar_scale_no_per_symbol_load",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_universal_shared_calendar_scale_no_per_symbol_load",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.tests.test_nse_calendar:_make_isolated_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_unknown_future_dates_never_become_confirmed_holidays",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 165,
+      "module": "src/data",
+      "name": "test_unknown_future_dates_never_become_confirmed_holidays",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_unknown_future_dates_never_become_confirmed_holidays",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.tests.test_nse_calendar:_make_isolated_calendar"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_user_exclusion_remains_separate_from_exchange_holidays",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 158,
+      "module": "src/data",
+      "name": "test_user_exclusion_remains_separate_from_exchange_holidays",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_user_exclusion_remains_separate_from_exchange_holidays",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [
+        "data.candle_store:inspect_range_coverage"
+      ],
+      "dotted": "data.tests.test_nse_calendar.test_verified_interruption_partial_db_skips_broken_morning_chunk",
+      "file": "src/data/tests/test_nse_calendar.py",
+      "kind": "function",
+      "language": "RUST",
+      "line": 225,
+      "module": "src/data",
+      "name": "test_verified_interruption_partial_db_skips_broken_morning_chunk",
+      "public": true,
+      "qualified": "data.tests.test_nse_calendar:test_verified_interruption_partial_db_skips_broken_morning_chunk",
       "tests": []
     },
     {
@@ -155806,6 +156514,14 @@
       "module": "src/data",
       "path": "src/data/tests/test_historical_download_integration.py",
       "targets": []
+    },
+    {
+      "granularity": "file",
+      "module": "src/data",
+      "path": "src/data/tests/test_nse_calendar.py",
+      "targets": [
+        "src/data/nse_calendar.py"
+      ]
     },
     {
       "granularity": "module",

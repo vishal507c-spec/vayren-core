@@ -1,0 +1,2218 @@
+{
+  "schema_version": 2,
+  "exchange": "NSE",
+  "segment": "CM",
+  "instrument_scope": "Indian cash equities. Normal continuous market only.",
+  "timezone": "Asia/Kolkata",
+  "from_date": "2016-01-01",
+  "through_date": "2026-12-31",
+  "as_of": "2026-12-20",
+  "last_updated_at": "2026-12-20T00:00:00+05:30",
+  "last_verified_at": "2026-12-20T00:00:00+05:30",
+  "last_checked_date": "2026-12-20",
+  "auto_update_enabled": true,
+  "regular_session": {
+    "open": "09:15",
+    "close": "15:30",
+    "market_close_buffer": "15:40"
+  },
+  "updates": {
+    "calendar_page": "https://www.nseindia.com/resources/exchange-communication-holidays",
+    "calendar_api": "https://www.nseindia.com/api/holiday-master?type=trading",
+    "circulars": "https://www.nseindia.com/static/circulars"
+  },
+  "annual_circulars": {
+    "2016": "CMTR31297",
+    "2017": "CMTR33746",
+    "2018": "CMTR36475",
+    "2019": "CMTR39612",
+    "2020": "CMTR42877",
+    "2021": "CMTR46623",
+    "2022": "CMTR50560",
+    "2023": "CMTR54757",
+    "2024": "CMTR59722",
+    "2025": "CMTR65587",
+    "2026": "CMTR71775"
+  },
+  "closed_dates": {
+    "2016-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-03-07": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-03-24": {
+      "name": "Holi",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-03-25": {
+      "name": "Good Friday",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-04-15": {
+      "name": "Ram Navami",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-04-19": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-07-06": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-09-05": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-09-13": {
+      "name": "Eid al-Adha",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-10-11": {
+      "name": "Dussehra",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-10-12": {
+      "name": "Muharram",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-10-31": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-11-14": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2016-12-25": {
+      "name": "Christmas",
+      "source": "CMTR31297",
+      "circular_ref": "CMTR31297",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-02-24": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-03-13": {
+      "name": "Holi",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-04-04": {
+      "name": "Ram Navami",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-04-09": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-04-14": {
+      "name": "Good Friday",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-06-26": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-08-25": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-09-02": {
+      "name": "Eid al-Adha",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-09-30": {
+      "name": "Dussehra",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-10-01": {
+      "name": "Muharram",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-10-20": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-11-04": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2017-12-25": {
+      "name": "Christmas",
+      "source": "CMTR33746",
+      "circular_ref": "CMTR33746",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-02-13": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-03-02": {
+      "name": "Holi",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-03-25": {
+      "name": "Ram Navami",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-03-29": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-03-30": {
+      "name": "Good Friday",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-06-16": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-08-22": {
+      "name": "Eid al-Adha",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-09-13": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-09-20": {
+      "name": "Muharram",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-10-18": {
+      "name": "Dussehra",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-11-08": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-11-23": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2018-12-25": {
+      "name": "Christmas",
+      "source": "CMTR36475",
+      "circular_ref": "CMTR36475",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-03-04": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-03-21": {
+      "name": "Holi",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-04-13": {
+      "name": "Ram Navami",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-04-17": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-04-19": {
+      "name": "Good Friday",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-04-29": {
+      "name": "Mumbai parliamentary election",
+      "source": "CMTR40536",
+      "circular_ref": "CMTR40536",
+      "source_url": "https://zerodha.com/marketintel/bulletin/214493/trading-holiday-on-account-of-lok-sabha-elections-on-april-29-2019",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-06-05": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-08-12": {
+      "name": "Eid al-Adha",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-09-02": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-09-10": {
+      "name": "Muharram",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-10-08": {
+      "name": "Dussehra",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-10-21": {
+      "name": "Maharashtra assembly election",
+      "source": "MSD42319",
+      "circular_ref": "MSD42319",
+      "source_url": "https://www.achiieversequitiesltd.com/wp-content/uploads/2019/04/MSD42319.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-10-28": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-11-12": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2019-12-25": {
+      "name": "Christmas",
+      "source": "CMTR39612",
+      "circular_ref": "CMTR39612",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-02-21": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-03-10": {
+      "name": "Holi",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-04-02": {
+      "name": "Ram Navami",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-04-06": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-04-10": {
+      "name": "Good Friday",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-05-25": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-08-01": {
+      "name": "Eid al-Adha",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-08-22": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-08-30": {
+      "name": "Muharram",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-10-25": {
+      "name": "Dussehra",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-11-16": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-11-30": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2020-12-25": {
+      "name": "Christmas",
+      "source": "CMTR42877",
+      "circular_ref": "CMTR42877",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-03-11": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-03-29": {
+      "name": "Holi",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-04-02": {
+      "name": "Good Friday",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-04-21": {
+      "name": "Ram Navami",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-04-25": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-05-13": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-07-21": {
+      "name": "Eid al-Adha",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-08-19": {
+      "name": "Muharram",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-09-10": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-10-15": {
+      "name": "Dussehra",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-11-05": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-11-19": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2021-12-25": {
+      "name": "Christmas",
+      "source": "CMTR46623",
+      "circular_ref": "CMTR46623",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-03-01": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-03-18": {
+      "name": "Holi",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-04-10": {
+      "name": "Ram Navami",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-04-14": {
+      "name": "Ambedkar Jayanti and Mahavir Jayanti",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-04-15": {
+      "name": "Good Friday",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-05-03": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-07-10": {
+      "name": "Eid al-Adha",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-08-09": {
+      "name": "Muharram",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-08-31": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-10-05": {
+      "name": "Dussehra",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-10-26": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-11-08": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2022-12-25": {
+      "name": "Christmas",
+      "source": "CMTR50560",
+      "circular_ref": "CMTR50560",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-02-18": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-03-07": {
+      "name": "Holi",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-03-30": {
+      "name": "Ram Navami",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-04-04": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-04-07": {
+      "name": "Good Friday",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-04-22": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-06-29": {
+      "name": "Eid al-Adha",
+      "source": "CMTR57285",
+      "circular_ref": "CMTR57285",
+      "source_url": "https://geplcapital.com/fundamental-research/649a873a2dbe6.1687848762.CMTR57285.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20",
+      "moved_from": "2023-06-28"
+    },
+    "2023-07-29": {
+      "name": "Muharram",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-09-19": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-10-24": {
+      "name": "Dussehra",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-11-14": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-11-27": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2023-12-25": {
+      "name": "Christmas",
+      "source": "CMTR54757",
+      "circular_ref": "CMTR54757",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-01-22": {
+      "name": "Public holiday in Maharashtra",
+      "source": "CMTR60338",
+      "circular_ref": "CMTR60338",
+      "source_url": "https://zerodha.com/marketintel/bulletin/369149/equity-fo-and-currency-market-holiday-on-monday-january-22-2024",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-03-08": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-03-25": {
+      "name": "Holi",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-03-29": {
+      "name": "Good Friday",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-04-11": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-04-17": {
+      "name": "Ram Navami",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-04-21": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-05-20": {
+      "name": "Mumbai parliamentary election",
+      "source": "CMTR61518",
+      "circular_ref": "CMTR61518",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR61518.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-06-17": {
+      "name": "Eid al-Adha",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-07-17": {
+      "name": "Muharram",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-08-15": {
+      "name": "Independence Day/Parsi New Year",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-09-07": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-10-12": {
+      "name": "Dussehra",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-11-02": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-11-15": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-11-20": {
+      "name": "Maharashtra assembly election",
+      "source": "CMTR64960",
+      "circular_ref": "CMTR64960",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR64960.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2024-12-25": {
+      "name": "Christmas",
+      "source": "CMTR59722",
+      "circular_ref": "CMTR59722",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-02-26": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-03-14": {
+      "name": "Holi",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-03-31": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-04-06": {
+      "name": "Ram Navami",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-04-10": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-04-18": {
+      "name": "Good Friday",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-06-07": {
+      "name": "Eid al-Adha",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-07-06": {
+      "name": "Muharram",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-08-27": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-10-02": {
+      "name": "Mahatma Gandhi Jayanti/Dussehra",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-10-22": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-11-05": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2025-12-25": {
+      "name": "Christmas",
+      "source": "CMTR65587",
+      "circular_ref": "CMTR65587",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-01-15": {
+      "name": "Maharashtra municipal elections",
+      "source": "CMTR72260",
+      "circular_ref": "CMTR72260",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR72260.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-01-26": {
+      "name": "Republic Day",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-02-15": {
+      "name": "Maha Shivaratri",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-03-03": {
+      "name": "Holi",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-03-21": {
+      "name": "Eid al-Fitr",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-03-26": {
+      "name": "Ram Navami",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-03-31": {
+      "name": "Mahavir Jayanti",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-04-03": {
+      "name": "Good Friday",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-04-14": {
+      "name": "Ambedkar Jayanti",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-05-01": {
+      "name": "Maharashtra Day",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-05-28": {
+      "name": "Eid al-Adha",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-06-26": {
+      "name": "Muharram",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-08-15": {
+      "name": "Independence Day",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-09-14": {
+      "name": "Ganesh Chaturthi",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-10-02": {
+      "name": "Mahatma Gandhi Jayanti",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-10-20": {
+      "name": "Dussehra",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-11-10": {
+      "name": "Diwali Balipratipada",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-11-24": {
+      "name": "Guru Nanak Jayanti",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    },
+    "2026-12-25": {
+      "name": "Christmas",
+      "source": "CMTR71775",
+      "circular_ref": "CMTR71775",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+      "verification_status": "VERIFIED",
+      "verified_at": "2026-12-20"
+    }
+  },
+  "special_sessions": {
+    "2016-10-30": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR33424",
+      "circular_ref": "CMTR33424",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33424.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "18:30",
+          "end": "19:30",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2016-10-30",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR33424",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR33424.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR31297"
+    },
+    "2017-10-19": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR35993",
+      "circular_ref": "CMTR35993",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR35993.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "18:30",
+          "end": "19:30",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2017-10-19",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR35993",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR35993.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR33746"
+    },
+    "2018-11-07": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR39216",
+      "circular_ref": "CMTR39216",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39216.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "17:30",
+          "end": "18:30",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2018-11-07",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR39216",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR39216.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR36475"
+    },
+    "2019-10-27": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR42483",
+      "circular_ref": "CMTR42483",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42483.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "18:15",
+          "end": "19:15",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2019-10-27",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR42483",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR42483.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR39612"
+    },
+    "2020-02-01": {
+      "kind": "BUDGET",
+      "name": "Union Budget Special Trading Session",
+      "source": "CMTR43290",
+      "circular_ref": "CMTR43290",
+      "source_url": "https://www.steelcitynettrade.com/Circulars/NSE%20Live%20Trading%20Session%20on%20February%2001%202020.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "09:15",
+          "end": "15:30",
+          "name": "Union Budget Special Trading Session",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2020-02-01",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR43290",
+          "source_url": "https://www.steelcitynettrade.com/Circulars/NSE%20Live%20Trading%20Session%20on%20February%2001%202020.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ]
+    },
+    "2020-11-14": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR46230",
+      "circular_ref": "CMTR46230",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46230.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "18:15",
+          "end": "19:15",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2020-11-14",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR46230",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR46230.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR42877"
+    },
+    "2021-11-04": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR50050",
+      "circular_ref": "CMTR50050",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50050.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "18:15",
+          "end": "19:15",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2021-11-04",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR50050",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR50050.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR46623"
+    },
+    "2022-10-24": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR54023",
+      "circular_ref": "CMTR54023",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54023.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "18:15",
+          "end": "19:15",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2022-10-24",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR54023",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR54023.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR50560"
+    },
+    "2023-11-12": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR59124",
+      "circular_ref": "CMTR59124",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59124.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "18:15",
+          "end": "19:15",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2023-11-12",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR59124",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR59124.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR54757"
+    },
+    "2024-01-20": {
+      "kind": "SPECIAL_FULL_DAY",
+      "name": "Special Full-Day Live Trading Session",
+      "source": "MSD60340",
+      "circular_ref": "MSD60340",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/MSD60340.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "09:15",
+          "end": "15:30",
+          "name": "Special Full-Day Live Trading Session",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2024-01-20",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "MSD60340",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/MSD60340.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ]
+    },
+    "2024-03-02": {
+      "kind": "DISASTER_RECOVERY",
+      "name": "Disaster Recovery Special Trading Session",
+      "source": "MSD60677",
+      "circular_ref": "MSD60677",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/MSD60677.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "09:15",
+          "end": "10:00",
+          "name": "Disaster Recovery Special Trading Session 1",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2024-03-02",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "MSD60677",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/MSD60677.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        },
+        {
+          "start": "11:30",
+          "end": "12:30",
+          "name": "Disaster Recovery Special Trading Session 2",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2024-03-02",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "MSD60677",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/MSD60677.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ]
+    },
+    "2024-05-18": {
+      "kind": "DISASTER_RECOVERY",
+      "name": "Disaster Recovery Special Trading Session",
+      "source": "MSD61893",
+      "circular_ref": "MSD61893",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/MSD61893.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "09:15",
+          "end": "10:00",
+          "name": "Disaster Recovery Special Trading Session 1",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2024-05-18",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "MSD61893",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/MSD61893.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        },
+        {
+          "start": "11:30",
+          "end": "12:30",
+          "name": "Disaster Recovery Special Trading Session 2",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2024-05-18",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "MSD61893",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/MSD61893.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ]
+    },
+    "2024-11-01": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR64628",
+      "circular_ref": "CMTR64628",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR64628.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "18:00",
+          "end": "19:00",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2024-11-01",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR64628",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR64628.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR59722"
+    },
+    "2025-02-01": {
+      "kind": "BUDGET",
+      "name": "Union Budget Special Trading Session",
+      "source": "CMTR65729",
+      "circular_ref": "CMTR65729",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65729.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "09:15",
+          "end": "15:30",
+          "name": "Union Budget Special Trading Session",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2025-02-01",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR65729",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR65729.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ]
+    },
+    "2025-10-21": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR70319",
+      "circular_ref": "CMTR70319",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR70319.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "13:45",
+          "end": "14:45",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2025-10-21",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR70319",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR70319.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ],
+      "holiday_source": "CMTR65587"
+    },
+    "2026-02-01": {
+      "kind": "BUDGET",
+      "name": "Union Budget Special Trading Session",
+      "source": "CMTR72349",
+      "circular_ref": "CMTR72349",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf",
+      "verified_at": "2026-12-20",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "09:15",
+          "end": "15:30",
+          "name": "Union Budget Special Trading Session",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2026-02-01",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "ALL",
+          "circular_ref": "CMTR72349",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf",
+          "verified_at": "2026-12-20",
+          "verified_provider": "NSE_CIRCULAR"
+        }
+      ]
+    },
+    "2026-11-08": {
+      "kind": "MUHURAT",
+      "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+      "source": "CMTR76941",
+      "holiday_source": "CMTR71775",
+      "circular_ref": "NSE/CMTR/76941 (149/2026)",
+      "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf",
+      "verified_at": "2026-12-06",
+      "verification_status": "VERIFIED",
+      "windows": [
+        {
+          "start": "14:20",
+          "end": "15:30",
+          "cas_end": "15:15",
+          "pre_open_start": "14:05",
+          "pre_open_end": "14:20",
+          "cas_phase": "15:15-15:35",
+          "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+          "exchange": "NSE",
+          "segment": "CAPITAL_MARKET",
+          "date": "2026-11-08",
+          "timezone": "Asia/Kolkata",
+          "session_type": "NORMAL_CTS",
+          "security_category": "NON_CAS",
+          "circular_ref": "NSE/CMTR/76941 (149/2026)",
+          "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf",
+          "verified_at": "2026-12-06",
+          "verified_provider": "FYERS_15M",
+          "verified_15m_grid": "14:15,14:30,14:45,15:00,15:15"
+        }
+      ]
+    }
+  },
+  "review_days": {
+    "2017-07-10": {
+      "kind": "TECHNICAL_HALT",
+      "reason": "NSE technical halt — morning cash trading halted; resumed 12:30 IST",
+      "source": "SEBI20170710",
+      "circular_ref": "SEBI20170710",
+      "source_url": "https://www.sebi.gov.in/sebi_data/attachdocs/oct-2017/1509104657613.pdf",
+      "verification_status": "VERIFIED_INTERRUPTION",
+      "verified_at": "2026-12-20"
+    },
+    "2020-03-13": {
+      "kind": "CIRCUIT_BREAKER",
+      "reason": "Market-wide lower circuit breaker halt (45 min) during regular session",
+      "source": "RBI20200313",
+      "circular_ref": "RBI20200313",
+      "source_url": "https://rbi.org.in/scripts/BS_ViewBulletin.aspx?Id=18878",
+      "verification_status": "VERIFIED_INTERRUPTION",
+      "verified_at": "2026-12-20"
+    },
+    "2020-03-23": {
+      "kind": "CIRCUIT_BREAKER",
+      "reason": "Market-wide lower circuit breaker halt (45 min) during regular session",
+      "source": "HALT20200323",
+      "circular_ref": "HALT20200323",
+      "source_url": "https://upstox.com/announcements/risk-management/trading-halted-for-45-mins-on-monday-23rd-march-2020/",
+      "verification_status": "VERIFIED_INTERRUPTION",
+      "verified_at": "2026-12-20"
+    },
+    "2021-02-24": {
+      "kind": "TECHNICAL_HALT",
+      "reason": "NSE telecom/connectivity outage — trading halted mid-day, extended to 17:00 IST",
+      "source": "SEBI20210224",
+      "circular_ref": "SEBI20210224",
+      "source_url": "https://www.sebi.gov.in/sebi_data/attachdocs/feb-2021/1614256948318.pdf",
+      "verification_status": "VERIFIED_INTERRUPTION",
+      "verified_at": "2026-12-20"
+    }
+  },
+  "conflicts": [],
+  "sources": {
+    "CMTR31297": "https://nsearchives.nseindia.com/content/circulars/CMTR31297.pdf",
+    "CMTR33424": "https://nsearchives.nseindia.com/content/circulars/CMTR33424.pdf",
+    "CMTR33746": "https://nsearchives.nseindia.com/content/circulars/CMTR33746.pdf",
+    "CMTR35993": "https://nsearchives.nseindia.com/content/circulars/CMTR35993.pdf",
+    "CMTR36475": "https://nsearchives.nseindia.com/content/circulars/CMTR36475.pdf",
+    "CMTR39216": "https://nsearchives.nseindia.com/content/circulars/CMTR39216.pdf",
+    "CMTR39612": "https://nsearchives.nseindia.com/content/circulars/CMTR39612.pdf",
+    "CMTR40536": "https://zerodha.com/marketintel/bulletin/214493/trading-holiday-on-account-of-lok-sabha-elections-on-april-29-2019",
+    "CMTR42483": "https://nsearchives.nseindia.com/content/circulars/CMTR42483.pdf",
+    "CMTR42877": "https://nsearchives.nseindia.com/content/circulars/CMTR42877.pdf",
+    "CMTR43290": "https://www.steelcitynettrade.com/Circulars/NSE%20Live%20Trading%20Session%20on%20February%2001%202020.pdf",
+    "CMTR46230": "https://nsearchives.nseindia.com/content/circulars/CMTR46230.pdf",
+    "CMTR46623": "https://nsearchives.nseindia.com/content/circulars/CMTR46623.pdf",
+    "CMTR50050": "https://nsearchives.nseindia.com/content/circulars/CMTR50050.pdf",
+    "CMTR50560": "https://nsearchives.nseindia.com/content/circulars/CMTR50560.pdf",
+    "CMTR54023": "https://nsearchives.nseindia.com/content/circulars/CMTR54023.pdf",
+    "CMTR54757": "https://nsearchives.nseindia.com/content/circulars/CMTR54757.pdf",
+    "CMTR57285": "https://geplcapital.com/fundamental-research/649a873a2dbe6.1687848762.CMTR57285.pdf",
+    "CMTR59124": "https://nsearchives.nseindia.com/content/circulars/CMTR59124.pdf",
+    "CMTR59722": "https://nsearchives.nseindia.com/content/circulars/CMTR59722.pdf",
+    "CMTR60338": "https://zerodha.com/marketintel/bulletin/369149/equity-fo-and-currency-market-holiday-on-monday-january-22-2024",
+    "CMTR61518": "https://nsearchives.nseindia.com/content/circulars/CMTR61518.pdf",
+    "CMTR64628": "https://nsearchives.nseindia.com/content/circulars/CMTR64628.pdf",
+    "CMTR64960": "https://nsearchives.nseindia.com/content/circulars/CMTR64960.pdf",
+    "CMTR65587": "https://nsearchives.nseindia.com/content/circulars/CMTR65587.pdf",
+    "CMTR65729": "https://nsearchives.nseindia.com/content/circulars/CMTR65729.pdf",
+    "CMTR70319": "https://nsearchives.nseindia.com/content/circulars/CMTR70319.pdf",
+    "CMTR71775": "https://nsearchives.nseindia.com/content/circulars/CMTR71775.pdf",
+    "CMTR72260": "https://nsearchives.nseindia.com/content/circulars/CMTR72260.pdf",
+    "CMTR72349": "https://nsearchives.nseindia.com/content/circulars/CMTR72349.pdf",
+    "CMTR76941": "https://nsearchives.nseindia.com/content/circulars/CMTR76941.pdf",
+    "HALT20200323": "https://upstox.com/announcements/risk-management/trading-halted-for-45-mins-on-monday-23rd-march-2020/",
+    "MSD42319": "https://www.achiieversequitiesltd.com/wp-content/uploads/2019/04/MSD42319.pdf",
+    "MSD60340": "https://nsearchives.nseindia.com/content/circulars/MSD60340.pdf",
+    "MSD60677": "https://nsearchives.nseindia.com/content/circulars/MSD60677.pdf",
+    "MSD61893": "https://nsearchives.nseindia.com/content/circulars/MSD61893.pdf",
+    "RBI20200313": "https://rbi.org.in/scripts/BS_ViewBulletin.aspx?Id=18878",
+    "SEBI20170710": "https://www.sebi.gov.in/sebi_data/attachdocs/oct-2017/1509104657613.pdf",
+    "SEBI20210224": "https://www.sebi.gov.in/sebi_data/attachdocs/feb-2021/1614256948318.pdf"
+  }
+}
