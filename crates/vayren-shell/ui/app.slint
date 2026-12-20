@@ -7,7 +7,7 @@
 import { VayrenPalette, VayrenDesign } from "palette.slint";
 import { VBadge, VButton } from "components.slint";
 import { StrategyLabScreen, LabHeader, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabPoint, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow, LabPreset, RankWindow } from "lab.slint";
-import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketTradeContext, MarketRecoveryStage, MarketRecoveryHealth, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow, DlSourceItem } from "market.slint";
+import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketLiveLevel, MarketPerfRow, MarketTradeContext, MarketRecoveryStage, MarketRecoveryHealth, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow, DlSourceItem } from "market.slint";
 import { ResearchScreen, ResearchMetric, ResearchSignalRow, ResearchTradeRow, ResearchRobustRow, ResearchKv, ResearchCompareRow, ResearchStrategyRow, ResearchExperimentRow, ResearchField, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchKvGroup } from "research.slint";
 import { PortfolioKpi, PortfolioGate, PortfolioPosition, PortfolioAlloc, PortfolioOrder, PortfolioFill, PortfolioRisk } from "portfolio.slint";
 import { LiveScreen, LiveBar, LiveSetup, LiveMarket, LiveSymbolRow, LiveGate, LiveKv, LiveStat, LivePosition, LiveOrder, LiveFill, LiveEventRow, LiveTiers, LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveEligibility, LiveEligibilityRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway } from "live.slint";
@@ -505,6 +505,16 @@ export component AppWindow inherits Window {
     in-out property <[MarketRayLevel]> market-ray-levels;
     in-out property <[MarketPlotSeg]> market-plot-segments;
     in-out property <[MarketMarker]> market-markers;
+    // LIVE position / pending-order levels + backtest performance table.
+    in-out property <[MarketLiveLevel]> market-position-levels;
+    in-out property <[MarketLiveLevel]> market-pending-levels;
+    in-out property <bool> market-perf-visible: false;
+    in-out property <string> market-perf-title: "";
+    in-out property <string> market-perf-direction: "";
+    in-out property <[MarketPerfRow]> market-perf-rows;
+    in-out property <string> market-perf-footer: "";
+    in-out property <bool> market-perf-loading: false;
+    in-out property <string> market-perf-message: "";
     in-out property <float> market-hover-x: 0.5;
     in-out property <float> market-hover-y: 0.5;
     in-out property <float> market-hover-tag-pos: 0.5;
@@ -1001,6 +1011,15 @@ export component AppWindow inherits Window {
                     ray-levels: root.market-ray-levels;
                     plot-segments: root.market-plot-segments;
                     markers: root.market-markers;
+                    position-levels: root.market-position-levels;
+                    pending-levels: root.market-pending-levels;
+                    perf-visible: root.market-perf-visible;
+                    perf-title: root.market-perf-title;
+                    perf-direction: root.market-perf-direction;
+                    perf-rows: root.market-perf-rows;
+                    perf-footer: root.market-perf-footer;
+                    perf-loading: root.market-perf-loading;
+                    perf-message: root.market-perf-message;
                     hover-x: root.market-hover-x;
                     hover-y: root.market-hover-y;
                     hover-tag-pos: root.market-hover-tag-pos;

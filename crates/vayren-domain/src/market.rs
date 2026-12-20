@@ -209,6 +209,70 @@ pub struct StrategyMarker {
     pub semantic: String,
 }
 
+/// One OPEN LIVE position row (read-only chart visualization).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LivePositionRow {
+    pub symbol: String,
+    /// Signed broker quantity (negative = short).
+    pub quantity: f64,
+    pub avg_price: f64,
+}
+
+/// One broker-confirmed (or unconfirmed) protective stop row.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LiveProtectiveRow {
+    pub symbol: String,
+    pub quantity: f64,
+    pub trigger_price: f64,
+    /// Execution state ("WORKING" = confirmed at the venue).
+    pub state: String,
+    /// True only when the venue confirmed the working order.
+    pub confirmed: bool,
+}
+
+/// One remaining pending entry order row (never the protective SL).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LiveOrderRow {
+    pub order_id: String,
+    pub symbol: String,
+    pub side: String,
+    pub order_type: String,
+    /// Remaining (unfilled) pending quantity.
+    pub quantity: f64,
+    /// Limit price, or trigger price for SL-M/stop orders.
+    pub price: f64,
+    pub state: String,
+}
+
+/// Authoritative historical backtest performance of the selected strategy
+/// (the strategy's own trade records over the loaded chart history).
+/// This is NEVER live P&L, live positions or broker order history.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StrategyPerformance {
+    pub name: String,
+    /// BUY / SELL / BOTH ("" unknown).
+    pub direction: String,
+    /// Sum of winning trade points (>= 0).
+    pub profit: f64,
+    /// Sum of losing trade points (<= 0).
+    pub loss: f64,
+    pub wins: i32,
+    pub losses: i32,
+    /// 0..100.
+    pub win_pct: f64,
+    /// Gross profit / |gross loss|; None (NaN) = undefined (no losses).
+    pub profit_factor: Option<f64>,
+    /// Average point P&L per closed trade.
+    pub expectancy: f64,
+    pub current_losing_streak: i32,
+    pub max_losing_streak: i32,
+    /// Distinct days covered by the strategy's retained results.
+    pub days: i32,
+    pub no_trade_days: i32,
+    pub closed_trades: i32,
+    pub status: String,
+}
+
 /// One strategy-owned ray (REF HIGH/LOW style horizontals).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StrategyRay {
@@ -680,6 +744,14 @@ pub struct MarketState {
     pub strategy_lines: Vec<StrategyLine>,
     /// Strategy-owned text annotations.
     pub strategy_text: Vec<StrategyText>,
+    /// LIVE broker position rows (read-only chart lines; empty when flat).
+    pub live_positions: Vec<LivePositionRow>,
+    /// Protective stop rows (confirmed and unconfirmed; never invented).
+    pub live_protectives: Vec<LiveProtectiveRow>,
+    /// Remaining pending entry orders (protective stops excluded).
+    pub live_orders: Vec<LiveOrderRow>,
+    /// Historical backtest performance table of the selected strategy.
+    pub performance: Option<StrategyPerformance>,
     /// Compact strategy runtime status strip facts.
     pub strategy_status: StrategyStatus,
     pub trade_context: TradeContext,
@@ -811,6 +883,10 @@ impl Default for MarketState {
             strategy_rays: Vec::new(),
             strategy_lines: Vec::new(),
             strategy_text: Vec::new(),
+            live_positions: Vec::new(),
+            live_protectives: Vec::new(),
+            live_orders: Vec::new(),
+            performance: None,
             strategy_status: StrategyStatus::default(),
             trade_context: TradeContext::default(),
             width_cap: MAX_VISIBLE_BARS,
@@ -3487,6 +3563,46 @@ pub struct PopupRow {
     pub category: String,
 }
 
+/// One LIVE horizontal level (entry, protective stop or pending order),
+/// normalized to the plot rect. Read-only visualization.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LiveLevel {
+    /// Compact in-chart label, e.g. "ENTRY | 21 Qty | ₹133.70".
+    pub label: String,
+    /// Normalized y inside the plot (0 = top).
+    pub pos: f32,
+    /// 0 blue entry, 1 red protective SL, 2 orange SELL SL-M, 3 cyan BUY SL-M.
+    pub tone: i32,
+    /// Thin dotted line (pending orders) vs solid (position/SL).
+    pub dotted: bool,
+    /// Right-axis badge text (formatted price).
+    pub axis_label: String,
+}
+
+/// One row of the historical performance table.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PerformanceRow {
+    pub label: String,
+    pub value: String,
+    /// 0 neutral, 1 positive, 2 negative.
+    pub tone: i32,
+}
+
+/// Historical backtest performance table view (never LIVE results).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PerformanceView {
+    pub visible: bool,
+    pub title: String,
+    /// BUY / SELL / BOTH badge ("" = none).
+    pub direction: String,
+    pub rows: Vec<PerformanceRow>,
+    /// Footer "72 Days · 40 NT" (empty when no result).
+    pub footer: String,
+    pub loading: bool,
+    /// "No Backtest Data" / loading text (empty with a real result).
+    pub message: String,
+}
+
 /// One overlay line segment, normalized to the plot rect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlotSegment {
@@ -3562,13 +3678,14 @@ const EOD_GLYPH: i32 = 17;
 
 /// Trade-marker tones (Slint maps these to the palette trade-*/ref-*
 /// tokens): 7 coral SELL/SL, 8 mint BUY/TP, 9 sky E (EOD), 10 REF HIGH,
-/// 11 REF LOW, 12 golden NT (invalidation).
+/// 11 REF LOW, 12 golden NT (invalidation), 16 bright-pink SL hit.
 const TRADE_SELL: i32 = 7;
 const TRADE_BUY: i32 = 8;
 const TRADE_EOD: i32 = 9;
 const REF_HIGH: i32 = 10;
 const REF_LOW: i32 = 11;
 const TRADE_NT: i32 = 12;
+const TRADE_SL: i32 = 16;
 /// Universal solid block arrows (entries + exits): 14 blue BUY (up),
 /// 15 red SELL (down). 13 kept for legacy pink mappings if any arrive.
 const TRADE_ARROW: i32 = 13;
@@ -3967,6 +4084,12 @@ pub struct MarketView {
     pub ray_levels: Vec<RayLevel>,
     pub plot_segments: Vec<PlotSegment>,
     pub markers: Vec<MarkerGlyph>,
+    /// LIVE entry / protective-SL horizontal levels (selected symbol only).
+    pub position_levels: Vec<LiveLevel>,
+    /// Remaining pending entry-order levels (selected symbol only).
+    pub pending_levels: Vec<LiveLevel>,
+    /// Historical backtest performance table of the selected strategy.
+    pub performance: PerformanceView,
     pub hover_x: f32,
     pub hover_y: f32,
     /// Collision-resolved crosshair tag position (the `hover_y` crosshair
@@ -5019,6 +5142,182 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
     let volume_bar_opacity = state.volume_bar_opacity();
     let volume_ma_length = state.volume_ma_length() as i32;
     let dec = axis_decimals(frame.xform, frame.low, frame.high);
+    // ── LIVE position / protective-SL / pending-order levels ─────────────
+    // Read-only visualization of the selected symbol's real rows. Only
+    // broker-reported prices are drawn: an unconfirmed stop is labelled
+    // PENDING, never hidden and never invented.
+    let selected_norm = normalize_watch_symbol(&state.selected_symbol);
+    let matches_selected = |raw: &str| -> bool {
+        let sym = normalize_watch_symbol(raw);
+        !selected_norm.is_empty() && sym == selected_norm
+    };
+    let mut position_levels: Vec<LiveLevel> = Vec::new();
+    let mut pending_levels: Vec<LiveLevel> = Vec::new();
+    if has_data {
+        if let Some(p) = state
+            .live_positions
+            .iter()
+            .find(|p| matches_selected(&p.symbol) && p.quantity.abs() >= 0.5)
+            .filter(|p| p.avg_price.is_finite() && p.avg_price > 0.0)
+        {
+            let qty = p.quantity.abs().round() as i64;
+            position_levels.push(LiveLevel {
+                label: format!("ENTRY | {qty} Qty | ₹{}", fmt_price(p.avg_price)),
+                pos: norm(p.avg_price).clamp(0.0, 1.0),
+                tone: 0,
+                dotted: false,
+                axis_label: fmt_price(p.avg_price),
+            });
+            if let Some(sl) = state.live_protectives.iter().find(|sl| {
+                matches_selected(&sl.symbol)
+                    && sl.trigger_price.is_finite()
+                    && sl.trigger_price > 0.0
+            }) {
+                let sl_qty = if sl.quantity.abs() >= 0.5 {
+                    sl.quantity.abs().round() as i64
+                } else {
+                    qty
+                };
+                let suffix = if sl.confirmed { "" } else { " · PENDING" };
+                position_levels.push(LiveLevel {
+                    label: format!(
+                        "SL | {sl_qty} Qty | ₹{}{suffix}",
+                        fmt_price(sl.trigger_price)
+                    ),
+                    pos: norm(sl.trigger_price).clamp(0.0, 1.0),
+                    tone: 1,
+                    dotted: false,
+                    axis_label: fmt_price(sl.trigger_price),
+                });
+            }
+        }
+        let mut seen_orders: Vec<&str> = Vec::new();
+        for order in &state.live_orders {
+            if !matches_selected(&order.symbol)
+                || !order.price.is_finite()
+                || order.price <= 0.0
+                || order.quantity < 0.5
+            {
+                continue;
+            }
+            if !order.order_id.is_empty() {
+                if seen_orders.contains(&order.order_id.as_str()) {
+                    continue;
+                }
+                seen_orders.push(order.order_id.as_str());
+            }
+            let sell = order.side.as_str() != "BUY";
+            let type_label = match order.order_type.as_str() {
+                "STOP_MARKET" | "SL-M" | "SLM" => "SL-M",
+                "STOP_LIMIT" | "SL" => "SL",
+                "LIMIT" => "LIMIT",
+                "MARKET" => "MKT",
+                other if other.is_empty() => "ORDER",
+                other => other,
+            };
+            let qty = order.quantity.round() as i64;
+            pending_levels.push(LiveLevel {
+                label: format!(
+                    "{} {type_label} | {qty} Qty | ₹{}",
+                    if sell { "SELL" } else { "BUY" },
+                    fmt_price(order.price)
+                ),
+                pos: norm(order.price).clamp(0.0, 1.0),
+                tone: if sell { 2 } else { 3 },
+                dotted: true,
+                axis_label: fmt_price(order.price),
+            });
+        }
+    }
+    // ── Historical backtest performance table (never LIVE data) ────────
+    // Built only from the strategy's own authoritative trade records; the
+    // viewport never recalculates anything per frame (values arrive ready).
+    let mut performance = PerformanceView::default();
+    if let Some(p) = &state.performance {
+        performance.visible = true;
+        performance.title = p.name.clone();
+        performance.direction = p.direction.clone();
+        let signed = |v: f64| -> String {
+            if v > 0.0 {
+                format!("+{v:.2}")
+            } else if v < 0.0 {
+                format!("{v:.2}")
+            } else {
+                "0.00".to_string()
+            }
+        };
+        let tone_of = |v: f64| -> i32 {
+            if v > 0.0 {
+                1
+            } else if v < 0.0 {
+                2
+            } else {
+                0
+            }
+        };
+        performance.rows.push(PerformanceRow {
+            label: "Profit".to_string(),
+            value: signed(p.profit),
+            tone: tone_of(p.profit),
+        });
+        performance.rows.push(PerformanceRow {
+            label: "Loss".to_string(),
+            value: signed(p.loss),
+            tone: tone_of(p.loss),
+        });
+        performance.rows.push(PerformanceRow {
+            label: "W / L".to_string(),
+            value: format!("{} / {}", p.wins, p.losses),
+            tone: 0,
+        });
+        performance.rows.push(PerformanceRow {
+            label: "Win %".to_string(),
+            value: format!("{:.0}%", p.win_pct),
+            tone: 0,
+        });
+        let factor_text = match p.profit_factor {
+            Some(v) if v.is_finite() => format!("{v:.2}"),
+            Some(_) => "∞".to_string(),
+            None if p.loss == 0.0 && p.profit > 0.0 => "∞".to_string(),
+            None => "0.00".to_string(),
+        };
+        performance.rows.push(PerformanceRow {
+            label: "P. Factor".to_string(),
+            value: factor_text,
+            tone: tone_of(p.profit_factor.unwrap_or(0.0)),
+        });
+        performance.rows.push(PerformanceRow {
+            label: "Exp / Trade".to_string(),
+            value: signed(p.expectancy),
+            tone: tone_of(p.expectancy),
+        });
+        performance.rows.push(PerformanceRow {
+            label: "Curr LS".to_string(),
+            value: p.current_losing_streak.to_string(),
+            tone: if p.current_losing_streak > 0 { 2 } else { 0 },
+        });
+        performance.rows.push(PerformanceRow {
+            label: "Max LS".to_string(),
+            value: p.max_losing_streak.to_string(),
+            tone: if p.max_losing_streak > 0 { 2 } else { 0 },
+        });
+        performance.footer = format!("{} Days · {} NT · pts", p.days, p.no_trade_days);
+    } else if !state.strategy_status.strategy_id.is_empty() {
+        let status = state.strategy_status.runtime_status.to_ascii_uppercase();
+        if matches!(
+            status.as_str(),
+            "STRATEGY_LOADING" | "DATA_LOADING" | "WARMING_UP" | "RUNNING"
+        ) {
+            performance.visible = true;
+            performance.title = state.strategy_status.strategy.clone();
+            performance.loading = true;
+            performance.message = "Calculating backtest…".to_string();
+        } else if state.strategy_status.visible {
+            performance.visible = true;
+            performance.title = state.strategy_status.strategy.clone();
+            performance.message = "No Backtest Data".to_string();
+        }
+    }
     if has_data {
         // Bars the data actually holds: the tick labels are sampled from
         // these, while their positions come from the slot grid above.
@@ -6018,21 +6317,14 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                         .unwrap_or_else(|| ("₹0.00".to_string(), 0));
                     markers.push(eod_glyph(x, y_up, &at_price, &pnl_text, tone, false));
                 };
-                match sem {
-                    "entry_buy" => push_arrow(&mut markers, true, "BUY", "", 0),
-                    "entry_sell" => push_arrow(&mut markers, false, "SELL", "", 0),
-                    "exit_eod" | "exit_time" => push_eod(&mut markers),
-                    "exit_sl" => push_arrow(&mut markers, below, "SL", &p_pnl, p_tone),
-                    "exit_tp" => push_arrow(&mut markers, below, "TP", &p_pnl, p_tone),
-                    // NT/invalidation: glyph only (small golden ⊗ at the
-                    // event candle/price) — no price tag, no verb text,
-                    // no connector. NO TRADE reuses this glyph (kind 16)
-                    // below the day's last candle.
-                    "invalidation" => markers.push(MarkerGlyph {
+                // Hollow circled-cross glyph (13px, outline only, no pill):
+                // golden for NT/invalidation, bright pink for an actual SL hit.
+                let push_circled_cross = |markers: &mut Vec<MarkerGlyph>, tone: i32| {
+                    markers.push(MarkerGlyph {
                         x,
                         y,
                         kind: 10,
-                        color: TRADE_NT,
+                        color: tone,
                         pill: 0,
                         pill_solid: false,
                         tip: 0,
@@ -6045,7 +6337,22 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                         pnl_tone: 0,
                         label_off: 0.0,
                         focused: false,
-                    }),
+                    });
+                };
+                match sem {
+                    "entry_buy" => push_arrow(&mut markers, true, "BUY", "", 0),
+                    "entry_sell" => push_arrow(&mut markers, false, "SELL", "", 0),
+                    "exit_eod" | "exit_time" => push_eod(&mut markers),
+                    "exit_sl" if sm.kind == "CIRCLE_X" => {
+                        push_circled_cross(&mut markers, TRADE_SL)
+                    }
+                    "exit_sl" => push_arrow(&mut markers, below, "SL", &p_pnl, p_tone),
+                    "exit_tp" => push_arrow(&mut markers, below, "TP", &p_pnl, p_tone),
+                    // NT/invalidation: glyph only (small golden ⊗ at the
+                    // event candle/price) — no price tag, no verb text,
+                    // no connector. NO TRADE reuses this glyph (kind 16)
+                    // below the day's last candle.
+                    "invalidation" => push_circled_cross(&mut markers, TRADE_NT),
                     _ => match sm.kind.as_str() {
                         "UP_ARROW" | "TRIANGLE_UP" => push_arrow(&mut markers, true, "BUY", "", 0),
                         "DOWN_ARROW" | "TRIANGLE_DOWN" => {
@@ -6487,6 +6794,9 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         ray_levels,
         plot_segments,
         markers,
+        position_levels,
+        pending_levels,
+        performance,
         hover_x,
         hover_y,
         hover_tag_pos,
@@ -7185,6 +7495,123 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
             .collect();
     } else if full_snapshot && !plots_unchanged {
         state.strategy_text.clear();
+    }
+    // LIVE position / protective-SL / pending-order rows (read-only chart
+    // lines from persisted execution checkpoints; never broker API calls).
+    if value.get("live_positions").is_some() || value.get("live_orders").is_some() {
+        state.live_positions = value
+            .get("live_positions")
+            .and_then(|v| v.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let quantity = snap_f64(row, "quantity")?;
+                        let avg_price = snap_f64(row, "avg_price")?;
+                        if !avg_price.is_finite() || avg_price <= 0.0 || quantity == 0.0 {
+                            return None;
+                        }
+                        Some(LivePositionRow {
+                            symbol: snap_str(row, "symbol"),
+                            quantity,
+                            avg_price,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        state.live_protectives = value
+            .get("live_protectives")
+            .and_then(|v| v.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let trigger_price = snap_f64(row, "trigger_price")?;
+                        if !trigger_price.is_finite() || trigger_price <= 0.0 {
+                            return None;
+                        }
+                        Some(LiveProtectiveRow {
+                            symbol: snap_str(row, "symbol"),
+                            quantity: snap_f64(row, "quantity").unwrap_or(0.0),
+                            trigger_price,
+                            state: snap_str(row, "state"),
+                            confirmed: snap_bool(row, "confirmed").unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        state.live_orders = value
+            .get("live_orders")
+            .and_then(|v| v.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let price = snap_f64(row, "price")?;
+                        let quantity = snap_f64(row, "quantity")?;
+                        if !price.is_finite() || price <= 0.0 || quantity <= 0.0 {
+                            return None;
+                        }
+                        Some(LiveOrderRow {
+                            order_id: snap_str(row, "order_id"),
+                            symbol: snap_str(row, "symbol"),
+                            side: snap_str(row, "side").to_ascii_uppercase(),
+                            order_type: snap_str(row, "order_type").to_ascii_uppercase(),
+                            quantity,
+                            price,
+                            state: snap_str(row, "state"),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    } else if full_snapshot && !plots_unchanged {
+        // Honest absence: an older/empty backend clears stale LIVE lines.
+        state.live_positions.clear();
+        state.live_protectives.clear();
+        state.live_orders.clear();
+    }
+    // Universal strategy performance table (historical backtest only).
+    // A non-empty result replaces the table; an EMPTY object only clears it on
+    // a full snapshot. Viewport (pan/zoom) replies carry no new backtest, so
+    // they must never wipe the authoritative table already on screen.
+    if !plots_unchanged {
+        if let Some(perf) = value.get("strategy_performance") {
+            if perf.is_object() && !snap_str(perf, "name").is_empty() {
+                state.performance = Some(StrategyPerformance {
+                    name: snap_str(perf, "name"),
+                    direction: snap_str(perf, "direction").to_ascii_uppercase(),
+                    profit: snap_f64(perf, "profit").unwrap_or(0.0),
+                    loss: snap_f64(perf, "loss").unwrap_or(0.0),
+                    wins: perf.get("wins").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    losses: perf.get("losses").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    win_pct: snap_f64(perf, "win_pct").unwrap_or(0.0),
+                    profit_factor: snap_f64(perf, "profit_factor"),
+                    expectancy: snap_f64(perf, "expectancy").unwrap_or(0.0),
+                    current_losing_streak: perf
+                        .get("current_losing_streak")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32,
+                    max_losing_streak: perf
+                        .get("max_losing_streak")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32,
+                    days: perf.get("days").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                    no_trade_days: perf
+                        .get("no_trade_days")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32,
+                    closed_trades: perf
+                        .get("closed_trades")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32,
+                    status: snap_str(perf, "status"),
+                });
+            } else if full_snapshot {
+                state.performance = None;
+            }
+        } else if full_snapshot {
+            state.performance = None;
+        }
     }
     // Compact strategy runtime status strip facts.
     if let Some(st) = value.get("strategy_status") {
@@ -8902,6 +9329,139 @@ mod tests {
         // carries the label in this renderer; 0 = none ever drawn).
         assert_eq!((nt.color, nt.pill), (TRADE_NT, 0));
         assert!(nt.label.is_empty() && nt.label_price.is_empty() && nt.label_verb.is_empty());
+    }
+
+    #[test]
+    fn exit_sl_circle_x_paints_bright_pink_glyph_only() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        let first = st.first as i32;
+        let sl_price = 101.0 + (first + 5) as f64;
+        st.strategy_markers = vec![StrategyMarker {
+            bar: first + 5,
+            price: sl_price,
+            kind: "CIRCLE_X".to_string(),
+            text: String::new(),
+            layer: 60,
+            order: 0,
+            semantic: "exit_sl".to_string(),
+        }];
+        let v = project(&st);
+        let sl = v.markers.iter().find(|m| m.kind == 10).unwrap();
+        // Actual SL hit: same hollow circled-cross as NT, bright-pink ink,
+        // glyph-only (no price tag, verb text or connector).
+        assert_eq!((sl.color, sl.pill), (TRADE_SL, 0));
+        assert!(sl.label.is_empty() && sl.label_price.is_empty() && sl.label_verb.is_empty());
+    }
+
+    #[test]
+    fn live_levels_and_performance_project_from_snapshot_json() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        st.selected_symbol = "TEST".to_string();
+        st.timeframe = "15m".to_string();
+        let payload = serde_json::json!({
+            "status": "ready",
+            "live_positions": [
+                {"symbol": "NSE:TEST-EQ", "quantity": -21, "avg_price": 150.0},
+                {"symbol": "NSE:OTHER-EQ", "quantity": 5, "avg_price": 99.0}
+            ],
+            "live_protectives": [
+                {"symbol": "NSE:TEST-EQ", "quantity": 21, "trigger_price": 155.0,
+                 "state": "WORKING", "confirmed": true}
+            ],
+            "live_orders": [
+                {"order_id": "O2", "symbol": "NSE:TEST-EQ", "side": "SELL",
+                 "order_type": "STOP_MARKET", "quantity": 10, "price": 145.0,
+                 "state": "OPEN"},
+                {"order_id": "O2", "symbol": "NSE:TEST-EQ", "side": "SELL",
+                 "order_type": "STOP_MARKET", "quantity": 10, "price": 145.0,
+                 "state": "OPEN"},
+                {"order_id": "O9", "symbol": "NSE:OTHER-EQ", "side": "BUY",
+                 "order_type": "LIMIT", "quantity": 7, "price": 100.0,
+                 "state": "OPEN"}
+            ],
+            "strategy_performance": {
+                "name": "OBR C1C4", "direction": "SELL", "profit": 1.6,
+                "loss": -5.0, "wins": 6, "losses": 14, "win_pct": 30.0,
+                "profit_factor": 0.32, "expectancy": -0.17,
+                "current_losing_streak": 0, "max_losing_streak": 6,
+                "days": 72, "no_trade_days": 40, "closed_trades": 20,
+                "status": "OK"
+            }
+        });
+        apply_snapshot_json(&mut st, &payload);
+        let v = project(&st);
+        // Entry + confirmed SL only for the SELECTED symbol.
+        assert_eq!(
+            v.position_levels.len(),
+            2,
+            "pos={:?} sel={:?} has_data={} entries={:?}",
+            st.live_positions,
+            st.selected_symbol,
+            v.has_data,
+            v.position_levels
+        );
+        assert_eq!(v.position_levels[0].tone, 0);
+        assert!(v.position_levels[0].label.starts_with("ENTRY | 21 Qty"));
+        assert_eq!(v.position_levels[1].tone, 1);
+        assert!(v.position_levels[1].label.starts_with("SL | 21 Qty"));
+        // Duplicate order id collapses to one line; other symbols excluded.
+        assert_eq!(v.pending_levels.len(), 1);
+        assert_eq!(v.pending_levels[0].tone, 2);
+        assert!(v.pending_levels[0].dotted);
+        // Historical backtest table: units are points (footer), never LIVE.
+        assert!(v.performance.visible);
+        assert_eq!(v.performance.title, "OBR C1C4");
+        assert_eq!(v.performance.direction, "SELL");
+        assert_eq!(v.performance.rows.len(), 8);
+        assert_eq!(v.performance.rows[0].value, "+1.60");
+        assert_eq!(v.performance.rows[0].tone, 1);
+        assert_eq!(v.performance.rows[1].value, "-5.00");
+        assert_eq!(v.performance.rows[1].tone, 2);
+        assert_eq!(v.performance.rows[2].value, "6 / 14");
+        assert_eq!(v.performance.rows[3].value, "30%");
+        assert_eq!(v.performance.rows[4].value, "0.32");
+        assert_eq!(v.performance.rows[5].value, "-0.17");
+        assert_eq!(v.performance.rows[6].value, "0");
+        assert_eq!(v.performance.rows[7].value, "6");
+        assert_eq!(v.performance.footer, "72 Days · 40 NT · pts");
+    }
+
+    #[test]
+    fn live_lines_clear_on_a_full_snapshot_without_live_rows() {
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "15m", "NSE", bars(100));
+        apply_snapshot_json(
+            &mut st,
+            &serde_json::json!({
+                "selected_symbol": "TEST",
+                "live_positions": [{"symbol": "TEST", "quantity": 21, "avg_price": 120.0}],
+                "live_orders": [{"order_id": "O1", "symbol": "TEST", "side": "SELL",
+                    "order_type": "STOP_MARKET", "quantity": 10, "price": 118.0,
+                    "state": "OPEN"}],
+                "strategy_performance": {"name": "OBR C1C4", "direction": "SELL"}
+            }),
+        );
+        assert_eq!(st.live_positions.len(), 1);
+        assert!(st.performance.is_some());
+        // A viewport (pan/zoom) reply carries an empty performance object but
+        // no bars: it must NOT wipe the authoritative table.
+        apply_snapshot_json(
+            &mut st,
+            &serde_json::json!({"strategy_performance": {}, "plots_unchanged": false}),
+        );
+        assert!(
+            st.performance.is_some(),
+            "pan/zoom keeps the backtest table"
+        );
+        // A later full snapshot with no LIVE rows / no performance clears the
+        // stale lines and table instead of keeping them forever.
+        apply_snapshot_json(&mut st, &serde_json::json!({"bars": []}));
+        assert!(st.live_positions.is_empty());
+        assert!(st.live_protectives.is_empty());
+        assert!(st.live_orders.is_empty());
+        assert!(st.performance.is_none());
     }
 
     #[test]

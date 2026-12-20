@@ -172,6 +172,25 @@ export struct MarketTradeContext {
     r: string,
 }
 
+// One LIVE horizontal level (entry / protective SL / pending order).
+export struct MarketLiveLevel {
+    label: string,
+    // Normalized y inside the plot (0 = top).
+    pos: float,
+    // 0 blue entry, 1 red SL, 2 orange SELL SL-M, 3 cyan BUY SL-M.
+    tone: int,
+    dotted: bool,
+    axis-label: string,
+}
+
+// One row of the historical backtest performance table.
+export struct MarketPerfRow {
+    label: string,
+    value: string,
+    // 0 neutral, 1 positive, 2 negative.
+    tone: int,
+}
+
 export struct MarketRecoveryStage {
     name: string,
     owner: string,
@@ -3450,6 +3469,19 @@ export component MarketScreen inherits Rectangle {
     in property <[MarketRayLevel]> ray-levels;
     in property <[MarketPlotSeg]> plot-segments;
     in property <[MarketMarker]> markers;
+    // LIVE position / pending-order levels (read-only; selected symbol).
+    in property <[MarketLiveLevel]> position-levels;
+    in property <[MarketLiveLevel]> pending-levels;
+    // Historical backtest performance table (never LIVE data).
+    in property <bool> perf-visible: false;
+    in property <string> perf-title;
+    in property <string> perf-direction;
+    in property <[MarketPerfRow]> perf-rows;
+    in property <string> perf-footer;
+    in property <bool> perf-loading: false;
+    in property <string> perf-message;
+    // Local collapse state of the performance table header (session only).
+    property <bool> perf-collapsed: false;
     in property <float> hover-x: 0.5;
     in property <float> hover-y: 0.5;
     // Collision-resolved axis tag slot (hover-y stays the true pointer line).
@@ -4235,15 +4267,16 @@ export component MarketScreen inherits Rectangle {
                             }
 
                             // Current-price horizontal guide aligned to right-axis badge.
+                            // TradingView-style thin dotted line (1.5px dots, 3.5px gap).
                             if root.has-data && root.has-last-price: Rectangle {
-                                // Ceil (not floor): dashes run the full plot width
+                                // Ceil (not floor): dots run the full plot width
                                 // right into the badge's left edge; the plot's
                                 // clip trims any overhang at the axis seam.
-                                property <int> dash-count: Math.max(0, Math.ceil(plot.width / 8px));
-                                for i in self.dash-count: Rectangle {
-                                    x: i * 10px;
+                                property <int> dot-count: Math.max(0, Math.ceil(plot.width / 5px));
+                                for i in self.dot-count: Rectangle {
+                                    x: i * 5px;
                                     y: root.last-price-pos * plot.grid-h;
-                                    width: 5px;
+                                    width: 1.5px;
                                     height: 1px;
                                     background: root.last-price-up
                                         ? VayrenPalette.pos : VayrenPalette.neg;
@@ -4298,6 +4331,7 @@ export component MarketScreen inherits Rectangle {
                                     : m.color == 8 ? VayrenPalette.trade-buy
                                     : m.color == 9 ? VayrenPalette.trade-eod
                                     : m.color == 12 ? VayrenPalette.trade-nt
+                                    : m.color == 16 ? VayrenPalette.trade-sl
                                     : m.color == 1 ? VayrenPalette.amber
                                     : m.color == 3 ? VayrenPalette.neg
                                     : m.color == 4 ? VayrenPalette.strat-blue
@@ -4317,6 +4351,94 @@ export component MarketScreen inherits Rectangle {
                                 label-pnl: m.label-pnl;
                                 pnl-tone: m.pnl-tone;
                                 label-off: m.label-off * 1px;
+                            }
+
+                            // LIVE entry / protective-SL lines (solid 1px).
+                            for lvl in root.position-levels: Rectangle {
+                                y: lvl.pos * plot.grid-h;
+                                width: plot.width;
+                                height: 1px;
+                                background: lvl.tone == 1
+                                    ? VayrenPalette.live-sl : VayrenPalette.live-entry;
+                            }
+                            // LIVE pending-order lines (thin dotted 1.5px dots).
+                            for lvl in root.pending-levels: Rectangle {
+                                property <int> dot-count: Math.max(
+                                    0, Math.ceil(plot.width / 5px));
+                                for i in self.dot-count: Rectangle {
+                                    x: i * 5px;
+                                    y: lvl.pos * plot.grid-h;
+                                    width: 1.5px;
+                                    height: 1px;
+                                    background: lvl.tone == 3
+                                        ? VayrenPalette.live-buy : VayrenPalette.live-sell;
+                                }
+                            }
+                            // LIVE level labels: compact outlined pills riding
+                            // the line, right-aligned towards the price axis.
+                            for lvl in root.position-levels: Rectangle {
+                                x: Math.max(4px, plot.width - self.width - 10px);
+                                y: Math.max(
+                                    0px,
+                                    Math.min(
+                                        lvl.pos * plot.grid-h - self.height / 2,
+                                        plot.grid-h - self.height
+                                    )
+                                );
+                                width: Math.min(
+                                    plot.width - 20px,
+                                    190px
+                                );
+                                height: 16px;
+                                border-radius: 3px;
+                                background: VayrenPalette.bg1;
+                                border-width: 1px;
+                                border-color: lvl.tone == 1
+                                    ? VayrenPalette.live-sl : VayrenPalette.live-entry;
+                                Text {
+                                    x: 6px;
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    text: lvl.label;
+                                    color: lvl.tone == 1
+                                        ? VayrenPalette.live-sl : VayrenPalette.live-entry;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            for lvl in root.pending-levels: Rectangle {
+                                x: Math.max(4px, plot.width - self.width - 10px);
+                                y: Math.max(
+                                    0px,
+                                    Math.min(
+                                        lvl.pos * plot.grid-h - self.height / 2,
+                                        plot.grid-h - self.height
+                                    )
+                                );
+                                width: Math.min(
+                                    plot.width - 20px,
+                                    190px
+                                );
+                                height: 16px;
+                                border-radius: 3px;
+                                background: VayrenPalette.bg1;
+                                border-width: 1px;
+                                border-color: lvl.tone == 3
+                                    ? VayrenPalette.live-buy : VayrenPalette.live-sell;
+                                Text {
+                                    x: 6px;
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    text: lvl.label;
+                                    color: lvl.tone == 3
+                                        ? VayrenPalette.live-buy : VayrenPalette.live-sell;
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
                             }
 
                             // permanent OHLC header strip
@@ -4664,6 +4786,68 @@ export component MarketScreen inherits Rectangle {
                                 label: root.last-price;
                                 tag-bg: root.last-price-up
                                     ? VayrenPalette.axis-tag-pos : VayrenPalette.axis-tag-neg;
+                            }
+
+                            // LIVE level axis badges (entry/SL/pending): the
+                            // matching price on the strip, same tone as the line.
+                            for lvl in root.position-levels: Rectangle {
+                                property <length> badge-h: 16px;
+                                x: 1px;
+                                y: Math.max(
+                                    1px,
+                                    Math.min(
+                                        lvl.pos * price-axis.grid-h - self.badge-h / 2,
+                                        price-axis.grid-h - self.badge-h - 1px
+                                    )
+                                );
+                                width: price-axis.width - 4px;
+                                height: self.badge-h;
+                                border-radius: VayrenDesign.radius-sm;
+                                background: lvl.tone == 1
+                                    ? VayrenPalette.live-sl : VayrenPalette.live-entry;
+                                Text {
+                                    x: 3px;
+                                    width: parent.width - 6px;
+                                    height: parent.height;
+                                    text: lvl.axis-label;
+                                    color: VayrenPalette.text-bright;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            for lvl in root.pending-levels: Rectangle {
+                                property <length> badge-h: 16px;
+                                x: 1px;
+                                y: Math.max(
+                                    1px,
+                                    Math.min(
+                                        lvl.pos * price-axis.grid-h - self.badge-h / 2,
+                                        price-axis.grid-h - self.badge-h - 1px
+                                    )
+                                );
+                                width: price-axis.width - 4px;
+                                height: self.badge-h;
+                                border-radius: VayrenDesign.radius-sm;
+                                background: VayrenPalette.bg1;
+                                border-width: 1px;
+                                border-color: lvl.tone == 3
+                                    ? VayrenPalette.live-buy : VayrenPalette.live-sell;
+                                Text {
+                                    x: 3px;
+                                    width: parent.width - 6px;
+                                    height: parent.height;
+                                    text: lvl.axis-label;
+                                    color: lvl.tone == 3
+                                        ? VayrenPalette.live-buy : VayrenPalette.live-sell;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
                             }
 
                             // Strategy-owned REF level tags: outlined pills in
@@ -5170,6 +5354,157 @@ export component MarketScreen inherits Rectangle {
                         SmallButton {
                             label: "CLOSE";
                             picked => { root.indicator-popup(false); }
+                        }
+                    }
+                }
+
+                // Universal strategy performance table (historical backtest
+                // only, never LIVE P&L): fixed top-right, clear of the price
+                // axis, collapse/expand via the header chevron. Zoom/pan never
+                // moves it because it is not part of the plot projection.
+                if root.perf-visible: Rectangle {
+                    x: Math.max(8px, parent.width - root.price-strip - self.width - 8px);
+                    y: 8px;
+                    width: 236px;
+                    height: root.perf-collapsed
+                        ? 24px
+                        : 24px + root.perf-rows.length * 16px
+                            + (root.perf-message != "" ? 16px : 0px)
+                            + (root.perf-footer != "" ? 18px : 0px) + 4px;
+                    border-radius: 6px;
+                    background: VayrenPalette.bg1;
+                    border-width: 1px;
+                    border-color: VayrenPalette.hairline;
+                    clip: true;
+
+                    // Header: strategy name + direction badge + collapse chevron.
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 24px;
+                        background: transparent;
+                        Text {
+                            x: 8px;
+                            y: 0;
+                            width: parent.width - 70px;
+                            height: parent.height;
+                            text: root.perf-title;
+                            color: VayrenPalette.text-bright;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.perf-direction != "": Rectangle {
+                            x: parent.width - 52px;
+                            y: 5px;
+                            width: 30px;
+                            height: 14px;
+                            border-radius: 3px;
+                            border-width: 1px;
+                            border-color: root.perf-direction == "BUY" ? VayrenPalette.pos
+                                : root.perf-direction == "SELL" ? VayrenPalette.neg
+                                : VayrenPalette.amber;
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: root.perf-direction;
+                                color: root.perf-direction == "BUY" ? VayrenPalette.pos
+                                    : root.perf-direction == "SELL" ? VayrenPalette.neg
+                                    : VayrenPalette.amber;
+                                font-size: 9px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            x: 8px;
+                            y: parent.height - 1px;
+                            width: parent.width - 16px;
+                            height: 1px;
+                            background: VayrenPalette.hairline;
+                        }
+                    }
+                    Text {
+                        x: parent.width - 20px;
+                        y: 0;
+                        width: 14px;
+                        height: 24px;
+                        text: root.perf-collapsed ? "▸" : "▾";
+                        color: VayrenPalette.muted;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 24px;
+                        mouse-cursor: pointer;
+                        clicked => { root.perf-collapsed = !root.perf-collapsed; }
+                    }
+
+                    // Metric rows (left label, right value; green/red tones).
+                    if !root.perf-collapsed: VerticalLayout {
+                        y: 24px;
+                        width: parent.width;
+                        for row in root.perf-rows: Rectangle {
+                            height: 16px;
+                            Text {
+                                x: 8px;
+                                y: 0;
+                                width: parent.width - 92px;
+                                height: parent.height;
+                                text: row.label;
+                                color: VayrenPalette.muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                x: parent.width - 92px;
+                                y: 0;
+                                width: 84px;
+                                height: parent.height;
+                                text: row.value;
+                                color: row.tone == 1 ? VayrenPalette.pos
+                                    : row.tone == 2 ? VayrenPalette.neg
+                                    : VayrenPalette.text;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                x: 8px;
+                                y: parent.height - 1px;
+                                width: parent.width - 16px;
+                                height: 1px;
+                                background: VayrenPalette.hairline-soft;
+                            }
+                        }
+                        if root.perf-message != "": Text {
+                            height: 16px;
+                            text: root.perf-message;
+                            color: root.perf-loading ? VayrenPalette.amber : VayrenPalette.muted;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.perf-footer != "": Text {
+                            x: 8px;
+                            height: 18px;
+                            width: parent.width - 16px;
+                            text: root.perf-footer;
+                            color: VayrenPalette.faint;
+                            font-size: 10px;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            overflow: elide;
                         }
                     }
                 }

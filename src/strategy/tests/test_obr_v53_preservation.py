@@ -17,6 +17,7 @@ import pytest
 from market import Bar
 from strategy.language.compiler import compile_strategy
 from strategy.models.parameters import StrategyParameters
+from strategy.models.plot_event import MarkerType
 from strategy.models.state import StrategyState
 from strategy.obr_c1c4_engine import Bar as EngineBar
 from strategy.obr_c1c4_engine import OBREngine
@@ -242,3 +243,48 @@ def test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs():
     assert len(strat.closes) == 0
     assert len(strat.highs) == 0
     assert strat._bar_timestamps == {}
+
+
+def _logic_plot() -> ObrC1C4Strategy:
+    logic = cast(ObrC1C4Strategy, _logic())
+    logic.set_plot_enabled(True)
+    return logic
+
+
+def test_sl_hit_day_emits_only_pink_sl_marker_no_invalidation():
+    """A completed trade day never gains an invalidation marker afterwards.
+
+    Timeline: SELL SLM fills 11:15 -> SL hit at REF HIGH 11:45 -> a later bar
+    touches REF HIGH again. The pending SLM is gone (cleared on fill) and the
+    day is done, so exactly one CIRCLE_X exit_sl marker is emitted and no
+    invalidation marker (engine state + visual defense).
+    """
+    logic = _logic_plot()
+    eng = cast(ObrC1C4Strategy, logic).engine
+    bars = _day_bars()
+    bars.append(_bar("2026-11-23 11:45:00", 99.5, 100.9, 99.0, 100.0))  # SL hit
+    bars.append(_bar("2026-11-23 12:15:00", 100.0, 101.0, 99.5, 100.5))  # re-touch
+    _feed(logic, bars)
+    events = logic.get_plot_events()
+    semantics = [e.semantic_style for e in events]
+    assert semantics.count("exit_sl") == 1
+    assert "invalidation" not in semantics
+    sl = next(e for e in events if e.semantic_style == "exit_sl")
+    assert sl.marker_type == MarkerType.CIRCLE_X
+    assert sl.price == pytest.approx(100.8)  # exact REF HIGH, the real SL
+    # The SLM is no longer pending and the day never re-invalidates.
+    assert eng.ccSellSet is False
+    assert eng.ccInvalidated is False
+
+
+def test_genuine_no_trade_invalidation_day_still_emits_single_yellow_marker():
+    """No break, REF HIGH touched (like 15 Dec): one invalidation marker."""
+    logic = _logic_plot()
+    bars = _day_bars(break_low=99.5, break_high=101.5)  # touches REF HIGH
+    _feed(logic, bars)
+    events = logic.get_plot_events()
+    invalidation = [e for e in events if e.semantic_style == "invalidation"]
+    assert len(invalidation) == 1
+    assert invalidation[0].marker_type == MarkerType.CIRCLE_X
+    assert invalidation[0].price == pytest.approx(100.8)  # REF HIGH
+    assert not any(e.semantic_style == "exit_sl" for e in events)

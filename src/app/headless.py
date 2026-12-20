@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import sys
@@ -523,6 +524,10 @@ def _viewport_update(
         bars_revision=revision,
     )
     overlay.pop("run_record", None)
+    # Viewport pan/zoom never changes the backtest result: the performance
+    # table keeps the authoritative values already on screen (only a real
+    # symbol/timeframe/strategy/parameter/data change recomputes them).
+    overlay.pop("strategy_performance", None)
     overlay["status"] = "ready" if bar_count else "empty"
     overlay["bars_revision"] = revision
     overlay["symbol"] = symbol
@@ -2436,6 +2441,174 @@ def _init_headless_broker_manager(data_dir: str | Path) -> Any:
         return None
 
 
+#: Terminal broker-order states: never shown as a pending chart line.
+_TERMINAL_ORDER_STATES = frozenset(
+    {"FILLED", "CANCELLED", "CANCELED", "REJECTED", "EXPIRED", "FAILED"}
+)
+#: Parsed live checkpoint overlay cache keyed by (path, mtime, size).
+_LIVE_OVERLAY_CACHE: dict[str, Any] = {"key": None, "value": {}}
+
+
+def _checkpoint_live_rows(checkpoints: Any) -> dict[str, Any]:
+    """Read-only LIVE position / protective-SL / pending-order rows.
+
+    Pure projection of persisted execution checkpoints: no broker call, no
+    order action, no state mutation. Protective stops are never duplicated as
+    pending entries (same broker id, or the opposite-side stop of an open
+    position). Unconfirmed stops stay visible but marked unconfirmed.
+    """
+    empty: dict[str, Any] = {
+        "live_positions": [],
+        "live_protectives": [],
+        "live_orders": [],
+    }
+    if not isinstance(checkpoints, dict):
+        return empty
+    positions: list[dict[str, Any]] = []
+    protectives: list[dict[str, Any]] = []
+    orders: list[dict[str, Any]] = []
+    for raw_symbol, checkpoint in checkpoints.items():
+        if not isinstance(checkpoint, dict):
+            continue
+        fallback_symbol = str(raw_symbol or "")
+        position_side = ""
+        for row in checkpoint.get("positions") or ():
+            if not isinstance(row, dict):
+                continue
+            quantity = row.get("quantity")
+            avg_price = row.get("avg_price")
+            if (
+                isinstance(quantity, bool)
+                or not isinstance(quantity, (int, float))
+                or abs(float(quantity)) < 1e-9
+            ):
+                continue
+            if (
+                isinstance(avg_price, bool)
+                or not isinstance(avg_price, (int, float))
+                or not math.isfinite(float(avg_price))
+                or float(avg_price) <= 0
+            ):
+                continue
+            position_side = "BUY" if float(quantity) > 0 else "SELL"
+            positions.append(
+                {
+                    "symbol": str(row.get("symbol") or fallback_symbol),
+                    "quantity": float(quantity),
+                    "avg_price": float(avg_price),
+                }
+            )
+        protection_rows = checkpoint.get("stop_protection")
+        protection_ids: set[str] = set()
+        if isinstance(protection_rows, dict):
+            for prot_symbol, prot in protection_rows.items():
+                if not isinstance(prot, dict):
+                    continue
+                broker_id = str(prot.get("broker_order_id") or "")
+                if broker_id:
+                    protection_ids.add(broker_id)
+                trigger = prot.get("stop_price")
+                if (
+                    isinstance(trigger, bool)
+                    or not isinstance(trigger, (int, float))
+                    or not math.isfinite(float(trigger))
+                    or float(trigger) <= 0
+                ):
+                    continue
+                quantity = prot.get("quantity")
+                state = str(prot.get("state") or "")
+                protectives.append(
+                    {
+                        "symbol": str(prot_symbol or fallback_symbol),
+                        "quantity": float(quantity)
+                        if isinstance(quantity, (int, float)) and not isinstance(quantity, bool)
+                        else 0.0,
+                        "trigger_price": float(trigger),
+                        "state": state,
+                        "confirmed": state.strip().upper() == "WORKING",
+                    }
+                )
+        engine = checkpoint.get("engine")
+        engine_orders = engine.get("orders") if isinstance(engine, dict) else None
+        entry_stops = checkpoint.get("entry_stop_prices")
+        if not isinstance(entry_stops, dict):
+            entry_stops = {}
+        for order in engine_orders or ():
+            if not isinstance(order, dict):
+                continue
+            state = str(order.get("state") or "")
+            if state.strip().upper() in _TERMINAL_ORDER_STATES:
+                continue
+            broker_id = str(order.get("broker_order_id") or "")
+            if broker_id and broker_id in protection_ids:
+                continue
+            side = str(order.get("side") or "").strip().upper()
+            order_type = str(order.get("order_type") or "").strip().upper()
+            # Opposite-side stop while a position is open = the protective SL
+            # (already drawn from stop_protection, never a second line).
+            if position_side and order_type in ("STOP_MARKET", "SL-M") and side != position_side:
+                continue
+            quantity = order.get("quantity")
+            filled = order.get("filled_qty")
+            try:
+                remaining = float(quantity or 0.0) - float(filled or 0.0)
+            except (TypeError, ValueError):
+                remaining = 0.0
+            if remaining <= 0:
+                continue
+            price = entry_stops.get(str(order.get("intent_id") or ""))
+            if price is None:
+                price = order.get("limit_price")
+            if (
+                isinstance(price, bool)
+                or not isinstance(price, (int, float))
+                or not math.isfinite(float(price))
+                or float(price) <= 0
+            ):
+                continue
+            orders.append(
+                {
+                    "order_id": broker_id or str(order.get("client_order_id") or ""),
+                    "symbol": str(order.get("symbol") or fallback_symbol),
+                    "side": side,
+                    "order_type": order_type,
+                    "quantity": remaining,
+                    "price": float(price),
+                    "state": state,
+                }
+            )
+    return {
+        "live_positions": positions,
+        "live_protectives": protectives,
+        "live_orders": orders[:40],
+    }
+
+
+def _market_live_overlay(data_dir: str | Path) -> dict[str, Any]:
+    """Cached LIVE overlay rows from the persisted session checkpoints.
+
+    File read only (mtime+size cached): the MARKET snapshot never calls the
+    broker for positions or orders. Missing/unreadable store = honest empty
+    lists (the chart then shows no LIVE lines).
+    """
+    path = Path(data_dir) / "live" / "live_session.json"
+    try:
+        info = path.stat()
+    except OSError:
+        return _checkpoint_live_rows(None)
+    key = (str(path), info.st_mtime_ns, info.st_size)
+    if _LIVE_OVERLAY_CACHE["key"] == key:
+        return dict(_LIVE_OVERLAY_CACHE["value"])
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _checkpoint_live_rows(None)
+    rows = _checkpoint_live_rows(data.get("checkpoints") if isinstance(data, dict) else None)
+    _LIVE_OVERLAY_CACHE["key"] = key
+    _LIVE_OVERLAY_CACHE["value"] = rows
+    return dict(rows)
+
+
 def _finalize_market_snapshot(
     snap: dict[str, Any],
     *,
@@ -2445,6 +2618,7 @@ def _finalize_market_snapshot(
     fast_switch: bool = False,
 ) -> dict[str, Any]:
     """Attach watchlist-synced fast download projection and cached recovery health."""
+    snap.update(_market_live_overlay(data_dir))
     if not fast_switch:
         svc = _ensure_download_service(data_dir, broker_manager)
         if hasattr(svc, "refresh_universe_from_catalog"):
