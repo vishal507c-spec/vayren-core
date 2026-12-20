@@ -1645,13 +1645,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || wire == "dl:verify"
                 || wire == "dl:cancel"
                 || wire == "dl:pause"
+                || wire == "dl:discard-continuity"
                 || wire.starts_with("dl:watchlist:")
                 || wire.starts_with("dl:stock-mode:")
                 || wire.starts_with("dl:symbol-action:")
             {
                 barrier.store(id, Ordering::SeqCst);
             }
-            if wire == "dl:cancel" || wire == "dl:pause" {
+            if wire == "dl:cancel" || wire == "dl:pause" || wire == "dl:discard-continuity" {
                 // Control actions MUST NEVER queue behind dl_wire_rx FIFO work.
                 let backend = Arc::clone(&backend);
                 let tx = result_tx.clone();

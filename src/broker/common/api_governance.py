@@ -203,16 +203,24 @@ class ApiBudgetShedError(RuntimeError):
         priority: int,
         category: str,
         retry_after_s: float | None = None,
+        error_category: str = "local_budget",
+        cooldown_until: float | None = None,
+        retry_after_source: str = "governor_budget",
     ) -> None:
         super().__init__(
             f"api budget shed — {method_name} not sent "
-            f"(priority={priority}, category={category}, budget exhausted)"
+            f"(priority={priority}, category={category}, reason={error_category})"
         )
         self.method_name = method_name
         self.priority = priority
         self.category = category
         self.http_status = 429
         self.retry_after_s = retry_after_s
+        self.retry_after_source = retry_after_source
+        self.error_source = "local_governor"
+        self.error_category = error_category
+        self.cooldown_until = cooldown_until
+        self.request_dispatched = False
 
 
 class CircuitOpenError(RuntimeError):
@@ -234,6 +242,11 @@ class CircuitOpenError(RuntimeError):
         self.call_class = call_class
         self.retry_after_s = retry_after_s
         self.retry_at = retry_at
+        self.cooldown_until = retry_at
+        self.retry_after_source = "governor_circuit"
+        self.error_source = "local_governor"
+        self.error_category = "circuit_open"
+        self.request_dispatched = False
         # Lets the shared error taxonomy classify this as a venue failure
         # instead of an unknown request error. The message deliberately
         # carries no timeout/network wording: nothing was sent, so the
@@ -800,7 +813,8 @@ class APIGovernor:
                 with contextlib.suppress(OSError):
                     os.fsync(fh.fileno())
             os.replace(tmp, self._usage_path)
-        except OSError:
+        except OSError as exc:
+            logger.warning("API_GOVERNOR_USAGE_SAVE_FAILED path=%s err=%s", self._usage_path, exc)
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
 
@@ -841,6 +855,82 @@ class APIGovernor:
         with self._usage_lock:
             self._admit_data_call_locked(method_name, priority)
 
+    def data_wait_info(
+        self,
+        priority: int = PRIORITY_MANUAL_DOWNLOAD,
+        call_class: CallClass = CallClass.READ,
+    ) -> tuple[float, float, str, str]:
+        """Return the single latest authoritative Data-API wait deadline.
+
+        Returns ``(wait_s, deadline_epoch, reason, source)``. Combines active
+        429 cooldown, open circuit breaker, and minute-window exhaustion by
+        taking the latest required deadline (never stacking sleeps).
+        """
+        if self._usage_path and os.path.exists(self._usage_path):
+            with _usage_file_lock(self._usage_path):
+                self._merge_usage_from_file()
+        now_ts = time.time()
+        best_deadline = 0.0
+        best_reason = ""
+        best_source = ""
+        with self._usage_lock:
+            self._roll_data_windows(now_ts)
+            if self._usage_corrupt:
+                dl = now_ts + 60.0
+                if dl > best_deadline:
+                    best_deadline = dl
+                    best_reason = "local_budget"
+                    best_source = "usage_corrupt"
+            if self._data_cooldown_until > now_ts and self._data_cooldown_until > best_deadline:
+                best_deadline = self._data_cooldown_until
+                best_reason = "local_cooldown"
+                best_source = "governor_cooldown"
+            if self._data_day_count >= self.data_per_day:
+                dl = now_ts + 60.0
+                if dl > best_deadline:
+                    best_deadline = dl
+                    best_reason = "local_budget"
+                    best_source = "daily_cap"
+            reserve_day_cap = (
+                max(1, int(self.data_per_day * 0.90))
+                if self.data_per_day >= 10
+                else (self.data_per_day - 1 if self.data_per_day > 1 else 1)
+            )
+            if self._data_day_count >= reserve_day_cap and priority >= PRIORITY_RECOVERY:
+                dl = now_ts + 60.0
+                if dl > best_deadline:
+                    best_deadline = dl
+                    best_reason = "local_budget"
+                    best_source = "daily_reserve"
+            minute_dl = (
+                (self._data_minute_start + 60.0) if self._data_minute_start > 0 else (now_ts + 1.0)
+            )
+            reserve_min_cap = (
+                max(1, int(self.data_per_min * 0.80))
+                if self.data_per_min >= 5
+                else self.data_per_min
+            )
+            if (
+                self._data_minute_count >= self.data_per_min
+                or (
+                    self._data_minute_count >= reserve_min_cap
+                    and priority >= PRIORITY_MANUAL_DOWNLOAD
+                )
+            ) and minute_dl > best_deadline:
+                best_deadline = minute_dl
+                best_reason = "local_budget"
+                best_source = "minute_cap"
+        if self.is_blocked(call_class):
+            rem, retry_at = self._blocked_retry_window(call_class)
+            dl = float(retry_at) if retry_at else (now_ts + float(rem or 0.0))
+            if dl > best_deadline:
+                best_deadline = dl
+                best_reason = "circuit_open"
+                best_source = "governor_circuit"
+        if best_deadline <= now_ts:
+            return 0.0, 0.0, "", ""
+        return max(0.0, best_deadline - now_ts), best_deadline, best_reason, best_source
+
     def _admit_data_call_locked(self, method_name: str, priority: int) -> None:
         """Admission decision; caller must hold ``_usage_lock``."""
         now_ts = time.time()
@@ -851,6 +941,9 @@ class APIGovernor:
                 priority=priority,
                 category="data",
                 retry_after_s=60.0,
+                error_category="local_budget",
+                cooldown_until=now_ts + 60.0,
+                retry_after_source="usage_corrupt",
             )
         minute_used = self._data_minute_count
         day_used = self._data_day_count
@@ -861,7 +954,10 @@ class APIGovernor:
                 method_name,
                 priority=priority,
                 category="data",
-                retry_after_s=max(1.0, cooldown_remaining),
+                retry_after_s=max(0.1, cooldown_remaining),
+                error_category="local_cooldown",
+                cooldown_until=self._data_cooldown_until,
+                retry_after_source="governor_cooldown",
             )
         # Hard daily cap applies to EVERY Data-API priority (never exceed venue plan limit).
         if day_used >= self.data_per_day:
@@ -870,6 +966,9 @@ class APIGovernor:
                 priority=priority,
                 category="data",
                 retry_after_s=60.0,
+                error_category="local_budget",
+                cooldown_until=now_ts + 60.0,
+                retry_after_source="daily_cap",
             )
         # Reserve the last 10% of daily Data-API budget for P1/P2 essentials inside the hard cap.
         reserve_day_cap = (
@@ -883,15 +982,22 @@ class APIGovernor:
                 priority=priority,
                 category="data",
                 retry_after_s=60.0,
+                error_category="local_budget",
+                cooldown_until=now_ts + 60.0,
+                retry_after_source="daily_reserve",
             )
         # Hard per-minute cap applies to EVERY Data-API priority.
         minute_retry = max(1.0, 60.0 - (now_ts - self._data_minute_start))
+        minute_until = now_ts + minute_retry
         if minute_used >= self.data_per_min:
             raise ApiBudgetShedError(
                 method_name,
                 priority=priority,
                 category="data",
                 retry_after_s=minute_retry,
+                error_category="local_budget",
+                cooldown_until=minute_until,
+                retry_after_source="minute_cap",
             )
         # Shed bulk downloads/background research early at 80% per-minute utilization.
         reserve_min_cap = (
@@ -903,6 +1009,9 @@ class APIGovernor:
                 priority=priority,
                 category="data",
                 retry_after_s=minute_retry,
+                error_category="local_budget",
+                cooldown_until=minute_until,
+                retry_after_source="minute_reserve",
             )
 
     def _record_data_call(self, priority: int = PRIORITY_COLLECTOR) -> None:
@@ -1043,15 +1152,26 @@ class APIGovernor:
             return result
         except Exception as exc:
             if cat == "data" and getattr(exc, "http_status", None) == 429:
-                # Venue 429 applies exponential backoff + bounded jitter and persists
-                # cooldown across restarts so all Data-API workers stop hammering.
+                # Venue 429 applies Retry-After on first transient hit, controlled
+                # exponential escalation on repeated hits, and persists cooldown.
                 retry_after = getattr(exc, "retry_after_s", None)
+                ra_source = str(getattr(exc, "retry_after_source", "") or "")
                 venue_s = (
                     float(retry_after)
                     if isinstance(retry_after, (int, float)) and retry_after > 0
                     else 0.0
                 )
-                self._record_data_429(venue_s, str(exc)[:200])
+                cooldown_s, cooldown_until = self._record_data_429(
+                    venue_s, str(exc)[:200], retry_after_source=ra_source
+                )
+                if getattr(exc, "cooldown_until", None) is None:
+                    with contextlib.suppress(AttributeError, TypeError):
+                        exc.cooldown_until = cooldown_until  # type: ignore[attr-defined]
+                if getattr(exc, "retry_after_s", None) is None or cooldown_s > float(
+                    getattr(exc, "retry_after_s", 0.0) or 0.0
+                ):
+                    with contextlib.suppress(AttributeError, TypeError):
+                        exc.retry_after_s = cooldown_s  # type: ignore[attr-defined]
                 self._record_failure(call_class)
             elif self.is_validation_error(exc):
                 if cat == "data" and (
@@ -1082,8 +1202,30 @@ class APIGovernor:
             self._data_cooldown_until = 0.0
             self._save_usage_locked()
 
-    def _record_data_429(self, venue_retry_after_s: float, reason: str) -> None:
-        """Arm persistent cooldown + exponential backoff with bounded jitter."""
+    @staticmethod
+    def _compute_data_429_cooldown(
+        consecutive_429: int, venue_retry_after_s: float, retry_after_source: str
+    ) -> float:
+        """Compute effective cooldown: honor broker Retry-After on 1st hit, escalate on repeats."""
+        has_broker_header = retry_after_source in ("header_seconds", "header_http_date")
+        if consecutive_429 <= 1:
+            if has_broker_header and venue_retry_after_s > 0.0:
+                base = min(900.0, max(5.0, venue_retry_after_s))
+                return round(base + random.uniform(0.25, 1.0), 2)
+            base = min(900.0, max(15.0, venue_retry_after_s))
+            return round(base + random.uniform(0.5, 2.0), 2)
+        exp_s = 15.0 * (2 ** min(5, max(0, consecutive_429 - 1)))
+        base = min(900.0, max(15.0, venue_retry_after_s, exp_s))
+        return round(base + random.uniform(0.5, 3.0), 2)
+
+    def _record_data_429(
+        self,
+        venue_retry_after_s: float,
+        reason: str,
+        *,
+        retry_after_source: str = "",
+    ) -> tuple[float, float]:
+        """Arm persistent cooldown + controlled escalation with bounded jitter."""
         now_ts = time.time()
         if self._usage_path:
             with _usage_file_lock(self._usage_path):
@@ -1093,21 +1235,44 @@ class APIGovernor:
                     self._data_429_count += 1
                     self._last_429_at = now_ts
                     self._last_429_reason = reason
-                    exp_s = 30.0 * (2 ** min(4, max(0, self._consecutive_429 - 1)))
-                    jitter_s = random.uniform(0.5, 3.0)
-                    cooldown = min(900.0, max(15.0, venue_retry_after_s, exp_s)) + jitter_s
+                    cooldown = self._compute_data_429_cooldown(
+                        self._consecutive_429, venue_retry_after_s, retry_after_source
+                    )
                     self._data_cooldown_until = max(self._data_cooldown_until, now_ts + cooldown)
+                    deadline = self._data_cooldown_until
+                    consec = self._consecutive_429
                     self._save_usage_locked()
-            return
+            logger.warning(
+                "API_GOVERNOR_429 consec=%d source=%s venue_retry_after=%.2fs "
+                "effective_cooldown=%.2fs reason=%s",
+                consec,
+                retry_after_source or "unknown",
+                venue_retry_after_s,
+                max(0.0, deadline - now_ts),
+                reason[:120],
+            )
+            return max(0.0, deadline - now_ts), deadline
         with self._usage_lock:
             self._consecutive_429 += 1
             self._data_429_count += 1
             self._last_429_at = now_ts
             self._last_429_reason = reason
-            exp_s = 30.0 * (2 ** min(4, max(0, self._consecutive_429 - 1)))
-            jitter_s = random.uniform(0.5, 3.0)
-            cooldown = min(900.0, max(15.0, venue_retry_after_s, exp_s)) + jitter_s
+            cooldown = self._compute_data_429_cooldown(
+                self._consecutive_429, venue_retry_after_s, retry_after_source
+            )
             self._data_cooldown_until = max(self._data_cooldown_until, now_ts + cooldown)
+            deadline = self._data_cooldown_until
+            consec = self._consecutive_429
+        logger.warning(
+            "API_GOVERNOR_429 consec=%d source=%s venue_retry_after=%.2fs "
+            "effective_cooldown=%.2fs reason=%s",
+            consec,
+            retry_after_source or "unknown",
+            venue_retry_after_s,
+            max(0.0, deadline - now_ts),
+            reason[:120],
+        )
+        return max(0.0, deadline - now_ts), deadline
 
     def _record_data_422(self) -> None:
         """Count validation/invalid-symbol 422 without opening circuit or global cooldown."""

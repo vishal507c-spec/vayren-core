@@ -153,25 +153,41 @@ def _weekdays_inclusive(first: date, last: date) -> int:
 
 
 def _trading_days_inclusive(start: datetime, end: datetime) -> int:
-    """NSE trading days in an inclusive span without per-day strftime work.
+    """NSE trading days in an inclusive span using Smart NSE Calendar.
 
-    ``count_trading_days`` walks the calendar one day at a time and formats a
-    string per day; that cost dominated coverage checks over multi-year ranges.
+    Combines static legacy holidays and Smart NSE Calendar closures without
+    double-counting, adds verified weekend special trading sessions, and
+    excludes policy-excluded dates.
     """
     if end < start:
         return 0
     first, last = start.date(), end.date()
     count = _weekdays_inclusive(first, last)
-    for raw in engine_module.NSE_HOLIDAYS:
+    cal = engine_module.get_smart_nse_calendar()
+    holidays: set[date] = set()
+    for raw in set(engine_module.NSE_HOLIDAYS) | set(cal.holidays_set()):
         try:
-            holiday = date.fromisoformat(raw)
+            holidays.add(date.fromisoformat(raw))
         except ValueError:
             continue
+    for holiday in holidays:
         if first <= holiday <= last and holiday.weekday() < 5:
             count -= 1
+    # Verified special trading sessions on weekends add trading days.
+    for raw_sp in engine_module.NSE_SPECIAL_SESSIONS:
+        try:
+            sp_day = date.fromisoformat(raw_sp)
+        except ValueError:
+            continue
+        if first <= sp_day <= last and sp_day.weekday() >= 5 and cal.is_trading_day(sp_day):
+            count += 1
     # Excluded sessions are neither missing nor saved: never count them.
     for excluded_day in candle_policy.EXCLUDED_SESSIONS:
-        if first <= excluded_day <= last and excluded_day.weekday() < 5:
+        if (
+            first <= excluded_day <= last
+            and excluded_day.weekday() < 5
+            and excluded_day not in holidays
+        ):
             count -= 1
     return max(0, count)
 
@@ -255,13 +271,14 @@ def _classify_error_category(reason: str, message: str = "") -> str:
         return "Network timeout"
     if r == "unsupported_symbol" or "symbol resolution" in m or "unsupported symbol" in m:
         return "Unsupported symbol"
-    if (
-        r in ("invalid_date_range", "validation_error")
-        or "http 422" in m
-        or "invalid input" in m
-        or "invalid date" in m
-    ):
+    if r == "incoming_continuity_gap" or "incoming continuity gap" in m:
+        return "Continuity gap"
+    if r == "validation_error":
+        return "Validation error"
+    if r == "invalid_date_range" or "invalid date" in m or "invalid range" in m:
         return "Invalid date range"
+    if "http 422" in m or "invalid input" in m:
+        return "Validation error"
     return "Market/broker error"
 
 
@@ -301,6 +318,8 @@ def _simple_error_message(
         "Rate limit exceeded": "Broker rate limit reached",
         "Network timeout": "Broker request timed out",
         "Invalid date range": "Requested date range rejected by broker",
+        "Validation error": "Broker rejected request parameters",
+        "Continuity gap": "Incoming data missed an eligible candle — stopped safely",
         "Unsupported symbol": "Symbol not available on active broker",
         "Cancelled": "Download cancelled by user",
         "Market/broker error": "Broker returned an error for this request",
@@ -454,6 +473,8 @@ class HistoricalDownloadService:
         self._incomplete_symbols: dict[str, dict[str, Any]] = {}
         self._busy = False
         self._starting = False
+        self._start_gen = 0
+        self._start_cancelled_gen = -1
         self._chunks = 0
         self._log: deque[str] = deque(maxlen=200)
         self._status: dict[str, Any] = self._empty_status()
@@ -484,11 +505,17 @@ class HistoricalDownloadService:
         self._speed_text = "—"
         self._run_symbols: list[str] = []
         self._completed_symbols: set[str] = set()
+        self._preserved_completed: set[str] = set()
         self._failed_symbols: list[str] = []
         self._failed_symbol_errors: dict[str, str] = {}
         self._remaining_symbols: list[str] = []
         self._symbol_states: dict[str, dict[str, str]] = {}
         self._symbol_new_rows: dict[str, int] = {}
+        self._waiting_for_api = False
+        self._active_wait_started_mono = 0.0
+        self._total_wait_s = 0.0
+        self._last_wait_retry_at = ""
+        self._last_wait_countdown_s: int | None = None
         self._has_structured_events = False
         self._text_chunk_rows: dict[tuple[str, str], int] = {}
         self._known_symbols: set[str] = set()
@@ -497,6 +524,7 @@ class HistoricalDownloadService:
         self._engine_print_had_attr = False
         self._monitor_stop = threading.Event()
         self._cancel = threading.Event()
+        self._run_cancel: threading.Event | None = None
         self._abort_ctrl: AbortController | None = None
         self._symbol_job_index = 0
         self._symbol_job_total = 1
@@ -748,6 +776,13 @@ class HistoricalDownloadService:
                 cov = self._collect_selection_coverage(targets, force_exact=len(targets) <= 50)
                 with self._lock:
                     self._last_coverage = cov
+                    self._coverage_key = (
+                        tuple(self._selected),
+                        self._interval,
+                        self._from_date,
+                        self._to_date,
+                        self._selection_generation,
+                    )
                     self._verified_present = set(ver.get("present") or [])
                     self._verified_complete = set(ver.get("verified_full") or [])
                     self._verified_missing = set(ver.get("missing") or [])
@@ -1527,24 +1562,17 @@ class HistoricalDownloadService:
         )
 
     def _incomplete_symbols_for(self, symbols: Sequence[str]) -> list[str]:
-        """Filter symbols down to those with missing closed 15m slots in requested range."""
+        """Filter symbols down to those with missing head/tail boundaries (no internal scan)."""
         target_dt, today_end = self._requested_bounds()
         now_ist = engine_module.ist_now().replace(tzinfo=None)
+        kite_iv = _DISPLAY_TO_KITE.get(self._interval, "15minute")
         incomplete: list[str] = []
         for sym in symbols:
-            path = self._verified_db_path(sym)
-            if not path or not os.path.isfile(path):
-                cov = candle_store.inspect_range_coverage(
-                    Path(self._data_dir) / f"{sym}.db",
-                    target_dt,
-                    today_end,
-                    now_ist=now_ist,
-                )
-                if cov.missing_ranges:
-                    incomplete.append(sym)
-                continue
-            cov = self._range_coverage(sym, path, target_dt, today_end)
-            if cov is None or cov.missing_ranges:
+            path = self._verified_db_path(sym) or str(Path(self._data_dir) / f"{sym}.db")
+            si = engine_module._scan_one_fast_boundary(
+                sym, kite_iv, path, target_dt, today_end, now_ist
+            )
+            if si.state != engine_module.DLState.DOWNLOAD_COMPLETE:
                 incomplete.append(sym)
         return incomplete
 
@@ -1606,7 +1634,8 @@ class HistoricalDownloadService:
             if saved.date() >= self._from_date:
                 continue
             gap_start = datetime.combine(saved.date() + timedelta(days=1), datetime.min.time())
-            gap_trading_days = _trading_days_inclusive(gap_start, requested_from)
+            gap_to = requested_from - timedelta(minutes=1)
+            gap_trading_days = _trading_days_inclusive(gap_start, gap_to)
             if gap_trading_days <= 0:
                 continue
             proposed_starts.append(gap_start)
@@ -1614,7 +1643,7 @@ class HistoricalDownloadService:
             rows.append(
                 f"{sym}: saved through {saved:%d %b %Y %H:%M} · missing "
                 f"{_fmt_date(gap_start.date())} → "
-                f"{_fmt_date((requested_from - timedelta(minutes=1)).date())}"
+                f"{_fmt_date(gap_to.date())}"
             )
         if not proposed_starts:
             return None
@@ -1622,10 +1651,10 @@ class HistoricalDownloadService:
         saved_through = min(saved_values)
         gap_to = requested_from - timedelta(minutes=1)
         summary = (
-            f"Requested {_fmt_range(requested_from, requested_to)}. "
+            f"Data continuity missing. "
             f"Saved through {_fmt_date(saved_through.date())}. "
-            f"Missing {_fmt_date(proposed_from.date())} → {_fmt_date(gap_to.date())}. "
-            f"Proposed download {_fmt_range(proposed_from, requested_to)}."
+            f"Required period {_fmt_date(proposed_from.date())} to {_fmt_date(gap_to.date())}. "
+            f"Download the required period first."
         )
         if blocked:
             summary += f" {len(blocked)} stock(s) blocked: continuity unverified."
@@ -1657,14 +1686,37 @@ class HistoricalDownloadService:
 
     def discard_continuity(self) -> dict[str, Any]:
         """Drop the proposal and return to the idle requested-period state."""
+        progress_cb: Callable[[dict[str, Any]], None] | None = None
+        emit_payload: dict[str, Any] | None = None
         with self._lock:
-            had = self._continuity is not None
+            if self._busy or self._starting:
+                return {"ok": False, "reason": "A download is already running."}
+            had = self._continuity is not None or self._run_state == "AWAITING_APPROVAL"
             self._continuity = None
             self._continuity_approved_for = -1
             self._run_from_date = None
-            self._reset_idle_run_state_locked()
             if had:
-                self._note("Continuity proposal discarded. Adjust the dates or download again.")
+                self._reset_idle_run_state_locked()
+                self._cancel_acknowledged = False
+                self._status["mode"] = "idle"
+                self._status["run_state"] = "IDLE"
+                self._status["phase_label"] = "IDLE"
+                self._status["cancel_acknowledged"] = False
+                note = "Continuity proposal discarded. Adjust the dates or download again."
+                self._status["progress_note"] = note
+                self._note(note)
+                progress_cb = self._progress
+                emit_payload = {
+                    "kind": "progress",
+                    "run_state": "IDLE",
+                    "phase_label": "IDLE",
+                    "cancel_acknowledged": False,
+                    "overall_pct": 0.0,
+                    "chunk_pct": 0.0,
+                    "progress_note": note,
+                }
+        if progress_cb is not None and emit_payload is not None:
+            progress_cb(emit_payload)
         return {"ok": True}
 
     def _resolve_capability(
@@ -1759,14 +1811,34 @@ class HistoricalDownloadService:
                 self._note(msg)
                 return {"ok": False, "reason": msg}
             self._starting = True
+            self._start_gen += 1
+            my_start_gen = self._start_gen
+            self._cancel.clear()
+            self._cancel_acknowledged = False
+            self._phase_label = "CHECKING LOCAL DATA"
+            self._status["phase_label"] = "CHECKING LOCAL DATA"
+            self._status["progress_note"] = "Checking local database boundaries…"
             data_dir_snap = self._data_dir
+            precheck_approved = (
+                self._continuity is not None
+                and self._continuity.get("generation") == self._selection_generation
+                and self._continuity_approved_for == self._selection_generation
+            )
+            precheck_blocked = (
+                set(self._continuity.get("blocked") or ())
+                if precheck_approved and self._continuity is not None
+                else set()
+            )
 
         blocked_guards: dict[str, str] = {}
         safe_run_symbols = list(run_symbols)
+        proposal_out: dict[str, Any] | None = None
         try:
             if len(run_symbols) <= 20:
                 safe_run_symbols = []
                 for sym in run_symbols:
+                    if self._cancel.is_set() or self._start_cancelled_gen >= my_start_gen:
+                        break
                     guard_msg = ""
                     try:
                         ambig = candle_store.detect_symbol_ambiguity(data_dir_snap, sym)
@@ -1784,13 +1856,52 @@ class HistoricalDownloadService:
                         blocked_guards[sym] = guard_msg
                     else:
                         safe_run_symbols.append(sym)
+            # Run SQLite continuity boundary check OUTSIDE self._lock so Cancel/snapshot
+            # never block behind local DB inspection.
+            if (
+                not precheck_approved
+                and safe_run_symbols
+                and not self._cancel.is_set()
+                and self._start_cancelled_gen < my_start_gen
+            ):
+                proposal_out = self._continuity_proposal(safe_run_symbols)
         except Exception:
             with self._lock:
-                self._starting = False
+                if self._start_gen == my_start_gen:
+                    self._starting = False
+                    if self._run_state == "IDLE":
+                        self._phase_label = "IDLE"
             raise
 
+        progress_cb_await: Callable[[dict[str, Any]], None] | None = None
+        emit_await: dict[str, Any] | None = None
         with self._lock:
+            if self._start_gen != my_start_gen:
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "cancel_acknowledged": True,
+                    "reason": "Superseded by newer download start.",
+                }
             self._starting = False
+            if self._cancel.is_set() or self._start_cancelled_gen >= my_start_gen:
+                self._continuity = None
+                self._continuity_approved_for = -1
+                self._run_from_date = None
+                self._run_state = "IDLE"
+                self._phase_label = "IDLE"
+                self._cancel_acknowledged = True
+                self._status["mode"] = "idle"
+                self._status["run_state"] = "IDLE"
+                self._status["phase_label"] = "IDLE"
+                self._status["cancel_acknowledged"] = True
+                self._status["progress_note"] = "Cancelled — no data downloaded."
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "cancel_acknowledged": True,
+                    "reason": "Cancelled — no data downloaded.",
+                }
             if self._busy:
                 return {"ok": False, "reason": "A download is already running."}
             for sym_b, msg_b in blocked_guards.items():
@@ -1813,6 +1924,11 @@ class HistoricalDownloadService:
                 # request, no engine, no "saved" claim.
                 self._last_broker_requests = 0
                 msg = f"{candle_policy.exclusion_notice()} No data downloaded."
+                self._run_state = "IDLE"
+                self._phase_label = "IDLE"
+                self._status["mode"] = "idle"
+                self._status["run_state"] = "IDLE"
+                self._status["phase_label"] = "IDLE"
                 self._status["progress_note"] = "No data downloaded."
                 self._status["next_action"] = "Choose a range that includes a trading day."
                 self._note(msg)
@@ -1824,54 +1940,88 @@ class HistoricalDownloadService:
             )
             if approved and self._continuity is not None:
                 self._run_from_date = date.fromisoformat(str(self._continuity["proposed_from"]))
-                blocked = set(self._continuity.get("blocked") or ())
+                blocked = set(self._continuity.get("blocked") or ()) | precheck_blocked
                 if blocked:
                     run_symbols = [s for s in run_symbols if s not in blocked]
                     self._note("Blocked (continuity unverified): " + ", ".join(sorted(blocked)))
                     if not run_symbols:
+                        self._run_state = "IDLE"
+                        self._phase_label = "IDLE"
                         return {
                             "ok": False,
                             "reason": "All selected stocks have unverified continuity.",
                         }
             else:
                 self._run_from_date = None
-                proposal = self._continuity_proposal(run_symbols)
+                proposal = (
+                    proposal_out
+                    if proposal_out is not None
+                    else self._continuity_proposal(run_symbols)
+                )
                 if proposal is not None:
                     self._continuity = proposal
                     self._run_state = "AWAITING_APPROVAL"
                     self._phase_label = "AWAITING APPROVAL"
+                    self._cancel_acknowledged = False
                     self._status = self._empty_status()
                     self._status["mode"] = "awaiting"
                     self._status["run_state"] = "AWAITING_APPROVAL"
                     self._status["phase_label"] = "AWAITING APPROVAL"
                     self._status["progress_note"] = str(proposal["summary"])
-                    self._status["next_action"] = (
-                        "Include the missing period and download, or change the dates."
-                    )
+                    self._status["next_action"] = "Download Missing First or Cancel."
                     self._note(str(proposal["summary"]))
                     for line in proposal.get("details") or ():
                         self._note(str(line))
-                    return {
-                        "ok": False,
-                        "awaiting_approval": True,
-                        "reason": str(proposal["summary"]),
+                    progress_cb_await = self._progress
+                    emit_await = {
+                        "kind": "progress",
+                        "run_state": "AWAITING_APPROVAL",
+                        "phase_label": "AWAITING APPROVAL",
+                        "cancel_acknowledged": False,
+                        "overall_pct": 0.0,
+                        "chunk_pct": 0.0,
+                        "progress_note": str(proposal["summary"]),
                     }
-            try:
-                broker_id = self._connected_broker()
-            except Exception as exc:
-                self._broker_block = str(exc)
-                self._run_state = "FAILED"
-                self._phase_label = "FAILED"
-                self._simple_error = _simple_error_message("token_expired", str(exc))
-                self._status = self._empty_status()
-                self._status["mode"] = "failed"
-                self._status["run_state"] = "FAILED"
-                self._status["phase_label"] = "FAILED"
-                self._status["error_line"] = str(exc)
-                self._status["last_error"] = str(exc)
-                return {"ok": False, "reason": str(exc)}
-            self._broker_id = broker_id
-            self._broker_block = ""
+            broker_id = ""
+            if emit_await is None:
+                try:
+                    broker_id = self._connected_broker()
+                except Exception as exc:
+                    self._broker_block = str(exc)
+                    self._run_state = "FAILED"
+                    self._phase_label = "FAILED"
+                    self._simple_error = _simple_error_message("token_expired", str(exc))
+                    self._status = self._empty_status()
+                    self._status["mode"] = "failed"
+                    self._status["run_state"] = "FAILED"
+                    self._status["phase_label"] = "FAILED"
+                    self._status["error_line"] = str(exc)
+                    self._status["last_error"] = str(exc)
+                    return {"ok": False, "reason": str(exc)}
+                self._broker_id = broker_id
+                self._broker_block = ""
+        if emit_await is not None:
+            if progress_cb_await is not None:
+                progress_cb_await(emit_await)
+            return {
+                "ok": False,
+                "awaiting_approval": True,
+                "reason": str(emit_await["progress_note"]),
+            }
+        with self._lock:
+            if self._cancel.is_set() or self._start_cancelled_gen >= my_start_gen:
+                self._continuity = None
+                self._continuity_approved_for = -1
+                self._run_from_date = None
+                self._run_state = "IDLE"
+                self._phase_label = "IDLE"
+                self._cancel_acknowledged = True
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "cancel_acknowledged": True,
+                    "reason": "Cancelled — no data downloaded.",
+                }
 
             req_from, req_to = self._requested_bounds()
             probe_sym = run_symbols[0] if run_symbols else "RELIANCE"
@@ -1913,8 +2063,13 @@ class HistoricalDownloadService:
             self._job_id += 1
             self._active_job_id = self._job_id
             run_job_id = self._job_id
+            run_cancel = threading.Event()
+            run_abort_ctrl = AbortController()
+            run_monitor_stop = threading.Event()
             self._cancel.clear()
-            self._abort_ctrl = AbortController()
+            self._run_cancel = run_cancel
+            self._abort_ctrl = run_abort_ctrl
+            self._monitor_stop = run_monitor_stop
             self._pause_requested = False
             self._cancel_acknowledged = False
             self._chunks = 0
@@ -1946,6 +2101,12 @@ class HistoricalDownloadService:
                 full_order = list(run_symbols)
             self._run_symbols = full_order
             self._completed_symbols = set(kept_completed)
+            self._preserved_completed = set(kept_completed)
+            self._waiting_for_api = False
+            self._active_wait_started_mono = 0.0
+            self._total_wait_s = 0.0
+            self._last_wait_retry_at = ""
+            self._last_wait_countdown_s = None
             self._failed_symbols = []
             self._failed_symbol_errors = {}
             self._remaining_symbols = []
@@ -2049,8 +2210,7 @@ class HistoricalDownloadService:
                 engine.set_event_callback(_on_evt)
             self._engine = engine
             self._broker_aborted = False
-            self._monitor_stop.clear()
-            self._capture = _LogCapture(self._on_engine_log)
+            self._capture = _LogCapture(lambda line, jid=run_job_id: self._on_engine_log(line, jid))
             engine_module.log.addHandler(self._capture)
             # Capture engine console output at the module boundary only
             # (never by replacing global stdout, which is the backend's IPC).
@@ -2058,8 +2218,8 @@ class HistoricalDownloadService:
             self._engine_print_had_attr = hasattr(engine_mod, "print")
             self._engine_print_original = getattr(engine_mod, "print", None)
 
-            def _engine_print(*args: Any, **_kwargs: Any) -> None:
-                self._on_engine_log(" ".join(str(part) for part in args))
+            def _engine_print(*args: Any, _jid: int = run_job_id, **_kwargs: Any) -> None:
+                self._on_engine_log(" ".join(str(part) for part in args), _jid)
 
             engine_mod.print = _engine_print
 
@@ -2073,22 +2233,36 @@ class HistoricalDownloadService:
                 monitor.start()
                 try:
                     for idx in range(0, len(run_symbols), 50):
-                        if self._cancel.is_set() or self._shutting_down:
+                        if (
+                            run_cancel.is_set()
+                            or self._shutting_down
+                            or run_job_id != self._job_id
+                        ):
                             break
                         batch = run_symbols[idx : idx + 50]
                         migration = schema_compat.ensure_download_schema(
                             self._data_dir, symbols=batch
                         )
-                        if migration["repaired"] or migration["failed"]:
+                        if (
+                            (migration["repaired"] or migration["failed"])
+                            and run_job_id == self._job_id
+                        ):
                             self._note(
                                 "Database compatibility: "
                                 f"{len(migration['repaired'])} DB(s) migrated, "
                                 f"{len(migration['failed'])} failed."
                             )
-                    if len(run_symbols) > 20 and not (self._cancel.is_set() or self._shutting_down):
+                    if len(run_symbols) > 20 and not (
+                        run_cancel.is_set() or self._shutting_down or run_job_id != self._job_id
+                    ):
                         self._write_symbols_csv(run_symbols)
-                    if not (self._cancel.is_set() or self._shutting_down):
+                    if not (
+                        run_cancel.is_set() or self._shutting_down or run_job_id != self._job_id
+                    ):
                         engine.run()
+                    with self._lock:
+                        if run_job_id != self._job_id:
+                            return
                     self._invalidate_selection_coverage()
                     with self._lock:
                         if run_job_id != self._job_id:
@@ -2096,7 +2270,7 @@ class HistoricalDownloadService:
                         paused_flag = self._pause_requested or bool(
                             hasattr(engine, "is_paused") and engine.is_paused()
                         )
-                        cancelled_now = self._cancel.is_set() or self._shutting_down
+                        cancelled_now = run_cancel.is_set() or self._shutting_down
                         committed_syms = [
                             s for s in self._run_symbols if self._symbol_new_rows.get(s, 0) > 0
                         ]
@@ -2110,7 +2284,7 @@ class HistoricalDownloadService:
                             self._status["phase_label"] = "VERIFYING"
                             self._status["progress_note"] = "Verifying saved candles in local DB…"
                     verification = (
-                        self._verify_run(verify_symbols)
+                        self._verify_run(verify_symbols, boundary_only=True)
                         if verify_symbols
                         else {
                             "verified": False,
@@ -2129,19 +2303,21 @@ class HistoricalDownloadService:
                     with self._lock:
                         if run_job_id != self._job_id:
                             return
-                    self._verified_present = set(verification.get("present") or [])
-                    self._verified_complete = set(verification.get("verified_full") or [])
-                    self._verified_missing = set(verification["missing"])
-                    self._coverage_verified = bool(verification["verified"])
-                    self._verification_note = str(verification["note"])
+                        self._verified_present = set(verification.get("present") or [])
+                        self._verified_complete = set(verification.get("verified_full") or [])
+                        self._verified_missing = set(verification["missing"])
+                        self._coverage_verified = bool(verification["verified"])
+                        self._verification_note = str(verification["note"])
                     cov = (
                         self._collect_selection_coverage(verify_symbols)
                         if (verify_symbols and not (cancelled_now and not committed_syms))
                         else None
                     )
-                    self._last_coverage = cov
                     total_db_rows = int((cov or {}).get("total_rows") or 0)
                     with self._lock:
+                        if run_job_id != self._job_id:
+                            return
+                        self._last_coverage = cov
                         self._remaining_symbols = [
                             s
                             for s in self._run_symbols
@@ -2165,24 +2341,25 @@ class HistoricalDownloadService:
                             f"remaining download stopped ({reason_text})."
                         )
 
-                    if paused_flag and not self._cancel.is_set():
+                    if paused_flag and not run_cancel.is_set():
                         rem_cnt = len(self._remaining_symbols)
                         msg = (
                             f"Paused cleanly — {self._committed_rows:,} saved, "
                             f"{rem_cnt} remaining. Click Resume to continue."
                         )
-                        self._finish("PAUSED", msg)
+                        self._finish("PAUSED", msg, job_id=run_job_id)
                     elif self._broker_aborted:
                         reason = self._broker_block or "Broker session disconnected"
                         self._simple_error = self._simple_error or reason
                         self._finish(
                             "COMPLETED_WITH_ERRORS" if self._completed_symbols else "FAILED",
                             _stopped_msg(reason),
+                            job_id=run_job_id,
                         )
                     elif self._market_open_msg:
                         self._simple_error = self._market_open_msg
-                        self._finish("FAILED", self._market_open_msg)
-                    elif self._cancel.is_set():
+                        self._finish("FAILED", self._market_open_msg, job_id=run_job_id)
+                    elif run_cancel.is_set():
                         self._simple_error = ""
                         self._last_error = ""
                         self._status["simple_error"] = ""
@@ -2191,16 +2368,17 @@ class HistoricalDownloadService:
                             f"Download cancelled by user — {self._committed_rows:,} "
                             f"candle(s) saved ({total_db_rows:,} total in DB)."
                         )
-                        self._finish("CANCELLED", msg)
+                        self._finish("CANCELLED", msg, job_id=run_job_id)
                     elif self._failed_symbols:
                         reason = self._last_error or "One or more symbols failed"
                         end_state = "COMPLETED_WITH_ERRORS" if self._completed_symbols else "FAILED"
-                        self._finish(end_state, _stopped_msg(reason))
+                        self._finish(end_state, _stopped_msg(reason), job_id=run_job_id)
                     elif getattr(engine, "_abort", False):
                         reason = self._last_error or "Engine aborted before completion"
                         self._finish(
                             "COMPLETED_WITH_ERRORS" if self._completed_symbols else "FAILED",
                             _stopped_msg(reason),
+                            job_id=run_job_id,
                         )
                     elif self._all_complete:
                         self._remaining_symbols = []
@@ -2216,15 +2394,20 @@ class HistoricalDownloadService:
                             note = (
                                 f"Partial: {preview}{more} still missing. {self._verification_note}"
                             ).strip()
-                            self._finish("PARTIAL", note)
+                            self._finish("PARTIAL", note, job_id=run_job_id)
                         elif self._last_broker_requests == 0 and self._committed_rows == 0:
                             self._finish(
                                 "COMPLETED",
                                 "Already up to date: the requested period is verified "
                                 "locally (0 broker requests).",
+                                job_id=run_job_id,
                             )
                         else:
-                            self._finish("COMPLETED", "Download complete and verified in local DB")
+                            self._finish(
+                                "COMPLETED",
+                                "Download complete and verified in local DB",
+                                job_id=run_job_id,
+                            )
                     elif self._partial_broker_limit:
                         b_name = broker_id.upper() if broker_id else "broker"
                         if self._committed_rows > 0:
@@ -2238,7 +2421,7 @@ class HistoricalDownloadService:
                                 f"No downloadable range available from {b_name}. "
                                 "Local data is unchanged."
                             )
-                        self._finish("PARTIAL", msg)
+                        self._finish("PARTIAL", msg, job_id=run_job_id)
                     elif self._incomplete_symbols:
                         missing_sorted = sorted(
                             self._verified_missing or set(self._incomplete_symbols)
@@ -2250,12 +2433,11 @@ class HistoricalDownloadService:
                         note = (
                             f"Partial: {preview}{more} still missing. {self._verification_note}"
                         ).strip()
-                        self._finish("PARTIAL", note)
+                        self._finish("PARTIAL", note, job_id=run_job_id)
                     else:
                         reason = self._last_error or "Engine finished without completion proof"
-                        self._finish("FAILED", _stopped_msg(reason))
+                        self._finish("FAILED", _stopped_msg(reason), job_id=run_job_id)
                 except Exception as exc:  # engine already logs its own failure
-                    self._invalidate_selection_coverage()
                     with self._lock:
                         if run_job_id != self._job_id:
                             return
@@ -2266,9 +2448,10 @@ class HistoricalDownloadService:
                             self._last_error = _format_classified_error("fetch_failed", str(exc))
                         if not self._simple_error:
                             self._simple_error = _simple_error_message("fetch_failed", str(exc))
+                    self._invalidate_selection_coverage()
                     end_state = (
                         "CANCELLED"
-                        if self._cancel.is_set()
+                        if run_cancel.is_set()
                         else ("COMPLETED_WITH_ERRORS" if self._completed_symbols else "FAILED")
                     )
                     if self._committed_rows > 0:
@@ -2276,16 +2459,19 @@ class HistoricalDownloadService:
                             end_state,
                             f"{self._committed_rows:,} candle(s) saved · "
                             f"remaining download stopped ({exc}).",
+                            job_id=run_job_id,
                         )
                     else:
-                        self._finish(end_state, str(exc))
+                        self._finish(end_state, str(exc), job_id=run_job_id)
                 finally:
-                    self._monitor_stop.set()
-                    engine_mod: Any = engine_module
-                    if self._engine_print_had_attr:
-                        engine_mod.print = self._engine_print_original
-                    elif hasattr(engine_mod, "print"):
-                        delattr(engine_mod, "print")
+                    run_monitor_stop.set()
+                    with self._lock:
+                        if run_job_id == self._job_id:
+                            engine_mod: Any = engine_module
+                            if self._engine_print_had_attr:
+                                engine_mod.print = self._engine_print_original
+                            elif hasattr(engine_mod, "print"):
+                                delattr(engine_mod, "print")
 
             self._thread = threading.Thread(target=_run, name="historical-download", daemon=True)
             self._thread.start()
@@ -2312,12 +2498,14 @@ class HistoricalDownloadService:
             return "No candles in DB yet"
         return f"{stats[1][:16]} → {stats[2][:16]}"
 
-    def _verify_run(self, run_symbols: Sequence[str]) -> dict[str, Any]:
+    def _verify_run(
+        self, run_symbols: Sequence[str], *, boundary_only: bool = False
+    ) -> dict[str, Any]:
         """Read the exact candle DBs back after a run.
 
-        The progress bar is not evidence. Completion is only reported when the
-        requested (or broker-supported) window is actually present in the
-        local SQLite files for the selected symbols and interval.
+        Normal download completion uses ``boundary_only=True`` (indexed
+        earliest/latest + boundary-day check, never scanning internal history).
+        Manual ``Verify Data`` uses ``boundary_only=False`` for full slot audit.
         """
         req_from, req_to = self._requested_bounds()
         cap = self._resolve_capability(allow_network_probe=False)
@@ -2342,6 +2530,54 @@ class HistoricalDownloadService:
         rows_in_range = 0
         invalid_in_range = 0
         now_ist = engine_module.ist_now().replace(tzinfo=None)
+
+        if boundary_only:
+            kite_iv = _DISPLAY_TO_KITE.get(self._interval, "15minute")
+            for sym in run_symbols:
+                path = self._verified_db_path(sym) or str(Path(self._data_dir) / f"{sym}.db")
+                si = engine_module._scan_one_fast_boundary(
+                    sym, kite_iv, path, target_from, target_to, now_ist
+                )
+                has_rows = si.earliest is not None and si.latest is not None
+                if has_rows:
+                    present.append(sym)
+                    rows_in_range += self._symbol_new_rows.get(sym, 0)
+                if si.state == engine_module.DLState.DOWNLOAD_COMPLETE and has_rows:
+                    verified_full.append(sym)
+                else:
+                    missing.append(sym)
+            verified = bool(verified_full) and not missing
+            if not present:
+                note = (
+                    f"No candles were saved for {', '.join(run_symbols[:4])} "
+                    f"[{self._interval}] {target_label}. The broker returned no rows; "
+                    "check the broker session, symbol availability, and date range."
+                )
+            elif missing:
+                note = (
+                    f"Boundary check incomplete for {', '.join(missing[:4])} "
+                    f"in {target_label}. Click Download Data to resume the missing boundary."
+                )
+            elif cap_proven:
+                note = (
+                    f"Already up to date (requested boundaries covered) in {target_label} "
+                    f"for {len(present)} symbol(s) · {self._interval}."
+                )
+            else:
+                note = (
+                    f"Boundaries covered in {target_label} for {len(present)} symbol(s) · "
+                    f"{self._interval}. Broker availability is unknown."
+                )
+            return {
+                "verified": verified,
+                "cap_proven": cap_proven,
+                "rows_in_range": rows_in_range,
+                "invalid_in_range": 0,
+                "present": present,
+                "verified_full": verified_full,
+                "missing": missing,
+                "note": note,
+            }
 
         def _verify_one(
             sym: str,
@@ -2470,28 +2706,66 @@ class HistoricalDownloadService:
         if last_message is not None:
             entry["last_message"] = last_message
 
+    def _clear_wait_state_locked(self) -> None:
+        if self._waiting_for_api and self._active_wait_started_mono > 0:
+            self._total_wait_s += max(0.0, time.monotonic() - self._active_wait_started_mono)
+            self._active_wait_started_mono = 0.0
+        self._waiting_for_api = False
+        self._last_wait_retry_at = ""
+        self._last_wait_countdown_s = None
+
     def _recompute_active_progress_locked(self) -> None:
         total_syms = max(1, len(self._run_symbols))
-        done_syms = len(self._completed_symbols) + len(self._failed_symbols)
-        if self._run_state == "COMPLETED" and self._coverage_verified:
+        # Failed symbols MUST NEVER count as successful download progress.
+        succeeded_syms = len(self._completed_symbols)
+        failed_syms = len(self._failed_symbols)
+        if (
+            self._run_state == "COMPLETED"
+            and self._coverage_verified
+            and failed_syms == 0
+            and not self._incomplete_symbols
+        ):
             self._overall_pct = 100.0
             self._chunk_pct = 100.0
             self._status["perf_eta"] = "0s"
         elif self._run_state in ("RUNNING", "CANCELLING", "PAUSING"):
-            partial = min(1.0, max(0.0, self._chunk_pct / 100.0)) if done_syms < total_syms else 0.0
-            # Cap pre-verification progress strictly at 95% until SQLite check completes.
-            self._overall_pct = min(95.0, max(0.0, ((done_syms + partial) / total_syms) * 100.0))
-            if self._run_started_monotonic > 0:
-                elapsed_s = max(0.0, time.monotonic() - self._run_started_monotonic)
-                work_done = done_syms + partial
-                if elapsed_s >= 1.5 and work_done >= 1.0 and work_done < total_syms:
-                    eta_s = max(1, int(elapsed_s * (total_syms - work_done) / work_done))
+            partial = (
+                min(1.0, max(0.0, self._chunk_pct / 100.0))
+                if (succeeded_syms + failed_syms) < total_syms
+                else 0.0
+            )
+            # Cap pre-verification progress strictly at 95% until DB check completes.
+            # Zero saved candles or failed symbols can never inflate progress to 95%.
+            self._overall_pct = min(
+                95.0, max(0.0, ((succeeded_syms + partial) / total_syms) * 100.0)
+            )
+            if self._waiting_for_api:
+                # Never display a stale ETA while waiting for API cooldown or retry.
+                self._status["perf_eta"] = ""
+            elif self._run_started_monotonic > 0:
+                total_elapsed = max(0.0, time.monotonic() - self._run_started_monotonic)
+                active_elapsed = max(0.0, total_elapsed - self._total_wait_s)
+                preserved_cnt = len(self._preserved_completed)
+                active_total = max(1, total_syms - preserved_cnt)
+                active_done = max(0.0, (succeeded_syms - preserved_cnt) + partial)
+                has_committed_work = self._committed_rows > 0 or (succeeded_syms > preserved_cnt)
+                if (
+                    has_committed_work
+                    and active_elapsed >= 1.5
+                    and active_done > 0.0
+                    and active_done < active_total
+                ):
+                    eta_s = max(
+                        1,
+                        int(active_elapsed * (active_total - active_done) / active_done),
+                    )
                     em, es = divmod(eta_s, 60)
                     self._status["perf_eta"] = f"~{em}m {es:02d}s" if em > 0 else f"~{es}s"
                 else:
                     self._status["perf_eta"] = ""
         else:
-            self._overall_pct = min(99.0, (done_syms / total_syms) * 100.0)
+            # Terminal non-COMPLETED states reflect only genuinely completed symbols.
+            self._overall_pct = min(99.0, max(0.0, (succeeded_syms / total_syms) * 100.0))
         self._status["progress_pct"] = self._overall_pct
 
     def _sym_from_event(self, event: dict[str, Any]) -> str:
@@ -2562,7 +2836,7 @@ class HistoricalDownloadService:
                 self._current_chunk_num = 0
                 self._current_chunk_total = 0
                 self._chunk_pct = min(
-                    95.0, ((self._symbol_job_index + 0.05) / self._symbol_job_total) * 100.0
+                    95.0, (self._symbol_job_index / self._symbol_job_total) * 100.0
                 )
                 self._status["run_range"] = f"{date_span}{suffix}"
                 self._status["missing_range"] = date_span
@@ -2597,10 +2871,12 @@ class HistoricalDownloadService:
                 self._current_date_range = date_span
                 j_idx = self._symbol_job_index
                 j_tot = max(1, self._symbol_job_total)
+                # Starting an API request must not invent artificial 50% progress.
                 self._chunk_pct = min(
                     95.0,
-                    ((j_idx + max(0.05, (n - 0.5) / tot)) / j_tot) * 100.0,
+                    ((j_idx + max(0.0, (n - 1) / tot)) / j_tot) * 100.0,
                 )
+                self._clear_wait_state_locked()
                 if sym:
                     self._status["run_symbol"] = sym
                 if iv:
@@ -2656,29 +2932,48 @@ class HistoricalDownloadService:
                 retry_after = countdown if countdown is not None else event.get("retry_after_s")
                 msg = str(event.get("message") or "").strip()
                 reason_w = str(event.get("reason") or "").strip().lower()
+                err_source_w = str(event.get("error_source") or "").strip().lower()
+                if not self._waiting_for_api:
+                    self._active_wait_started_mono = time.monotonic()
+                self._waiting_for_api = True
+                # Guard against stale countdown ticks jumping upward for the same deadline.
+                sec_i = 0
                 if countdown is not None:
                     sec_i = max(1, int(float(countdown)))
+                    if (
+                        retry_at
+                        and retry_at == self._last_wait_retry_at
+                        and self._last_wait_countdown_s is not None
+                        and sec_i > self._last_wait_countdown_s
+                    ):
+                        sec_i = self._last_wait_countdown_s
+                    self._last_wait_retry_at = retry_at
+                    self._last_wait_countdown_s = sec_i
                     status_txt = (
                         f"Waiting for API ({sec_i}s countdown · at {retry_at})"
                         if retry_at
                         else f"Waiting for API ({sec_i}s countdown)"
                     )
                 elif retry_at:
+                    self._last_wait_retry_at = retry_at
+                    self._last_wait_countdown_s = None
                     status_txt = f"Waiting to retry ({retry_at})"
                 elif retry_after is not None:
                     status_txt = f"Waiting to retry (in {retry_after}s)"
                 else:
                     status_txt = "Waiting to retry"
+                is_wait_phase = reason_w in (
+                    "rate_limit",
+                    "circuit_open",
+                    "local_cooldown",
+                    "local_budget",
+                )
                 if not self._cancel.is_set():
-                    self._phase_label = (
-                        "WAITING FOR BROKER"
-                        if reason_w in ("rate_limit", "circuit_open")
-                        else "RETRYING"
-                    )
+                    self._phase_label = "WAITING FOR BROKER" if is_wait_phase else "RETRYING"
                 self._status["run_status"] = status_txt
                 if reason_w == "rate_limit":
                     self._rate_limit_status = (
-                        f"Rate limited (429) — retrying in {int(float(countdown))}s"
+                        f"Rate limited (429) — retrying in {sec_i}s"
                         if countdown is not None
                         else (
                             f"Rate limited (429) — retrying at {retry_at}"
@@ -2686,20 +2981,26 @@ class HistoricalDownloadService:
                             else f"Rate limited (429) — retrying in {retry_after}s"
                         )
                     )
+                elif reason_w in ("local_cooldown", "local_budget") or (
+                    err_source_w == "local_governor"
+                ):
+                    self._rate_limit_status = status_txt
                 else:
                     self._rate_limit_status = status_txt
                 self._status["rate_limit_status"] = self._rate_limit_status
                 self._status["progress_note"] = (
                     status_txt if countdown is not None else (msg or status_txt)
                 )
+                self._recompute_active_progress_locked()
                 should_push_progress = True
                 if sym:
                     self._update_symbol_row_locked(
                         sym,
-                        status="Waiting" if reason_w == "rate_limit" else "Retrying",
+                        status="Waiting" if is_wait_phase else "Retrying",
                         last_message=status_txt,
                     )
             elif kind == "chunk_done":
+                self._clear_wait_state_locked()
                 sym = self._sym_from_event(event)
                 n = int(event.get("chunk") or self._current_chunk_num or 1)
                 tot = max(1, int(event.get("total_chunks") or self._current_chunk_total or 1))
@@ -2729,7 +3030,12 @@ class HistoricalDownloadService:
                 pct = float(event.get("pct") or ((n / tot) * 100.0))
                 j_idx = self._symbol_job_index
                 j_tot = max(1, self._symbol_job_total)
-                if j_tot > 1:
+                is_empty_chunk = bool(event.get("empty_response")) or (
+                    new_rows == 0 and raw_rows == 0
+                )
+                if is_empty_chunk and self._symbol_new_rows.get(sym, 0) == 0:
+                    self._chunk_pct = 0.0
+                elif j_tot > 1:
                     self._chunk_pct = min(99.0, max(1.0, ((j_idx + (pct / 100.0)) / j_tot) * 100.0))
                 else:
                     self._chunk_pct = min(100.0, max(1.0, pct))
@@ -2739,7 +3045,11 @@ class HistoricalDownloadService:
                         status="Running",
                         rows=f"+{self._symbol_new_rows.get(sym, new_rows):,}",
                         progress=f"{self._chunk_pct:.0f}%",
-                        last_message=f"Saved chunk {n:02d}/{tot:02d}",
+                        last_message=(
+                            f"Chunk {n:02d}/{tot:02d} returned 0 rows"
+                            if is_empty_chunk
+                            else f"Saved chunk {n:02d}/{tot:02d}"
+                        ),
                     )
                 self._recompute_active_progress_locked()
                 elapsed_s = max(0.001, time.monotonic() - self._run_started_monotonic)
@@ -2750,6 +3060,7 @@ class HistoricalDownloadService:
                 self._speed_text = f"{speed_val:.0f} rows/s"
                 self._status["perf_size"] = f"~{self._committed_rows * 64 / 1024:.1f} KB"
             elif kind == "chunk_aborted":
+                self._clear_wait_state_locked()
                 if self._cancel.is_set() or self._pause_requested:
                     sym = self._sym_from_event(event)
                     if sym:
@@ -2790,14 +3101,17 @@ class HistoricalDownloadService:
                         )
                 else:
                     self._simple_error = simple
+                    self._chunk_pct = 0.0
                     if sym:
                         self._failed_symbol_errors[sym] = formatted
                         if sym not in self._failed_symbols:
                             self._failed_symbols.append(sym)
+                        saved_rows = self._symbol_new_rows.get(sym, 0)
                         self._update_symbol_row_locked(
                             sym,
                             status="Failed",
-                            rows=f"+{self._symbol_new_rows.get(sym, 0):,}",
+                            rows=f"+{saved_rows:,}",
+                            progress="0%" if saved_rows == 0 else None,
                             last_message=simple,
                         )
                 if reason_a == "rate_limited":
@@ -2808,6 +3122,7 @@ class HistoricalDownloadService:
                 self._status["progress_note"] = formatted
                 self._recompute_active_progress_locked()
             elif kind == "symbol_done":
+                self._clear_wait_state_locked()
                 sym = str(event.get("symbol") or "").strip().upper()
                 already = bool(event.get("already_complete"))
                 if sym:
@@ -2825,7 +3140,11 @@ class HistoricalDownloadService:
                         status="Verified" if already else "Saved",
                         rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
                         progress="95%" if not already else "100%",
-                        last_message="Up to date" if already else "Awaiting DB verification…",
+                        last_message=(
+                            "Already up to date (boundaries covered)"
+                            if already
+                            else "Awaiting DB verification…"
+                        ),
                     )
                 earliest = str(event.get("earliest") or "")
                 latest = str(event.get("latest") or "")
@@ -2842,11 +3161,17 @@ class HistoricalDownloadService:
                     self._incomplete_symbols[sym] = dict(event)
                     self._completed_symbols.discard(sym)
                     rows_cnt = self._symbol_new_rows.get(sym, int(event.get("new_rows") or 0))
+                    if rows_cnt == 0:
+                        self._chunk_pct = 0.0
                     self._update_symbol_row_locked(
                         sym,
                         status="Partial",
                         rows=f"+{rows_cnt:,}" if rows_cnt > 0 else "0",
-                        progress=self._symbol_states.get(sym, {}).get("progress", "99%"),
+                        progress=(
+                            "0%"
+                            if rows_cnt == 0
+                            else self._symbol_states.get(sym, {}).get("progress", "0%")
+                        ),
                         last_message=(
                             raw_msg if raw_msg else f"Partial ({missing_cnt} slot(s) missing)"
                         ),
@@ -2859,6 +3184,7 @@ class HistoricalDownloadService:
                     self._status["local_coverage"] = cov_str
                 self._recompute_active_progress_locked()
             elif kind == "symbol_failed":
+                self._clear_wait_state_locked()
                 sym = str(event.get("symbol") or "").strip().upper()
                 reason_f = str(event.get("reason") or "fetch_failed")
                 raw_msg = str(event.get("message") or "Download failed")
@@ -2871,13 +3197,16 @@ class HistoricalDownloadService:
                     reason_f, raw_msg, symbol=sym, from_date=from_d, to_date=to_d
                 )
                 if sym:
+                    self._chunk_pct = 0.0
                     self._failed_symbol_errors[sym] = formatted
                     if sym not in self._failed_symbols:
                         self._failed_symbols.append(sym)
+                    saved_rows = self._symbol_new_rows.get(sym, 0)
                     self._update_symbol_row_locked(
                         sym,
                         status="Failed",
-                        rows=f"+{self._symbol_new_rows.get(sym, 0):,}",
+                        rows=f"+{saved_rows:,}",
+                        progress="0%" if saved_rows == 0 else None,
                         last_message=simple,
                     )
                 self._last_error = formatted
@@ -2886,6 +3215,7 @@ class HistoricalDownloadService:
                 self._status["progress_note"] = formatted
                 self._recompute_active_progress_locked()
             elif kind == "run_incomplete":
+                self._clear_wait_state_locked()
                 self._all_complete = False
                 if event.get("partial_broker_limit"):
                     self._partial_broker_limit = True
@@ -2955,12 +3285,14 @@ class HistoricalDownloadService:
                 self._status["last_error"] = formatted
                 self._status["progress_note"] = formatted
             elif kind == "run_paused":
+                self._clear_wait_state_locked()
                 self._phase_label = "PAUSING"
                 self._status["run_status"] = "PAUSING"
                 self._status["progress_note"] = str(
                     event.get("message") or "Pausing cleanly — saving chunk…"
                 )
             elif kind == "complete":
+                self._clear_wait_state_locked()
                 # Engine completion is NEVER proof — transition to VERIFYING below 100%
                 # until _verify_run() reads and verifies local SQLite candle coverage.
                 if (
@@ -3013,10 +3345,12 @@ class HistoricalDownloadService:
         if progress_cb is not None and emit_payload is not None:
             progress_cb(emit_payload)
 
-    def _on_engine_log(self, line: str) -> None:
+    def _on_engine_log(self, line: str, job_id: int | None = None) -> None:
         """Capture engine log/print lines and handle legacy text-only progress."""
         lowered = line.lower()
         with self._lock:
+            if job_id is not None and job_id != self._job_id:
+                return
             self._log.append(line)
             if self._busy:
                 self._mark_activity()
@@ -3110,7 +3444,10 @@ class HistoricalDownloadService:
             self._candle_symbols_cache = None
             self._coverage_key = None
 
-    def _finish(self, mode: str, note: str) -> None:
+    def _finish(self, mode: str, note: str, *, job_id: int | None = None) -> None:
+        with self._lock:
+            if job_id is not None and job_id != self._job_id:
+                return
         raw_upper = str(mode or "").strip().upper()
         if raw_upper in ("COMPLETE", "COMPLETED"):
             run_state = "COMPLETED"
@@ -3160,6 +3497,8 @@ class HistoricalDownloadService:
             "FAILED": "FAILED",
         }
         with self._lock:
+            if job_id is not None and job_id != self._job_id:
+                return
             self._busy = False
             self._starting = False
             self._pause_requested = False
@@ -3254,6 +3593,9 @@ class HistoricalDownloadService:
                     )
             elif run_state == "CANCELLED":
                 self._status["perf_eta"] = ""
+                self._continuity = None
+                self._continuity_approved_for = -1
+                self._run_from_date = None
                 for sym in self._run_symbols:
                     if self._symbol_states.get(sym, {}).get("status") == "Failed":
                         continue
@@ -3408,6 +3750,9 @@ class HistoricalDownloadService:
         # Lock-free immediate abort signal so blocked sockets/processes unwind in <5ms
         # even if another helper is finalizing DB verification.
         self._cancel.set()
+        rc = self._run_cancel
+        if rc is not None:
+            rc.set()
         ctrl = self._abort_ctrl
         if ctrl is not None:
             ctrl.abort()
@@ -3423,7 +3768,48 @@ class HistoricalDownloadService:
         progress_cb: Callable[[dict[str, Any]], None] | None = None
         with self._lock:
             if not self._busy or self._engine is None:
-                if self._run_state == "PAUSED" or self._has_resumable_checkpoint:
+                if self._starting:
+                    # Cooperative cancel during CHECKING LOCAL DATA before worker starts.
+                    self._start_cancelled_gen = self._start_gen
+                    self._starting = False
+                    self._continuity = None
+                    self._continuity_approved_for = -1
+                    self._run_from_date = None
+                    self._run_state = "IDLE"
+                    self._phase_label = "IDLE"
+                    self._cancel_acknowledged = True
+                    self._status["mode"] = "idle"
+                    self._status["run_state"] = "IDLE"
+                    self._status["phase_label"] = "IDLE"
+                    self._status["cancel_acknowledged"] = True
+                    self._status["progress_note"] = "Cancelled — no data downloaded."
+                    return {"ok": True, "cancel_acknowledged": True}
+                if self._run_state == "AWAITING_APPROVAL":
+                    self._continuity = None
+                    self._continuity_approved_for = -1
+                    self._run_from_date = None
+                    self._reset_idle_run_state_locked()
+                    self._cancel_acknowledged = True
+                    self._status["mode"] = "idle"
+                    self._status["run_state"] = "IDLE"
+                    self._status["phase_label"] = "IDLE"
+                    self._status["cancel_acknowledged"] = True
+                    self._status["progress_note"] = "Cancelled — continuity proposal discarded."
+                    progress_cb = self._progress
+                    emit_payload = {
+                        "kind": "progress",
+                        "run_state": "IDLE",
+                        "phase_label": "IDLE",
+                        "cancel_acknowledged": True,
+                        "overall_pct": 0.0,
+                        "chunk_pct": 0.0,
+                        "progress_note": self._status["progress_note"],
+                    }
+                    worker = None
+                elif self._run_state == "PAUSED" or self._has_resumable_checkpoint:
+                    self._continuity = None
+                    self._continuity_approved_for = -1
+                    self._run_from_date = None
                     self._run_state = "CANCELLED"
                     self._phase_label = "CANCELLED"
                     self._cancel_acknowledged = True
@@ -3433,48 +3819,50 @@ class HistoricalDownloadService:
                     self._status["phase_label"] = "CANCELLED"
                     self._status["progress_note"] = "Paused download cancelled."
                     return {"ok": True, "cancel_acknowledged": True}
-                return {"ok": False, "reason": "No download is running."}
-            self._pause_requested = False
-            self._engine._abort = True  # existing engine abort flag
-            self._cancel.set()
-            self._cancel_acknowledged = True
-            self._run_state = "CANCELLING"
-            self._phase_label = "CANCELLING"
-            self._mark_activity()
-            for sym, row in self._symbol_states.items():
-                if row.get("status") in ("Running", "Waiting", "Retrying", "Paused"):
-                    self._update_symbol_row_locked(sym, last_message="Cancelling…")
-            self._status["run_state"] = "CANCELLING"
-            self._status["phase_label"] = "CANCELLING"
-            self._status["run_status"] = "CANCELLING"
-            self._status["progress_note"] = (
-                "Cancellation acknowledged — stopping remaining requests"
-            )
-            progress_cb = self._progress
-            emit_payload = {
-                "kind": "progress",
-                "job_id": self._active_job_id,
-                "run_state": "CANCELLING",
-                "phase_label": "CANCELLING",
-                "cancel_acknowledged": True,
-                "overall_pct": self._overall_pct,
-                "chunk_pct": self._chunk_pct,
-                "symbol": str(self._status.get("run_symbol") or ""),
-                "progress_note": self._status["progress_note"],
-                "rate_limit_status": str(self._rate_limit_status or ""),
-                "requested_count": len(self._run_symbols),
-                "verified_count": len(self._completed_symbols),
-                "remaining_count": max(
-                    0,
-                    len(self._run_symbols)
-                    - len(self._completed_symbols)
-                    - len(self._failed_symbols),
-                ),
-                "failed_count": len(self._failed_symbols),
-                "downloaded_rows": self._downloaded_rows,
-                "saved_rows": self._committed_rows,
-            }
-            worker = self._thread
+                else:
+                    return {"ok": False, "reason": "No download is running."}
+            else:
+                self._pause_requested = False
+                self._engine._abort = True  # existing engine abort flag
+                self._cancel.set()
+                self._cancel_acknowledged = True
+                self._run_state = "CANCELLING"
+                self._phase_label = "CANCELLING"
+                self._mark_activity()
+                for sym, row in self._symbol_states.items():
+                    if row.get("status") in ("Running", "Waiting", "Retrying", "Paused"):
+                        self._update_symbol_row_locked(sym, last_message="Cancelling…")
+                self._status["run_state"] = "CANCELLING"
+                self._status["phase_label"] = "CANCELLING"
+                self._status["run_status"] = "CANCELLING"
+                self._status["progress_note"] = (
+                    "Cancellation acknowledged — stopping remaining requests"
+                )
+                progress_cb = self._progress
+                emit_payload = {
+                    "kind": "progress",
+                    "job_id": self._active_job_id,
+                    "run_state": "CANCELLING",
+                    "phase_label": "CANCELLING",
+                    "cancel_acknowledged": True,
+                    "overall_pct": self._overall_pct,
+                    "chunk_pct": self._chunk_pct,
+                    "symbol": str(self._status.get("run_symbol") or ""),
+                    "progress_note": self._status["progress_note"],
+                    "rate_limit_status": str(self._rate_limit_status or ""),
+                    "requested_count": len(self._run_symbols),
+                    "verified_count": len(self._completed_symbols),
+                    "remaining_count": max(
+                        0,
+                        len(self._run_symbols)
+                        - len(self._completed_symbols)
+                        - len(self._failed_symbols),
+                    ),
+                    "failed_count": len(self._failed_symbols),
+                    "downloaded_rows": self._downloaded_rows,
+                    "saved_rows": self._committed_rows,
+                }
+                worker = self._thread
         if progress_cb is not None and emit_payload is not None:
             progress_cb(emit_payload)
         if worker is not None and worker.is_alive():
@@ -3485,6 +3873,9 @@ class HistoricalDownloadService:
         """Stop active timers and cancel any running worker cleanly on app exit."""
         self._shutting_down = True
         self._cancel.set()
+        rc = self._run_cancel
+        if rc is not None:
+            rc.set()
         ctrl = self._abort_ctrl
         if ctrl is not None:
             ctrl.abort()
@@ -3563,7 +3954,7 @@ class HistoricalDownloadService:
             sym = wire.split(":", 2)[-1].strip().upper()
             if sym:
                 return self.start(
-                    symbols_override=[sym], preserve_completed=set(self._verified_present)
+                    symbols_override=[sym], preserve_completed=set(self._verified_complete)
                 )
             return {"ok": False, "reason": "Empty symbol"}
         if wire.startswith("dl:sync-watchlists:"):
@@ -3886,7 +4277,10 @@ class HistoricalDownloadService:
         # has >10 symbols (and exact slot verification wasn't explicitly requested),
         # read cached per-DB MIN/MAX/COUNT across ALL DBs in parallel (<15ms warm)
         # and derive missing segments from bounds rather than scanning millions of slots.
-        fast_bounds_only = len(selection) > 10 and not force_exact
+        # Normal refreshes/downloads/snapshots use fast boundary-only checks.
+        # Full internal candle-by-candle coverage runs ONLY when force_exact=True
+        # (e.g. explicit manual Verify Data button).
+        fast_bounds_only = not force_exact
         large_selection = len(selection) > _EXACT_SCAN_THRESHOLD
         sampled = False
         sample_paths = paths
@@ -3922,6 +4316,9 @@ class HistoricalDownloadService:
                             rs = None
                         elif w_min >= eff_lo_str and w_max <= eff_hi_str:
                             rs = (w_cnt, w_min, w_max)
+                        elif len(selection) <= 10:
+                            # Indexed range count (0 internal gap scanning).
+                            rs = self._range_stats(sym_p, path_p, effective_from, effective_to)
                         else:
                             rs = (w_cnt, max(w_min, eff_lo_str), min(w_max, eff_hi_str))
                         return rs, None
@@ -3965,17 +4362,43 @@ class HistoricalDownloadService:
         if fast_bounds_only:
             req_start_d = _as_date(requested_from)
             req_end_d = _as_date(requested_to)
+            now_ist_fast = engine_module.ist_now().replace(tzinfo=None)
+            absent_slot_count = 0
+            absent_day_count = 0
+            if len(selection) <= 10 and any(
+                (by_symbol.get(s) is None or by_symbol[s][0] <= 0) for s in selection
+            ):
+                # Pure in-memory calendar slot count for absent DBs (0 SQLite I/O).
+                d_cur = req_start_d
+                d_lim = min(req_end_d, now_ist_fast.date())
+                while d_cur <= d_lim:
+                    slots_d, _sp = candle_store.expected_closed_15m_slots_for_day(
+                        d_cur,
+                        start_dt=requested_from,
+                        end_dt=requested_to,
+                        now_ist=now_ist_fast,
+                    )
+                    if slots_d:
+                        absent_day_count += 1
+                        absent_slot_count += len(slots_d)
+                    d_cur += timedelta(days=1)
             for sym in selection:
                 whole = by_symbol.get(sym)
                 if whole is None or whole[0] <= 0:
                     missing_symbols.append(sym)
                     remaining_symbols.append(sym)
-                    remaining_td_total += req_days
-                    remaining_slots_total += req_days * bars_per_day
+                    if absent_slot_count > 0:
+                        remaining_td_total += absent_day_count
+                        remaining_slots_total += absent_slot_count
+                    else:
+                        remaining_td_total += req_days
+                        remaining_slots_total += req_days * bars_per_day
                     per_symbol_bounds[sym] = {
                         "available_from": "—",
                         "available_to": "—",
-                        "missing": f"{req_days}d",
+                        "missing": f"{absent_slot_count} bars"
+                        if absent_slot_count > 0
+                        else f"{req_days}d",
                         "row_status": "Pending",
                     }
                     continue

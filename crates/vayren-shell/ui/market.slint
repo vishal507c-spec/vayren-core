@@ -3096,6 +3096,26 @@ component DownloadDock inherits Rectangle {
                 padding-top: 6px;
                 padding-bottom: 6px;
                 spacing: 5px;
+                if root.run-state == "AWAITING_APPROVAL": Rectangle {
+                    border-radius: VayrenDesign.radius-sm;
+                    border-width: 1px;
+                    border-color: VayrenPalette.amber;
+                    background: VayrenPalette.bg2;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        padding-top: 5px;
+                        padding-bottom: 5px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: (root.status.progress-note != "" ? root.status.progress-note : "Previous data is missing.") + " Download the required period first?";
+                            color: VayrenPalette.text-bright;
+                            font-size: VayrenDesign.fs-label;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
                 if root.show-error-card: Rectangle {
                     border-radius: VayrenDesign.radius-sm;
                     border-width: 1px;
@@ -3119,7 +3139,7 @@ component DownloadDock inherits Rectangle {
                 HorizontalLayout {
                     spacing: 8px;
                     if !root.is-active && root.run-state != "PAUSED": DlActionButton {
-                        label: root.run-state == "AWAITING_APPROVAL" ? "Include Missing & Start" : "Start Download";
+                        label: root.run-state == "AWAITING_APPROVAL" ? "Download Missing First" : "Start Download";
                         primary: true;
                         enabled: root.can-start-primary;
                         btn-height: 28px;

@@ -46,7 +46,76 @@ REGULAR_CLOSE_BUFFER_HM: tuple[int, int] = (15, 40)
 
 OFFICIAL_CALENDAR_PAGE_URL = "https://www.nseindia.com/resources/exchange-communication-holidays"
 OFFICIAL_CALENDAR_API_URL = "https://www.nseindia.com/api/holiday-master?type=trading"
+OFFICIAL_CIRCULARS_API_URL = "https://www.nseindia.com/api/circulars?index=equities"
+OFFICIAL_CIRCULARS_PAGE_URL = (
+    "https://www.nseindia.com/companies-listing/circular-for-listed-companies-equity-market"
+)
 OFFICIAL_CIRCULARS_URL = "https://www.nseindia.com/static/circulars"
+
+_CALENDAR_CIRCULAR_DEPTS: frozenset[str] = frozenset({"CMTR", "MSD", "OPG", "SUR"})
+_CALENDAR_CIRCULAR_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("MUHURAT_TRADING", ("muhurat", "laxmi pujan")),
+    ("BUDGET_SESSION", ("union budget", "budget session", "budget day")),
+    (
+        "SPECIAL_WEEKEND_SESSION",
+        (
+            "disaster recovery",
+            "special live trading",
+            "live trading session on saturday",
+            "live trading session on sunday",
+        ),
+    ),
+    (
+        "REVISED_MARKET_TIMINGS",
+        (
+            "revised market timing",
+            "change in market timing",
+            "extended market timing",
+            "market timing",
+        ),
+    ),
+    (
+        "TRADING_INTERRUPTION",
+        (
+            "trading halt",
+            "market halt",
+            "connectivity outage",
+            "resumption of trading",
+            "circuit breaker",
+        ),
+    ),
+    (
+        "EMERGENCY_CLOSURE",
+        (
+            "emergency closure",
+            "unscheduled closure",
+            "market closed",
+            "cancellation of trading holiday",
+            "change in trading holiday",
+            "trading holiday",
+            "assembly election",
+            "parliamentary election",
+            "municipal election",
+        ),
+    ),
+)
+
+# Canonical alias groups preventing false REVISED_HOLIDAY_NAME conflicts when NSE's
+# live holiday-master uses spelling variants for the exact same holiday date.
+_HOLIDAY_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"maha shivaratri", "mahashivratri"}),
+    frozenset({"eid al-fitr", "id-ul-fitr (ramadan eid)", "id-ul-fitr", "ramadan eid"}),
+    frozenset({"eid al-adha", "bakri id", "id-uz-zuha"}),
+    frozenset({"ram navami", "shri ram navami"}),
+    frozenset({"mahavir jayanti", "shri mahavir jayanti"}),
+    frozenset(
+        {"ambedkar jayanti", "dr. baba saheb ambedkar jayanti", "dr. babasaheb ambedkar jayanti"}
+    ),
+    frozenset({"diwali balipratipada", "diwali-balipratipada"}),
+    frozenset({"guru nanak jayanti", "prakash gurpurb sri guru nanak dev", "gurunanak jayanti"}),
+    frozenset({"maharashtra municipal elections", "municipal corporation election - maharashtra"}),
+    frozenset({"maharashtra assembly election", "assembly election - maharashtra"}),
+)
 
 BUNDLED_CALENDAR_PATH = Path(__file__).resolve().parent / "nse_equity_calendar.json"
 DEFAULT_RUNTIME_CALENDAR_PATH = Path.home() / ".vayren" / "data" / "nse_equity_calendar.json"
@@ -140,6 +209,20 @@ class CalendarConflict:
     incoming_value: str
     source_url: str
     detected_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class PendingVerification:
+    """Official notice or Muhurat marker held pending manual/circular timing verification."""
+
+    ref: str
+    category: str
+    subject: str
+    cir_date: str
+    source_url: str
+    status: str
+    detected_at: str
+    date_iso: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +457,64 @@ def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _norm_holiday_text(name: str) -> str:
+    return " ".join(str(name or "").strip().casefold().replace("-", " ").split())
+
+
+def _holiday_names_equivalent(existing: str, incoming: str) -> bool:
+    """True if two holiday labels match or belong to the same known NSE alias group."""
+    a_raw = str(existing or "").strip().casefold()
+    b_raw = str(incoming or "").strip().casefold()
+    if a_raw == b_raw or _norm_holiday_text(a_raw) == _norm_holiday_text(b_raw):
+        return True
+    for grp in _HOLIDAY_ALIAS_GROUPS:
+        norm_grp = {_norm_holiday_text(item) for item in grp}
+        if _norm_holiday_text(a_raw) in norm_grp and _norm_holiday_text(b_raw) in norm_grp:
+            return True
+    return False
+
+
+def _is_special_holiday_marker(desc: str) -> bool:
+    """True for live NSE CM rows denoting a Muhurat special-session day (e.g. ``*``)."""
+    cleaned = str(desc or "").strip()
+    lowered = cleaned.casefold()
+    return cleaned.endswith("*") or "muhurat" in lowered or "laxmi pujan" in lowered
+
+
+def _classify_exchange_circular(row: Mapping[str, Any]) -> PendingVerification | None:
+    """Classify one official NSE circular row into a pending-verification record.
+
+    Never guesses dates or timings from a subject line alone; only flags relevant
+    CM/MSD/OPG/SUR calendar circulars for verification.
+    """
+    dept = str(row.get("fileDept") or "").strip().upper()
+    if dept not in _CALENDAR_CIRCULAR_DEPTS:
+        return None
+    ref = str(row.get("circDisplayNo") or row.get("circNumber") or "").strip()
+    subject = str(row.get("sub") or "").strip()
+    if not ref or not subject:
+        return None
+    lowered = subject.casefold()
+    category = ""
+    for cat, keywords in _CALENDAR_CIRCULAR_RULES:
+        if any(kw in lowered for kw in keywords):
+            category = cat
+            break
+    if not category:
+        return None
+    cir_date = str(row.get("cirDate") or row.get("cirDisplayDate") or "").strip()
+    src_url = str(row.get("circFilelink") or OFFICIAL_CIRCULARS_URL).strip()
+    return PendingVerification(
+        ref=ref,
+        category=category,
+        subject=subject,
+        cir_date=cir_date,
+        source_url=src_url,
+        status="PENDING_VERIFICATION",
+        detected_at="",
+    )
+
+
 def fetch_official_nse_holidays(timeout_s: float = 10.0) -> dict[str, Any]:
     """Fetch official NSE trading holidays JSON (CM segment) without broker APIs.
 
@@ -391,6 +532,49 @@ def fetch_official_nse_holidays(timeout_s: float = 10.0) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("Unexpected NSE holiday-master payload type")
     return data
+
+
+def fetch_official_nse_circulars(timeout_s: float = 10.0) -> dict[str, Any]:
+    """Fetch recent official NSE equity circulars JSON without broker APIs."""
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    warmup_req = urllib.request.Request(OFFICIAL_CALENDAR_PAGE_URL, headers=_BROWSER_HEADERS)
+    with opener.open(warmup_req, timeout=timeout_s) as resp:
+        resp.read(4096)
+    circ_headers = {**_BROWSER_HEADERS, "Referer": OFFICIAL_CIRCULARS_PAGE_URL}
+    api_req = urllib.request.Request(OFFICIAL_CIRCULARS_API_URL, headers=circ_headers)
+    with opener.open(api_req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected NSE circulars payload type")
+    return data
+
+
+def fetch_official_nse_bundle(
+    timeout_s: float = 10.0,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Fetch official NSE holidays + recent circulars using ONE shared cookie session."""
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    warmup_req = urllib.request.Request(OFFICIAL_CALENDAR_PAGE_URL, headers=_BROWSER_HEADERS)
+    with opener.open(warmup_req, timeout=timeout_s) as resp:
+        resp.read(4096)
+    hol_req = urllib.request.Request(OFFICIAL_CALENDAR_API_URL, headers=_BROWSER_HEADERS)
+    with opener.open(hol_req, timeout=timeout_s) as resp:
+        holidays_data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(holidays_data, dict):
+        raise ValueError("Unexpected NSE holiday-master payload type")
+    circulars_data: dict[str, Any] | None = None
+    try:
+        circ_headers = {**_BROWSER_HEADERS, "Referer": OFFICIAL_CIRCULARS_PAGE_URL}
+        circ_req = urllib.request.Request(OFFICIAL_CIRCULARS_API_URL, headers=circ_headers)
+        with opener.open(circ_req, timeout=timeout_s) as resp:
+            parsed_circ = json.loads(resp.read().decode("utf-8"))
+        if isinstance(parsed_circ, dict):
+            circulars_data = parsed_circ
+    except Exception as exc:
+        log.debug("[SmartCalendar] Circulars fetch skipped (holidays still valid): %s", exc)
+    return holidays_data, circulars_data
 
 
 def _extract_cm_holidays_from_nse_api(
@@ -448,6 +632,7 @@ class SmartNseCalendar:
         self._special_legacy_map: dict[str, tuple[dict[str, str], ...]] = {}
         self._review_days: dict[str, ReviewDayRecord] = {}
         self._conflicts: tuple[CalendarConflict, ...] = ()
+        self._pending_verifications: tuple[PendingVerification, ...] = ()
         self._last_update_error: str = ""
         self._recovered_from: str = ""
         self._year_cache: dict[tuple[int, int], CalendarYearSummary] = {}
@@ -552,6 +737,21 @@ class SmartNseCalendar:
                         detected_at=str(raw_c.get("detected_at") or ""),
                     )
                 )
+        pending: list[PendingVerification] = []
+        for raw_p in data.get("pending_verifications", []):
+            if isinstance(raw_p, dict):
+                pending.append(
+                    PendingVerification(
+                        ref=str(raw_p.get("ref") or ""),
+                        category=str(raw_p.get("category") or ""),
+                        subject=str(raw_p.get("subject") or ""),
+                        cir_date=str(raw_p.get("cir_date") or ""),
+                        source_url=str(raw_p.get("source_url") or ""),
+                        status=str(raw_p.get("status") or "PENDING_VERIFICATION"),
+                        detected_at=str(raw_p.get("detected_at") or ""),
+                        date_iso=str(raw_p.get("date_iso") or ""),
+                    )
+                )
         self._raw = copy.deepcopy(data)
         self._from_date = date.fromisoformat(str(data["from_date"])[:10])
         self._through_date = date.fromisoformat(str(data["through_date"])[:10])
@@ -561,8 +761,14 @@ class SmartNseCalendar:
         self._special_legacy_map = legacy_map
         self._review_days = review
         self._conflicts = tuple(conflicts)
+        self._pending_verifications = tuple(pending)
         self._version += 1
         self._year_cache.clear()
+        if self is _SINGLETON:
+            with contextlib.suppress(Exception):
+                from data import settings as _settings
+
+                _settings.refresh_nse_calendar_exports()
 
     @property
     def version(self) -> int:
@@ -603,6 +809,10 @@ class SmartNseCalendar:
     @property
     def conflicts(self) -> tuple[CalendarConflict, ...]:
         return self._conflicts
+
+    @property
+    def pending_verifications(self) -> tuple[PendingVerification, ...]:
+        return self._pending_verifications
 
     def holidays_set(self) -> frozenset[str]:
         """O(1) immutable set of confirmed NSE full-day holiday ISO dates."""
@@ -944,12 +1154,43 @@ class SmartNseCalendar:
         with self._lock:
             candidate = copy.deepcopy(self._raw)
             closed_map: dict[str, dict[str, Any]] = dict(candidate.get("closed_dates", {}))
+            special_map: dict[str, Any] = dict(candidate.get("special_sessions", {}))
             conflicts_list: list[dict[str, Any]] = list(candidate.get("conflicts", []))
+            pending_list: list[dict[str, Any]] = list(candidate.get("pending_verifications", []))
+            pending_refs = {
+                str(item.get("ref") or "") for item in pending_list if isinstance(item, dict)
+            }
             new_conflicts: list[CalendarConflict] = []
             added: list[str] = []
             revised: list[str] = []
             cancelled: list[str] = []
-            incoming_years = sorted({int(iso[:4]) for iso in incoming})
+            pending_added = False
+            # Filter out Muhurat/special-session asterisk markers so they never enter closed_dates.
+            full_closure_incoming: dict[str, str] = {}
+            for iso, desc in sorted(incoming.items()):
+                if iso in special_map:
+                    continue
+                if _is_special_holiday_marker(desc):
+                    p_ref = f"MUHURAT_MARKER:{iso}"
+                    if p_ref not in pending_refs:
+                        pending_list.append(
+                            {
+                                "ref": p_ref,
+                                "category": "MUHURAT_TRADING",
+                                "subject": desc,
+                                "cir_date": ref_now.date().isoformat(),
+                                "source_url": source_url,
+                                "status": "PENDING_MUHURAT_TIMINGS",
+                                "detected_at": checked_at,
+                                "date_iso": iso,
+                            }
+                        )
+                        pending_refs.add(p_ref)
+                        pending_added = True
+                    continue
+                full_closure_incoming[iso] = desc
+
+            incoming_years = sorted({int(iso[:4]) for iso in full_closure_incoming})
             added_years = [y for y in incoming_years if y > self._through_date.year]
 
             # Record parse-level duplicate conflicts without aborting valid rows.
@@ -965,7 +1206,7 @@ class SmartNseCalendar:
                 new_conflicts.append(c_obj)
 
             # 1) Detect added and revised holiday records.
-            for iso, desc in sorted(incoming.items()):
+            for iso, desc in sorted(full_closure_incoming.items()):
                 existing = closed_map.get(iso)
                 if existing is None:
                     closed_map[iso] = {
@@ -977,7 +1218,7 @@ class SmartNseCalendar:
                         "verified_at": ref_now.date().isoformat(),
                     }
                     added.append(iso)
-                elif str(existing.get("name") or "").strip().casefold() != desc.casefold():
+                elif not _holiday_names_equivalent(str(existing.get("name") or ""), desc):
                     if allow_revision:
                         updated = dict(existing)
                         updated["name"] = desc
@@ -1007,7 +1248,7 @@ class SmartNseCalendar:
                 for iso in sorted(closed_map):
                     if not iso.startswith(yr_prefix):
                         continue
-                    if iso not in incoming:
+                    if iso not in full_closure_incoming:
                         if allow_cancellation:
                             del closed_map[iso]
                             cancelled.append(iso)
@@ -1039,10 +1280,11 @@ class SmartNseCalendar:
                 if c_dict not in conflicts_list:
                     conflicts_list.append(c_dict)
             candidate["conflicts"] = conflicts_list
+            candidate["pending_verifications"] = pending_list
             candidate["schema_version"] = _SCHEMA_VERSION
             candidate["last_checked_date"] = ref_now.date().isoformat()
             candidate["last_verified_at"] = checked_at
-            applied = bool(added or revised or cancelled or added_years)
+            applied = bool(added or revised or cancelled or added_years or pending_added)
             if applied:
                 candidate["last_updated_at"] = checked_at
 
@@ -1085,6 +1327,165 @@ class SmartNseCalendar:
                 checked_at=checked_at,
             )
 
+    def ingest_official_circulars(
+        self,
+        raw_circulars_payload: Mapping[str, Any],
+        *,
+        now_ist: datetime | None = None,
+        persist: bool = True,
+    ) -> int:
+        """Scan official NSE equity circulars and queue relevant notices for verification.
+
+        Returns the count of newly recorded pending-verification entries.
+        Never guesses dates/timings or mutates verified holidays/special sessions.
+        """
+        rows = raw_circulars_payload.get("data")
+        if not isinstance(rows, list):
+            return 0
+        ref_now = (
+            now_ist.astimezone(IST) if (now_ist and now_ist.tzinfo) else (now_ist or _now_ist())
+        )
+        detected_at = ref_now.isoformat(timespec="seconds")
+        new_items: list[dict[str, Any]] = []
+        with self._lock:
+            candidate = copy.deepcopy(self._raw)
+            pending_list: list[dict[str, Any]] = list(candidate.get("pending_verifications", []))
+            known_refs = {
+                str(item.get("ref") or "") for item in pending_list if isinstance(item, dict)
+            }
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                item = _classify_exchange_circular(row)
+                if item is None or item.ref in known_refs:
+                    continue
+                known_refs.add(item.ref)
+                new_items.append(
+                    {
+                        "ref": item.ref,
+                        "category": item.category,
+                        "subject": item.subject,
+                        "cir_date": item.cir_date,
+                        "source_url": item.source_url,
+                        "status": item.status,
+                        "detected_at": detected_at,
+                        "date_iso": item.date_iso,
+                    }
+                )
+            if not new_items:
+                return 0
+            pending_list.extend(new_items)
+            candidate["pending_verifications"] = pending_list
+            ok, val_err = _validate_calendar_payload(candidate)
+            if not ok:
+                self._last_update_error = val_err
+                return 0
+            if persist:
+                try:
+                    _atomic_write_json(self._store_path, candidate)
+                except OSError as exc:
+                    self._last_update_error = f"Atomic circular write failed: {exc}"
+                    return 0
+            self._apply_in_memory(candidate)
+            return len(new_items)
+
+    def apply_verified_special_session(
+        self,
+        date_iso: str,
+        entry: Mapping[str, Any],
+        *,
+        now_ist: datetime | None = None,
+        persist: bool = True,
+    ) -> CalendarUpdateResult:
+        """Apply one officially verified special session (rejects guesses/roll-forwards)."""
+        ref_now = (
+            now_ist.astimezone(IST) if (now_ist and now_ist.tzinfo) else (now_ist or _now_ist())
+        )
+        checked_at = ref_now.isoformat(timespec="seconds")
+        parsed_day = _parse_iso_date(date_iso)
+        if parsed_day is None:
+            return CalendarUpdateResult(
+                ok=False, applied=False, error=f"Invalid date: {date_iso!r}", checked_at=checked_at
+            )
+        wins = entry.get("windows")
+        src_url = str(entry.get("source_url") or "").strip()
+        circ_ref = str(entry.get("circular_ref") or "").strip()
+        ver_at = str(entry.get("verified_at") or "").strip()
+        if (
+            not isinstance(wins, list)
+            or not wins
+            or not circ_ref
+            or not src_url.startswith(("https://", "http://"))
+            or _parse_iso_date(ver_at) is None
+        ):
+            return CalendarUpdateResult(
+                ok=False,
+                applied=False,
+                error=(
+                    "Missing official verification metadata "
+                    "(windows/circular_ref/source_url/verified_at)"
+                ),
+                source_url=src_url,
+                checked_at=checked_at,
+            )
+        for w in wins:
+            if not isinstance(w, Mapping):
+                return CalendarUpdateResult(
+                    ok=False, applied=False, error="Window must be a mapping", checked_at=checked_at
+                )
+            if str(w.get("date") or date_iso).strip() != date_iso:
+                return CalendarUpdateResult(
+                    ok=False,
+                    applied=False,
+                    error=(
+                        f"Window date mismatch for {date_iso} "
+                        "(prior-year roll-forward forbidden)"
+                    ),
+                    checked_at=checked_at,
+                )
+            ok_w, err_w = _validate_window_dict(date_iso, w)
+            if not ok_w:
+                return CalendarUpdateResult(
+                    ok=False, applied=False, error=err_w, source_url=src_url, checked_at=checked_at
+                )
+        with self._lock:
+            candidate = copy.deepcopy(self._raw)
+            special_map = dict(candidate.get("special_sessions", {}))
+            special_map[date_iso] = copy.deepcopy(dict(entry))
+            candidate["special_sessions"] = dict(sorted(special_map.items()))
+            # Remove any resolved Muhurat marker for this date from pending_verifications.
+            candidate["pending_verifications"] = [
+                p
+                for p in candidate.get("pending_verifications", [])
+                if not (isinstance(p, dict) and str(p.get("date_iso") or "") == date_iso)
+            ]
+            candidate["last_updated_at"] = checked_at
+            candidate["last_verified_at"] = checked_at
+            ok, val_err = _validate_calendar_payload(candidate)
+            if not ok:
+                return CalendarUpdateResult(
+                    ok=False,
+                    applied=False,
+                    error=val_err,
+                    source_url=src_url,
+                    checked_at=checked_at,
+                )
+            if persist:
+                try:
+                    _atomic_write_json(self._store_path, candidate)
+                except OSError as exc:
+                    return CalendarUpdateResult(
+                        ok=False,
+                        applied=False,
+                        error=f"Atomic special-session write failed: {exc}",
+                        source_url=src_url,
+                        checked_at=checked_at,
+                    )
+            self._apply_in_memory(candidate)
+            return CalendarUpdateResult(
+                ok=True, applied=True, source_url=src_url, checked_at=checked_at
+            )
+
     def needs_daily_check(self, now_ist: datetime | None = None) -> bool:
         """True when auto-update is enabled and today's IST check has not yet run."""
         if not bool(self._raw.get("auto_update_enabled", True)):
@@ -1097,10 +1498,11 @@ class SmartNseCalendar:
         *,
         force: bool = False,
         fetcher: Callable[[], Mapping[str, Any]] | None = None,
+        circulars_fetcher: Callable[[], Mapping[str, Any]] | None = None,
         now_ist: datetime | None = None,
         persist: bool = True,
     ) -> CalendarUpdateResult:
-        """Check official NSE calendar once per IST day (or when ``force=True``).
+        """Check official NSE calendar + circulars once per IST day (or when ``force=True``).
 
         Never raises on network/offline failures; preserves last verified calendar.
         """
@@ -1115,9 +1517,16 @@ class SmartNseCalendar:
                 source_url=OFFICIAL_CALENDAR_API_URL,
                 checked_at=checked_at,
             )
-        fetch_fn = fetcher if fetcher is not None else fetch_official_nse_holidays
+        circulars_payload: Mapping[str, Any] | None = None
         try:
-            payload = fetch_fn()
+            if fetcher is None and circulars_fetcher is None:
+                payload, circulars_payload = fetch_official_nse_bundle()
+            else:
+                fetch_fn = fetcher if fetcher is not None else fetch_official_nse_holidays
+                payload = fetch_fn()
+                if circulars_fetcher is not None:
+                    with contextlib.suppress(Exception):
+                        circulars_payload = circulars_fetcher()
         except Exception as exc:
             err = f"Official NSE calendar check failed (using local verified calendar): {exc}"
             log.debug("[SmartCalendar] %s", err)
@@ -1130,12 +1539,15 @@ class SmartNseCalendar:
                 source_url=OFFICIAL_CALENDAR_API_URL,
                 checked_at=checked_at,
             )
-        return self.apply_official_api_payload(
+        result = self.apply_official_api_payload(
             payload,
             source_url=OFFICIAL_CALENDAR_API_URL,
             now_ist=ref_now,
             persist=persist,
         )
+        if result.ok and circulars_payload is not None:
+            self.ingest_official_circulars(circulars_payload, now_ist=ref_now, persist=persist)
+        return result
 
     def maybe_check_for_update_async(
         self,
@@ -1185,6 +1597,7 @@ __all__ = [
     "IST",
     "OFFICIAL_CALENDAR_API_URL",
     "OFFICIAL_CALENDAR_PAGE_URL",
+    "OFFICIAL_CIRCULARS_API_URL",
     "STATUS_HOLIDAY",
     "STATUS_INTERRUPTED",
     "STATUS_REGULAR_TRADING",
@@ -1196,9 +1609,12 @@ __all__ = [
     "CalendarUpdateResult",
     "CalendarYearSummary",
     "HolidayRecord",
+    "PendingVerification",
     "ReviewDayRecord",
     "SmartNseCalendar",
     "SpecialSessionRecord",
+    "fetch_official_nse_bundle",
+    "fetch_official_nse_circulars",
     "fetch_official_nse_holidays",
     "get_smart_nse_calendar",
     "to_ist_date",

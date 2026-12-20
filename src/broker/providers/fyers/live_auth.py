@@ -100,12 +100,27 @@ class AuthError(RuntimeError):
         http_status: int | None = None,
         venue_code: Any = None,
         raw_error: str = "",
+        *,
+        retry_after_s: float | None = None,
+        retry_after_source: str = "",
+        raw_retry_after_s: float | None = None,
+        error_source: str = "broker",
+        error_category: str = "",
+        cooldown_until: float | None = None,
+        request_dispatched: bool = True,
     ) -> None:
         super().__init__(redact_secret_text(message))
         self.code = code
         self.http_status = http_status
         self.venue_code = venue_code
         self.raw_error = redact_secret_text(raw_error) if raw_error else ""
+        self.retry_after_s = retry_after_s
+        self.retry_after_source = retry_after_source
+        self.raw_retry_after_s = raw_retry_after_s
+        self.error_source = error_source
+        self.error_category = error_category
+        self.cooldown_until = cooldown_until
+        self.request_dispatched = request_dispatched
 
 
 def default_redirect_url(port: int = DEFAULT_CALLBACK_PORT) -> str:
@@ -232,16 +247,29 @@ class _UrllibTransport:
             if exc.code == 401:
                 return {"s": "error", "code": -8, "message": "unauthorized"}
             if exc.code == 429:
-                from broker.error_taxonomy import parse_retry_after
+                from broker.error_taxonomy import parse_retry_after_info
 
                 headers: dict[str, Any] = {}
                 with contextlib.suppress(Exception):
                     headers = dict(exc.headers.items()) if exc.headers else {}
-                delay = parse_retry_after(headers, default_s=5.0, min_s=5.0)
+                delay, ra_source, ra_raw = parse_retry_after_info(
+                    headers, default_s=5.0, min_s=5.0
+                )
+                detail = (
+                    f"Retry-After={delay:.0f}s ({ra_source})"
+                    if ra_raw is not None
+                    else f"no valid Retry-After; fallback={delay:.0f}s"
+                )
                 raise AuthError(
-                    f"rate limited by venue (HTTP 429, retry in {delay:.0f}s)",
+                    f"rate limited by venue (HTTP 429, {detail})",
                     code="RATE_LIMITED",
                     http_status=429,
+                    retry_after_s=delay,
+                    retry_after_source=ra_source,
+                    raw_retry_after_s=ra_raw,
+                    error_source="broker",
+                    error_category="rate_limit",
+                    request_dispatched=True,
                 ) from None
             # FYERS POST /api/v3/token returns HTTP 308 with the auth_code
             # inside the response body's ``Url`` field — not a real redirect.

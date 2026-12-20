@@ -62,9 +62,17 @@ STALE_AFTER_DAYS = 4
 FETCH_TIMEOUT_SECONDS = 30
 
 _TICK_INDEX = 4
+_ISIN_INDEX = 5
 _TICKER_INDEX = 9
 _LAST_UPDATE_INDEX = 7
 _MIN_FIELDS = 10
+_MIN_HISTORY_PLAUSIBLE_ROWS = 1000
+
+#: Official NSE cash-equity series eligible for historical downloads.
+#: Covers mainboard (EQ), trade-to-trade (BE, BZ), and SME (SM, ST) without
+#: mixing bonds (N0..), G-secs (SG/GS/TB), indices, or ETFs.
+SUPPORTED_HISTORY_SERIES: tuple[str, ...] = ("EQ", "BE", "BZ", "SM", "ST")
+_SERIES_PRIORITY: dict[str, int] = {s: idx for idx, s in enumerate(SUPPORTED_HISTORY_SERIES)}
 
 
 @dataclass(frozen=True)
@@ -161,6 +169,143 @@ def parse_symbol_master(text: str) -> tuple[dict[str, MasterInstrument], int, tu
             continue
         instruments[sym] = eq_rows[0]
     return instruments, rejected, tuple(sorted(conflicts))
+
+
+def parse_history_instruments(
+    text: str,
+    *,
+    allowed_series: tuple[str, ...] = SUPPORTED_HISTORY_SERIES,
+    min_rows: int = _MIN_HISTORY_PLAUSIBLE_ROWS,
+) -> tuple[dict[str, list[dict[str, Any]]], int, tuple[str, ...]]:
+    """Parse FYERS ``NSE_CM.csv`` into bare-symbol → verified cash-equity rows.
+
+    Preserves exact ``venue_symbol``, ``series``, ``isin``, ``fytoken``, and
+    ``last_update`` for every row in ``allowed_series``. Never discards ``-BE``,
+    ``-BZ``, ``-SM``, or ``-ST`` equities. Bare symbols whose rows carry
+    conflicting non-empty ISINs (or missing ISIN across multiple series) are
+    recorded in ``conflicts`` rather than resolved blindly.
+    """
+    import zlib
+
+    allowed = {s.strip().upper() for s in allowed_series if s.strip()}
+    by_symbol: dict[str, list[dict[str, Any]]] = {}
+    seen_tickers: set[str] = set()
+    rejected = 0
+    for cols in csv.reader(io.StringIO(text)):
+        if len(cols) < _MIN_FIELDS:
+            rejected += 1
+            continue
+        venue_sym = str(cols[_TICKER_INDEX]).strip().upper()
+        if not venue_sym.startswith("NSE:") or "-" not in venue_sym:
+            continue
+        bare, series = venue_sym[4:].rsplit("-", 1)
+        bare = bare.strip()
+        series = series.strip().upper()
+        if not bare or series not in allowed or venue_sym in seen_tickers:
+            continue
+        seen_tickers.add(venue_sym)
+        fytoken = str(cols[0]).strip()
+        try:
+            token = int(fytoken) if fytoken else zlib.crc32(venue_sym.encode("utf-8"))
+        except ValueError:
+            token = zlib.crc32(venue_sym.encode("utf-8"))
+        isin = str(cols[_ISIN_INDEX]).strip().upper() if len(cols) > _ISIN_INDEX else ""
+        if isin in ("NONE", "NULL", "N/A", "-"):
+            isin = ""
+        raw_last_update = (
+            str(cols[_LAST_UPDATE_INDEX]).strip() if len(cols) > _LAST_UPDATE_INDEX else ""
+        )
+        if raw_last_update == "None":
+            raw_last_update = ""
+        by_symbol.setdefault(bare, []).append(
+            {
+                "tradingsymbol": bare,
+                "exchange": "NSE",
+                "segment": "NSE",
+                "series": series,
+                "instrument_type": series,
+                "instrument_token": token,
+                "venue_symbol": venue_sym,
+                "fytoken": fytoken,
+                "isin": isin,
+                "last_update": raw_last_update,
+                "broker": "fyers",
+            }
+        )
+    if min_rows > 0 and len(by_symbol) < min_rows:
+        raise ValueError(f"only {len(by_symbol)} NSE instruments parsed; refusing a partial master")
+    conflicts: list[str] = []
+    for sym, rows in by_symbol.items():
+        if len(rows) <= 1:
+            continue
+        isins = {str(r.get("isin") or "").strip().upper() for r in rows}
+        non_empty = {i for i in isins if i}
+        if len(non_empty) > 1 or not non_empty:
+            conflicts.append(sym)
+    return by_symbol, rejected, tuple(sorted(conflicts))
+
+
+def select_verified_history_instrument(
+    candidates: list[dict[str, Any]],
+    *,
+    expected_isin: str = "",
+    exact_venue_symbol: str = "",
+    allowed_series: tuple[str, ...] = SUPPORTED_HISTORY_SERIES,
+) -> tuple[dict[str, Any] | None, str]:
+    """Select one unambiguous verified instrument record from master candidates.
+
+    Returns ``(record_or_None, reason)``. Never mixes securities with different
+    ISINs or exchanges and never guesses between ambiguous candidates.
+    """
+    if not candidates:
+        return None, "not_found"
+    allowed = {s.strip().upper() for s in allowed_series if s.strip()}
+    wanted_isin = str(expected_isin or "").strip().upper()
+    wanted_venue = str(exact_venue_symbol or "").strip().upper()
+
+    pool = [
+        dict(r)
+        for r in candidates
+        if str(r.get("exchange") or "NSE").strip().upper() == "NSE"
+        and str(r.get("series") or r.get("instrument_type") or "").strip().upper() in allowed
+    ]
+    if not pool:
+        return None, "series_not_eligible"
+    if wanted_isin:
+        isin_matched = [r for r in pool if str(r.get("isin") or "").strip().upper() == wanted_isin]
+        if not isin_matched:
+            return None, "isin_mismatch"
+        pool = isin_matched
+    if wanted_venue:
+        exact = [
+            r for r in pool if str(r.get("venue_symbol") or "").strip().upper() == wanted_venue
+        ]
+        if len(exact) == 1:
+            return exact[0], "exact_venue"
+        if not exact:
+            return None, "venue_not_found"
+        pool = exact
+    if len(pool) == 1:
+        return pool[0], "unique_match"
+
+    # Multiple eligible series rows: require identical non-empty verified ISIN.
+    non_empty_isins = {str(r.get("isin") or "").strip().upper() for r in pool if r.get("isin")}
+    has_missing_isin = any(not str(r.get("isin") or "").strip() for r in pool)
+    if len(non_empty_isins) > 1:
+        return None, "ambiguous_isin_conflict"
+    if not non_empty_isins or has_missing_isin:
+        return None, "ambiguous_missing_isin"
+
+    ordered = sorted(
+        pool,
+        key=lambda r: (
+            _SERIES_PRIORITY.get(str(r.get("series") or "").upper(), 99),
+            str(r.get("venue_symbol") or ""),
+        ),
+    )
+    chosen = dict(ordered[0])
+    chosen["alternate_series"] = [str(r.get("venue_symbol") or "") for r in ordered[1:]]
+    return chosen, "verified_same_isin"
 
 
 def _sha256(payload: Any) -> str:
@@ -359,9 +504,12 @@ __all__ = [
     "MasterInstrument",
     "SOURCE_FYERS",
     "STALE_AFTER_DAYS",
+    "SUPPORTED_HISTORY_SERIES",
     "cache_is_stale",
     "fetch_symbol_master",
     "load_tick_master",
+    "parse_history_instruments",
     "parse_symbol_master",
     "refresh_symbol_master",
+    "select_verified_history_instrument",
 ]

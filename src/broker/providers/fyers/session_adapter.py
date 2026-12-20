@@ -9,9 +9,7 @@ order execution: ``place_order``, ``cancel_order``, ``modify_order``,
 from __future__ import annotations
 
 import contextlib
-import csv
 import importlib
-import io
 import json
 import logging
 import os
@@ -32,6 +30,7 @@ from broker.capabilities import CapabilitySet, Caps, Domain, capability_set
 from broker.common.api_governance import (
     PRIORITY_COLLECTOR,
     PRIORITY_ESSENTIAL,
+    PRIORITY_MANUAL_DOWNLOAD,
     APIGovernor,
     BrokerGateway,
     CallClass,
@@ -48,6 +47,12 @@ from broker.providers.fyers.live_auth import (
     redact_secret_text,
 )
 from broker.providers.fyers.socket_close import bounded_close_sdk_socket
+from broker.providers.fyers.symbol_master import (
+    STALE_AFTER_DAYS,
+    SUPPORTED_HISTORY_SERIES,
+    parse_history_instruments,
+    select_verified_history_instrument,
+)
 from broker.vocab import BrokerError, Environment, ErrorCode
 
 logger = logging.getLogger(__name__)
@@ -1797,7 +1802,9 @@ class FyersSessionAdapter:
     ) -> HistoryRangeCapability:
         """Dynamically determine FYERS supported historical dates for ``interval``."""
         return probe_history_capability(
-            self.fetch_candles,
+            lambda sym, iv, start, end: self.fetch_candles(
+                sym, iv, start, end, priority=PRIORITY_MANUAL_DOWNLOAD
+            ),
             broker_id="fyers",
             interval=interval,
             requested_from=requested_from,
@@ -1807,75 +1814,177 @@ class FyersSessionAdapter:
         )
 
     _NSE_CM_MASTER_URL = "https://public.fyers.in/sym_details/NSE_CM.csv"
+    _NSE_MASTER_REFRESH_COOLDOWN_S = 60.0
 
-    def nse_instruments(self) -> list[dict[str, Any]]:
-        """NSE cash-equity symbol master from FYERS public symbol master CSV."""
-        cached = getattr(self, "_nse_instruments_cache", None)
-        if cached is not None:
-            return list(cached)
+    def _load_nse_master(
+        self, *, force_refresh: bool = False
+    ) -> tuple[dict[str, list[dict[str, Any]]], tuple[str, ...]]:
+        """Load and cache the full official FYERS NSE_CM cash-equity master once."""
+        now_mono = time.monotonic()
+        cached_map = getattr(self, "_nse_master_by_symbol", None)
+        cached_conflicts = getattr(self, "_nse_master_conflicts", ())
+        cached_date = str(getattr(self, "_nse_master_date", "") or "")
+        fetched_mono = float(getattr(self, "_nse_master_fetched_mono", 0.0) or 0.0)
+        is_stale = False
+        if cached_date:
+            try:
+                stamp = date.fromisoformat(cached_date)
+                is_stale = (date.today() - stamp).days > STALE_AFTER_DAYS
+            except ValueError:
+                is_stale = True
+        should_refresh = cached_map is None or (
+            (force_refresh or is_stale)
+            and (
+                fetched_mono <= 0.0
+                or (now_mono - fetched_mono) >= self._NSE_MASTER_REFRESH_COOLDOWN_S
+            )
+        )
+        if not should_refresh and cached_map is not None:
+            return cached_map, cached_conflicts
         if not isinstance(getattr(self, "_http", None), _UrllibTransport):
-            return []
+            return cached_map or {}, cached_conflicts
+        from broker.interfaces.historical import current_abort_controller, is_current_aborted
+
+        if is_current_aborted():
+            raise InterruptedError("FYERS symbol master load cancelled")
+        ctrl = current_abort_controller()
+        resp_ref: list[Any] = []
+        close_tok = -1
+        if ctrl is not None:
+
+            def _abort_master() -> None:
+                for item in list(resp_ref):
+                    with contextlib.suppress(Exception):
+                        item.close()
+
+            close_tok = ctrl.register_closer(_abort_master)
         try:
             with urllib.request.urlopen(self._NSE_CM_MASTER_URL, timeout=15) as resp:
+                resp_ref.append(resp)
+                if is_current_aborted():
+                    raise InterruptedError("FYERS symbol master load cancelled")
                 raw_text = resp.read().decode("utf-8", errors="ignore")
-        except Exception as exc:
-            logger.warning("FYERS NSE_CM symbol master fetch failed: %s", exc)
-            return []
-        rows: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for cols in csv.reader(io.StringIO(raw_text)):
-            if len(cols) < 10:
-                continue
-            venue_sym = cols[9].strip().upper()
-            if not (venue_sym.startswith("NSE:") and venue_sym.endswith("-EQ")):
-                continue
-            sym = venue_sym[4:-3].strip()
-            if not sym or sym in seen:
-                continue
-            seen.add(sym)
-            fytoken = cols[0].strip()
-            try:
-                token = int(fytoken) if fytoken else zlib.crc32(venue_sym.encode("utf-8"))
-            except ValueError:
-                token = zlib.crc32(venue_sym.encode("utf-8"))
-            rows.append(
-                {
-                    "tradingsymbol": sym,
-                    "exchange": "NSE",
-                    "segment": "NSE",
-                    "instrument_type": "EQ",
-                    "instrument_token": token,
-                    "venue_symbol": venue_sym,
-                    "fytoken": fytoken,
-                    "broker": "fyers",
-                }
+            by_symbol, _rejected, conflicts = parse_history_instruments(
+                raw_text, allowed_series=SUPPORTED_HISTORY_SERIES
             )
-        self._nse_instruments_cache = rows
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if is_current_aborted():
+                raise InterruptedError("FYERS symbol master load cancelled") from exc
+            logger.warning("FYERS NSE_CM symbol master fetch/parse failed: %s", exc)
+            return cached_map or {}, cached_conflicts
+        finally:
+            if ctrl is not None:
+                ctrl.unregister_closer(close_tok)
+        dates = sorted(
+            {
+                str(r.get("last_update") or "")
+                for rows in by_symbol.values()
+                for r in rows
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(r.get("last_update") or ""))
+            }
+        )
+        self._nse_master_by_symbol = by_symbol
+        self._nse_master_conflicts = conflicts
+        self._nse_master_date = dates[-1] if dates else ""
+        self._nse_master_fetched_mono = now_mono
+        self._nse_instruments_cache = None
+        return by_symbol, conflicts
+
+    def refresh_nse_instruments(self) -> int:
+        """Force-refresh the official bulk FYERS NSE_CM master (cooldown-guarded)."""
+        by_symbol, _conflicts = self._load_nse_master(force_refresh=True)
+        return len(by_symbol)
+
+    def nse_instruments(
+        self,
+        *,
+        include_series: tuple[str, ...] = ("EQ",),
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """NSE cash-equity symbol master from FYERS public symbol master CSV.
+
+        Defaults to ``include_series=("EQ",)`` so live/legacy callers remain
+        unchanged while historical callers request ``SUPPORTED_HISTORY_SERIES``.
+        """
+        if include_series == ("EQ",) and not force_refresh:
+            cached = getattr(self, "_nse_instruments_cache", None)
+            if cached is not None:
+                return list(cached)
+        by_symbol, _conflicts = self._load_nse_master(force_refresh=force_refresh)
+        rows: list[dict[str, Any]] = []
+        for sym in sorted(by_symbol):
+            chosen, _reason = select_verified_history_instrument(
+                by_symbol[sym], allowed_series=include_series
+            )
+            if chosen is not None:
+                rows.append(chosen)
+        if include_series == ("EQ",):
+            self._nse_instruments_cache = rows
         return list(rows)
 
-    def resolve_nse_symbols(self, symbols: Iterable[str]) -> list[dict[str, Any]]:
-        """Resolve specific NSE equity symbols via FYERS master and session quotes."""
-        wanted: list[str] = []
+    def resolve_nse_symbols(
+        self,
+        symbols: Iterable[str],
+        *,
+        include_series: tuple[str, ...] = SUPPORTED_HISTORY_SERIES,
+        force_refresh: bool = False,
+        expected_isins: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Resolve specific NSE equity symbols via official FYERS master + ISIN verification."""
+        wanted: list[tuple[str, str]] = []
+        seen_bare: set[str] = set()
         for raw in symbols:
-            clean = str(raw or "").strip().upper()
-            if clean.startswith("NSE:"):
-                clean = clean[4:]
-            if clean.endswith("-EQ"):
-                clean = clean[:-3]
-            if clean and clean not in wanted:
-                wanted.append(clean)
+            text = str(raw or "").strip().upper()
+            if not text:
+                continue
+            exact_venue = ""
+            bare = text
+            if bare.startswith("NSE:"):
+                bare = bare[4:]
+            if "-" in bare:
+                base, suf = bare.rsplit("-", 1)
+                if suf in SUPPORTED_HISTORY_SERIES:
+                    exact_venue = f"NSE:{base.strip()}-{suf}"
+                    bare = base.strip()
+            if bare and bare not in seen_bare:
+                seen_bare.add(bare)
+                wanted.append((bare, exact_venue))
         if not wanted:
             return []
-        master = self.nse_instruments()
-        by_sym = {str(r["tradingsymbol"]).upper(): r for r in master}
+
+        by_symbol, conflicts = self._load_nse_master(force_refresh=force_refresh)
+        conflict_set = set(conflicts)
+        isin_map = {
+            str(k).strip().upper(): str(v).strip().upper()
+            for k, v in (expected_isins or {}).items()
+        }
         out: list[dict[str, Any]] = []
         missing: list[str] = []
-        for sym in wanted:
-            row = by_sym.get(sym)
-            if row is not None:
-                out.append(dict(row))
+        for bare, exact_venue in wanted:
+            candidates = by_symbol.get(bare, [])
+            if candidates:
+                chosen, reason = select_verified_history_instrument(
+                    candidates,
+                    expected_isin=isin_map.get(bare, ""),
+                    exact_venue_symbol=exact_venue,
+                    allowed_series=include_series,
+                )
+                if chosen is not None:
+                    out.append(chosen)
+                else:
+                    logger.warning(
+                        "FYERS symbol resolution refused sym=%s reason=%s candidates=%s",
+                        bare,
+                        reason,
+                        [str(r.get("venue_symbol") or "") for r in candidates],
+                    )
+            elif bare in conflict_set:
+                logger.warning("FYERS symbol resolution refused ambiguous sym=%s", bare)
             else:
-                missing.append(sym)
+                missing.append(bare)
+
         if missing and hasattr(self, "quotes"):
             for i in range(0, len(missing), 50):
                 batch = missing[i : i + 50]
@@ -1884,7 +1993,7 @@ class FyersSessionAdapter:
                 except AuthError:
                     raise
                 except Exception as exc:
-                    if not master:
+                    if not by_symbol:
                         logger.debug("FYERS quote symbol resolution skipped: %s", exc)
                     quoted = {}
                 for sym in batch:
@@ -1903,9 +2012,11 @@ class FyersSessionAdapter:
                             "exchange": "NSE",
                             "segment": "NSE",
                             "instrument_type": "EQ",
+                            "series": "EQ",
                             "instrument_token": token,
                             "venue_symbol": venue_sym,
                             "fytoken": fytoken,
+                            "isin": str(info.get("isin") or "").strip().upper(),
                             "broker": "fyers",
                         }
                     )

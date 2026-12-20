@@ -7,8 +7,10 @@ failed for orders — reconcile first). Secrets are redacted from all reasons.
 
 from __future__ import annotations
 
+import email.utils
 import random
 import re
+import time
 from typing import Any
 
 _TOKEN_LIKE = re.compile(
@@ -70,6 +72,65 @@ def classify_http_error(status: int, message: str = "") -> tuple[str, str]:
     return "UNKNOWN", redact(msg or f"HTTP {status}")
 
 
+def parse_retry_after_info(
+    headers: Any,
+    default_s: float = 5.0,
+    min_s: float = 5.0,
+    max_s: float = 300.0,
+    *,
+    now_ts: float | None = None,
+) -> tuple[float, str, float | None]:
+    """Parse ``Retry-After`` (seconds or HTTP-date) and report its provenance.
+
+    Returns ``(delay_s, source, raw_broker_s)`` where ``source`` is one of:
+    ``"header_seconds"``, ``"header_http_date"``, ``"header_invalid"``, or
+    ``"default_fallback"``. ``raw_broker_s`` is ``None`` when no valid broker
+    header value was supplied. Always enforces a positive floor (``min_s``).
+    """
+    floor = max(1.0, float(min_s))
+    raw_value = ""
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "retry-after":
+                raw_value = str(v if v is not None else "").strip()
+                break
+
+    if not raw_value:
+        base = round(max(floor, min(float(default_s), float(max_s))), 2)
+        return base, "default_fallback", None
+
+    parsed_s: float | None = None
+    source = "header_invalid"
+    try:
+        numeric = float(raw_value)
+        if numeric == numeric and abs(numeric) != float("inf"):
+            parsed_s = max(0.0, numeric)
+            source = "header_seconds"
+    except (TypeError, ValueError):
+        parsed_s = None
+
+    if parsed_s is None:
+        try:
+            dt = email.utils.parsedate_to_datetime(raw_value)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    from datetime import UTC
+
+                    dt = dt.replace(tzinfo=UTC)
+                ref = time.time() if now_ts is None else float(now_ts)
+                parsed_s = max(0.0, dt.timestamp() - ref)
+                source = "header_http_date"
+        except (TypeError, ValueError, OverflowError):
+            parsed_s = None
+
+    if parsed_s is None:
+        base = round(max(floor, min(float(default_s), float(max_s))), 2)
+        return base, "header_invalid", None
+
+    clamped = min(max(floor, parsed_s), float(max_s))
+    return round(clamped, 2), source, round(parsed_s, 2)
+
+
 def parse_retry_after(
     headers: Any,
     default_s: float = 5.0,
@@ -78,27 +139,19 @@ def parse_retry_after(
     attempt: int = 0,
     add_jitter: bool = False,
 ) -> float:
-    """Parse Retry-After (seconds) with a bounded positive floor; never zero or negative.
+    """Parse Retry-After (seconds or HTTP-date) with a bounded positive floor.
 
     Guarantees a safe positive floor (min_s, default 5.0s) so 'Retry-After: 0' or
     missing headers cannot trigger immediate retries. Applies bounded exponential
     backoff across attempts and optional jitter.
     """
-    delay = None
-    try:
-        if isinstance(headers, dict):
-            raw = headers.get("Retry-After", headers.get("retry-after", ""))
-            if str(raw).strip():
-                delay = float(str(raw).strip())
-    except (TypeError, ValueError):
-        delay = None
-
+    base, _source, _raw = parse_retry_after_info(
+        headers,
+        default_s=default_s,
+        min_s=min_s,
+        max_s=max_s,
+    )
     floor = max(1.0, float(min_s))
-    if delay is None or delay < floor:
-        base = max(floor, float(default_s))
-    else:
-        base = min(delay, float(max_s))
-
     if attempt > 0:
         base = min(base * (2.0 ** min(attempt, 6)), float(max_s))
 
@@ -192,5 +245,6 @@ __all__ = [
     "classify_exception",
     "classify_http_error",
     "parse_retry_after",
+    "parse_retry_after_info",
     "redact",
 ]

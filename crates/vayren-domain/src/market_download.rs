@@ -768,7 +768,7 @@ impl DownloadState {
                 if self.is_awaiting_approval() {
                     self.status.mode = "pending".to_string();
                     self.status.progress_note =
-                        "Including the missing period and starting Download...".to_string();
+                        "Downloading missing period first…".to_string();
                     return Some("dl:include-missing".to_string());
                 }
                 let empty_source = self.symbols.is_empty()
@@ -922,6 +922,12 @@ impl DownloadState {
             }
             DownloadAction::Cancel => {
                 if self.is_awaiting_approval() {
+                    self.busy = false;
+                    self.cancel_pending = false;
+                    self.cancel_timed_out = false;
+                    self.cancel_requested_at = None;
+                    self.status.run_state = "IDLE".to_string();
+                    self.status.phase_label = "IDLE".to_string();
                     self.status.progress_note = "Discarding the continuity proposal…".to_string();
                     return Some("dl:discard-continuity".to_string());
                 }
@@ -1952,6 +1958,7 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
         if cancelling_in_flight
             && !parsed_ack
             && matches!(parsed_run.as_str(), "RUNNING" | "PAUSING")
+            && state.busy
         {
             s.run_state = parsed_run;
             s.progress_note = "Cancelling download…".to_string();
@@ -2025,7 +2032,10 @@ pub fn apply_download_snapshot(state: &mut DownloadState, value: &serde_json::Va
         s.exclusion_notice = dl_str(st, "exclusion_notice");
     } else {
         let parsed_run = normalize_run_state(state.busy, &state.status.mode, &top_run_state);
-        if cancelling_in_flight && matches!(parsed_run.as_str(), "RUNNING" | "PAUSING") {
+        if cancelling_in_flight
+            && matches!(parsed_run.as_str(), "RUNNING" | "PAUSING")
+            && state.busy
+        {
             state.status.run_state = parsed_run;
             state.status.progress_note = "Cancelling download…".to_string();
         } else {
@@ -2376,6 +2386,10 @@ mod tests {
             st.apply(DownloadAction::Cancel).as_deref(),
             Some("dl:discard-continuity")
         );
+        assert_eq!(st.status.run_state, "IDLE");
+        assert_eq!(st.status.phase_label, "IDLE");
+        assert!(!st.busy);
+        assert!(!st.cancel_pending);
     }
 
     #[test]

@@ -405,3 +405,187 @@ def test_universal_shared_calendar_scale_no_per_symbol_load(symbol_count: int) -
     assert checked == symbol_count
     # Generous CI ceiling — expected well under 25 ms even at 5,000 symbols.
     assert elapsed_ms < 250.0
+
+
+def test_live_shaped_aliases_and_muhurat_asterisk_never_poison_closed_dates(
+    tmp_path: Path,
+) -> None:
+    cal = _make_isolated_calendar(tmp_path)
+    live_shaped_2026_plus_2027 = {
+        "CM": [
+            {
+                "tradingDate": "15-Jan-2026",
+                "description": "Municipal Corporation Election - Maharashtra",
+            },
+            {"tradingDate": "15-Feb-2026", "description": "Mahashivratri"},
+            {"tradingDate": "21-Mar-2026", "description": "Id-Ul-Fitr (Ramadan Eid)"},
+            {"tradingDate": "26-Mar-2026", "description": "Shri Ram Navami"},
+            {"tradingDate": "31-Mar-2026", "description": "Shri Mahavir Jayanti"},
+            {"tradingDate": "14-Apr-2026", "description": "Dr. Baba Saheb Ambedkar Jayanti"},
+            {"tradingDate": "28-May-2026", "description": "Bakri Id"},
+            {"tradingDate": "10-Nov-2026", "description": "Diwali-Balipratipada"},
+            {"tradingDate": "24-Nov-2026", "description": "Prakash Gurpurb Sri Guru Nanak Dev"},
+            {"tradingDate": "08-Nov-2026", "description": "Diwali Laxmi Pujan*"},
+            {"tradingDate": "29-Oct-2027", "description": "Diwali Laxmi Pujan*"},
+            {"tradingDate": "26-Jan-2028", "description": "Republic Day"},
+        ]
+    }
+    res = cal.apply_official_api_payload(
+        live_shaped_2026_plus_2027,
+        now_ist=datetime(2026, 12, 20, 12, 0, tzinfo=IST),
+    )
+    assert res.ok is True
+    # Zero false REVISED_HOLIDAY_NAME conflicts from NSE spelling variants.
+    assert not any(c.conflict_type == "REVISED_HOLIDAY_NAME" for c in res.conflicts)
+    # Neither 2026-11-08 nor 2027-10-29 Muhurat asterisk rows enter closed_dates.
+    assert "2026-11-08" not in cal.holidays_set()
+    assert "2027-10-29" not in cal.holidays_set()
+    # Future Muhurat marker is held as PENDING_MUHURAT_TIMINGS (never guessed).
+    assert any(
+        p.date_iso == "2027-10-29" and p.status == "PENDING_MUHURAT_TIMINGS"
+        for p in cal.pending_verifications
+    )
+    # Future 2028 year expands automatically while 2016 history stays preserved.
+    assert cal.through_date == date(2028, 12, 31)
+    assert cal.is_holiday("2016-01-26") is True
+    assert cal.is_holiday("2028-01-26") is True
+
+
+def test_official_circulars_scan_and_verified_special_session_apply(tmp_path: Path) -> None:
+    cal = _make_isolated_calendar(tmp_path)
+    circ_payload = {
+        "data": [
+            {
+                "fileDept": "NMF",
+                "circDisplayNo": "NSE/NMF/78056",
+                "cirDate": "20261218",
+                "sub": "Specialized Investment Fund NFO",
+                "circFilelink": "https://nsearchives.nseindia.in/content/circulars/NMF78056.pdf",
+            },
+            {
+                "fileDept": "CMTR",
+                "circDisplayNo": "NSE/CMTR/99001",
+                "cirDate": "20270110",
+                "sub": "Special Live Trading Session on Account of Union Budget",
+                "circFilelink": "https://nsearchives.nseindia.com/content/circulars/CMTR99001.pdf",
+            },
+            {
+                "fileDept": "MSD",
+                "circDisplayNo": "NSE/MSD/99002",
+                "cirDate": "20270215",
+                "sub": "Disaster Recovery Switchover Live Trading Session on Saturday",
+                "circFilelink": "https://nsearchives.nseindia.com/content/circulars/MSD99002.pdf",
+            },
+            {
+                "fileDept": "CMTR",
+                "circDisplayNo": "NSE/CMTR/99003",
+                "cirDate": "20270301",
+                "sub": "Revised Market Timing Notification",
+                "circFilelink": "https://nsearchives.nseindia.com/content/circulars/CMTR99003.pdf",
+            },
+            {
+                "fileDept": "SUR",
+                "circDisplayNo": "NSE/SUR/99004",
+                "cirDate": "20270401",
+                "sub": "Trading Halt and Resumption of Trading",
+                "circFilelink": "https://nsearchives.nseindia.com/content/circulars/SUR99004.pdf",
+            },
+            {
+                "fileDept": "CMTR",
+                "circDisplayNo": "NSE/CMTR/99001",  # duplicate
+                "cirDate": "20270110",
+                "sub": "Special Live Trading Session on Account of Union Budget",
+                "circFilelink": "https://nsearchives.nseindia.com/content/circulars/CMTR99001.pdf",
+            },
+        ]
+    }
+    added = cal.ingest_official_circulars(
+        circ_payload, now_ist=datetime(2027, 1, 10, 10, 0, tzinfo=IST)
+    )
+    assert added == 4
+    refs = {p.ref for p in cal.pending_verifications}
+    assert "NSE/NMF/78056" not in refs
+    assert refs == {"NSE/CMTR/99001", "NSE/MSD/99002", "NSE/CMTR/99003", "NSE/SUR/99004"}
+    cats = {p.ref: p.category for p in cal.pending_verifications}
+    assert cats["NSE/CMTR/99001"] == "BUDGET_SESSION"
+    assert cats["NSE/MSD/99002"] == "SPECIAL_WEEKEND_SESSION"
+    assert cats["NSE/CMTR/99003"] == "REVISED_MARKET_TIMINGS"
+    assert cats["NSE/SUR/99004"] == "TRADING_INTERRUPTION"
+    # Second ingest is idempotent (0 duplicates added).
+    assert cal.ingest_official_circulars(circ_payload) == 0
+
+    # Applying an unverified / roll-forward special session is rejected.
+    bad = cal.apply_verified_special_session(
+        "2027-10-29",
+        {
+            "kind": "MUHURAT",
+            "circular_ref": "NSE/CMTR/99010",
+            "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR99010.pdf",
+            "verified_at": "2027-10-01",
+            "windows": [{"start": "18:00", "end": "19:00", "date": "2026-11-08"}],
+        },
+    )
+    assert bad.ok is False
+
+    # Valid verified special session applies cleanly.
+    ok_res = cal.apply_verified_special_session(
+        "2027-10-29",
+        {
+            "kind": "MUHURAT",
+            "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+            "source": "CMTR99010",
+            "circular_ref": "NSE/CMTR/99010",
+            "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR99010.pdf",
+            "verified_at": "2027-10-01",
+            "verification_status": "VERIFIED",
+            "windows": [
+                {
+                    "start": "18:15",
+                    "end": "19:15",
+                    "name": "Diwali Laxmi Pujan (Muhurat Trading)",
+                    "exchange": "NSE",
+                    "segment": "CAPITAL_MARKET",
+                    "date": "2027-10-29",
+                    "timezone": "Asia/Kolkata",
+                    "session_type": "NORMAL_CTS",
+                    "security_category": "ALL",
+                    "circular_ref": "NSE/CMTR/99010",
+                    "source_url": "https://nsearchives.nseindia.com/content/circulars/CMTR99010.pdf",
+                    "verified_at": "2027-10-01",
+                }
+            ],
+        },
+    )
+    assert ok_res.ok is True
+    assert cal.classify_day("2027-10-29").status == STATUS_SPECIAL_SESSION
+    assert cal.classify_day("2027-10-29").windows == (("18:15", "19:15"),)
+
+
+def test_async_daily_catchup_runs_nonblocking_once(tmp_path: Path) -> None:
+    import threading
+
+    store = tmp_path / "nse_equity_calendar.json"
+    cal = SmartNseCalendar(store_path=store, bundled_path=BUNDLED_CALENDAR_PATH)
+    # Backdate last_checked_date to simulate app having been closed for 3 days.
+    raw = json.loads(BUNDLED_CALENDAR_PATH.read_text(encoding="utf-8"))
+    raw["last_checked_date"] = "2026-12-16"
+    store.write_text(json.dumps(raw), encoding="utf-8")
+    cal = SmartNseCalendar(store_path=store, bundled_path=BUNDLED_CALENDAR_PATH)
+
+    done = threading.Event()
+    calls = 0
+
+    def _fetcher() -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        done.set()
+        return {"CM": [{"tradingDate": "26-Jan-2027", "description": "Republic Day"}]}
+
+    assert cal.maybe_check_for_update_async(fetcher=_fetcher) is True
+    assert done.wait(timeout=5.0) is True
+    if cal._updater_thread is not None:
+        cal._updater_thread.join(timeout=5.0)
+    assert calls == 1
+    assert cal.is_holiday("2027-01-26") is True
+    # Already checked today -> second async call is a no-op.
+    assert cal.maybe_check_for_update_async(fetcher=_fetcher) is False

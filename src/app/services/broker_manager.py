@@ -149,6 +149,9 @@ class BrokerManager:
         from broker.common.credentials_store import default_store
 
         self._data_dir = Path(data_dir)
+        from broker.providers.fyers.live_activation import set_default_data_dir
+
+        set_default_data_dir(self._data_dir)
         self._store = (
             credential_store if credential_store is not None else default_store(self._data_dir)
         )

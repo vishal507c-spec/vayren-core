@@ -2357,7 +2357,7 @@ def _download_action(command: dict) -> dict:
     svc = _ensure_download_service()
     action = command.get("action")
     wire = str(action if isinstance(action, str) else (action or {}).get("wire", "")).strip()
-    is_control = wire in ("dl:cancel", "dl:pause")
+    is_control = wire in ("dl:cancel", "dl:pause", "dl:discard-continuity")
     use_fast = wire not in ("dl:coverage", "dl:view-coverage", "dl:verify")
 
     def _exec() -> tuple[Any, dict[str, Any]]:
@@ -3747,6 +3747,17 @@ def run_headless_backend(args: argparse.Namespace) -> int:
 
     logger.info("Headless backend starting: data_dir=%s strategy_dir=%s", data_dir, strategy_dir)
 
+    # Non-blocking daily catch-up check for the shared Smart NSE Calendar
+    # (max once per IST day; never delays startup, never calls broker APIs).
+    if (
+        os.environ.get("VAYREN_DISABLE_CALENDAR_AUTO_UPDATE") != "1"
+        and "PYTEST_CURRENT_TEST" not in os.environ
+    ):
+        with contextlib.suppress(Exception):
+            from data.nse_calendar import get_smart_nse_calendar
+
+            get_smart_nse_calendar().maybe_check_for_update_async()
+
     # Initialize core services (no UI toolkit). The canonical market-data
     # service feeds both Chart and Strategy Lab; honest-empty when absent.
     repository = _market_repository(data_dir)
@@ -4222,7 +4233,7 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                     wire_str = str(
                         raw_act if isinstance(raw_act, str) else (raw_act or {}).get("wire", "")
                     ).strip()
-                    if wire_str in ("dl:cancel", "dl:pause"):
+                    if wire_str in ("dl:cancel", "dl:pause", "dl:discard-continuity"):
                         # NEVER queue cancel/pause behind heavy or download work.
                         def _do_dl_ctrl(c: dict = command, r: Any = req_id) -> None:
                             payload = _download_action(c)

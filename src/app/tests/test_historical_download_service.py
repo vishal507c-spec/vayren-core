@@ -6,13 +6,15 @@ import csv
 import sqlite3
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 
 from app.services.historical_download_service import HistoricalDownloadService
+from data import candle_store
 from data import historical_download_engine as engine_module
 
 
@@ -1258,25 +1260,35 @@ def test_cancel_and_restart_via_service_resumes_from_committed_candles(
                     }
                 ]
             time.sleep(0.15)
-            bar_day = end.replace(hour=15, minute=15, second=0, microsecond=0)
-            return [
-                {
-                    "date": _slot_at_or_after(start, end),
-                    "open": 51.0,
-                    "high": 53.0,
-                    "low": 50.0,
-                    "close": 52.0,
-                    "volume": 400,
-                },
-                {
-                    "date": bar_day,
-                    "open": 52.0,
-                    "high": 54.0,
-                    "low": 51.0,
-                    "close": 53.0,
-                    "volume": 450,
-                },
-            ]
+            # Return realistic continuous 15m candles for the resumed window.
+            rows: list[dict[str, Any]] = []
+            now_d = datetime.now()
+            cal = engine_module.get_smart_nse_calendar()
+            cur = start.replace(second=0, microsecond=0)
+            if cur.minute % 15 != 0:
+                cur += timedelta(minutes=15 - (cur.minute % 15))
+            d = cur.date()
+            end_d = min(end.date(), now_d.date())
+            while d <= end_d:
+                if cal.is_trading_day(d) and not engine_module.is_excluded(d):
+                    slots, _sp = candle_store.expected_closed_15m_slots_for_day(
+                        d, start_dt=start, end_dt=end, now_ist=now_d
+                    )
+                    for s in slots:
+                        dt = datetime.fromisoformat(s)
+                        if dt >= start and dt <= end:
+                            rows.append(
+                                {
+                                    "date": dt,
+                                    "open": 51.0,
+                                    "high": 53.0,
+                                    "low": 50.0,
+                                    "close": 52.0,
+                                    "volume": 400,
+                                }
+                            )
+                d += timedelta(days=1)
+            return rows
 
     class _LiveMgr(_Manager):
         def __init__(self) -> None:
@@ -1937,9 +1949,12 @@ def test_http_422_invalid_range_classified_never_complete_and_all_error_categori
 
     st = svc.snapshot()["status"]
     assert st["mode"] == "failed"
-    assert "Invalid date range" in st["last_error"]
+    assert "Validation error" in st["last_error"]
     assert "AVANTIFEED" in st["last_error"]
     assert "→" in st["last_error"]
+    assert _format_classified_error(
+        "invalid_date_range", "Invalid date range (HTTP 422)"
+    ).startswith("Invalid date range:")
     with sqlite3.connect(tmp_path / "AVANTIFEED.db") as conn:
         assert (
             conn.execute(
@@ -2444,8 +2459,10 @@ def test_continuity_gap_requires_explicit_approval(
     outcome = service.start()
     assert outcome["ok"] is False
     assert outcome["awaiting_approval"] is True
+    assert "Data continuity missing." in outcome["reason"]
     assert "Saved through 01 Jan 2025" in outcome["reason"]
-    assert "Missing 02 Jan 2025" in outcome["reason"]
+    assert "Required period 02 Jan 2025 to 31 May 2025" in outcome["reason"]
+    assert "Download the required period first." in outcome["reason"]
     assert service.snapshot()["run_state"] == "AWAITING_APPROVAL"
     assert captured == [], "no download may start before approval"
 
@@ -2605,21 +2622,17 @@ def test_requested_range_middle_gap_both_ends_present_downloads_only_missing_ran
     svc.handle_wire("dl:select:ZEEL")
     svc.handle_wire("dl:day:from:2026:11:2")
     svc.handle_wire("dl:day:to:2026:11:4")
-    svc.handle_wire("dl:coverage")
-
-    pre_snap = svc.snapshot()
-    assert pre_snap["remaining_rows"] == "75 (3 trading day(s))"
-    assert "ZEEL" in pre_snap["missing_symbols_text"]
-    assert pre_snap["remaining_symbols_text"] == "1 remaining"
-
-    prog: list[dict[str, Any]] = []
-    svc.set_progress_emitter(prog.append)
-    assert svc.start()["ok"] is True
-    done = _wait_done(prog)
-    assert done["run_state"] == "COMPLETED"
-    assert len(fetched) == 1
-    assert fetched[0][0] >= datetime(2026, 11, 2, 0, 0)
-    assert fetched[0][1] <= datetime(2026, 11, 4, 23, 59, 59)
+    # Normal download workflow ignores old internal middle gaps (0 internal scans, 0 calls).
+    with patch.object(
+        candle_store, "inspect_range_coverage", wraps=candle_store.inspect_range_coverage
+    ) as spy_cov:
+        prog: list[dict[str, Any]] = []
+        svc.set_progress_emitter(prog.append)
+        assert svc.start()["ok"] is True
+        done = _wait_done(prog)
+        assert done["run_state"] == "COMPLETED"
+        assert fetched == []
+        assert spy_cov.call_count == 0
 
     with sqlite3.connect(db_file) as conn:
         total_rows = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
@@ -2630,17 +2643,15 @@ def test_requested_range_middle_gap_both_ends_present_downloads_only_missing_ran
         head_price = conn.execute(
             "SELECT close FROM ohlcv WHERE candle_time = '2026-10-30 09:15:00'"
         ).fetchone()[0]
-    assert gap_rows == 75
-    assert total_rows == before_head + before_tail + 75
+    assert gap_rows == 0
+    assert total_rows == before_head + before_tail
     assert head_price == pytest.approx(111.5)
 
-    # Repeat download: 0 requests and 0 overwrites.
-    fetched.clear()
-    prog.clear()
-    assert svc.start()["ok"] is True
-    done2 = _wait_done(prog)
-    assert done2["run_state"] == "COMPLETED"
-    assert fetched == []
+    # Manual Verify Data stays isolated and still detects the 75 missing internal bars.
+    svc.verify_data(sync=True)
+    ver_snap = svc.snapshot()
+    assert ver_snap["remaining_rows"] == "75 (3 trading day(s))"
+    assert "ZEEL" in ver_snap["missing_symbols_text"]
 
 
 def test_partial_day_missing_slots_coalesced_and_existing_preserved(
@@ -2685,27 +2696,29 @@ def test_partial_day_missing_slots_coalesced_and_existing_preserved(
     svc.handle_wire("dl:select:SLOTCO")
     svc.handle_wire("dl:day:from:2026:11:2")
     svc.handle_wire("dl:day:to:2026:11:2")
-    svc.handle_wire("dl:coverage")
-    assert svc.snapshot()["remaining_rows"] == "2 (1 trading day(s))"
-
-    prog: list[dict[str, Any]] = []
-    svc.set_progress_emitter(prog.append)
-    assert svc.start()["ok"] is True
-    done = _wait_done(prog)
-    assert done["run_state"] == "COMPLETED"
-    assert len(calls) == 1
+    # Normal download ignores internal intra-day missing slots when boundaries are covered.
+    with patch.object(
+        candle_store, "inspect_range_coverage", wraps=candle_store.inspect_range_coverage
+    ) as spy_cov:
+        prog: list[dict[str, Any]] = []
+        svc.set_progress_emitter(prog.append)
+        assert svc.start()["ok"] is True
+        done = _wait_done(prog)
+        assert done["run_state"] == "COMPLETED"
+        assert calls == []
+        assert spy_cov.call_count == 0
 
     with sqlite3.connect(db_file) as conn:
         cnt = conn.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
         preserved_close = conn.execute(
             "SELECT close FROM ohlcv WHERE candle_time = '2026-11-02 09:15:00'"
         ).fetchone()[0]
-        filled_close = conn.execute(
-            "SELECT close FROM ohlcv WHERE candle_time = '2026-11-02 10:15:00'"
-        ).fetchone()[0]
-    assert cnt == 25
+    assert cnt == 23
     assert preserved_close == pytest.approx(777.5)
-    assert filled_close == pytest.approx(100.5)
+
+    # Manual Verify Data stays isolated and reports the 2 missing internal slots.
+    svc.verify_data(sync=True)
+    assert svc.snapshot()["remaining_rows"] == "2 (1 trading day(s))"
 
 
 def test_complete_requested_window_zero_requests_and_zero_overwrites(
@@ -2759,12 +2772,9 @@ def test_empty_and_partial_broker_response_never_false_completed_and_no_5x_stall
     _patch_fast_engine(monkeypatch, tmp_path)
     today = _freeze_clock(monkeypatch, datetime(2026, 12, 4, 16, 0))
     db_file = tmp_path / "PARTIALCO.db"
-    _seed_complete_range_db(
-        db_file, date(2026, 10, 30), date(2026, 10, 30), now_ist=today, price=100.0
-    )
-    _seed_complete_range_db(
-        db_file, date(2026, 11, 5), date(2026, 11, 5), now_ist=today, price=100.0
-    )
+    # Empty DB for Nov 02..04 so Step 1 (empty), Step 2 (partial 10/75), and Step 3
+    # (full recovery from Nov 02 11:45 boundary) exercise the real forward boundary.
+    _ = db_file
 
     state = {"mode": "empty"}
     fetch_calls: list[tuple[datetime, datetime]] = []
@@ -2802,9 +2812,9 @@ def test_empty_and_partial_broker_response_never_false_completed_and_no_5x_stall
     assert done1["run_state"] != "COMPLETED"
     snap1 = svc.snapshot()
     assert snap1["status"]["coverage_verified"] is False
-    assert snap1["remaining_rows"] == "75 (3 trading day(s))"
+    assert snap1["status"]["progress_pct"] == 0.0
 
-    # 2) Partial 10/75 response -> 1 broker call, PARTIAL, 65 slots still remaining.
+    # 2) Partial 10/75 response -> 1 broker call, never COMPLETED (continuity gap stops cleanly).
     fetch_calls.clear()
     prog2: list[dict[str, Any]] = []
     state["mode"] = "partial"
@@ -2813,9 +2823,8 @@ def test_empty_and_partial_broker_response_never_false_completed_and_no_5x_stall
     done2 = _wait_done(prog2)
     assert len(fetch_calls) == 1
     assert done2["run_state"] == "PARTIAL"
-    assert svc.snapshot()["remaining_rows"] == "65 (3 trading day(s))"
 
-    # 3) Recovery -> fills remaining 65 slots cleanly to COMPLETED.
+    # 3) Recovery -> fills remaining head boundary cleanly to COMPLETED.
     fetch_calls.clear()
     prog3: list[dict[str, Any]] = []
     state["mode"] = "full"
@@ -2824,6 +2833,7 @@ def test_empty_and_partial_broker_response_never_false_completed_and_no_5x_stall
     done3 = _wait_done(prog3)
     assert len(fetch_calls) == 1
     assert done3["run_state"] == "COMPLETED"
+    svc.verify_data(sync=True)
     assert svc.snapshot()["remaining_rows"] == "0"
 
 

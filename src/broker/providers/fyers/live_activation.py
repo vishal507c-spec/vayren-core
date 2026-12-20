@@ -64,16 +64,29 @@ def live_requirements() -> tuple[str, ...]:
 _shared_lock = threading.Lock()
 _shared_adapter: FyersSessionAdapter | None = None
 _shared_market_data: FyersLiveMarketData | None = None
+_default_data_dir: str = ""
+
+
+def set_default_data_dir(data_dir: str | os.PathLike[str] | None) -> None:
+    """Register the app's ``--data-dir`` so fallback adapters share the API usage ledger."""
+    global _default_data_dir
+    text = str(data_dir or "").strip()
+    if text:
+        with _shared_lock:
+            _default_data_dir = text
 
 
 def _default_usage_path(app_id: str) -> str | None:
     explicit = os.environ.get("VAYREN_API_USAGE_PATH", "").strip()
     if explicit:
         return explicit
-    data_dir = os.environ.get("VAYREN_DATA_DIR", "").strip()
+    with _shared_lock:
+        configured_dir = _default_data_dir
+    data_dir = os.environ.get("VAYREN_DATA_DIR", "").strip() or configured_dir
     if not data_dir:
         return None
-    tag = hashlib.sha256(f"fyers:{app_id}".encode()).hexdigest()[:12]
+    account_key = str(app_id or "").strip() or "default"
+    tag = hashlib.sha256(f"fyers:{account_key}".encode()).hexdigest()[:12]
     return str(Path(data_dir) / "live" / f"api_usage_fyers_{tag}.json")
 
 
@@ -229,6 +242,7 @@ __all__ = [
     "live_requirements",
     "register_fyers_live",
     "register_fyers_live_instance",
+    "set_default_data_dir",
     "unregister_fyers_live",
     "_reset_shared_instances",
 ]
