@@ -24,6 +24,7 @@ from strategy.market_runtime import (
     WARMING_UP,
     ZERO_EVENT_MESSAGE,
     MarketStrategyRuntime,
+    _strategy_performance,
 )
 from strategy.models.definition import StrategyDefinition
 from strategy.models.parameters import StrategyParameters
@@ -786,3 +787,44 @@ def test_14d_symbol_and_timeframe_changes_use_distinct_sessions() -> None:
     thirty = rt.run("dummy-strategy", "TEXRAIL", "30m", _make_30m_bars(days=1))
     assert thirty.status == PLOTS_RENDERED
     assert all(e.timeframe == "30m" for e in thirty.events)
+
+
+def test_strategy_performance_reuses_authoritative_trade_records() -> None:
+    """The table is derived from the strategy's own records, never recomputed.
+
+    Point P&L, win/loss counts, profit factor, expectancy and losing streaks
+    come straight off engine trade records; no-trade days are counted
+    separately and units stay points (never rupees or percentages mixed in).
+    """
+    from types import SimpleNamespace
+
+    rows = [
+        SimpleNamespace(day_points=1.0, day_type=0, direction=2, exit_time="2026-01-05"),
+        SimpleNamespace(day_points=-0.5, day_type=3, direction=2, exit_time="2026-01-06"),
+        SimpleNamespace(day_points=-0.5, day_type=3, direction=2, exit_time="2026-01-07"),
+        SimpleNamespace(day_points=0.6, day_type=2, direction=2, exit_time="2026-01-08"),
+        SimpleNamespace(day_points=0.0, day_type=-1, direction=0, exit_time="2026-01-09 15:15:00"),
+    ]
+    logic = SimpleNamespace(engine=SimpleNamespace(trades=rows))
+    perf = _strategy_performance(logic, "OBR C1C4", ())
+    assert perf is not None
+    assert perf["name"] == "OBR C1C4"
+    assert perf["direction"] == "SELL"
+    assert perf["profit"] == pytest.approx(1.6)
+    assert perf["loss"] == pytest.approx(-1.0)
+    assert (perf["wins"], perf["losses"]) == (2, 2)
+    assert perf["win_pct"] == pytest.approx(50.0)
+    assert perf["profit_factor"] == pytest.approx(1.6)
+    assert perf["expectancy"] == pytest.approx(0.15)
+    assert perf["current_losing_streak"] == 0
+    assert perf["max_losing_streak"] == 2
+    assert perf["days"] == 5
+    assert perf["no_trade_days"] == 1
+
+
+def test_strategy_performance_is_none_without_trade_records() -> None:
+    from types import SimpleNamespace
+
+    assert _strategy_performance(SimpleNamespace(), "OBR", ()) is None
+    empty_logic = SimpleNamespace(engine=SimpleNamespace(trades=[]))
+    assert _strategy_performance(empty_logic, "OBR", ()) is None

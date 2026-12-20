@@ -66,11 +66,13 @@ export global VayrenPalette {
     // Universal trade-marker design (shared renderer, all strategies):
     // mint BUY/TP + positive-P&L ink, coral SELL/SL + negative-P&L ink,
     // sky EOD (E) + REF-HIGH ink, lavender REF-LOW ink, golden NT
-    // (invalidation) ink, off-white price ink — transparent labels.
+    // (invalidation) ink, bright-pink actual-SL-hit ink, off-white price ink
+    // — transparent labels.
     out property <color> trade-sell: #FF525D;
     out property <color> trade-buy: #00D6A0;
     out property <color> trade-eod: #42B5FF;
     out property <color> trade-nt: #FFB82E;
+    out property <color> trade-sl: #FF49B0;
     out property <color> trade-price: #E5E7EB;
     // Fully transparent fill for hollow marker outlines (chart shows
     // through; never a background-colored fake fill).
@@ -80,6 +82,12 @@ export global VayrenPalette {
     out property <color> trade-arrow: #D63384;
     out property <color> arrow-buy: #2F80ED;
     out property <color> arrow-sell: #E5484D;
+    // LIVE position levels: blue entry, red protective stop, orange
+    // pending SELL SL-M, cyan pending BUY SL-M (read-only visualization).
+    out property <color> live-entry: #2196F3;
+    out property <color> live-sl: #FF4355;
+    out property <color> live-sell: #FF9800;
+    out property <color> live-buy: #00BCD4;
     out property <color> ref-high: #42B5FF;
     out property <color> ref-low: #C5A3F5;
     // Legacy aliases — do NOT use in new code; kept so existing surfaces

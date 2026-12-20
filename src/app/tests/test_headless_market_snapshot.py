@@ -14,12 +14,110 @@ import pytest  # noqa: E402
 
 from app.headless import (  # noqa: E402
     _bars_revision,
+    _checkpoint_live_rows,
     _empty_market_snapshot,
     _market_snapshot,
     _strategy_names,
     _viewport_update,
 )
 from app.services.market_data_service import MarketDataService  # noqa: E402
+
+
+def test_checkpoint_live_rows_project_position_sl_and_pending_without_duplicates() -> None:
+    """Persisted checkpoint facts become chart rows; no broker call is made."""
+    checkpoints = {
+        "NSE:KEC": {
+            "positions": [{"symbol": "NSE:KEC", "quantity": -21, "avg_price": 133.7}],
+            "stop_protection": {
+                "NSE:KEC": {
+                    "stop_price": 135.2,
+                    "quantity": 21,
+                    "state": "WORKING",
+                    "broker_order_id": "B-SL-1",
+                }
+            },
+            "engine": {
+                "orders": [
+                    {
+                        "client_order_id": "C-SL-1",
+                        "intent_id": "I-SL-1",
+                        "symbol": "NSE:KEC",
+                        "side": "BUY",
+                        "quantity": 21,
+                        "order_type": "STOP_MARKET",
+                        "state": "OPEN",
+                        "broker_order_id": "B-SL-1",
+                        "filled_qty": 0,
+                    },
+                    {
+                        "client_order_id": "C-E-1",
+                        "intent_id": "I-E-1",
+                        "symbol": "NSE:KEC",
+                        "side": "SELL",
+                        "quantity": 10,
+                        "order_type": "STOP_MARKET",
+                        "state": "OPEN",
+                        "broker_order_id": "B-E-1",
+                        "filled_qty": 4,
+                    },
+                    {
+                        "client_order_id": "C-DONE",
+                        "intent_id": "I-DONE",
+                        "symbol": "NSE:KEC",
+                        "side": "SELL",
+                        "quantity": 10,
+                        "order_type": "LIMIT",
+                        "state": "FILLED",
+                        "broker_order_id": "B-DONE",
+                        "filled_qty": 10,
+                    },
+                ]
+            },
+            "entry_stop_prices": {"I-E-1": 130.6},
+        },
+        "NSE:FLAT": {
+            "positions": [{"symbol": "NSE:FLAT", "quantity": 0, "avg_price": 0.0}],
+        },
+    }
+    rows = _checkpoint_live_rows(checkpoints)
+    assert [p["symbol"] for p in rows["live_positions"]] == ["NSE:KEC"]
+    assert rows["live_positions"][0]["quantity"] == -21
+    assert [p["trigger_price"] for p in rows["live_protectives"]] == [135.2]
+    assert rows["live_protectives"][0]["confirmed"] is True
+    # Only the pending SELL SL-M remains: the protective BUY is deduped by its
+    # broker id and the FILLED order is terminal.
+    assert len(rows["live_orders"]) == 1
+    pending = rows["live_orders"][0]
+    assert pending["order_id"] == "B-E-1"
+    assert pending["quantity"] == 6  # remaining after the partial fill
+    assert pending["price"] == 130.6  # real trigger, not the limit placeholder
+
+
+def test_checkpoint_live_rows_mark_unconfirmed_stop_and_keep_it_visible() -> None:
+    rows = _checkpoint_live_rows(
+        {
+            "NSE:ZEEL": {
+                "positions": [{"symbol": "NSE:ZEEL", "quantity": 21, "avg_price": 120.0}],
+                "stop_protection": {
+                    "NSE:ZEEL": {
+                        "stop_price": 118.5,
+                        "quantity": 21,
+                        "state": "SENT",
+                        "broker_order_id": "",
+                    }
+                },
+            }
+        }
+    )
+    assert rows["live_protectives"][0]["confirmed"] is False
+    assert rows["live_protectives"][0]["state"] == "SENT"
+
+
+def test_checkpoint_live_rows_absent_store_is_honestly_empty() -> None:
+    empty = {"live_positions": [], "live_protectives": [], "live_orders": []}
+    assert _checkpoint_live_rows(None) == empty
+    assert _checkpoint_live_rows({}) == empty
+    assert _checkpoint_live_rows("garbage") == empty
 
 
 def _write_db(path: Path) -> None:

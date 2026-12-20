@@ -513,10 +513,12 @@ class OBREngine:
         # the SLM SELL is still pending (not filled), ANY re-touch of
         # ref_high cancels it and blocks the day. This runs BEFORE the
         # fill check below, so refHigh touched first always wins. Once a
-        # position is open, the SL owns the exit instead.
+        # position is open - or the day already completed (SL/time exit) -
+        # the SL owns the outcome and invalidation must never fire again.
         if (
             past_ref
             and not is_new_day
+            and not self.dayDone
             and self.firstBreakDone
             and not self.ccInvalidated
             and self.ccSellSet
@@ -609,6 +611,10 @@ class OBREngine:
             self.entryBarIndex = bar.bar_index
             self.entryTimeVal = bar.ts
             self.sessionState = SESSION_STATE_IN_POSITION
+            # The SLM is no longer pending: it filled. Keeping it set let the
+            # post-break invalidation re-fire after the SL exit made the
+            # engine idle again (double marker on the same day).
+            self.ccSellSet = False
 
             # -- LAYER 6B - Set entry event pulse --
             self.entryEventNow = True
@@ -1058,6 +1064,9 @@ class Strategy(PythonStrategy):
         self.engine = OBREngine(self.cfg)
         self._ref_plotted_day = None
         self._invalidation_plotted_day = None
+        # Last day that produced a real entry/exit marker: invalidation is a
+        # pre-trade concept and must never be plotted on such a day.
+        self._traded_day = None
 
     @property
     def slPrice(self) -> float | None:
@@ -1160,6 +1169,11 @@ class Strategy(PythonStrategy):
         """
         idx = view.index
         symbol = view.bar.symbol
+        # A real entry or exit on this bar marks the day as traded: the
+        # invalidation marker below is suppressed for it (defense in depth on
+        # top of the engine guard).
+        if bar is not None and (eng.entryEventNow or eng.exitEventNow):
+            self._traded_day = bar.date_key
         if eng.entryEventNow:
             # Owner-supplied entry text (reference-style compact label) only
             # when explicitly requested via showEntryLabel; otherwise the
@@ -1194,8 +1208,18 @@ class Strategy(PythonStrategy):
             # still owns slPrice/SL detection/exits; only plotting is skipped.
         if eng.exitEventNow:
             if eng.exitEventReason == EXIT_SL:
-                # Mute the execution pill: this exit intentionally shows nothing.
+                # Mute the execution pill: the SL hit is charted only as its
+                # own bright-pink circled-cross (kind CIRCLE_X, semantic
+                # exit_sl) at the exact stop price — no arrow, no P&L pill.
                 self.mute_signal_bar(idx)
+                self.plot_marker(
+                    idx,
+                    float(eng.exitEventVisPrice),
+                    MarkerType.CIRCLE_X,
+                    plot_id=f"sl_{idx}",
+                    symbol=symbol,
+                    semantic_style="exit_sl",
+                )
             elif eng.exitEventReason == EXIT_TIME:
                 if eng.entryEventNow:
                     # Same-bar round trip: never put EOD on the entry candle.
@@ -1229,7 +1253,12 @@ class Strategy(PythonStrategy):
                 text="NO TRADE",
                 semantic_style="no_trade",
             )
-        if eng.ccInvalidated and bar is not None and self._invalidation_plotted_day != bar.date_key:
+        if (
+            eng.ccInvalidated
+            and bar is not None
+            and self._invalidation_plotted_day != bar.date_key
+            and self._traded_day != bar.date_key
+        ):
             self._invalidation_plotted_day = bar.date_key
             ref_h = float(eng.refHigh) if eng.refHigh is not None else float(bar.high)
             self.plot_marker(

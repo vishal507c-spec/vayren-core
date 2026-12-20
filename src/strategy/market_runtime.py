@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -175,6 +176,143 @@ class _RuntimeSession:
     validated_params: StrategyParameters
 
 
+def _finite_number(value: Any) -> float | None:
+    """Finite float from a real number (bools and non-numbers are absent)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _trade_pnl(row: Any) -> float | None:
+    """Point P&L of one strategy trade record (engine field names, in order)."""
+    for key in ("day_points", "pnl", "net_pnl", "profit"):
+        value = _finite_number(getattr(row, key, None))
+        if value is not None:
+            return value
+    return None
+
+
+def _trade_day(row: Any) -> str:
+    """ISO day of one trade record (exit first: the day the result belongs to)."""
+    for key in ("exit_time", "entry_time", "timestamp"):
+        raw = getattr(row, key, None)
+        if raw is None:
+            continue
+        if hasattr(raw, "date"):
+            try:
+                return str(raw.date().isoformat())
+            except Exception:  # noqa: BLE001 - unknown timestamp type: try text
+                pass
+        text = str(raw).strip()
+        if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+            return text[:10]
+    return ""
+
+
+def _is_no_trade(row: Any) -> bool:
+    """True for a no-trade day record (negative day type / explicit NT)."""
+    raw = getattr(row, "day_type", None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw < 0
+    return str(raw or "").strip().upper() in ("NO_TRADE", "DAYTYPE_NO_TRADE", "NT")
+
+
+def _trade_direction(row: Any) -> str:
+    """BUY/SELL from an engine direction code (1 long, 2 short) or label."""
+    raw = getattr(row, "direction", None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return {1: "BUY", 2: "SELL"}.get(raw, "")
+    text = str(raw or "").strip().upper()
+    if text in ("LONG", "BUY", "1"):
+        return "BUY"
+    if text in ("SHORT", "SELL", "2"):
+        return "SELL"
+    return ""
+
+
+def _strategy_performance(
+    logic: Any, name: str, events: Sequence[PlotEvent]
+) -> dict[str, Any] | None:
+    """Backtest performance of one read-only strategy run.
+
+    Reuses the strategy's own authoritative trade records (never
+    recalculates the strategy): point P&L, win/loss counts, profit factor,
+    expectancy and losing streaks. ``None`` means no authoritative result.
+    """
+    engine = getattr(logic, "engine", None)
+    rows = getattr(engine, "trades", None) if engine is not None else None
+    if rows is None:
+        rows = getattr(logic, "trades", None)
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return None
+    pnls: list[float] = []
+    days: set[str] = set()
+    no_trade_days: set[str] = set()
+    no_trade_count = 0
+    directions: set[str] = set()
+    for row in rows:
+        day = _trade_day(row)
+        if day:
+            days.add(day)
+        if _is_no_trade(row):
+            no_trade_count += 1
+            if day:
+                no_trade_days.add(day)
+            continue
+        pnl = _trade_pnl(row)
+        if pnl is None:
+            continue
+        pnls.append(pnl)
+        direction = _trade_direction(row)
+        if direction:
+            directions.add(direction)
+    if not pnls and not no_trade_count:
+        return None
+    wins = sum(1 for p in pnls if p > 0)
+    losses = sum(1 for p in pnls if p < 0)
+    closed = wins + losses
+    gross_profit = sum(p for p in pnls if p > 0)
+    gross_loss = sum(p for p in pnls if p < 0)
+    current_ls = 0
+    for pnl in reversed(pnls):
+        if pnl < 0:
+            current_ls += 1
+        else:
+            break
+    max_ls = 0
+    streak = 0
+    for pnl in pnls:
+        streak = streak + 1 if pnl < 0 else 0
+        max_ls = max(max_ls, streak)
+    if not directions:
+        # No closed trades: the signal semantics still name the side.
+        for event in events:
+            semantic = str(getattr(event, "semantic_style", "") or "").strip().lower()
+            if semantic == "entry_buy":
+                directions.add("BUY")
+            elif semantic == "entry_sell":
+                directions.add("SELL")
+    direction = "BOTH" if len(directions) > 1 else next(iter(directions), "")
+    return {
+        "name": str(name or ""),
+        "direction": direction,
+        "profit": round(gross_profit, 4),
+        "loss": round(gross_loss, 4),
+        "wins": wins,
+        "losses": losses,
+        "win_pct": round(100.0 * wins / closed, 4) if closed else 0.0,
+        "profit_factor": round(gross_profit / abs(gross_loss), 4) if gross_loss < 0 else None,
+        "expectancy": round(sum(pnls) / len(pnls), 4) if pnls else 0.0,
+        "current_losing_streak": current_ls,
+        "max_losing_streak": max_ls,
+        "days": len(days),
+        "no_trade_days": len(no_trade_days) if no_trade_days else no_trade_count,
+        "closed_trades": closed,
+        "status": "OK",
+    }
+
+
 @dataclass(frozen=True)
 class MarketStrategyRunResult:
     """Complete read-only MARKET strategy visualization outcome."""
@@ -196,6 +334,10 @@ class MarketStrategyRunResult:
     run_record: MarketPlotRunRecord | None
     muted_signal_bars: tuple[int, ...] = ()
     chart_series: dict[str, dict[int, float]] | None = None
+    # Historical backtest performance of this strategy run (the strategy's
+    # own trade records over the loaded history). None = no authoritative
+    # result available (the UI shows "No Backtest Data").
+    performance: dict[str, Any] | None = None
 
 
 class MarketStrategyRuntime:
@@ -850,6 +992,7 @@ class MarketStrategyRuntime:
                 run_record=rec,
                 muted_signal_bars=muted_bars,
                 chart_series=raw_series,
+                performance=_strategy_performance(logic, manifest.display_name, collected),
             ),
             record=rec,
         )

@@ -27,13 +27,13 @@ use crate::{
     LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder, LivePipelineStep,
     LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow,
     LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle, MarketIndicator,
-    MarketMarker, MarketPlotSeg, MarketPopupRow, MarketRayLevel, MarketRecoveryHealth,
-    MarketRecoveryStage, MarketSettingsRow, MarketTick, MarketTimeframe, MarketTradeContext,
-    MarketWatchRow, PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder,
-    PortfolioPosition, PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow,
-    ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow,
-    ResearchField, ResearchKv, ResearchKvGroup, ResearchMetric, ResearchRobustRow,
-    ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
+    MarketLiveLevel, MarketMarker, MarketPerfRow, MarketPlotSeg, MarketPopupRow, MarketRayLevel,
+    MarketRecoveryHealth, MarketRecoveryStage, MarketSettingsRow, MarketTick, MarketTimeframe,
+    MarketTradeContext, MarketWatchRow, PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi,
+    PortfolioOrder, PortfolioPosition, PortfolioRisk, ProgressStepView, RankWindow,
+    ResearchCompareRow, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy,
+    ResearchExperimentRow, ResearchField, ResearchKv, ResearchKvGroup, ResearchMetric,
+    ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -626,6 +626,7 @@ fn market_model<T: Clone + 'static>(rows: Vec<T>) -> slint::ModelRc<T> {
 /// bind target): every rendered value comes from `MarketState`.
 pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     let view = market::project(state);
+    apply_market_levels_props(ui, &view);
     apply_volume_view_props(ui, &view);
     ui.set_market_panel_visible(view.panel_visible);
     ui.set_market_symbol_title(view.symbol_title.into());
@@ -824,6 +825,55 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     });
     apply_download_props(ui, &state.download);
     apply_market_recovery_health(ui, state);
+}
+
+/// LIVE position/order levels + the historical performance table.
+///
+/// Separate from the plot geometry bindings on purpose: these values change
+/// only when a snapshot brings new broker/backtest facts, so the fast
+/// trailing path never rebuilds them.
+fn apply_market_levels_props(ui: &AppWindow, view: &market::MarketView) {
+    ui.set_market_position_levels(market_model(
+        view.position_levels
+            .iter()
+            .map(|l| MarketLiveLevel {
+                label: l.label.clone().into(),
+                pos: l.pos,
+                tone: l.tone,
+                dotted: l.dotted,
+                axis_label: l.axis_label.clone().into(),
+            })
+            .collect::<Vec<_>>(),
+    ));
+    ui.set_market_pending_levels(market_model(
+        view.pending_levels
+            .iter()
+            .map(|l| MarketLiveLevel {
+                label: l.label.clone().into(),
+                pos: l.pos,
+                tone: l.tone,
+                dotted: l.dotted,
+                axis_label: l.axis_label.clone().into(),
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let perf = &view.performance;
+    ui.set_market_perf_visible(perf.visible);
+    ui.set_market_perf_title(perf.title.clone().into());
+    ui.set_market_perf_direction(perf.direction.clone().into());
+    ui.set_market_perf_rows(market_model(
+        perf.rows
+            .iter()
+            .map(|r| MarketPerfRow {
+                label: r.label.clone().into(),
+                value: r.value.clone().into(),
+                tone: r.tone,
+            })
+            .collect::<Vec<_>>(),
+    ));
+    ui.set_market_perf_footer(perf.footer.clone().into());
+    ui.set_market_perf_loading(perf.loading);
+    ui.set_market_perf_message(perf.message.clone().into());
 }
 
 fn apply_download_props(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
@@ -1595,6 +1645,7 @@ pub fn apply_market_viewport(ui: &AppWindow, state: &market::MarketState) {
     #[cfg(test)]
     chart_counters::note_refresh();
     let view = market::project_viewport(state);
+    apply_market_levels_props(ui, &view);
     apply_volume_view_props(ui, &view);
     ui.set_market_plot_slots(view.plot_slots);
     ui.set_market_candles(candles_model(view.candles));
