@@ -38,6 +38,14 @@ from data.download_broker_adapter import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _reset_engine_throttle() -> Any:
+    """Prevent _FakeClock(mono=1000.0) from leaking into real-clock tests on fresh VMs."""
+    engine_module._throttle._last = 0.0
+    yield
+    engine_module._throttle._last = 0.0
+
+
 def _day_15m_rows(
     day_str: str, base_price: float = 100.0
 ) -> list[tuple[str, float, float, float, float, int]]:
