@@ -61,7 +61,7 @@ def live_requirements() -> tuple[str, ...]:
     return tuple(missing)
 
 
-_shared_lock = threading.Lock()
+_shared_lock = threading.RLock()
 _shared_adapter: FyersSessionAdapter | None = None
 _shared_market_data: FyersLiveMarketData | None = None
 _default_data_dir: str = ""
