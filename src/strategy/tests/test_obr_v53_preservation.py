@@ -245,8 +245,8 @@ def test_obr_adapter_skips_base_history_bookkeeping_in_lab_runs():
     assert strat._bar_timestamps == {}
 
 
-def _logic_plot():
-    logic = _logic()
+def _logic_plot() -> ObrC1C4Strategy:
+    logic = cast(ObrC1C4Strategy, _logic())
     logic.set_plot_enabled(True)
     return logic
 

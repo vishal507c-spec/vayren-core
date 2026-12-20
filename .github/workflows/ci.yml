@@ -354,6 +354,7 @@ jobs:
       - run: |
           set -euo pipefail
           if [ -n "${{ needs.plan.outputs.py_strategy_only }}" ]; then
+            timeout 90 python -m pytest src/data/tests -vv --durations=10 -o faulthandler_timeout=15
             python tools/run_tests.py --skip-build --core-only --safe-parallel --only ${{ needs.plan.outputs.py_strategy_only }}
           else
             python tools/run_tests.py --verify-core-only
