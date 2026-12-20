@@ -252,9 +252,7 @@ class _UrllibTransport:
                 headers: dict[str, Any] = {}
                 with contextlib.suppress(Exception):
                     headers = dict(exc.headers.items()) if exc.headers else {}
-                delay, ra_source, ra_raw = parse_retry_after_info(
-                    headers, default_s=5.0, min_s=5.0
-                )
+                delay, ra_source, ra_raw = parse_retry_after_info(headers, default_s=5.0, min_s=5.0)
                 detail = (
                     f"Retry-After={delay:.0f}s ({ra_source})"
                     if ra_raw is not None

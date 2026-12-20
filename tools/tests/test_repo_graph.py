@@ -349,9 +349,12 @@ def test_graph_has_no_canonical_prose() -> None:
     # 2026-12-19: +~70 KB across 8,723 entities / 23,233 relationships for the
     # precomputed protection plans, exchange-age freshness, order-WS wakeup,
     # FYERS symbol master ticker source, and their suites (~642 B/entity).
+    # 2026-12-20: +~2 KB over 5.72 MB on Linux (LF) for the historical NSE
+    # series-transition discovery module, continuity/switching hardening, and
+    # their regression suites (per-entity budget remains < 700 B/entity).
     # NOTE: Linux measures the artifact ~1% larger than Windows (LF vs CRLF),
     # which this step absorbs; the <700 B/entity budget below is the real guard.
-    assert size < 5_720_000, f"graph artifact grew past the cap: {size} B"
+    assert size < 5_820_000, f"graph artifact grew past the cap: {size} B"
 
     entities = graph["entity_count"]
     assert entities > 0

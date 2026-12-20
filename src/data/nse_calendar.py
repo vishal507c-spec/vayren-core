@@ -1438,8 +1438,7 @@ class SmartNseCalendar:
                     ok=False,
                     applied=False,
                     error=(
-                        f"Window date mismatch for {date_iso} "
-                        "(prior-year roll-forward forbidden)"
+                        f"Window date mismatch for {date_iso} (prior-year roll-forward forbidden)"
                     ),
                     checked_at=checked_at,
                 )

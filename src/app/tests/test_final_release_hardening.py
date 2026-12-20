@@ -350,9 +350,7 @@ def test_adapter_auto_detects_interior_eq_be_eq_gap_from_broker_response(
             out: list[dict[str, Any]] = []
             for d in _weekdays(f_dt.date(), t_dt.date()):
                 is_be = date(2026, 3, 2) <= d <= date(2026, 4, 30)
-                if (venue == "NSE:TRIPCO-EQ" and not is_be) or (
-                    venue == "NSE:TRIPCO-BE" and is_be
-                ):
+                if (venue == "NSE:TRIPCO-EQ" and not is_be) or (venue == "NSE:TRIPCO-BE" and is_be):
                     out.extend(_day_candles(d))
             return out
 

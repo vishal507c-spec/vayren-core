@@ -2233,20 +2233,15 @@ class HistoricalDownloadService:
                 monitor.start()
                 try:
                     for idx in range(0, len(run_symbols), 50):
-                        if (
-                            run_cancel.is_set()
-                            or self._shutting_down
-                            or run_job_id != self._job_id
-                        ):
+                        if run_cancel.is_set() or self._shutting_down or run_job_id != self._job_id:
                             break
                         batch = run_symbols[idx : idx + 50]
                         migration = schema_compat.ensure_download_schema(
                             self._data_dir, symbols=batch
                         )
                         if (
-                            (migration["repaired"] or migration["failed"])
-                            and run_job_id == self._job_id
-                        ):
+                            migration["repaired"] or migration["failed"]
+                        ) and run_job_id == self._job_id:
                             self._note(
                                 "Database compatibility: "
                                 f"{len(migration['repaired'])} DB(s) migrated, "

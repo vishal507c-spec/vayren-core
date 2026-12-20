@@ -881,6 +881,8 @@ class SelectedBrokerKite:
                     accepts_kw or "interior_probe_count" in sig_params
                 ):
                     kwargs["interior_probe_count"] = int(interior_probe_count)
+                if accepts_kw or "trading_days_fn" in sig_params:
+                    kwargs["trading_days_fn"] = self._trading_days_in_range
             except (TypeError, ValueError):
                 pass
             transitions, reason = discover_fn(

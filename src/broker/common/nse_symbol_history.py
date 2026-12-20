@@ -390,25 +390,13 @@ def get_shared_series_cache() -> SeriesTransitionCache:
 def _default_trading_days(start_d: date, end_d: date) -> list[date]:
     if end_d < start_d:
         return []
-    try:
-        from data.nse_calendar import get_smart_nse_calendar
-
-        cal = get_smart_nse_calendar()
-        days: list[date] = []
-        cur = start_d
-        while cur <= end_d:
-            if cal.is_trading_day(cur):
-                days.append(cur)
-            cur += timedelta(days=1)
-        return days
-    except Exception:
-        days = []
-        cur = start_d
-        while cur <= end_d:
-            if cur.weekday() < 5:
-                days.append(cur)
-            cur += timedelta(days=1)
-        return days
+    days: list[date] = []
+    cur = start_d
+    while cur <= end_d:
+        if cur.weekday() < 5:
+            days.append(cur)
+        cur += timedelta(days=1)
+    return days
 
 
 def discover_series_transitions(

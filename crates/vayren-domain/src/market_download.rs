@@ -767,8 +767,7 @@ impl DownloadState {
                 // missing period", never a silent expanded request.
                 if self.is_awaiting_approval() {
                     self.status.mode = "pending".to_string();
-                    self.status.progress_note =
-                        "Downloading missing period first…".to_string();
+                    self.status.progress_note = "Downloading missing period first…".to_string();
                     return Some("dl:include-missing".to_string());
                 }
                 let empty_source = self.symbols.is_empty()
