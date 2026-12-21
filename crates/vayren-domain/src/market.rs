@@ -719,6 +719,7 @@ pub struct MarketState {
     /// resurrect such a row (wholesale row replacement would otherwise bring
     /// a just-removed Volume pane back, and the next persist would save the
     /// resurrection to disk). Cleared per-name by Add/Show.
+    pub pending_indicator_adds: Vec<String>,
     pub locally_removed_indicators: Vec<String>,
     /// Editable parameter specs per indicator, as the backend reports them
     /// (name -> rows). The settings panel renders exactly these rows.
@@ -866,6 +867,7 @@ impl Default for MarketState {
             bars_series: String::new(),
             hover: None,
             indicators: Vec::new(),
+            pending_indicator_adds: Vec::new(),
             locally_removed_indicators: Vec::new(),
             indicator_params: std::collections::HashMap::new(),
             settings_open: false,
@@ -1060,7 +1062,9 @@ impl MarketState {
     /// (`first = 0`), never showing empty space left of it. The newest bar
     /// always stays visible, so the viewport is never fully blank.
     fn max_pan_first(&self) -> usize {
-        self.bars.len().saturating_sub(1)
+        const MIN_EDGE_VISIBLE_BARS: usize = 6;
+        let keep = self.bars.len().min(MIN_EDGE_VISIBLE_BARS);
+        self.bars.len().saturating_sub(keep)
     }
 
     /// Continuous viewport clamp: `first` is fractional bar-space, so the
@@ -1716,6 +1720,7 @@ impl MarketState {
                 // zooms IN (deliberate divergence from legacy _zoom_at_px, which
                 // uses ZOOM_STEP ** -steps). Step size and cursor anchor are
                 // unchanged.
+                let steps = steps.clamp(-4.0, 4.0);
                 let scale = ZOOM_STEP.powf(f64::from(steps));
                 if scale <= 0.0 {
                     return false;
@@ -1844,9 +1849,10 @@ impl MarketState {
                 let span = high - low;
                 if span > 0.0 {
                     let delta_y = f64::from(y) - f64::from(origin_y);
-                    if delta_y.abs() > 0.001 {
-                        // Explicit vertical plot drag: shift the range (and
-                        // lock it manual, as before).
+                    if delta_y.abs() > 0.04 {
+                        // Explicit vertical plot drag (>=4% plot height): shift
+                        // the range (and lock it manual). Small vertical wobble
+                        // during a horizontal pan must never freeze Y scaling.
                         let shift = span * delta_y;
                         self.price_manual = Some((low + shift, high + shift));
                     } else if !was_manual {
@@ -1965,6 +1971,7 @@ impl MarketState {
             MarketAction::AddIndicator(name) => {
                 let key = normalize_indicator_name(&name);
                 self.clear_indicator_removed(&key);
+                self.mark_indicator_pending_add(&key);
                 if self
                     .indicators
                     .iter()
@@ -2112,14 +2119,28 @@ impl MarketState {
                 self.indicators
                     .retain(|e| !indicator_alias_matches(e, &key));
                 let removed_any = self.indicators.len() != before;
+                self.clear_indicator_pending_add(&key);
                 if removed_any {
                     self.mark_indicator_removed(&key);
+                }
+                if key != "Vol" && !self.has_strategy_indicators() {
+                    self.performance = None;
+                    self.strategy_status = StrategyStatus::default();
+                    self.strategy_markers.clear();
+                    self.strategy_rays.clear();
+                    self.strategy_lines.clear();
+                    self.strategy_text.clear();
+                    self.plot_series.clear();
+                    self.trade_markers.clear();
+                    self.focused = None;
+                    self.focused_trade = None;
                 }
                 removed_any
             }
             MarketAction::ShowIndicator(name) => {
                 let key = normalize_indicator_name(&name);
                 self.clear_indicator_removed(&key);
+                self.mark_indicator_pending_add(&key);
                 if let Some(entry) = self
                     .indicators
                     .iter_mut()
@@ -2181,9 +2202,11 @@ impl MarketState {
                     })
                     .collect();
                 for key in &removed_keys {
+                    self.clear_indicator_pending_add(key);
                     self.mark_indicator_removed(key);
                 }
                 self.indicators.clear();
+                self.pending_indicator_adds.clear();
                 self.settings_open = false;
                 self.settings_name.clear();
                 self.settings_rows.clear();
@@ -2191,6 +2214,11 @@ impl MarketState {
                 self.strategy_rays.clear();
                 self.strategy_lines.clear();
                 self.strategy_text.clear();
+                self.plot_series.clear();
+                self.trade_markers.clear();
+                self.focused = None;
+                self.focused_trade = None;
+                self.performance = None;
                 self.strategy_status = StrategyStatus::default();
                 changed
             }
@@ -2265,6 +2293,43 @@ impl MarketState {
         };
         self.locally_removed_indicators
             .retain(|g| !aliases.contains(g));
+    }
+
+    fn mark_indicator_pending_add(&mut self, key: &str) {
+        let mut aliases = vec![
+            key.trim().to_ascii_lowercase(),
+            normalize_indicator_name(key).to_ascii_lowercase(),
+        ];
+        if key == "Vol" {
+            aliases.push("volume".to_string());
+        }
+        for alias in aliases {
+            if !alias.is_empty() && !self.pending_indicator_adds.contains(&alias) {
+                self.pending_indicator_adds.push(alias);
+            }
+        }
+    }
+
+    fn clear_indicator_pending_add(&mut self, key: &str) {
+        let mut aliases = vec![
+            key.trim().to_ascii_lowercase(),
+            normalize_indicator_name(key).to_ascii_lowercase(),
+        ];
+        if key == "Vol" {
+            aliases.push("volume".to_string());
+        }
+        self.pending_indicator_adds.retain(|g| !aliases.contains(g));
+    }
+
+    fn indicator_is_pending_add(&self, entry: &IndicatorEntry) -> bool {
+        let name = entry.name.trim().to_ascii_lowercase();
+        let norm = normalize_indicator_name(&entry.name).to_ascii_lowercase();
+        let id = entry.id.trim().to_ascii_lowercase();
+        self.pending_indicator_adds.iter().any(|p| {
+            (!name.is_empty() && p == &name)
+                || (!norm.is_empty() && p == &norm)
+                || (!id.is_empty() && p == &id)
+        })
     }
 
     /// True when this entry was removed locally (or reported removed by the
@@ -3112,19 +3177,33 @@ pub fn fmt_int(value: f64) -> String {
     format!("{}{}", if negative { "-" } else { "" }, grouped)
 }
 
-/// Compact volume label exactly like the legacy chart
-/// (`950`, `8.02 K`, `1.25 M`, `2.50 B`).
+/// Compact TradingView-style volume label (`795`, `5.62K`, `26.84K`, `122K`,
+/// `1.04M`, `20M`, `2.5B`): strips trailing fractional zeros and carries across
+/// unit boundaries when rounding reaches `1000.00`.
 pub fn fmt_volume(value: f64) -> String {
     if !value.is_finite() {
         return "N/A".to_string();
     }
+    let sign = if value < 0.0 { "-" } else { "" };
     let v = value.abs();
-    if v >= 1e9 {
-        format!("{:.2} B", value / 1e9)
-    } else if v >= 1e6 {
-        format!("{:.2} M", value / 1e6)
+    let format_unit = |scaled: f64, suffix: &str| -> String {
+        let mut s = format!("{scaled:.2}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.pop();
+            }
+        }
+        format!("{sign}{s}{suffix}")
+    };
+    if v >= 999_995_000.0 {
+        format_unit(v / 1e9, "B")
+    } else if v >= 999_995.0 {
+        format_unit(v / 1e6, "M")
     } else if v >= 1e3 {
-        format!("{:.2} K", value / 1e3)
+        format_unit(v / 1e3, "K")
     } else {
         // Below 1e3 the double is comfortably inside i64, but the cast is
         // still bounded so no future threshold change can reintroduce a
@@ -4250,19 +4329,18 @@ pub fn project_hover(state: &MarketState) -> HoverView {
         out.hover_x = hover.x_frac;
         out.hover_y = hover.y_frac;
         out.hover_in_volume = hover.in_volume;
-        // Regular keeps the state-computed price verbatim (golden
-        // parity) at axis precision; Percent/Log read the cursor
-        // position off the same transformed frame the axis labels use.
+        // Read crosshair price directly from the same projected frame the axis
+        // ticks use so pan, zoom, and dynamic Y auto-scale never display a
+        // stale cached price.
         let dec = axis_decimals(frame.xform, frame.low, frame.high);
         out.hover_price = if hover.in_volume {
             String::new()
         } else {
+            let frac = f64::from(hover.y_frac).clamp(0.0, 1.0);
+            let value = frame.high - frac * (frame.high - frame.low);
             match frame.xform {
-                ScaleXform::Identity => fmt_price_prec(hover.price, dec),
-                xform => {
-                    let frac = f64::from(hover.y_frac).clamp(0.0, 1.0);
-                    fmt_scale_dec(xform, frame.high - frac * (frame.high - frame.low), dec)
-                }
+                ScaleXform::Identity => fmt_price_prec(value, dec),
+                xform => fmt_scale_dec(xform, value, dec),
             }
         };
         // Data coordinate of the pointer: bar i owns [i, i+1) and is drawn
@@ -4386,6 +4464,14 @@ pub fn project_hover(state: &MarketState) -> HoverView {
                         }
                     }
                 }
+            }
+            if hover.in_volume {
+                let vol_exact = if vol_unverified {
+                    "Vol: UNVERIFIED".to_string()
+                } else {
+                    format!("Vol: {}", out.hover_volume)
+                };
+                details.insert(0, vol_exact);
             }
             out.hover_details = details.join("  ·  ");
         }
@@ -5312,6 +5398,28 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             performance.title = state.strategy_status.strategy.clone();
             performance.loading = true;
             performance.message = "Calculating backtest…".to_string();
+        } else if matches!(
+            status.as_str(),
+            "STRATEGY_ERROR" | "PLOT_ERROR" | "TIMEFRAME_UNSUPPORTED"
+        ) && state.strategy_status.visible
+        {
+            performance.visible = true;
+            performance.title = state.strategy_status.strategy.clone();
+            performance.message = if !state.strategy_status.last_error.is_empty() {
+                state.strategy_status.last_error.clone()
+            } else if !state.strategy_status.message.is_empty() {
+                state.strategy_status.message.clone()
+            } else {
+                "Calculation error".to_string()
+            };
+        } else if matches!(
+            status.as_str(),
+            "NO_EVENTS" | "PLOTS_RENDERED" | "EVENTS_GENERATED"
+        ) && state.strategy_status.visible
+        {
+            performance.visible = true;
+            performance.title = state.strategy_status.strategy.clone();
+            performance.message = "No completed trades".to_string();
         } else if state.strategy_status.visible {
             performance.visible = true;
             performance.title = state.strategy_status.strategy.clone();
@@ -5552,7 +5660,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 } else {
                     0.0
                 };
-                last_volume = fmt_int(lv);
+                last_volume = fmt_volume(lv);
                 last_volume_pos = (lv / vol_max).clamp(0.0, 1.0) as f32;
                 last_volume_up = last.close >= last.open;
                 // The max label already says the value when the latest bar IS
@@ -7056,9 +7164,51 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
     // persisted) and applies the backend's flag to every row it does report.
     // Genuine removal still works: the panel has no delete gesture that does
     // not also drop the row locally first.
+    let incoming_indicator_rows: Option<Vec<IndicatorEntry>> = value
+        .get("indicator_rows")
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let name = normalize_indicator_name(&snap_str(row, "name"));
+                    let id = snap_str(row, "id");
+                    if name.is_empty() && id.is_empty() {
+                        return None;
+                    }
+                    Some(IndicatorEntry {
+                        id,
+                        name,
+                        visible: snap_bool(row, "visible").unwrap_or(true),
+                        order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        available: snap_bool(row, "available").unwrap_or(true),
+                        error: snap_str(row, "error"),
+                    })
+                })
+                .collect()
+        });
     if let Some(removed) = snap_str_list(value, "removed_indicators") {
         for raw in removed {
             let key = normalize_indicator_name(&raw);
+            let probe = IndicatorEntry {
+                id: raw.clone(),
+                name: key.clone(),
+                visible: true,
+                order: 0,
+                available: true,
+                error: String::new(),
+            };
+            let present_in_rows = incoming_indicator_rows.as_ref().is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    indicator_alias_matches(r, &key)
+                        || r.name.eq_ignore_ascii_case(&raw)
+                        || (!r.id.is_empty() && r.id.eq_ignore_ascii_case(&raw))
+                })
+            });
+            // Never let a stale `removed_indicators` entry wipe a row that is
+            // present in this payload's authoritative rows or just re-added locally.
+            if present_in_rows || state.indicator_is_pending_add(&probe) {
+                continue;
+            }
             state.mark_indicator_removed(&key);
             state.indicators.retain(|e| {
                 !indicator_alias_matches(e, &key)
@@ -7071,32 +7221,23 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
     // Ordered authoritative rows are the restore contract: they preserve
     // display order and carry unavailable saved ids so a missing strategy
     // never silently disappears (and never blocks the rest of the chart).
-    if let Some(rows) = value.get("indicator_rows").and_then(|v| v.as_array()) {
-        let mut entries: Vec<IndicatorEntry> = rows
-            .iter()
-            .filter_map(|row| {
-                let name = normalize_indicator_name(&snap_str(row, "name"));
-                let id = snap_str(row, "id");
-                if name.is_empty() && id.is_empty() {
-                    return None;
-                }
-                Some(IndicatorEntry {
-                    id,
-                    name,
-                    visible: snap_bool(row, "visible").unwrap_or(true),
-                    order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    available: snap_bool(row, "available").unwrap_or(true),
-                    error: snap_str(row, "error"),
-                })
-            })
-            .collect();
+    if let Some(mut entries) = incoming_indicator_rows {
         entries.sort_by_key(|entry| entry.order);
         // A snapshot built before a local Remove landed still carries the
         // old row; the locally-removed guard must win over that stale row,
         // and duplicate spellings (Vol/volume) must collapse to one entry.
         let mut deduped: Vec<IndicatorEntry> = Vec::with_capacity(entries.len());
         for entry in entries {
-            if state.indicator_is_locally_removed(&entry) {
+            if state.indicator_is_pending_add(&entry) {
+                state.clear_indicator_removed(&entry.name);
+                if !entry.id.is_empty() {
+                    state.clear_indicator_removed(&entry.id);
+                }
+                state.clear_indicator_pending_add(&entry.name);
+                if !entry.id.is_empty() {
+                    state.clear_indicator_pending_add(&entry.id);
+                }
+            } else if state.indicator_is_locally_removed(&entry) {
                 continue;
             }
             let duplicate = deduped.iter().any(|kept: &IndicatorEntry| {
@@ -7106,6 +7247,19 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
             });
             if !duplicate {
                 deduped.push(entry);
+            }
+        }
+        // Preserve any optimistic local re-add still awaiting backend echo.
+        for existing in &state.indicators {
+            if state.indicator_is_pending_add(existing) {
+                let present = deduped.iter().any(|kept| {
+                    (!existing.name.is_empty() && kept.name.eq_ignore_ascii_case(&existing.name))
+                        || (!existing.id.is_empty() && kept.id.eq_ignore_ascii_case(&existing.id))
+                        || (is_volume_entry(existing) && is_volume_entry(kept))
+                });
+                if !present {
+                    deduped.push(existing.clone());
+                }
             }
         }
         state.indicators = deduped;
@@ -7571,88 +7725,115 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
         state.live_orders.clear();
     }
     // Universal strategy performance table (historical backtest only).
-    // A non-empty result replaces the table; an EMPTY object only clears it on
-    // a full snapshot. Viewport (pan/zoom) replies carry no new backtest, so
-    // they must never wipe the authoritative table already on screen.
-    if !plots_unchanged {
-        if let Some(perf) = value.get("strategy_performance") {
-            if perf.is_object() && !snap_str(perf, "name").is_empty() {
-                state.performance = Some(StrategyPerformance {
-                    name: snap_str(perf, "name"),
-                    direction: snap_str(perf, "direction").to_ascii_uppercase(),
-                    profit: snap_f64(perf, "profit").unwrap_or(0.0),
-                    loss: snap_f64(perf, "loss").unwrap_or(0.0),
-                    wins: perf.get("wins").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    losses: perf.get("losses").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    win_pct: snap_f64(perf, "win_pct").unwrap_or(0.0),
-                    profit_factor: snap_f64(perf, "profit_factor"),
-                    expectancy: snap_f64(perf, "expectancy").unwrap_or(0.0),
-                    current_losing_streak: perf
-                        .get("current_losing_streak")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32,
-                    max_losing_streak: perf
-                        .get("max_losing_streak")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32,
-                    days: perf.get("days").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                    no_trade_days: perf
-                        .get("no_trade_days")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32,
-                    closed_trades: perf
-                        .get("closed_trades")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32,
-                    status: snap_str(perf, "status"),
-                });
-            } else if full_snapshot {
-                state.performance = None;
-            }
+    // A non-empty result replaces the table; an EMPTY/missing object clears it
+    // on a full snapshot (including when `plots_unchanged` is true after the
+    // last strategy is removed). Late results for a locally removed strategy
+    // must never resurrect the table.
+    let incoming_status_obj = value.get("strategy_status").filter(|st| st.is_object());
+    let incoming_strategy_removed = incoming_status_obj.is_some_and(|st| {
+        let sid = snap_str(st, "strategy_id");
+        let sname = snap_str(st, "strategy");
+        if sid.is_empty() && sname.is_empty() {
+            return false;
+        }
+        let probe = IndicatorEntry {
+            id: sid,
+            name: sname,
+            visible: true,
+            order: 0,
+            available: true,
+            error: String::new(),
+        };
+        !state.indicator_is_pending_add(&probe) && state.indicator_is_locally_removed(&probe)
+    });
+    if incoming_strategy_removed {
+        state.performance = None;
+        state.strategy_markers.clear();
+        state.strategy_rays.clear();
+        state.strategy_lines.clear();
+        state.strategy_text.clear();
+        state.plot_series.clear();
+        state.trade_markers.clear();
+        state.strategy_status = StrategyStatus::default();
+    } else if let Some(perf) = value.get("strategy_performance") {
+        if perf.is_object() && !snap_str(perf, "name").is_empty() {
+            state.performance = Some(StrategyPerformance {
+                name: snap_str(perf, "name"),
+                direction: snap_str(perf, "direction").to_ascii_uppercase(),
+                profit: snap_f64(perf, "profit").unwrap_or(0.0),
+                loss: snap_f64(perf, "loss").unwrap_or(0.0),
+                wins: perf.get("wins").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                losses: perf.get("losses").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                win_pct: snap_f64(perf, "win_pct").unwrap_or(0.0),
+                profit_factor: snap_f64(perf, "profit_factor"),
+                expectancy: snap_f64(perf, "expectancy").unwrap_or(0.0),
+                current_losing_streak: perf
+                    .get("current_losing_streak")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                max_losing_streak: perf
+                    .get("max_losing_streak")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                days: perf.get("days").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                no_trade_days: perf
+                    .get("no_trade_days")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                closed_trades: perf
+                    .get("closed_trades")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
+                status: snap_str(perf, "status"),
+            });
         } else if full_snapshot {
             state.performance = None;
         }
+    } else if full_snapshot {
+        state.performance = None;
     }
     // Compact strategy runtime status strip facts.
-    if let Some(st) = value.get("strategy_status") {
-        if st.is_object() {
-            state.strategy_status = StrategyStatus {
-                visible: snap_bool(st, "visible").unwrap_or(false),
-                strategy: snap_str(st, "strategy"),
-                strategy_id: snap_str(st, "strategy_id"),
-                symbol: snap_str(st, "symbol"),
-                timeframe: snap_str(st, "timeframe"),
-                runtime_status: snap_str(st, "runtime_status"),
-                events_generated: st
-                    .get("events_generated")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32,
-                events_rendered: st
-                    .get("events_rendered")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32,
-                last_event_time: snap_str(st, "last_event_time"),
-                last_error: snap_str(st, "last_error"),
-                data_status: snap_str(st, "data_status"),
-                message: snap_str(st, "message"),
-                tone: snap_str(st, "tone"),
-                restore_status: snap_str(st, "restore_status"),
-                restored_count: st
-                    .get("restored_count")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32,
-                unavailable_count: st
-                    .get("unavailable_count")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32,
-                restore_message: snap_str(st, "restore_message"),
-                last_restore_error: snap_str(st, "last_restore_error"),
-                plot_revision: st
-                    .get("plot_revision")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0),
-                plots_unchanged: snap_bool(st, "plots_unchanged").unwrap_or(false),
-            };
+    if !incoming_strategy_removed {
+        if let Some(st) = value.get("strategy_status") {
+            if st.is_object() {
+                state.strategy_status = StrategyStatus {
+                    visible: snap_bool(st, "visible").unwrap_or(false),
+                    strategy: snap_str(st, "strategy"),
+                    strategy_id: snap_str(st, "strategy_id"),
+                    symbol: snap_str(st, "symbol"),
+                    timeframe: snap_str(st, "timeframe"),
+                    runtime_status: snap_str(st, "runtime_status"),
+                    events_generated: st
+                        .get("events_generated")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32,
+                    events_rendered: st
+                        .get("events_rendered")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32,
+                    last_event_time: snap_str(st, "last_event_time"),
+                    last_error: snap_str(st, "last_error"),
+                    data_status: snap_str(st, "data_status"),
+                    message: snap_str(st, "message"),
+                    tone: snap_str(st, "tone"),
+                    restore_status: snap_str(st, "restore_status"),
+                    restored_count: st
+                        .get("restored_count")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32,
+                    unavailable_count: st
+                        .get("unavailable_count")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32,
+                    restore_message: snap_str(st, "restore_message"),
+                    last_restore_error: snap_str(st, "last_restore_error"),
+                    plot_revision: st
+                        .get("plot_revision")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0),
+                    plots_unchanged: snap_bool(st, "plots_unchanged").unwrap_or(false),
+                };
+            }
         }
     } else if full_snapshot && !plots_unchanged {
         state.strategy_status = StrategyStatus::default();
@@ -8662,16 +8843,16 @@ mod tests {
         assert!(st.apply(MarketAction::DragStart(0.95, 0.5)));
         assert!(st.apply(MarketAction::DragMove(-1.5, 0.5)));
         assert!(st.apply(MarketAction::DragEnd));
-        // Newest bar on the left edge: one slot filled, the rest empty.
-        assert_eq!(st.first, (total - 1) as f64);
-        assert_eq!(st.visible_window().len(), 1);
+        // Newest 6 bars stay visible at the right pan boundary (never blank).
+        assert_eq!(st.first, (total - 6) as f64);
+        assert_eq!(st.visible_window().len(), 6);
         assert!(!st.follow_latest);
         let view = project(&st);
         assert_eq!(view.plot_slots as usize, slots);
-        assert_eq!(view.candles.len(), 1);
+        assert_eq!(view.candles.len(), 6);
         assert!((view.candles[0].x - 0.5 / slots as f32).abs() < 1e-6);
         // No time tick floats over the empty space either.
-        assert!(view.time_ticks.iter().all(|t| t.pos <= 1.0 / slots as f32));
+        assert!(view.time_ticks.iter().all(|t| t.pos <= 6.0 / slots as f32));
     }
 
     /// The other direction stays bounded: the viewport stops at the oldest bar
@@ -10280,10 +10461,13 @@ mod tests {
         assert_eq!(fmt_price(f64::NAN), "N/A");
         assert_eq!(fmt_signed_pct(Some(1.236)), "+1.24%");
         assert_eq!(fmt_signed_pct(None), "N/A");
-        assert_eq!(fmt_volume(950.0), "950");
-        assert_eq!(fmt_volume(8020.0), "8.02 K");
-        assert_eq!(fmt_volume(1_250_000.0), "1.25 M");
-        assert_eq!(fmt_volume(2_500_000_000.0), "2.50 B");
+        assert_eq!(fmt_volume(795.0), "795");
+        assert_eq!(fmt_volume(5_618.0), "5.62K");
+        assert_eq!(fmt_volume(26_842.0), "26.84K");
+        assert_eq!(fmt_volume(121_998.0), "122K");
+        assert_eq!(fmt_volume(1_037_503.0), "1.04M");
+        assert_eq!(fmt_volume(20_000_000.0), "20M");
+        assert_eq!(fmt_volume(2_500_000_000.0), "2.5B");
         assert_eq!(normalize_indicator_name("Volume"), "Vol");
         assert_eq!(normalize_indicator_name("volume"), "Vol");
         assert_eq!(normalize_indicator_name("SMA"), "SMA");
@@ -10860,7 +11044,7 @@ mod tests {
         // the latest bar (also the max) hides its duplicate tag.
         assert!(!view.has_last_volume);
         assert_eq!(view.volume_max_label, fmt_volume(1000.0));
-        assert_eq!(view.last_volume, fmt_int(1000.0));
+        assert_eq!(view.last_volume, fmt_volume(1000.0));
         assert!((PRICE_AXIS_MIN_W..=PRICE_AXIS_MAX_W).contains(&view.price_axis_w));
     }
 
@@ -11776,7 +11960,10 @@ mod tests {
         let mut st = MarketState::default();
         st.set_bars("S", "15m", "", bars(100));
         st.restore_viewport(500.0, 5, false);
-        assert_eq!(st.first, 99.0, "pinned viewport clamps to the newest bar");
+        assert_eq!(
+            st.first, 94.0,
+            "pinned viewport clamps keeping 6 bars visible"
+        );
         assert_eq!(st.count, 10, "minimum window is preserved");
         assert!(!st.follow_latest);
         st.restore_viewport(0.0, 5000, true);
@@ -12543,10 +12730,13 @@ mod tests {
             "selected_symbol": "ZEEL",
             "timeframe": "15m",
             "bars": [
-                {"time": "2026-12-04 09:15:00", "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 1000.0},
-                {"time": "2026-12-04 09:30:00", "open": 101.0, "high": 103.0, "low": 100.5, "close": 102.0, "volume": 1200.0},
-                {"time": "2026-12-04 09:45:00", "open": 102.0, "high": 104.0, "low": 101.0, "close": 103.0, "volume": 1300.0},
-                {"time": "2026-12-04 10:00:00", "open": 103.0, "high": 105.0, "low": 102.0, "close": 104.0, "volume": 1400.0},
+                {"time": "2026-12-04 09:15:00", "open": 97.0, "high": 99.0, "low": 96.0, "close": 98.0, "volume": 900.0},
+                {"time": "2026-12-04 09:30:00", "open": 98.0, "high": 100.0, "low": 97.5, "close": 99.0, "volume": 950.0},
+                {"time": "2026-12-04 09:45:00", "open": 99.0, "high": 101.0, "low": 98.5, "close": 100.0, "volume": 980.0},
+                {"time": "2026-12-04 10:00:00", "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 1000.0},
+                {"time": "2026-12-04 10:15:00", "open": 101.0, "high": 103.0, "low": 100.5, "close": 102.0, "volume": 1200.0},
+                {"time": "2026-12-04 10:30:00", "open": 102.0, "high": 104.0, "low": 101.0, "close": 103.0, "volume": 1300.0},
+                {"time": "2026-12-04 10:45:00", "open": 103.0, "high": 105.0, "low": 102.0, "close": 104.0, "volume": 1400.0},
             ],
             "live_candle": {
                 "ok": true,
@@ -12563,7 +12753,7 @@ mod tests {
                 "revision_status": "",
                 "closed_bars": [],
                 "provisional_bar": {
-                    "time": "2026-12-04 10:15:00",
+                    "time": "2026-12-04 11:00:00",
                     "open": 104.0,
                     "high": 106.0,
                     "low": 103.5,
@@ -12573,11 +12763,11 @@ mod tests {
             }
         });
         apply_snapshot_json(&mut st, &snap);
-        assert_eq!(st.bars.len(), 5);
+        assert_eq!(st.bars.len(), 8);
         assert_eq!(st.live_series_gen, 2);
         assert_eq!(
             st.provisional_bar_time.as_deref(),
-            Some("2026-12-04 10:15:00")
+            Some("2026-12-04 11:00:00")
         );
         let v0 = project(&st);
         assert_eq!(v0.live_badge_label, "LIVE · PROVISIONAL");
@@ -12600,7 +12790,7 @@ mod tests {
         });
         assert!(!st.apply_live_delta(&stale_sym).any_changed);
 
-        // Pan away from latest (`follow_latest = false`), then close 10:15 + open 10:30:
+        // Pan away from latest (`follow_latest = false`), then close 11:00 + open 11:15:
         // viewport `first` must NOT jump back to live edge!
         st.apply(MarketAction::WheelPanX(-1.0));
         assert!(!st.follow_latest);
@@ -12615,21 +12805,21 @@ mod tests {
             "session_label": "OPEN",
             "candle_state": "PROVISIONAL",
             "closed_bars": [
-                {"time": "2026-12-04 10:15:00", "open": 104.0, "high": 106.0, "low": 103.5, "close": 105.8, "volume": 750}
+                {"time": "2026-12-04 11:00:00", "open": 104.0, "high": 106.0, "low": 103.5, "close": 105.8, "volume": 750}
             ],
             "provisional_bar": {
-                "time": "2026-12-04 10:30:00",
+                "time": "2026-12-04 11:15:00",
                 "open": 105.8, "high": 106.5, "low": 105.2, "close": 106.1, "volume": 120
             }
         });
         let outcome = st.apply_live_delta(&rollover);
         assert!(outcome.any_changed && outcome.bars_changed && outcome.closed_arrived);
-        assert_eq!(st.bars.len(), 6);
+        assert_eq!(st.bars.len(), 9);
         assert_eq!(st.first, panned_first);
         assert!(!st.follow_latest);
         assert_eq!(
             st.provisional_bar_time.as_deref(),
-            Some("2026-12-04 10:30:00")
+            Some("2026-12-04 11:15:00")
         );
         assert!(
             !project_viewport(&st)
@@ -13096,5 +13286,174 @@ mod tests {
         assert!(st.volume_visible());
         assert!(st.apply(MarketAction::RemoveIndicator("Volume".to_string())));
         assert!(!st.volume_attached());
+    }
+
+    #[test]
+    fn chart_14_defects_backtest_lifecycle_scale_crosshair_volume_and_pan() {
+        // P01: honest loading / no-trades / error states when performance is None.
+        let mut st = MarketState::default();
+        st.set_bars("TEST", "30m", "NSE", bars(200));
+        st.strategy_status = StrategyStatus {
+            visible: true,
+            strategy: "OBR C1C4".to_string(),
+            strategy_id: "obr-c1c4".to_string(),
+            runtime_status: "DATA_LOADING".to_string(),
+            ..Default::default()
+        };
+        let v_load = project(&st);
+        assert!(v_load.performance.visible && v_load.performance.loading);
+        assert_eq!(v_load.performance.message, "Calculating backtest…");
+
+        st.strategy_status.runtime_status = "PLOTS_RENDERED".to_string();
+        let v_no_trades = project(&st);
+        assert!(v_no_trades.performance.visible && !v_no_trades.performance.loading);
+        assert_eq!(v_no_trades.performance.message, "No completed trades");
+
+        st.strategy_status.runtime_status = "STRATEGY_ERROR".to_string();
+        st.strategy_status.last_error = "Bad input".to_string();
+        assert_eq!(project(&st).performance.message, "Bad input");
+
+        // P03: RemoveIndicator clears performance & strategy overlays, keeps LIVE overlays.
+        st.apply(MarketAction::AddIndicator("OBR C1C4".to_string()));
+        st.apply(MarketAction::AddIndicator("Vol".to_string()));
+        st.performance = Some(StrategyPerformance {
+            name: "OBR C1C4".to_string(),
+            days: 120,
+            wins: 40,
+            losses: 20,
+            closed_trades: 60,
+            ..Default::default()
+        });
+        st.live_positions.push(LivePositionRow {
+            symbol: "TEST".to_string(),
+            quantity: 10.0,
+            avg_price: 100.0,
+        });
+        assert!(st.apply(MarketAction::RemoveIndicator("OBR C1C4".to_string())));
+        assert!(st.performance.is_none());
+        assert!(st.strategy_status.strategy_id.is_empty());
+        assert_eq!(st.live_positions.len(), 1);
+        assert!(st.indicators.iter().any(is_volume_entry));
+
+        // Stale snapshot for removed strategy must NOT resurrect performance.
+        let stale_snap = serde_json::json!({
+            "selected_symbol": "TEST",
+            "timeframe": "30m",
+            "strategy_status": {
+                "visible": true,
+                "strategy": "OBR C1C4",
+                "strategy_id": "obr-c1c4",
+                "runtime_status": "PLOTS_RENDERED"
+            },
+            "strategy_performance": {"name": "OBR C1C4", "days": 120, "wins": 40, "losses": 20}
+        });
+        apply_snapshot_json(&mut st, &stale_snap);
+        assert!(st.performance.is_none());
+
+        // P04: 100 add/remove/re-add cycles for strategy & Volume + stale removed guard.
+        for _ in 0..100 {
+            assert!(st.apply(MarketAction::AddIndicator("OBR C1C4".to_string())));
+            assert!(st.indicators.iter().any(|e| e.name == "OBR C1C4"));
+            let stale_rm = serde_json::json!({
+                "selected_symbol": "TEST",
+                "timeframe": "30m",
+                "removed_indicators": ["OBR C1C4"],
+                "indicator_rows": [{"id": "volume", "name": "Vol", "visible": true, "order": 0}]
+            });
+            apply_snapshot_json(&mut st, &stale_rm);
+            assert!(
+                st.indicators.iter().any(|e| e.name == "OBR C1C4"),
+                "pending re-add must survive stale removed_indicators reply"
+            );
+            assert!(st.apply(MarketAction::RemoveIndicator("OBR C1C4".to_string())));
+            assert!(!st.indicators.iter().any(|e| e.name == "OBR C1C4"));
+        }
+        for _ in 0..100 {
+            assert!(st.apply(MarketAction::RemoveIndicator("Vol".to_string())));
+            assert!(st.apply(MarketAction::AddIndicator("Vol".to_string())));
+            assert_eq!(
+                st.indicators.iter().filter(|e| is_volume_entry(e)).count(),
+                1
+            );
+        }
+
+        // P08 + P14: Rs 2,000 -> Rs 30 transition with horizontal wobble never locks Y scale,
+        // and Identity crosshair price matches projected frame instead of stale hover.price.
+        let mut mixed: Vec<MarketBar> = Vec::with_capacity(400);
+        for i in 0..400 {
+            let base = if i < 150 { 29.0 } else { 2000.0 };
+            mixed.push(MarketBar {
+                time: format!(
+                    "2020-{:02}-{:02}T{:02}:15:00",
+                    (i / 280) + 1,
+                    ((i / 10) % 28) + 1,
+                    9 + (i % 6)
+                ),
+                open: base,
+                high: base + if i < 150 { 3.0 } else { 40.0 },
+                low: base - if i < 150 { 2.0 } else { 30.0 },
+                close: base + 1.0,
+                volume: if i == 1 { 0.0 } else { 121_998.0 },
+            });
+        }
+        st.set_bars("HIST", "30m", "NSE", mixed);
+        st.live_conn_state = "LIVE".to_string();
+        st.live_market_open = true;
+        st.live_badge_label = "LIVE".to_string();
+        assert!(st.apply(MarketAction::HoverMoved(0.5, 0.5)));
+        let (hi_lo, hi_hi) = st.price_range();
+        assert!(hi_lo > 1500.0 && hi_hi > 2000.0);
+
+        // Pan back with slight vertical wobble (2% of height) -> must NOT lock price_manual.
+        assert!(st.apply(MarketAction::DragStart(0.1, 0.5)));
+        assert!(st.apply(MarketAction::DragMove(0.9, 0.52)));
+        assert!(st.price_manual.is_none());
+        assert!(st.apply(MarketAction::DragEnd));
+
+        st.first = 0.0;
+        st.count = 100;
+        st.follow_latest = false;
+        assert!(st.apply(MarketAction::HoverMoved(0.5, 0.5)));
+        // Simulate stale cached hover.price (e.g. from an earlier Y range) and
+        // prove project_hover computes Identity crosshair price from `frame`.
+        st.hover.as_mut().unwrap().price = 45.46;
+        let (lo_lo, lo_hi) = st.price_range();
+        assert!(
+            lo_lo < 30.0 && lo_hi < 40.0,
+            "auto-scale must fit Rs 29 bars"
+        );
+        let hv = project_hover(&st);
+        let expected_mid = lo_hi - 0.5 * (lo_hi - lo_lo);
+        let parsed: f64 = hv.hover_price.replace(',', "").parse().unwrap();
+        assert!(
+            (parsed - expected_mid).abs() < 0.1,
+            "crosshair price must read projected frame, got {parsed} vs {expected_mid}"
+        );
+        // P13: historical pan never mutates live connection status.
+        assert_eq!(st.live_conn_state, "LIVE");
+        assert!(st.live_market_open);
+        assert_eq!(st.live_badge_label, "LIVE");
+
+        // P09: 100 zoom + 100 pan cycles keep >= 6 bars visible; <5 bar dataset keeps all bars.
+        for _ in 0..100 {
+            st.apply(MarketAction::WheelZoom(0.5, -1.0));
+            st.apply(MarketAction::WheelPanX(-0.5));
+        }
+        assert!(st.visible_window().len() >= 6);
+        assert!(st.apply(MarketAction::ResetView));
+        assert!(st.price_manual.is_none());
+        st.set_bars("TINY", "30m", "NSE", bars(4));
+        st.apply(MarketAction::WheelPanX(-2.0));
+        assert_eq!(st.visible_window().len(), 4);
+
+        // P12: exact compact formatting + hover exact volume detail.
+        assert_eq!(fmt_volume(999_995.0), "1M");
+        assert_eq!(fmt_volume(0.0), "0");
+        st.set_bars("VOL", "30m", "NSE", bars(20));
+        assert!(st.apply(MarketAction::HoverVolumeMoved(0.5, 0.5)));
+        let vol_hv = project_hover(&st);
+        assert!(vol_hv.hover_details.starts_with("Vol: "));
+        let idx = st.hover.as_ref().unwrap().index;
+        assert_eq!(vol_hv.hover_volume_axis, fmt_volume(st.bars[idx].volume));
     }
 }

@@ -4603,7 +4603,7 @@ export component MarketScreen inherits Rectangle {
                                         return accept;
                                     }
                                     if ev.delta-y != 0px {
-                                        let steps = (ev.delta-y / 1px) / 120.0;
+                                        let steps = Math.max(-3.0, Math.min(3.0, (ev.delta-y / 1px) / 120.0));
                                         root.wheel-zoom(self.mouse-x / self.width, -steps);
                                         return accept;
                                     }
@@ -5023,7 +5023,8 @@ export component MarketScreen inherits Rectangle {
                             property <bool> active-unverified: (root.has-hover && root.cross-visible)
                                 ? root.hover-volume-unverified : root.last-volume-unverified;
                             property <string> active-vol-text: (root.has-hover && root.cross-visible && root.hover-volume != "")
-                                ? root.hover-volume : root.last-volume;
+                                ? (root.hover-volume-axis != "" ? root.hover-volume-axis : root.hover-volume)
+                                : root.last-volume;
                             property <string> active-ma-text: (root.has-hover && root.cross-visible)
                                 ? root.hover-vol-ma : root.last-vol-ma;
                             property <bool> active-bull: (root.has-hover && root.cross-visible && root.hover-volume != "")
@@ -5365,7 +5366,7 @@ export component MarketScreen inherits Rectangle {
                 if root.perf-visible: Rectangle {
                     x: Math.max(8px, parent.width - root.price-strip - self.width - 8px);
                     y: 8px;
-                    width: 236px;
+                    width: 178px;
                     height: root.perf-collapsed
                         ? 24px
                         : 24px + root.perf-rows.length * 16px
@@ -5387,7 +5388,7 @@ export component MarketScreen inherits Rectangle {
                         Text {
                             x: 8px;
                             y: 0;
-                            width: parent.width - 70px;
+                            width: parent.width - 66px;
                             height: parent.height;
                             text: root.perf-title;
                             color: VayrenPalette.text-bright;
@@ -5397,7 +5398,7 @@ export component MarketScreen inherits Rectangle {
                             overflow: elide;
                         }
                         if root.perf-direction != "": Rectangle {
-                            x: parent.width - 52px;
+                            x: parent.width - 50px;
                             y: 5px;
                             width: 30px;
                             height: 14px;
@@ -5456,7 +5457,7 @@ export component MarketScreen inherits Rectangle {
                             Text {
                                 x: 8px;
                                 y: 0;
-                                width: parent.width - 92px;
+                                width: parent.width - 80px;
                                 height: parent.height;
                                 text: row.label;
                                 color: VayrenPalette.muted;
@@ -5465,9 +5466,9 @@ export component MarketScreen inherits Rectangle {
                                 overflow: elide;
                             }
                             Text {
-                                x: parent.width - 92px;
+                                x: parent.width - 78px;
                                 y: 0;
-                                width: 84px;
+                                width: 70px;
                                 height: parent.height;
                                 text: row.value;
                                 color: row.tone == 1 ? VayrenPalette.pos

@@ -192,7 +192,12 @@ _MARKET_BARS_CONTEXT: dict[tuple[str, str, int | None], dict[str, Any]] = {}
 
 
 def _store_market_bars_context(
-    symbol: str, timeframe: str, limit: int | None, bars: Sequence[Any]
+    symbol: str,
+    timeframe: str,
+    limit: int | None,
+    bars: Sequence[Any],
+    *,
+    has_more_bars: bool = False,
 ) -> None:
     key = (symbol.upper(), timeframe.lower(), limit)
     entry = {
@@ -201,6 +206,7 @@ def _store_market_bars_context(
         "last": str(bars[-1].timestamp) if bars else "",
         "revision": _bars_revision(bars),
         "bars": tuple(bars),
+        "has_more_bars": bool(has_more_bars),
     }
     with _MARKET_CTX_LOCK:
         _MARKET_BARS_CONTEXT.pop(key, None)
@@ -379,6 +385,7 @@ def _merge_strategy_overlay(
     symbol: str,
     timeframe: str,
     bars: Sequence[Any],
+    backtest_bars: Sequence[Any] | None = None,
     strategy_dir: str,
     command: dict,
     strategy_service: Any | None = None,
@@ -423,6 +430,7 @@ def _merge_strategy_overlay(
             symbol=symbol,
             timeframe=timeframe,
             bars=tuple(bars),
+            backtest_bars=tuple(backtest_bars) if backtest_bars else None,
             strategy_dir=strategy_dir,
             visible_start=int(vis_start) if isinstance(vis_start, int) else None,
             visible_end=int(vis_end) if isinstance(vis_end, int) else None,
@@ -496,25 +504,49 @@ def _viewport_update(
             and cached_overlay.key[-1] == expected_data_sig
         )
         bars: Sequence[Any] = cached_bars if (has_active and not cache_hit) else ()
+        backtest_bars: Sequence[Any] | None = None
+        if (
+            has_active
+            and not cache_hit
+            and repository is not None
+            and symbol
+            and bool(context.get("has_more_bars"))
+        ):
+            try:
+                backtest_bars = repository.get_bars(symbol, timeframe, None)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Full backtest bars unavailable for %s %s: %s", symbol, timeframe, exc
+                )
     else:
         bars = ()
+        backtest_bars = None
         if repository is not None and symbol:
             try:
                 bars = repository.get_bars(symbol, timeframe, limit)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Viewport bars unavailable for %s %s: %s", symbol, timeframe, exc)
-        _store_market_bars_context(symbol, timeframe, limit, bars)
+        has_more = bool(limit is not None and limit > 0 and len(bars) >= limit)
+        _store_market_bars_context(symbol, timeframe, limit, bars, has_more_bars=has_more)
         with _MARKET_CTX_LOCK:
             context = _MARKET_BARS_CONTEXT[(symbol.upper(), timeframe.lower(), limit)]
         bar_count = int(context["count"])
         first_ts = str(context["first"])
         last_ts = str(context["last"])
         revision = str(context["revision"])
+        if has_more and repository is not None and symbol:
+            try:
+                backtest_bars = repository.get_bars(symbol, timeframe, None)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Full backtest bars unavailable for %s %s: %s", symbol, timeframe, exc
+                )
     overlay = _merge_strategy_overlay(
         {},
         symbol=symbol,
         timeframe=timeframe,
         bars=bars,
+        backtest_bars=backtest_bars,
         strategy_dir=strategy_dir,
         command=command,
         strategy_service=strategy_service,
@@ -524,10 +556,11 @@ def _viewport_update(
         bars_revision=revision,
     )
     overlay.pop("run_record", None)
-    # Viewport pan/zoom never changes the backtest result: the performance
-    # table keeps the authoritative values already on screen (only a real
-    # symbol/timeframe/strategy/parameter/data change recomputes them).
-    overlay.pop("strategy_performance", None)
+    # Keep non-empty authoritative full-history backtest performance so the
+    # Phase-2 overlay after a fast stock switch populates the table immediately;
+    # drop empty payloads so pure pan/zoom never clears an existing table.
+    if not overlay.get("strategy_performance"):
+        overlay.pop("strategy_performance", None)
     overlay["status"] = "ready" if bar_count else "empty"
     overlay["bars_revision"] = revision
     overlay["symbol"] = symbol
@@ -670,6 +703,7 @@ def _market_snapshot(
             command=command,
             strategy_service=strategy_service,
         )
+    has_more = bool(limit is not None and limit > 0 and len(bars) >= limit)
     snap = {
         **_empty_market_snapshot("", strategies, strategy_stocks),
         "selected_symbol": symbol,
@@ -678,14 +712,14 @@ def _market_snapshot(
         "exchange": "",
         "bars": [_bar_to_dict(bar) for bar in bars],
         "bars_revision": _bars_revision(bars),
-        "has_more_bars": bool(limit is not None and limit > 0 and len(bars) >= limit),
+        "has_more_bars": has_more,
         "bars_window_limit": limit,
     }
     if include_symbols:
         snap["symbols"] = [_quote_to_dict(q) for q in quotes]
     else:
         snap.pop("symbols", None)
-    _store_market_bars_context(symbol, timeframe, limit, bars)
+    _store_market_bars_context(symbol, timeframe, limit, bars, has_more_bars=has_more)
     restore_payload = command.get("restore")
     if strategy_service is not None and isinstance(restore_payload, dict):
         strategy_service.restore(restore_payload, strategy_dir=strategy_dir)
@@ -695,11 +729,31 @@ def _market_snapshot(
         )
         snap.update(meta)
         return snap
+    backtest_bars: Sequence[Any] | None = None
+    has_strat = bool(
+        (
+            strategy_service is not None
+            and getattr(strategy_service, "active_strategy_ids", None)
+            and strategy_service.active_strategy_ids()
+        )
+        or command.get("strategy")
+        or command.get("strategy_id")
+        or command.get("active_strategies")
+        or str(command.get("indicator_action") or command.get("action") or "").startswith(
+            "indicator:"
+        )
+    )
+    if has_more and has_strat and repository is not None:
+        try:
+            backtest_bars = repository.get_bars(symbol, timeframe, None)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Full backtest bars unavailable for %s %s: %s", symbol, timeframe, exc)
     return _merge_strategy_overlay(
         snap,
         symbol=symbol,
         timeframe=timeframe,
         bars=bars,
+        backtest_bars=backtest_bars,
         strategy_dir=strategy_dir,
         command={**command, "restore": None} if isinstance(restore_payload, dict) else command,
         strategy_service=strategy_service,

@@ -611,9 +611,10 @@ class LiveMarketCandleService:
         # Compute honest non-negative volume delta & unverified flags.
         day_iso = tick_day.isoformat()
         if rt.last_cum_day_date and day_iso != rt.last_cum_day_date:
-            # New trading session: reset cumulative counter cleanly without carry-over.
+            # New trading session: reset cumulative counter and prior-day reset latch cleanly.
             rt.last_cum_dayvol = None
             rt.last_cum_day_date = day_iso
+            rt.volume_reset_detected = False
 
         bucket_start_dt = datetime.fromisoformat(bucket_stamp)
         bucket_end_dt = bucket_start_dt + timedelta(seconds=BASE_STORE_SECONDS)

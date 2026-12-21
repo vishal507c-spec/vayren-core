@@ -15,7 +15,7 @@ import hashlib
 import json
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from market import Bar
@@ -153,6 +153,8 @@ class _OverlayCache:
     output_sig: str
     plot_revision: int
     payload: dict[str, Any]
+    eval_key: tuple[str, ...] = ()
+    eval_events: tuple[PlotEvent, ...] = ()
 
 
 def parse_indicator_command(raw: str) -> ParsedIndicatorCommand:
@@ -214,6 +216,136 @@ def _as_order(value: Any) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _reindex_events_for_chart(
+    events: Sequence[PlotEvent],
+    eval_bars: Sequence[Bar],
+    chart_bars: Sequence[Bar],
+) -> tuple[PlotEvent, ...]:
+    """Map PlotEvents computed on full history onto a windowed chart bar list."""
+    if not events:
+        return ()
+    if not chart_bars:
+        return ()
+    eval_len = len(eval_bars)
+    chart_len = len(chart_bars)
+    if eval_len == chart_len and (
+        not eval_bars
+        or (
+            str(eval_bars[0].timestamp) == str(chart_bars[0].timestamp)
+            and str(eval_bars[-1].timestamp) == str(chart_bars[-1].timestamp)
+        )
+    ):
+        return tuple(events)
+
+    offset: int | None = None
+    if eval_len >= chart_len:
+        cand = eval_len - chart_len
+        if str(eval_bars[cand].timestamp) == str(chart_bars[0].timestamp) and str(
+            eval_bars[-1].timestamp
+        ) == str(chart_bars[-1].timestamp):
+            offset = cand
+
+    ts_to_chart: dict[str, int] = (
+        {} if offset is not None else {str(b.timestamp): idx for idx, b in enumerate(chart_bars)}
+    )
+    eval_ts_to_chart: dict[str, int] = (
+        {}
+        if offset is not None
+        else {
+            str(eb.timestamp): ts_to_chart[str(eb.timestamp)]
+            for eb in eval_bars
+            if str(eb.timestamp) in ts_to_chart
+        }
+    )
+
+    def _map_idx(idx: int | None, ts: str | None = None) -> int | None:
+        if idx is None:
+            return None
+        if offset is not None:
+            return idx - offset
+        if ts is not None and ts in eval_ts_to_chart:
+            return eval_ts_to_chart[ts]
+        if 0 <= idx < eval_len:
+            mapped = ts_to_chart.get(str(eval_bars[idx].timestamp))
+            if mapped is not None:
+                return mapped
+        return None
+
+    out: list[PlotEvent] = []
+    for ev in events:
+        kind = ev.event_kind.upper()
+        if kind in ("MARKER", "TEXT", "SIGNAL"):
+            mapped = _map_idx(ev.bar_index, ev.timestamp)
+            if mapped is None or mapped < 0 or mapped >= chart_len:
+                continue
+            new_start = _map_idx(ev.start_bar) if ev.start_bar is not None else None
+            new_end = _map_idx(ev.end_bar) if ev.end_bar is not None else None
+            if new_start is not None and (new_start < 0 or new_start >= chart_len):
+                new_start = mapped
+            if new_end is not None and (new_end < 0 or new_end >= chart_len):
+                new_end = mapped
+            out.append(replace(ev, bar_index=mapped, start_bar=new_start, end_bar=new_end))
+        elif kind == "RAY":
+            raw_start = ev.start_bar if ev.start_bar is not None else ev.bar_index
+            s_mapped = _map_idx(raw_start, ev.timestamp)
+            e_mapped = _map_idx(ev.end_bar) if ev.end_bar is not None else None
+            if s_mapped is None:
+                continue
+            if e_mapped is not None and e_mapped < 0:
+                continue
+            if s_mapped >= chart_len:
+                continue
+            if s_mapped < 0:
+                s_mapped = 0
+            out.append(replace(ev, bar_index=s_mapped, start_bar=s_mapped, end_bar=e_mapped))
+        else:
+            raw_start = ev.start_bar if ev.start_bar is not None else ev.bar_index
+            raw_end = ev.end_bar if ev.end_bar is not None else raw_start
+            s_mapped = _map_idx(raw_start, ev.timestamp)
+            e_mapped = _map_idx(raw_end)
+            if s_mapped is None or e_mapped is None:
+                continue
+            if e_mapped < 0 or s_mapped >= chart_len:
+                continue
+            sp = ev.start_price if ev.start_price is not None else ev.price
+            ep = ev.end_price if ev.end_price is not None else ev.price2
+            if s_mapped < 0:
+                if (
+                    sp is not None
+                    and ep is not None
+                    and e_mapped > s_mapped
+                    and kind == "LINE"
+                    and sp != ep
+                ):
+                    frac = (0 - s_mapped) / (e_mapped - s_mapped)
+                    sp = sp + (ep - sp) * frac
+                s_mapped = 0
+            if e_mapped >= chart_len:
+                if (
+                    sp is not None
+                    and ep is not None
+                    and e_mapped > s_mapped
+                    and kind == "LINE"
+                    and sp != ep
+                ):
+                    frac = (chart_len - 1 - s_mapped) / (e_mapped - s_mapped)
+                    ep = sp + (ep - sp) * frac
+                e_mapped = chart_len - 1
+            out.append(
+                replace(
+                    ev,
+                    bar_index=s_mapped,
+                    start_bar=s_mapped,
+                    end_bar=e_mapped,
+                    price=sp,
+                    start_price=sp,
+                    end_price=ep,
+                    price2=ep,
+                )
+            )
+    return tuple(out)
 
 
 def _plot_signature(payload: dict[str, Any]) -> str:
@@ -902,6 +1034,7 @@ class MarketStrategyService:
         symbol: str,
         timeframe: str,
         bars: Sequence[Bar],
+        backtest_bars: Sequence[Bar] | None = None,
         strategy_dir: str | None = None,
         visible_start: int | None = None,
         visible_end: int | None = None,
@@ -916,6 +1049,7 @@ class MarketStrategyService:
                 symbol=symbol,
                 timeframe=timeframe,
                 bars=bars,
+                backtest_bars=backtest_bars,
                 strategy_dir=strategy_dir,
                 visible_start=visible_start,
                 visible_end=visible_end,
@@ -931,6 +1065,7 @@ class MarketStrategyService:
         symbol: str,
         timeframe: str,
         bars: Sequence[Bar],
+        backtest_bars: Sequence[Bar] | None = None,
         strategy_dir: str | None = None,
         visible_start: int | None = None,
         visible_end: int | None = None,
@@ -1178,7 +1313,75 @@ class MarketStrategyService:
             )
             return payload
 
-        # Execute each visible active strategy and merge PlotEvents deterministically.
+        use_full_backtest = (
+            bool(bars) and bool(backtest_bars) and len(backtest_bars or ()) > len(bars)
+        )
+        eval_bars: Sequence[Bar] = backtest_bars if (use_full_backtest and backtest_bars) else bars
+        if use_full_backtest:
+            eval_identity = f"{len(eval_bars)}|{eval_bars[0].timestamp}|{eval_bars[-1].timestamp}"
+            eval_data_sig = hashlib.sha256(
+                f"{clean_sym}|{clean_tf}|{eval_identity}".encode()
+            ).hexdigest()[:12]
+        else:
+            eval_data_sig = data_sig
+        eval_key = (
+            *strategy_ids,
+            clean_sym.upper(),
+            clean_tf.lower(),
+            params_sig,
+            eval_data_sig,
+        )
+
+        # Execute each visible active strategy on the full eligible dataset (or
+        # reuse cached full-history execution when only the chart window grew).
+        cached_eval = (
+            cached
+            if (cached is not None and cached.eval_key == eval_key and cached.run_results)
+            else None
+        )
+        last_err = self._last_action_error
+        self._last_action_error = ""
+        if cached_eval is not None:
+            run_results = list(cached_eval.run_results)
+            raw_eval_events = cached_eval.eval_events
+            last_record = next(
+                (res.run_record for res in reversed(run_results) if res.run_record is not None),
+                None,
+            )
+            for res in run_results:
+                if res.last_error:
+                    last_err = res.last_error
+        else:
+            visible_events: list[PlotEvent] = []
+            run_results = []
+            last_record = None
+            for sid in strategy_ids:
+                if not self._visible.get(sid, True):
+                    continue
+                res = runtime.run(
+                    sid,
+                    clean_sym,
+                    clean_tf,
+                    eval_bars,
+                    param_overrides=self._param_overrides.get(sid),
+                    visible_start=None if use_full_backtest else visible_start,
+                    visible_end=None if use_full_backtest else visible_end,
+                    bus=PlotEventBus(),
+                    compiler=self._compiler,
+                )
+                run_results.append(res)
+                if res.run_record is not None:
+                    last_record = res.run_record
+                if res.last_error:
+                    last_err = res.last_error
+                visible_events.extend(res.events)
+            raw_eval_events = tuple(visible_events)
+
+        chart_events = (
+            _reindex_events_for_chart(raw_eval_events, eval_bars, bars)
+            if use_full_backtest
+            else raw_eval_events
+        )
         self._bus.clear()
         self._bus.set_context(
             symbol=clean_sym,
@@ -1186,37 +1389,9 @@ class MarketStrategyService:
             strategy_id=",".join(strategy_ids),
             date_range=date_range,
         )
-
-        visible_events: list[PlotEvent] = []
-        run_results: list[MarketStrategyRunResult] = []
-        last_record: MarketPlotRunRecord | None = None
-        last_err = self._last_action_error
-        self._last_action_error = ""
-
-        for sid in strategy_ids:
-            if not self._visible.get(sid, True):
-                continue
-            res = runtime.run(
-                sid,
-                clean_sym,
-                clean_tf,
-                bars,
-                param_overrides=self._param_overrides.get(sid),
-                visible_start=visible_start,
-                visible_end=visible_end,
-                bus=PlotEventBus(),
-                compiler=self._compiler,
-            )
-            run_results.append(res)
-            if res.run_record is not None:
-                last_record = res.run_record
-            if res.last_error:
-                last_err = res.last_error
-            visible_events.extend(res.events)
-
         bar_timestamps = tuple(b.timestamp for b in bars) if bars else None
         collected = self._bus.collect(
-            visible_events,
+            list(chart_events),
             symbol=clean_sym,
             timeframe=clean_tf,
             strategy_id=",".join(strategy_ids),
@@ -1272,6 +1447,8 @@ class MarketStrategyService:
             output_sig=output_sig,
             plot_revision=revision,
             payload=payload,
+            eval_key=eval_key,
+            eval_events=raw_eval_events,
         )
         return payload
 
