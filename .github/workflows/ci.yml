@@ -111,13 +111,13 @@ jobs:
         id: venv-ui
         with:
           path: .venv
-          key: venv-ui-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+          key: venv-ui-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
       - name: Setup virtualenv
         if: steps.venv-ui.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data,ui]"
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data,ui]"
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: |
           set -euo pipefail
@@ -148,13 +148,13 @@ jobs:
         id: venv-dev
         with:
           path: .venv
-          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+          key: venv-dev-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: |
           set -euo pipefail
@@ -452,13 +452,13 @@ jobs:
         id: venv-dev
         with:
           path: .venv
-          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+          key: venv-dev-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -492,13 +492,13 @@ jobs:
         id: venv-dev
         with:
           path: .venv
-          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+          key: venv-dev-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -532,13 +532,13 @@ jobs:
         id: venv-dev
         with:
           path: .venv
-          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+          key: venv-dev-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -572,13 +572,13 @@ jobs:
         id: venv-dev
         with:
           path: .venv
-          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+          key: venv-dev-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -613,13 +613,13 @@ jobs:
         id: venv-dev
         with:
           path: .venv
-          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+          key: venv-dev-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -653,13 +653,13 @@ jobs:
         id: venv-dev
         with:
           path: .venv
-          key: venv-dev-v1-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+          key: venv-dev-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -765,7 +765,7 @@ jobs:
           CGU_FLAGS=(--config 'profile.dev.package.vayren-shell.codegen-units=16' --config 'profile.test.package.vayren-shell.codegen-units=16')
           MODE="${{ needs.plan.outputs.rust_shell_mode }}"
           if [ "$MODE" = "all" ]; then
-            cargo test -p vayren-shell --all-targets --manifest-path Cargo.toml "${CGU_FLAGS[@]}"
+            cargo test -p vayren-shell --all-targets --manifest-path Cargo.toml --timings "${CGU_FLAGS[@]}"
           elif [ "$MODE" = "lib" ]; then
             cargo test -p vayren-shell --lib --manifest-path Cargo.toml "${CGU_FLAGS[@]}"
             cargo check -p vayren-shell --bins --manifest-path Cargo.toml "${CGU_FLAGS[@]}"

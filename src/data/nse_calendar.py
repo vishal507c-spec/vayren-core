@@ -636,6 +636,7 @@ class SmartNseCalendar:
         self._last_update_error: str = ""
         self._recovered_from: str = ""
         self._year_cache: dict[tuple[int, int], CalendarYearSummary] = {}
+        self._classify_cache: dict[str, CalendarDayInfo] = {}
         self._updater_thread: threading.Thread | None = None
         self._load_initial()
 
@@ -764,6 +765,7 @@ class SmartNseCalendar:
         self._pending_verifications = tuple(pending)
         self._version += 1
         self._year_cache.clear()
+        self._classify_cache = {}
         if self is _SINGLETON:
             with contextlib.suppress(Exception):
                 from data import settings as _settings
@@ -860,8 +862,22 @@ class SmartNseCalendar:
 
     def classify_day(self, value: date | datetime | str) -> CalendarDayInfo:
         """Resolve complete exchange schedule status for ``value`` in Asia/Kolkata."""
+        cache = self._classify_cache
+        if type(value) is str and len(value) == 10:
+            cached = cache.get(value)
+            if cached is not None:
+                return cached
         day = to_ist_date(value)
         iso = day.isoformat()
+        cached = cache.get(iso)
+        if cached is not None:
+            return cached
+        info = self._compute_day_info(day, iso)
+        if len(cache) < 8192:
+            cache[iso] = info
+        return info
+
+    def _compute_day_info(self, day: date, iso: str) -> CalendarDayInfo:
         weekend = day.weekday() >= 5
 
         # Special trading sessions ALWAYS override normal holiday and weekend rules.

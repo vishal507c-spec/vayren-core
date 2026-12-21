@@ -114,6 +114,91 @@ PURE_TOOLS_FILES = (
 SAFE_PARALLEL_WORKERS = min(6, max(2, (os.cpu_count() or 4) // 2))
 
 
+def _available_ram_gb() -> float | None:
+    """Return currently available system RAM in GiB using stdlib only, or None."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStatus()
+            stat.dwLength = ctypes.sizeof(_MemStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return float(stat.ullAvailPhys) / (1024.0**3)
+        except Exception:
+            return None
+    elif Path("/proc/meminfo").is_file():
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    kb = float(line.split()[1])
+                    return kb / (1024.0**2)
+        except (OSError, ValueError, IndexError):
+            return None
+    return None
+
+
+def _hardware_worker_budget() -> int:
+    """Total concurrent pytest worker budget across all partitions in a wave.
+
+    Prevents oversubscription (e.g. 4 xdist partitions x 6 workers = 24
+    processes on a 12-core laptop), leaving headroom for OS & loopback sockets.
+    """
+    cpus = os.cpu_count() or 4
+    cpu_budget = max(2, min(8, cpus - 2 if cpus >= 4 else cpus))
+    avail_gb = _available_ram_gb()
+    if avail_gb is None:
+        return cpu_budget
+    ram_budget = max(2, int(avail_gb // 0.9))
+    return max(2, min(cpu_budget, ram_budget))
+
+
+def _rebalance_wave_workers(
+    wave: list[tuple[str, list[str], list[str]]], *, budget: int
+) -> list[tuple[str, list[str], list[str]]]:
+    """Scale each xdist step's ``-n`` so concurrent wave workers stay within ``budget``."""
+    wave_conc = min(4, len(wave))
+    xdist_steps = sum(1 for _, _, extra in wave if "-n" in extra)
+    if xdist_steps == 0:
+        return wave
+    serial_conc = min(len(wave) - xdist_steps, max(0, wave_conc - xdist_steps))
+    active_xdist = min(xdist_steps, max(1, wave_conc - serial_conc))
+    avail_for_xdist = max(active_xdist, budget - serial_conc)
+    per_part = max(1, min(SAFE_PARALLEL_WORKERS, avail_for_xdist // active_xdist))
+    balanced: list[tuple[str, list[str], list[str]]] = []
+    for label, paths, extra in wave:
+        if "-n" in extra:
+            idx = extra.index("-n")
+            if per_part == 1:
+                # Drop xdist flags completely instead of spawning a 1-worker controller.
+                new_extra = [
+                    tok
+                    for i, tok in enumerate(extra)
+                    if i not in (idx, idx + 1)
+                    and tok != "--dist"
+                    and (i == 0 or extra[i - 1] != "--dist")
+                ]
+            else:
+                new_extra = list(extra)
+                new_extra[idx + 1] = str(per_part)
+            balanced.append((label, paths, new_extra))
+        else:
+            balanced.append((label, paths, extra))
+    return balanced
+
+
 def _expected_artifacts(*, lean: bool = False, core_only: bool = False) -> list[Path]:
     """Native artifacts the test path requires.
 
@@ -625,9 +710,11 @@ def main(argv: list[str] | None = None) -> int:
         assigned = {s[0] for s in wave1 + wave1b + wave2b + wave3 + wave4}
         wave2 = [s for s in steps if s[0] not in assigned]
 
+        total_budget = _hardware_worker_budget()
         for wave in (wave1, wave1b, wave2, wave2b, wave3, wave4):
             if not wave:
                 continue
+            wave = _rebalance_wave_workers(wave, budget=total_budget)
             if len(wave) == 1:
                 label, rc, elapsed = _run_one_step(wave[0])
                 status = "PASS" if rc == 0 else f"FAIL rc={rc}"

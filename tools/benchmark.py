@@ -41,6 +41,12 @@ import urllib.request
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import Protocol
+
+
+class _MutationWatcherProto(Protocol):
+    def stop(self) -> bool: ...
+
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS_LOG = ROOT / "tools" / "benchmark_runs.jsonl"
@@ -1236,7 +1242,7 @@ def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) ->
         print(f"[ERROR] Impact validation FAIL-FAST aborted in {total_s:.2f}s.\n")
         return 1
 
-    watcher: object | None = None
+    watcher: _MutationWatcherProto | None = None
     watch_files = [entry[0] for entry in pre_snapshot if (ROOT / entry[0]).exists()]
     if watch_files:
         if str(ROOT / "tools") not in sys.path:
@@ -1262,7 +1268,7 @@ def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) ->
         return 130
     finally:
         if watcher is not None:
-            watcher.stop()  # type: ignore[attr-defined]
+            watcher.stop()
 
 
 def _execute_impact_body(
@@ -1274,7 +1280,7 @@ def _execute_impact_body(
     _abort_on_fail: Callable[[], int],
     pre_snapshot: tuple[tuple[str, str, int, int], ...],
     overall_ok: bool,
-    watcher: object | None = None,
+    watcher: _MutationWatcherProto | None = None,
 ) -> int:
     import importlib.util
 
@@ -1533,7 +1539,7 @@ def _execute_impact_body(
     if plan.get("safety_escalated"):
         print("  [SAFETY GATE] Strategy/risk/stop-loss safety & integration checks verified.")
 
-    mutated_mid_run = bool(watcher.stop()) if watcher is not None else False  # type: ignore[attr-defined]
+    mutated_mid_run = bool(watcher.stop()) if watcher is not None else False
     post_snapshot = _impact_inputs_snapshot(files)
     if post_snapshot != pre_snapshot or mutated_mid_run:
         total_s = time.perf_counter() - start
@@ -2632,6 +2638,207 @@ def cmd_ci_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+_TOOL_RECOVERY_HINTS: dict[str, str] = {
+    "uv": "pip install uv  (or winget install astral-sh.uv)",
+    "ruff": "uv tool install ruff==0.15.20",
+    "pyright": "uv tool install pyright  (or npm i -g pyright)",
+    "pytest": "pip install pytest pytest-xdist",
+    "rustc": "https://rustup.rs",
+    "cargo": "https://rustup.rs",
+    "sccache": "cargo install sccache --locked",
+    "slint-viewer": "cargo install slint-viewer --locked",
+    "gh": "winget install GitHub.cli",
+    "make": "winget install ezwinports.make",
+}
+
+
+def _dir_size_mb(path: Path) -> float:
+    if not path.is_dir():
+        return 0.0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path):
+        for fn in filenames:
+            try:
+                total += (Path(dirpath) / fn).stat().st_size
+            except OSError:
+                continue
+    return round(total / (1024 * 1024), 1)
+
+
+def _doctor_report(files: list[str] | None = None) -> dict[str, object]:
+    """Build self-aware environment, cache, bottleneck, recovery, and escalation diagnostics."""
+    import shutil as _shutil
+
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import run_tests
+
+    tool_status: dict[str, dict[str, str | bool]] = {}
+    missing_recovery: dict[str, str] = {}
+    for name, ver_args in (
+        ("python", ["--version"]),
+        ("uv", ["--version"]),
+        ("ruff", ["--version"]),
+        ("pyright", ["--version"]),
+        ("pytest", ["--version"]),
+        ("rustc", ["--version"]),
+        ("cargo", ["--version"]),
+        ("sccache", ["--version"]),
+        ("slint-viewer", ["--version"]),
+        ("gh", ["--version"]),
+        ("make", ["--version"]),
+    ):
+        found = _shutil.which(name) is not None
+        ver = ""
+        if found:
+            try:
+                proc = subprocess.run(
+                    [name, *ver_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                raw = (proc.stdout or proc.stderr).strip().splitlines()
+                ver = raw[0] if raw else ""
+            except (OSError, subprocess.SubprocessError):
+                ver = "error"
+        else:
+            missing_recovery[name] = _TOOL_RECOVERY_HINTS.get(name, f"install {name}")
+        tool_status[name] = {"installed": found, "version": ver}
+
+    disk = _shutil.disk_usage(ROOT)
+    disk_free_gb = round(disk.free / (1024**3), 1)
+    graph_path = ROOT / "docs" / "repo_graph.json"
+    graph_info: dict[str, object] = {"exists": graph_path.is_file()}
+    if graph_path.is_file():
+        graph_info["bytes"] = graph_path.stat().st_size
+        try:
+            g = json.loads(graph_path.read_text(encoding="utf-8"))
+            graph_info["entity_count"] = g.get("entity_count", len(g.get("entities", [])))
+        except (OSError, ValueError):
+            graph_info["error"] = "unreadable"
+
+    shell_tests_dir = ROOT / "crates" / "vayren-shell" / "tests"
+    suite_path = shell_tests_dir / "shell_suite.rs"
+    on_disk = sorted(p.name for p in shell_tests_dir.glob("*.rs") if p.name != "shell_suite.rs")
+    registered: list[str] = []
+    if suite_path.is_file():
+        registered = sorted(
+            re.findall(r'#\[path\s*=\s*"([^"]+)"\]', suite_path.read_text(encoding="utf-8"))
+        )
+    shell_suite_ok = on_disk == registered
+
+    caches = {
+        "debug_incremental_mb": _dir_size_mb(ROOT / "target" / "debug" / "incremental"),
+        "release_incremental_mb": _dir_size_mb(ROOT / "target" / "release" / "incremental"),
+        "pytest_cache_present": (ROOT / ".pytest_cache").is_dir(),
+        "ruff_cache_present": (ROOT / ".ruff_cache").is_dir(),
+    }
+
+    bottlenecks: list[str] = []
+    if caches["release_incremental_mb"] > 1000.0:
+        bottlenecks.append(
+            f"target/release/incremental is {caches['release_incremental_mb']} MB (>1 GB); "
+            "safe to prune"
+        )
+    if caches["debug_incremental_mb"] > 1000.0:
+        bottlenecks.append(
+            f"target/debug/incremental is {caches['debug_incremental_mb']} MB (>1 GB); "
+            "safe to prune"
+        )
+    if disk_free_gb < 10.0:
+        bottlenecks.append(f"low disk free space: {disk_free_gb} GB (<10 GB)")
+    if not graph_info.get("exists") or "error" in graph_info:
+        bottlenecks.append("docs/repo_graph.json missing or unreadable; run repo_graph.py --build")
+    if not shell_suite_ok:
+        bottlenecks.append("shell_suite.rs out of sync with crates/vayren-shell/tests/*.rs")
+    if not tool_status["uv"]["installed"]:
+        bottlenecks.append("uv missing; cold Python venv installs fall back to slower pip")
+
+    core_fresh = run_tests.native_fresh(core_only=True)
+    if not core_fresh:
+        bottlenecks.append(
+            "native vayren_core library stale; rebuild via build_rust.py --core-only"
+        )
+
+    git_branch = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    git_head = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    git_dirty_lines = [
+        line
+        for line in subprocess.run(
+            ["git", "status", "--short"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.splitlines()
+        if line.strip()
+    ]
+
+    # Fail-closed validation escalation guidance
+    target_files = _changed_files(files) if files else _changed_files(None)
+    plan = impact_plan(target_files) if target_files else {"full_gate": False, "reason": "clean"}
+    escalation = {
+        "files_checked": len(target_files),
+        "full_gate_required": bool(plan.get("full_gate", False)),
+        "safety_escalated": bool(plan.get("safety_escalated", False)),
+        "recommended_cmd": (
+            "python tools/gate_guard.py --run-check"
+            if plan.get("full_gate")
+            else "python tools/benchmark.py impact --run"
+        ),
+        "reason": str(plan.get("reason", "scoped")),
+    }
+    if not graph_info.get("exists") or "error" in graph_info:
+        escalation["full_gate_required"] = True
+        escalation["recommended_cmd"] = "python tools/gate_guard.py --run-check"
+        escalation["reason"] = "repo_graph unavailable — fail closed to full validation"
+
+    return {
+        "cpu_logical": os.cpu_count() or 1,
+        "disk_free_gb": disk_free_gb,
+        "git": {"branch": git_branch, "head": git_head, "dirty_files": len(git_dirty_lines)},
+        "repo_graph": graph_info,
+        "core_dll_fresh": core_fresh,
+        "shell_suite": {
+            "ok": shell_suite_ok,
+            "on_disk": len(on_disk),
+            "registered": len(registered),
+            "missing": sorted(set(on_disk) - set(registered)),
+            "unknown": sorted(set(registered) - set(on_disk)),
+        },
+        "caches": caches,
+        "bottlenecks": bottlenecks,
+        "missing_tool_recovery": missing_recovery,
+        "escalation": escalation,
+        "tools": tool_status,
+    }
+
+
+def cmd_doctor(args: argparse.Namespace | None = None) -> int:
+    """Report self-aware environment, tool, cache, bottleneck, and escalation health."""
+    files = getattr(args, "files", None) if args is not None else None
+    report = _doctor_report(files)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    shell_suite = report["shell_suite"]
+    assert isinstance(shell_suite, dict)
+    return 0 if shell_suite.get("ok") else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AEOS benchmark harness (stdlib only)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2693,6 +2900,10 @@ def main() -> int:
     p_phases.add_argument("--task", required=True)
     _add_phase_args(p_phases)
     sub.add_parser("scoreboard", help="regenerate the scoreboard md from the log")
+    p_doc = sub.add_parser(
+        "doctor", help="report environment, toolchain, cache, bottleneck, and escalation health"
+    )
+    p_doc.add_argument("--files", nargs="*", default=None)
     p_ci = sub.add_parser("ci-plan", help="compute GitHub Actions dependency-aware job plan")
     p_ci.add_argument("--event-name", default="push")
     p_ci.add_argument("--ref", default="")
@@ -2720,6 +2931,8 @@ def main() -> int:
         return cmd_phases(args)
     if args.cmd == "ci-plan":
         return cmd_ci_plan(args)
+    if args.cmd == "doctor":
+        return cmd_doctor(args)
     return cmd_scoreboard()
 
 
