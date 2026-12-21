@@ -1544,6 +1544,14 @@ class RemoteServer:
                 "set_subscription",
                 "pull_candles",
                 "ack_candles",
+                "pull_delta",
+                "reconcile_delta",
+                "ack_delta",
+                "wait_for_delta",
+                "acquire_worker_lease",
+                "release_worker_lease",
+                "delta_status",
+                "retention_dry_run",
                 "collect_once",
             ):
                 return None
@@ -1563,21 +1571,39 @@ class RemoteServer:
                         out_buf["expected_version"] = int(args["expected_version"])
                     if isinstance(args.get("source"), str):
                         out_buf["source"] = args["source"].strip()[:64]
-                elif op == "pull_candles":
+                elif op in ("pull_candles", "pull_delta", "reconcile_delta", "wait_for_delta"):
                     raw_syms = args.get("symbols")
                     if isinstance(raw_syms, list):
                         out_buf["symbols"] = [
-                            str(s).strip().upper() for s in raw_syms if str(s).strip()
+                            str(s).strip().upper() for s in raw_syms[:6000] if str(s).strip()
                         ]
-                    since_raw = args.get("since_by_symbol")
-                    if isinstance(since_raw, dict):
-                        out_buf["since_by_symbol"] = {
-                            str(k).strip().upper(): str(v).strip()[:32]
-                            for k, v in list(since_raw.items())[:2000]
-                            if str(k).strip()
-                        }
-                    if args.get("limit") is not None:
-                        out_buf["limit"] = max(1, min(10_000, int(args["limit"])))
+                    if op in ("pull_delta", "wait_for_delta"):
+                        cursors_raw = args.get("cursors")
+                        if isinstance(cursors_raw, dict):
+                            out_buf["cursors"] = {
+                                str(k).strip().upper(): max(0, int(v or 0))
+                                for k, v in list(cursors_raw.items())[:6000]
+                                if str(k).strip()
+                            }
+                    if op in ("pull_delta", "reconcile_delta"):
+                        if args.get("limit") is not None:
+                            out_buf["limit"] = max(1, min(10_000, int(args["limit"])))
+                        if op == "pull_delta" and args.get("include_pending") is not None:
+                            out_buf["include_pending"] = bool(args["include_pending"])
+                    if op == "wait_for_delta" and args.get("timeout_s") is not None:
+                        out_buf["timeout_s"] = max(0.0, min(15.0, float(args["timeout_s"])))
+                    if args.get("include_status") is not None:
+                        out_buf["include_status"] = bool(args["include_status"])
+                    if op == "pull_candles":
+                        since_raw = args.get("since_by_symbol")
+                        if isinstance(since_raw, dict):
+                            out_buf["since_by_symbol"] = {
+                                str(k).strip().upper(): str(v).strip()[:32]
+                                for k, v in list(since_raw.items())[:2000]
+                                if str(k).strip()
+                            }
+                        if args.get("limit") is not None:
+                            out_buf["limit"] = max(1, min(10_000, int(args["limit"])))
                 elif op == "ack_candles":
                     raw_items = args.get("items") or []
                     if isinstance(raw_items, list):
@@ -1593,6 +1619,59 @@ class RemoteServer:
                         out_buf["items"] = clean_items
                     if isinstance(args.get("ack_token"), str):
                         out_buf["ack_token"] = args["ack_token"].strip()[:128]
+                    if args.get("include_status") is not None:
+                        out_buf["include_status"] = bool(args["include_status"])
+                elif op == "ack_delta":
+                    raw_items = args.get("items") or []
+                    if isinstance(raw_items, list):
+                        clean_delta_items: list[dict[str, Any]] = []
+                        for entry in raw_items[:5000]:
+                            if isinstance(entry, dict):
+                                clean_delta_items.append(
+                                    {
+                                        "symbol": str(entry.get("symbol") or "")
+                                        .strip()
+                                        .upper()[:40],
+                                        "candle_time": str(entry.get("candle_time") or "").strip()[
+                                            :32
+                                        ],
+                                        "revision": max(1, int(entry.get("revision") or 1)),
+                                        "event_id": max(0, int(entry.get("event_id") or 0)),
+                                    }
+                                )
+                            elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                                clean_delta_items.append(
+                                    {
+                                        "symbol": str(entry[0]).strip().upper()[:40],
+                                        "candle_time": str(entry[1]).strip()[:32],
+                                        "revision": max(1, int(entry[2]) if len(entry) >= 3 else 1),
+                                        "event_id": max(0, int(entry[3]) if len(entry) >= 4 else 0),
+                                    }
+                                )
+                        out_buf["items"] = clean_delta_items
+                    for key in ("batch_id", "digest", "consumer_id", "ack_token"):
+                        if isinstance(args.get(key), str):
+                            out_buf[key] = args[key].strip()[:128]
+                    if args.get("include_status") is not None:
+                        out_buf["include_status"] = bool(args["include_status"])
+                elif op in ("acquire_worker_lease", "release_worker_lease"):
+                    if isinstance(args.get("consumer_id"), str):
+                        out_buf["consumer_id"] = args["consumer_id"].strip()[:128]
+                    if op == "acquire_worker_lease":
+                        if isinstance(args.get("mode"), str):
+                            out_buf["mode"] = args["mode"].strip()[:32]
+                        if args.get("lease_seconds") is not None:
+                            out_buf["lease_seconds"] = max(5, min(3600, int(args["lease_seconds"])))
+                elif op in ("delta_status", "retention_dry_run"):
+                    if isinstance(args.get("now_iso"), str) and args["now_iso"].strip():
+                        out_buf["now_iso"] = args["now_iso"].strip()[:64]
+                    if op == "retention_dry_run":
+                        if args.get("warmup_days") is not None:
+                            out_buf["warmup_days"] = max(0, min(3650, int(args["warmup_days"])))
+                        if args.get("retention_days") is not None:
+                            out_buf["retention_days"] = max(
+                                0, min(3650, int(args["retention_days"]))
+                            )
                 elif op == "collect_once":
                     if isinstance(args.get("now_iso"), str) and args["now_iso"].strip():
                         out_buf["now_iso"] = args["now_iso"].strip()[:64]

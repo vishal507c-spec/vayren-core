@@ -269,6 +269,9 @@ pub struct StrategyPerformance {
     /// Distinct days covered by the strategy's retained results.
     pub days: i32,
     pub no_trade_days: i32,
+    /// Distinct trading dates actually evaluated by the backtest run
+    /// (traded, no-trade and invalidated days across the full history).
+    pub total_tested_days: i32,
     pub closed_trades: i32,
     pub status: String,
 }
@@ -3677,6 +3680,9 @@ pub struct PerformanceView {
     pub rows: Vec<PerformanceRow>,
     /// Footer "72 Days · 40 NT" (empty when no result).
     pub footer: String,
+    /// Formatted "Total Tested Days" value shown below the footer row
+    /// ("" when no result / unavailable).
+    pub total_tested_days: String,
     pub loading: bool,
     /// "No Backtest Data" / loading text (empty with a real result).
     pub message: String,
@@ -5388,6 +5394,9 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
             tone: if p.max_losing_streak > 0 { 2 } else { 0 },
         });
         performance.footer = format!("{} Days · {} NT · pts", p.days, p.no_trade_days);
+        if p.total_tested_days > 0 {
+            performance.total_tested_days = fmt_int(f64::from(p.total_tested_days));
+        }
     } else if !state.strategy_status.strategy_id.is_empty() {
         let status = state.strategy_status.runtime_status.to_ascii_uppercase();
         if matches!(
@@ -7780,6 +7789,10 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
                     .get("no_trade_days")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0) as i32,
+                total_tested_days: perf
+                    .get("total_tested_days")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32,
                 closed_trades: perf
                     .get("closed_trades")
                     .and_then(|v| v.as_i64())
@@ -9567,8 +9580,8 @@ mod tests {
                 "loss": -5.0, "wins": 6, "losses": 14, "win_pct": 30.0,
                 "profit_factor": 0.32, "expectancy": -0.17,
                 "current_losing_streak": 0, "max_losing_streak": 6,
-                "days": 72, "no_trade_days": 40, "closed_trades": 20,
-                "status": "OK"
+                "days": 72, "no_trade_days": 40, "total_tested_days": 2108,
+                "closed_trades": 20, "status": "OK"
             }
         });
         apply_snapshot_json(&mut st, &payload);
@@ -9607,6 +9620,7 @@ mod tests {
         assert_eq!(v.performance.rows[6].value, "0");
         assert_eq!(v.performance.rows[7].value, "6");
         assert_eq!(v.performance.footer, "72 Days · 40 NT · pts");
+        assert_eq!(v.performance.total_tested_days, "2,108");
     }
 
     #[test]

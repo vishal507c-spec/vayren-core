@@ -4043,18 +4043,28 @@ def run_headless_backend(args: argparse.Namespace) -> int:
         or os.environ.get("VAYREN_ENABLE_APP_SYNC", "").strip() == "1"
     ):
         with suppress(Exception):
-            from app.services.candle_sync_client_service import CandleCollectorSyncService
+            from app.services.candle_sync_v2_state import candle_sync_v2_enabled
             from broker.common.remote_history import (
                 RemoteCandleBufferClient,
                 configure_remote_env_from_keyring,
             )
 
             configure_remote_env_from_keyring()
-            app_candle_sync = CandleCollectorSyncService(
-                data_dir,
-                buffer_client=RemoteCandleBufferClient(),
-                direct_history_fn=None,
-            )
+            if candle_sync_v2_enabled():
+                from app.services.candle_sync_v2_service import CandleSyncV2Service
+
+                app_candle_sync = CandleSyncV2Service(
+                    data_dir,
+                    buffer_client=RemoteCandleBufferClient(),
+                )
+            else:
+                from app.services.candle_sync_client_service import CandleCollectorSyncService
+
+                app_candle_sync = CandleCollectorSyncService(
+                    data_dir,
+                    buffer_client=RemoteCandleBufferClient(),
+                    direct_history_fn=None,
+                )
 
     # Ready signal
     response = {

@@ -12,12 +12,11 @@ import { ResearchScreen, ResearchMetric, ResearchSignalRow, ResearchTradeRow, Re
 import { PortfolioKpi, PortfolioGate, PortfolioPosition, PortfolioAlloc, PortfolioOrder, PortfolioFill, PortfolioRisk } from "portfolio.slint";
 import { LiveScreen, LiveBar, LiveSetup, LiveMarket, LiveSymbolRow, LiveGate, LiveKv, LiveStat, LivePosition, LiveOrder, LiveFill, LiveEventRow, LiveTiers, LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveEligibility, LiveEligibilityRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway } from "live.slint";
 import { BrokerCheckRow } from "broker.slint";
-import { BrokerConnectionWorkspace, BrokerRowView, CredentialFieldView, ProgressStepView, CandleDataHealthView, CandleHealthSymbolView, CandleHealthAlertView, CandleHealthBackupView, CandleHealthStageView } from "broker_connection.slint";
+import { BrokerConnectionWorkspace, BrokerRowView, CredentialFieldView, ProgressStepView } from "broker_connection.slint";
 
 import { ShellScreen, VGlobalHeader, VGlobalNavItem } from "global_header.slint";
 export { ShellScreen }
 export { LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway }
-export { CandleDataHealthView, CandleHealthSymbolView, CandleHealthAlertView, CandleHealthBackupView, CandleHealthStageView }
 
 export struct CapabilityRowView {
     id: string,
@@ -100,12 +99,6 @@ export component AppWindow inherits Window {
     callback server-op-backup();
     callback server-op-logs();
     callback refresh-server-code();
-
-    // Candle Data Health, Backup & Restore (SYSTEM view)
-    callback candle-health-refresh(bool);
-    callback candle-backup-run(string);
-    callback candle-restore-preview(string);
-    callback candle-restore-execute(string, bool);
 
     // Strategy Lab interactions (Slint reports; Rust view-model owns state).
     callback lab-library-picked(int);
@@ -415,50 +408,6 @@ export component AppWindow inherits Window {
     in-out property <bool> server-op-busy: false;
     in-out property <bool> server-restart-active: false;
 
-    // Candle Data Health, Backup & Restore (SYSTEM view)
-    in-out property <bool> candle-health-open: false;
-    in-out property <CandleDataHealthView> candle-health: {
-        loading: false,
-        overall_state: "NOT_LOADED",
-        overall_tone: 0,
-        zero_gaps_verified: false,
-        collector_selection_active: false,
-        live_trading_isolated: true,
-        live_isolation_note: "Isolated from LIVE trading & order placement",
-        selection_source: "",
-        data_dir: "",
-        scanned_db_count: 0,
-        selected_count: 0,
-        selected_summary: "Click Refresh to inspect selected stocks",
-        checked_range_label: "",
-        fyers_floor: "",
-        total_missing_slots: 0,
-        oldest_gap: "",
-        last_verified_candle: "",
-        ec2_buffer_summary: "—",
-        ec2_unacked_rows: 0,
-        oldest_unacked: "",
-        sync_lag_label: "—",
-        broker_available: false,
-        broker_feed_label: "Unknown",
-        last_successful_sync_at: "",
-        last_error: "",
-        scan_duration_label: "",
-        latest_backup_id: "",
-        has_verified_backup: false,
-        backup_summary: "No verified backup inspected yet",
-        action_feedback: "",
-        action_ok: true,
-        preview_ready: false,
-        preview_can_restore: false,
-        preview_backup_id: "",
-        preview_summary_line: "",
-    };
-    in-out property <[CandleHealthSymbolView]> candle-health-symbols: [];
-    in-out property <[CandleHealthAlertView]> candle-health-alerts: [];
-    in-out property <[CandleHealthBackupView]> candle-health-backups: [];
-    in-out property <[CandleHealthStageView]> candle-health-stages: [];
-
     // Native Market chart (Rust `MarketState` projection; render data only).
     in-out property <bool> market-panel-visible: true;
     in-out property <string> market-symbol-title: "";
@@ -513,6 +462,7 @@ export component AppWindow inherits Window {
     in-out property <string> market-perf-direction: "";
     in-out property <[MarketPerfRow]> market-perf-rows;
     in-out property <string> market-perf-footer: "";
+    in-out property <string> market-perf-total-days: "";
     in-out property <bool> market-perf-loading: false;
     in-out property <string> market-perf-message: "";
     in-out property <float> market-hover-x: 0.5;
@@ -1018,6 +968,7 @@ export component AppWindow inherits Window {
                     perf-direction: root.market-perf-direction;
                     perf-rows: root.market-perf-rows;
                     perf-footer: root.market-perf-footer;
+                    perf-total-days: root.market-perf-total-days;
                     perf-loading: root.market-perf-loading;
                     perf-message: root.market-perf-message;
                     hover-x: root.market-hover-x;
@@ -1321,16 +1272,6 @@ export component AppWindow inherits Window {
                     server-op-logs() => { root.server-op-logs(); }
                     server-code-status: root.server-code-status;
                     refresh-server-code => { root.refresh-server-code(); }
-                    candle-health-open <=> root.candle-health-open;
-                    candle-health: root.candle-health;
-                    candle-health-symbols: root.candle-health-symbols;
-                    candle-health-alerts: root.candle-health-alerts;
-                    candle-health-backups: root.candle-health-backups;
-                    candle-health-stages: root.candle-health-stages;
-                    candle-health-refresh(fast) => { root.candle-health-refresh(fast); }
-                    candle-backup-run(scope) => { root.candle-backup-run(scope); }
-                    candle-restore-preview(id) => { root.candle-restore-preview(id); }
-                    candle-restore-execute(id, confirm) => { root.candle-restore-execute(id, confirm); }
                 }
                 if !root.screen-pending && root.active-screen == ShellScreen.lab: StrategyLabScreen {
                     head-roomy: root.width >= 1210px;

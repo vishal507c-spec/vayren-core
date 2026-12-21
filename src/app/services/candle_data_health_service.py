@@ -330,6 +330,17 @@ class CandleDataHealthService:
             str(ec2_status.get("state") or "") if isinstance(ec2_status, Mapping) else "",
             str(ec2_status.get("last_tick_at") or "") if isinstance(ec2_status, Mapping) else "",
             str(ec2_status.get("server_sha") or "") if isinstance(ec2_status, Mapping) else "",
+            (int(ec2_status.get("unacked_rows") or 0) if isinstance(ec2_status, Mapping) else 0),
+            (
+                int(ec2_status.get("live_unacked_rows") or 0)
+                if isinstance(ec2_status, Mapping)
+                else 0
+            ),
+            (
+                int(ec2_status.get("legacy_unacked_rows") or 0)
+                if isinstance(ec2_status, Mapping)
+                else 0
+            ),
         )
         if cache_ttl_s > 0 and self._snapshot_cache is not None:
             cached_key, cached_at, cached_snap = self._snapshot_cache
@@ -354,6 +365,12 @@ class CandleDataHealthService:
             if ec2_status is not None
             else dict(c_stat.get("ec2_buffer_health") or {})
         )
+        ec2_total_unacked = int(ec2.get("unacked_rows") or 0)
+        live_unacked_raw = ec2.get("live_unacked_rows")
+        ec2_live_unacked = (
+            int(live_unacked_raw) if live_unacked_raw is not None else ec2_total_unacked
+        )
+        ec2_legacy_unacked = int(ec2.get("legacy_unacked_rows") or 0)
 
         if symbols is not None:
             targets = tuple(sorted({str(s).strip().upper() for s in symbols if str(s).strip()}))
@@ -636,7 +653,7 @@ class CandleDataHealthService:
                     ls_dt = ls_dt.replace(tzinfo=None)
                 stall_mins = (now_dt - ls_dt).total_seconds() / 60.0
                 if stall_mins >= self._sync_stall_minutes and (
-                    int(ec2.get("unacked_rows") or 0) > 0 or total_missing_slots > 0
+                    ec2_live_unacked > 0 or total_missing_slots > 0
                 ):
                     pc_desired_alerts["SYNC_STALLED:GLOBAL"] = {
                         "code": "SYNC_STALLED",
@@ -660,11 +677,19 @@ class CandleDataHealthService:
         storage_blocked = bool(ec2.get("storage_blocked", False)) or (
             str(ec2.get("state") or "") == "STORAGE_BLOCKED"
         )
-        ec2_unacked = int(ec2.get("unacked_rows") or 0)
+        ec2_unacked = ec2_live_unacked
         ec2_used = int(ec2.get("buffer_bytes") or 0)
         ec2_limit = int(ec2.get("hard_limit_bytes") or 512 * 1024 * 1024)
         ec2_free = int(ec2.get("disk_free_bytes") or 0)
-        oldest_unacked = str(ec2.get("oldest_unacked") or "")
+        oldest_unacked = str(
+            (
+                ec2.get("oldest_live_unacked")
+                if "oldest_live_unacked" in ec2
+                else ec2.get("oldest_unacked")
+            )
+            or ""
+        )
+        oldest_legacy_unacked = str(ec2.get("oldest_legacy_unacked") or "")
         sync_lag_s = ec2.get("sync_lag_seconds")
         sync_lag_label = (
             f"{round(float(sync_lag_s) / 60.0, 1)}m"
@@ -751,8 +776,11 @@ class CandleDataHealthService:
                 "last_event_time": str(ec2.get("last_successful_collect_at") or ""),
                 "last_verified_candle": str(ec2.get("last_collected_candle") or ""),
                 "pending_gaps": ec2_unacked,
+                "legacy_pending": ec2_legacy_unacked,
                 "status": str(ec2.get("state") or ("UNDEPLOYED" if not ec2 else "HEALTHY")),
-                "tone": 3 if storage_blocked else (2 if ec2_unacked > 0 or not ec2 else 1),
+                "tone": 3
+                if storage_blocked
+                else (2 if ec2_unacked > 0 or ec2_legacy_unacked > 0 or not ec2 else 1),
                 "error_source": str(ec2.get("alert_message") or ec2.get("last_error") or ""),
             },
             {
@@ -814,7 +842,8 @@ class CandleDataHealthService:
         ec2_buf_summary = (
             f"{_fmt_bytes(ec2_used)} / {_fmt_bytes(ec2_limit)} "
             f"(Free: {_fmt_bytes(ec2_free) if ec2_free else 'N/A'}, Unacked: {ec2_unacked}, "
-            f"WS: {ws_status}, 422: {invalid_422_cnt})"
+            + (f"Legacy: {ec2_legacy_unacked}, " if ec2_legacy_unacked else "")
+            + f"WS: {ws_status}, 422: {invalid_422_cnt})"
         )
         api_label = f"API {api_day_used}/{api_per_day} (rem {api_rem}" + (
             f", cd {int(cooldown_rem_s)}s)" if cooldown_rem_s > 0 else ")"
@@ -862,7 +891,11 @@ class CandleDataHealthService:
             "ec2_disk_free_bytes": ec2_free,
             "ec2_buffer_summary": ec2_buf_summary,
             "ec2_unacked_rows": ec2_unacked,
+            "ec2_live_unacked_rows": ec2_unacked,
+            "ec2_legacy_unacked_rows": ec2_legacy_unacked,
+            "ec2_total_unacked_rows": ec2_total_unacked,
             "oldest_unacked": oldest_unacked,
+            "oldest_legacy_unacked": oldest_legacy_unacked,
             "sync_lag_label": sync_lag_label,
             "broker_available": broker_avail,
             "broker_feed_label": broker_feed_rich,

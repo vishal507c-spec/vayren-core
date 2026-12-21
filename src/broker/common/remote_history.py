@@ -813,26 +813,143 @@ class RemoteCandleBufferClient:
         symbols: list[str] | None = None,
         since_by_symbol: dict[str, str] | None = None,
         limit: int = 1500,
+        include_status: bool = True,
     ) -> dict[str, Any]:
-        return _remote_action_rpc(
-            "candle_buffer",
-            op="pull_candles",
-            symbols=list(symbols) if symbols is not None else None,
-            since_by_symbol=dict(since_by_symbol) if since_by_symbol else {},
-            limit=int(limit),
-        )
+        payload: dict[str, Any] = {
+            "op": "pull_candles",
+            "symbols": list(symbols) if symbols is not None else None,
+            "since_by_symbol": dict(since_by_symbol) if since_by_symbol else {},
+            "limit": int(limit),
+        }
+        if not include_status:
+            payload["include_status"] = False
+        return _remote_action_rpc("candle_buffer", **payload)
 
     def ack_candles(
         self,
         items: list[tuple[str, str]],
         *,
         ack_token: str = "",
+        include_status: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "ack_candles",
+            "items": [[sym, ts] for sym, ts in items],
+            "ack_token": ack_token,
+        }
+        if not include_status:
+            payload["include_status"] = False
+        return _remote_action_rpc("candle_buffer", **payload)
+
+    def pull_delta(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        cursors: dict[str, int] | None = None,
+        limit: int = 1500,
+        include_pending: bool = True,
+        include_status: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "pull_delta",
+            "symbols": list(symbols) if symbols is not None else None,
+            "cursors": {str(k).upper(): int(v) for k, v in (cursors or {}).items()},
+            "limit": int(limit),
+            "include_pending": bool(include_pending),
+        }
+        if not include_status:
+            payload["include_status"] = False
+        return _remote_action_rpc("candle_buffer", **payload)
+
+    def reconcile_delta(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        limit: int = 1500,
+        include_status: bool = True,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "reconcile_delta",
+            "symbols": list(symbols) if symbols is not None else None,
+            "limit": int(limit),
+        }
+        if not include_status:
+            payload["include_status"] = False
+        return _remote_action_rpc("candle_buffer", **payload)
+
+    def ack_delta(
+        self,
+        *,
+        batch_id: str,
+        items: list[dict[str, Any]],
+        digest: str = "",
+        consumer_id: str = "",
+        ack_token: str = "",
+        include_status: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "op": "ack_delta",
+            "batch_id": str(batch_id),
+            "items": list(items),
+            "digest": str(digest),
+            "consumer_id": str(consumer_id),
+            "ack_token": str(ack_token),
+        }
+        if include_status:
+            payload["include_status"] = True
+        return _remote_action_rpc("candle_buffer", **payload)
+
+    def wait_for_delta(
+        self,
+        *,
+        symbols: list[str] | None = None,
+        cursors: dict[str, int] | None = None,
+        timeout_s: float = 5.0,
     ) -> dict[str, Any]:
         return _remote_action_rpc(
             "candle_buffer",
-            op="ack_candles",
-            items=[[sym, ts] for sym, ts in items],
-            ack_token=ack_token,
+            op="wait_for_delta",
+            symbols=list(symbols) if symbols is not None else None,
+            cursors={str(k).upper(): int(v) for k, v in (cursors or {}).items()},
+            timeout_s=float(timeout_s),
+        )
+
+    def acquire_worker_lease(
+        self,
+        *,
+        consumer_id: str,
+        mode: str = "v2",
+        lease_seconds: int = 90,
+    ) -> dict[str, Any]:
+        return _remote_action_rpc(
+            "candle_buffer",
+            op="acquire_worker_lease",
+            consumer_id=str(consumer_id),
+            mode=str(mode),
+            lease_seconds=int(lease_seconds),
+        )
+
+    def release_worker_lease(self, *, consumer_id: str) -> dict[str, Any]:
+        return _remote_action_rpc(
+            "candle_buffer",
+            op="release_worker_lease",
+            consumer_id=str(consumer_id),
+        )
+
+    def delta_status(self) -> dict[str, Any]:
+        return _remote_action_rpc("candle_buffer", op="delta_status")
+
+    def retention_dry_run(
+        self,
+        *,
+        warmup_days: int = 30,
+        retention_days: int = 7,
+    ) -> dict[str, Any]:
+        return _remote_action_rpc(
+            "candle_buffer",
+            op="retention_dry_run",
+            warmup_days=int(warmup_days),
+            retention_days=int(retention_days),
         )
 
 

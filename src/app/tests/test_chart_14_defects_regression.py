@@ -94,6 +94,9 @@ def test_backtest_performance_invariant_across_scroll_limits_and_viewport_update
     )
     expected = full_snap.get("strategy_performance")
     assert expected and expected["days"] > 0
+    # Every evaluated trading date is counted (traded, no-trade and
+    # invalidated days), independent of chart limit / zoom / pan.
+    assert expected["total_tested_days"] == 90
 
     for lim in (200, 400, 800):
         snap = headless._market_snapshot(

@@ -232,13 +232,21 @@ def _trade_direction(row: Any) -> str:
 
 
 def _strategy_performance(
-    logic: Any, name: str, events: Sequence[PlotEvent]
+    logic: Any,
+    name: str,
+    events: Sequence[PlotEvent],
+    *,
+    bars: Sequence[Any] | None = None,
 ) -> dict[str, Any] | None:
     """Backtest performance of one read-only strategy run.
 
     Reuses the strategy's own authoritative trade records (never
     recalculates the strategy): point P&L, win/loss counts, profit factor,
-    expectancy and losing streaks. ``None`` means no authoritative result.
+    expectancy and losing streaks. ``bars`` are the already-loaded bars the
+    strategy evaluated; their distinct trading dates give the truthful
+    ``total_tested_days`` (traded, no-trade and invalidated days, including
+    days the rolling engine storage has trimmed). ``None`` means no
+    authoritative result.
     """
     engine = getattr(logic, "engine", None)
     rows = getattr(engine, "trades", None) if engine is not None else None
@@ -269,6 +277,14 @@ def _strategy_performance(
             directions.add(direction)
     if not pnls and not no_trade_count:
         return None
+    tested_days: set[str] = set()
+    if bars is not None:
+        for bar in bars:
+            day = _trade_day(bar)
+            if day:
+                tested_days.add(day)
+    else:
+        tested_days = set(days)
     wins = sum(1 for p in pnls if p > 0)
     losses = sum(1 for p in pnls if p < 0)
     closed = wins + losses
@@ -308,6 +324,7 @@ def _strategy_performance(
         "max_losing_streak": max_ls,
         "days": len(days),
         "no_trade_days": len(no_trade_days) if no_trade_days else no_trade_count,
+        "total_tested_days": len(tested_days),
         "closed_trades": closed,
         "status": "OK",
     }
@@ -992,7 +1009,9 @@ class MarketStrategyRuntime:
                 run_record=rec,
                 muted_signal_bars=muted_bars,
                 chart_series=raw_series,
-                performance=_strategy_performance(logic, manifest.display_name, collected),
+                performance=_strategy_performance(
+                    logic, manifest.display_name, collected, bars=closed_bars
+                ),
             ),
             record=rec,
         )

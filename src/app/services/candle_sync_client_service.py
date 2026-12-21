@@ -16,6 +16,7 @@ Strict safety invariants:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import sqlite3
@@ -362,6 +363,14 @@ def _to_naive_ist(now_ist: datetime | None) -> datetime:
     if now_ist.tzinfo is not None:
         return now_ist.astimezone(VENUE_TZ).replace(tzinfo=None)
     return now_ist
+
+
+def _supports_include_status(fn: Any) -> bool:
+    """Return True when a buffer client supports lightweight ``include_status``."""
+    try:
+        return "include_status" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _verify_committed_rows_readback(
@@ -885,6 +894,27 @@ class CandleCollectorSyncService:
         return inserted_total, mismatches_all, retry_count, ""
 
     def sync_once(self, *, now_ist: datetime | None = None) -> dict[str, Any]:
+        """Run one legacy sync cycle under the shared old/v2 worker lock."""
+        from app.services.candle_sync_v2_state import try_acquire_sync_worker_lock
+
+        lock = try_acquire_sync_worker_lock(self._dir, owner="candle-collector-sync")
+        if lock is None:
+            return {
+                "kind": "vayren.candle_collector_status",
+                "version": 1,
+                "ok": False,
+                "complete": False,
+                "data_dir": str(self._dir),
+                "collector_health": "YIELDED",
+                "error": "Another candle sync worker is active",
+                "last_error": "Another candle sync worker is active",
+            }
+        try:
+            return self._sync_once_unlocked(now_ist=now_ist)
+        finally:
+            lock.release()
+
+    def _sync_once_unlocked(self, *, now_ist: datetime | None = None) -> dict[str, Any]:
         """Synchronize local SQLite from EC2 buffer using authoritative LIVE universe.
 
         EC2 owns its authoritative subscription directly from its LIVE
@@ -1082,15 +1112,19 @@ class CandleCollectorSyncService:
             # status, and one transient status failure must never starve the
             # PC for a whole cycle (15 Dec 14:33 failure).
             if self._buffer_client is not None:
+                pull_include_status = _supports_include_status(self._buffer_client.pull_candles)
+                ack_include_status = _supports_include_status(self._buffer_client.ack_candles)
                 drain_batches = 0
+                drain_changed = False
                 while True:
                     drain_batches += 1
                     batch_quarantined = 0
                     inserted_before_batch = inserted_buffer
+                    pull_kwargs: dict[str, Any] = {"symbols": list(selected), "limit": 1500}
+                    if pull_include_status:
+                        pull_kwargs["include_status"] = False
                     try:
-                        pulled = self._buffer_client.pull_candles(
-                            symbols=list(selected), limit=1500
-                        )
+                        pulled = self._buffer_client.pull_candles(**pull_kwargs)
                     except Exception as exc:  # noqa: BLE001
                         sync_error = f"Buffer pull failed: {exc}"
                         ec2_reachable = False
@@ -1100,6 +1134,7 @@ class CandleCollectorSyncService:
                     rows = list(pulled.get("candles") or [])
                     if not rows:
                         break
+                    drain_changed = True
                     grouped: dict[str, list[dict[str, Any]]] = {}
                     for r in rows:
                         if isinstance(r, Mapping):
@@ -1143,8 +1178,13 @@ class CandleCollectorSyncService:
                     total_pairs = len(verified_ack_pairs) + len(conflict_ack_pairs)
                     if verified_ack_pairs:
                         try:
+                            ack_kwargs: dict[str, Any] = {
+                                "ack_token": f"pc-{uuid.uuid4().hex[:10]}"
+                            }
+                            if ack_include_status:
+                                ack_kwargs["include_status"] = False
                             ack_res = self._buffer_client.ack_candles(
-                                verified_ack_pairs, ack_token=f"pc-{uuid.uuid4().hex[:10]}"
+                                verified_ack_pairs, **ack_kwargs
                             )
                             acked_total += int(ack_res.get("acked_count") or 0)
                             if isinstance(ack_res.get("status"), dict):
@@ -1154,9 +1194,13 @@ class CandleCollectorSyncService:
                             break
                     if conflict_ack_pairs:
                         try:
+                            ack_kwargs = {
+                                "ack_token": f"pc-conflict-audited-{uuid.uuid4().hex[:8]}"
+                            }
+                            if ack_include_status:
+                                ack_kwargs["include_status"] = False
                             ack_res = self._buffer_client.ack_candles(
-                                conflict_ack_pairs,
-                                ack_token=f"pc-conflict-audited-{uuid.uuid4().hex[:8]}",
+                                conflict_ack_pairs, **ack_kwargs
                             )
                             acked_total += int(ack_res.get("acked_count") or 0)
                             if isinstance(ack_res.get("status"), dict):
@@ -1178,6 +1222,20 @@ class CandleCollectorSyncService:
                     )
                     if not made_progress or drain_batches >= 100:
                         break
+
+                if drain_changed and (pull_include_status or ack_include_status):
+                    # Lightweight pull/ACK responses omit the full status payload;
+                    # refresh once per cycle so local health/snapshot stay truthful.
+                    try:
+                        raw_st_final = dict(self._buffer_client.status() or {})
+                        if isinstance(raw_st_final.get("status"), dict):
+                            ec2_status = dict(raw_st_final["status"])
+                        elif raw_st_final:
+                            ec2_status = raw_st_final
+                        ec2_reachable = bool(raw_st_final.get("ok", ec2_reachable))
+                    except Exception as exc:  # noqa: BLE001
+                        if not sync_error:
+                            sync_error = f"EC2 status refresh failed: {exc}"
 
             # 4. Per-symbol gap detection + existing FYERS downloader backfill (<= 366d).
             pending_gaps: dict[str, Any] = {}
@@ -1500,7 +1558,19 @@ def build_recovery_health_snapshot(
     last_sync_at = str(
         c_stat.get("last_successful_sync_at") or rec.get("last_successful_sync_at") or ""
     )
-    oldest_unacked = str(ec2.get("oldest_unacked") or "")
+    oldest_unacked = str(
+        (
+            ec2.get("oldest_live_unacked")
+            if "oldest_live_unacked" in ec2
+            else ec2.get("oldest_unacked")
+        )
+        or ""
+    )
+    live_unacked_raw = ec2.get("live_unacked_rows")
+    ec2_live_unacked = (
+        int(live_unacked_raw) if live_unacked_raw is not None else int(ec2.get("unacked_rows") or 0)
+    )
+    ec2_legacy_unacked = int(ec2.get("legacy_unacked_rows") or 0)
 
     pending_map = c_stat.get("pending_gaps") or {}
     sym_gap = dict(pending_map.get(sym) or {}) if isinstance(pending_map, dict) and sym else {}
@@ -1531,7 +1601,9 @@ def build_recovery_health_snapshot(
 
     ec2_buffer_usage = (
         f"{_fmt_bytes_short(buf_bytes)} / {_fmt_bytes_short(hard_lim)} "
-        f"(unacked: {int(ec2.get('unacked_rows') or 0)})"
+        f"(unacked: {ec2_live_unacked}"
+        + (f", legacy: {ec2_legacy_unacked}" if ec2_legacy_unacked else "")
+        + ")"
         if ec2
         else "EC2 buffer not deployed / inactive"
     )
@@ -1554,7 +1626,7 @@ def build_recovery_health_snapshot(
     recoverable_text = (
         f"{rec_cnt} missing 15m slot(s) within 366d ({rec_range})"
         if rec_cnt > 0
-        else ("Unacked buffer queued on EC2" if int(ec2.get("unacked_rows") or 0) > 0 else "None")
+        else ("Unacked buffer queued on EC2" if ec2_live_unacked > 0 else "None")
     )
     unrec_range = sym_rec.get("unrecoverable_range") or ""
     unrecoverable_text = (
@@ -1618,7 +1690,10 @@ def build_recovery_health_snapshot(
             "owner": "EC2CandleBufferService (100.75.185.37)",
             "status": ec2_state,
             "tone": ec2_tone,
-            "detail": f"Buf: {ec2_buffer_usage} | Oldest unACKed: {oldest_unacked or '—'}",
+            "detail": (
+                f"Buf: {ec2_buffer_usage} | Oldest unACKed: {oldest_unacked or '—'}"
+                + (f" | Legacy non-LIVE: {ec2_legacy_unacked}" if ec2_legacy_unacked else "")
+            ),
         },
         {
             "name": "3. Local Sync & Recovery",
@@ -1689,6 +1764,10 @@ def build_recovery_health_snapshot(
         "last_locally_verified_candle": last_verified,
         "last_successful_sync_at": last_sync_at,
         "oldest_unacked_candle": oldest_unacked,
+        "oldest_legacy_unacked_candle": str(ec2.get("oldest_legacy_unacked") or ""),
+        "ec2_live_unacked_rows": ec2_live_unacked,
+        "ec2_legacy_unacked_rows": ec2_legacy_unacked,
+        "ec2_total_unacked_rows": int(ec2.get("unacked_rows") or 0),
         "ec2_buffer_usage": ec2_buffer_usage,
         "ec2_disk_reserve": ec2_disk_reserve,
         "fyers_lookback_label": fyers_lookback_label,
