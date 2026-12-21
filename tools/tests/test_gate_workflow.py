@@ -822,3 +822,65 @@ def test_ci_plan_preserves_full_gates_and_scopes_branch_workloads() -> None:
         for part in full[key].split():
             assert part in run_tests.PARTS, (key, part)
     assert benchmark._PY_PARTS_SET.issubset(run_tests.PARTS)
+
+
+def test_execute_impact_body_handles_none_and_mutating_watcher(tmp_path: Path) -> None:
+    """Regression test for watcher=None (ty missing-attribute finding) and mid-run mutation."""
+    sample = tmp_path / "doc.md"
+    sample.write_text("ok\n", encoding="utf-8")
+    snap = benchmark._impact_inputs_snapshot([])
+
+    rc_none = benchmark._execute_impact_body(
+        {"pyright": "none", "extra_cmds": [], "pytest": [], "cargo": [], "cargo_checks": []},
+        [],
+        fail_fast=False,
+        start=0.0,
+        _abort_on_fail=lambda: 1,
+        pre_snapshot=snap,
+        overall_ok=True,
+        watcher=None,
+    )
+    assert rc_none == 0
+
+    class _MutatingWatcher:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        def stop(self) -> bool:
+            self.stopped = True
+            return True
+
+    mw = _MutatingWatcher()
+    rc_mut = benchmark._execute_impact_body(
+        {"pyright": "none", "extra_cmds": [], "pytest": [], "cargo": [], "cargo_checks": []},
+        [],
+        fail_fast=False,
+        start=0.0,
+        _abort_on_fail=lambda: 1,
+        pre_snapshot=snap,
+        overall_ok=True,
+        watcher=mw,
+    )
+    assert mw.stopped is True
+    assert rc_mut == 1
+
+
+def test_doctor_report_bottlenecks_recovery_and_escalation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orig_which = benchmark.shutil.which
+    monkeypatch.setattr(
+        benchmark.shutil,
+        "which",
+        lambda name: None if name == "uv" else orig_which(name),
+    )
+    rep = benchmark._doctor_report(["Cargo.toml"])
+    assert rep["shell_suite"]["ok"] is True  # type: ignore[index]
+    assert "uv" in rep["missing_tool_recovery"]  # type: ignore[operator]
+    assert any("uv missing" in b for b in rep["bottlenecks"])  # type: ignore[attr-defined]
+    assert rep["escalation"]["full_gate_required"] is True  # type: ignore[index]
+    assert rep["escalation"]["recommended_cmd"] == "python tools/gate_guard.py --run-check"  # type: ignore[index]
+
+    scoped = benchmark._doctor_report(["README.md"])
+    assert scoped["escalation"]["full_gate_required"] is False  # type: ignore[index]
+    assert scoped["escalation"]["recommended_cmd"] == "python tools/benchmark.py impact --run"  # type: ignore[index]

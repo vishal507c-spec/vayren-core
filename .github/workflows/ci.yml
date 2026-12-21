@@ -115,9 +115,9 @@ jobs:
       - name: Setup virtualenv
         if: steps.venv-ui.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data,ui]"
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data,ui]"
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: |
           set -euo pipefail
@@ -152,9 +152,9 @@ jobs:
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: |
           set -euo pipefail
@@ -456,9 +456,9 @@ jobs:
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -496,9 +496,9 @@ jobs:
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -536,9 +536,9 @@ jobs:
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -576,9 +576,9 @@ jobs:
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -617,9 +617,9 @@ jobs:
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -657,9 +657,9 @@ jobs:
       - name: Setup virtualenv
         if: steps.venv-dev.outputs.cache-hit != 'true'
         run: |
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install -e ".[dev,data]" pytest-xdist
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
       - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
