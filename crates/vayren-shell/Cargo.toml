@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "VAYREN native UI (Rust + Slint): application shell — navigation rail, broker panel (first migrated native surface)"
+# Consolidate the 18 integration test files into one `shell_suite` binary to
+# avoid 17 redundant links of vayren_shell + Slint while keeping every file
+# and test intact at its original path.
+autotests = false
+
+[[test]]
+name = "shell_suite"
+path = "tests/shell_suite.rs"
 
 # Packaged-client mode: the shipped EXE/APK defaults to the remote gateway
 # (no CLI flag) while developer builds keep the local backend default. Build

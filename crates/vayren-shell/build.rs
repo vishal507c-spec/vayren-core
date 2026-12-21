@@ -66,9 +66,15 @@ fn main() {
                 if let Ok(rel) = path.strip_prefix(&manifest) {
                     println!("cargo:rerun-if-changed={}", rel.display());
                 }
-                // Exclude standalone test harnesses from app.rs compilation inputs.
+                // Exclude standalone test harnesses and preview files from app.rs compilation inputs.
                 let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if filename != "live_harness.slint" && filename != "research_harness.slint" {
+                if !matches!(
+                    filename,
+                    "live_harness.slint"
+                        | "research_harness.slint"
+                        | "live_preview.slint"
+                        | "market_preview.slint"
+                ) {
                     slint_files.push(path);
                 }
             }

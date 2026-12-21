@@ -325,6 +325,7 @@ UI_RENDER_TESTS: tuple[tuple[str, list[str]], ...] = (
         ],
     ),
     ("vayren-system-view", ["cargo", "test", "-p", "vayren-system-view", "--test", "shot"]),
+    ("vayren-shell", ["cargo", "test", "-p", "vayren-shell", "--lib"]),
     (
         "vayren-shell",
         [
@@ -332,26 +333,18 @@ UI_RENDER_TESTS: tuple[tuple[str, list[str]], ...] = (
             "test",
             "-p",
             "vayren-shell",
-            "--lib",
             "--test",
+            "shell_suite",
+            "--",
             "render_app",
-            "--test",
             "live_render_snapshot",
-            "--test",
             "market_watchlist_render",
-            "--test",
             "system_render_snapshot",
-            "--test",
             "lab_config_render",
-            "--test",
             "lab_select",
-            "--test",
             "lab_scroll",
-            "--test",
             "live_ui_defects_regression",
-            "--test",
             "start_stop_optimization",
-            "--test",
             "window_geometry",
         ],
     ),
@@ -2224,12 +2217,43 @@ def _ci_hashes() -> dict[str, str]:
             h.update(bytes.fromhex(mapping[rel]))
         return h.hexdigest()[:20]
 
+    slint_shell_files = [
+        k
+        for k in all_inputs
+        if k == "crates/vayren-shell/build.rs"
+        or (
+            k.startswith("crates/vayren-shell/ui/")
+            and k.endswith(".slint")
+            and not k.endswith("_preview.slint")
+        )
+    ]
+    slint_views_files = [
+        k
+        for k in all_inputs
+        if (
+            k.startswith("crates/vayren-")
+            and "-view/" in k
+            and (k.endswith(".slint") or k.endswith("/build.rs"))
+        )
+        or (
+            k.startswith("crates/vayren-shell/ui/")
+            and k.endswith(".slint")
+            and not k.endswith(
+                ("_preview.slint", "_harness.slint", "/app.slint", "/global_header.slint")
+            )
+        )
+    ]
+    deps_only_files = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml"]
+
     return {
         "py_deps_hash": _hash_paths(["pyproject.toml"]),
         "core_inputs_hash": _digest_map(core_inputs),
         "rust_lock_hash": _digest_map(lock_inputs),
+        "rust_deps_hash": _hash_paths(deps_only_files),
         "rust_non_ui_hash": _digest_map(non_ui_inputs),
         "rust_src_hash": _digest_map(all_inputs),
+        "slint_shell_hash": _digest_map({k: all_inputs[k] for k in slint_shell_files}),
+        "slint_views_hash": _digest_map({k: all_inputs[k] for k in slint_views_files}),
     }
 
 

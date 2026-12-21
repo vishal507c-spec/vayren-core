@@ -40,8 +40,11 @@ jobs:
       py_deps_hash: ${{ steps.ci.outputs.py_deps_hash }}
       core_inputs_hash: ${{ steps.ci.outputs.core_inputs_hash }}
       rust_lock_hash: ${{ steps.ci.outputs.rust_lock_hash }}
+      rust_deps_hash: ${{ steps.ci.outputs.rust_deps_hash }}
       rust_non_ui_hash: ${{ steps.ci.outputs.rust_non_ui_hash }}
       rust_src_hash: ${{ steps.ci.outputs.rust_src_hash }}
+      slint_shell_hash: ${{ steps.ci.outputs.slint_shell_hash }}
+      slint_views_hash: ${{ steps.ci.outputs.slint_views_hash }}
       run_quality: ${{ steps.ci.outputs.run_quality }}
       pyright_mode: ${{ steps.ci.outputs.pyright_mode }}
       ruff_targets: ${{ steps.ci.outputs.ruff_targets }}
@@ -178,7 +181,7 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_BUILD_JOBS: "4"
-      CARGO_INCREMENTAL: "1"
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -194,12 +197,15 @@ jobs:
             target/release/vayren_build_stamp.json
           key: core-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.core_inputs_hash }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: core-deps
         if: steps.core-bin.outputs.cache-hit != 'true'
         with:
-          path: target
-          key: target-core-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-${{ needs.plan.outputs.core_inputs_hash }}
-          restore-keys: |
-            target-core-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-
+          path: |
+            target/release/deps
+            target/release/.fingerprint
+            target/release/build
+            !target/release/build/vayren-*
+          key: deps-core-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: steps.core-bin.outputs.cache-hit != 'true'
         with:
@@ -207,6 +213,26 @@ jobs:
       - name: Build release kernel cdylib
         if: steps.core-bin.outputs.cache-hit != 'true'
         run: python tools/build_rust.py --core-only
+      - name: Prune workspace artifacts before deps cache save
+        if: steps.core-bin.outputs.cache-hit != 'true' && steps.core-deps.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, shutil
+          root = pathlib.Path("target/release")
+          ws = {p.name.replace("-", "_") for p in pathlib.Path("crates").iterdir() if p.is_dir()}
+          for d in ("incremental", "examples"):
+              if (root / d).exists():
+                  shutil.rmtree(root / d, ignore_errors=True)
+          pat = re.compile(r"^(?:lib)?([a-z0-9_-]+)-[0-9a-f]{16}(?:$|\.)")
+          for sub in ("deps", ".fingerprint"):
+              base = root / sub
+              if not base.exists():
+                  continue
+              for item in list(base.iterdir()):
+                  m = pat.match(item.name)
+                  if m and m.group(1).replace("-", "_") in ws:
+                      shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: core-cdylib
@@ -223,7 +249,7 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_BUILD_JOBS: "4"
-      CARGO_INCREMENTAL: "1"
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
@@ -239,13 +265,38 @@ jobs:
             ~/.cargo/.crates.toml
           key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: rcore-deps
         with:
-          path: target
-          key: target-rcore-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-${{ needs.plan.outputs.rust_non_ui_hash }}
-          restore-keys: |
-            target-rcore-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-
+          path: |
+            target/debug/deps
+            target/debug/.fingerprint
+            target/debug/build
+            !target/debug/build/vayren-*
+          key: deps-rcore-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}
       - run: cargo fmt --manifest-path Cargo.toml --all -- --check
       - run: cargo test ${{ needs.plan.outputs.rust_core_pkgs }} --manifest-path Cargo.toml
+      - name: Prune workspace artifacts before deps cache save
+        if: steps.rcore-deps.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, shutil
+          root = pathlib.Path("target/debug")
+          ws = {p.name.replace("-", "_") for p in pathlib.Path("crates").iterdir() if p.is_dir()}
+          for t in pathlib.Path("crates").glob("*/tests/*.rs"):
+              ws.add(t.stem.replace("-", "_"))
+          for d in ("incremental", "examples"):
+              if (root / d).exists():
+                  shutil.rmtree(root / d, ignore_errors=True)
+          pat = re.compile(r"^(?:lib)?([a-z0-9_-]+)-[0-9a-f]{16}(?:$|\.)")
+          for sub in ("deps", ".fingerprint"):
+              base = root / sub
+              if not base.exists():
+                  continue
+              for item in list(base.iterdir()):
+                  m = pat.match(item.name)
+                  if m and m.group(1).replace("-", "_") in ws:
+                      shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
+          PY
 
   rust-views:
     needs: [plan]
@@ -255,13 +306,30 @@ jobs:
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       CARGO_BUILD_JOBS: "4"
-      CARGO_INCREMENTAL: "1"
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: img-ver
+        run: echo "ver=${ImageVersion:-$(. /etc/os-release && echo "${ID}-${VERSION_ID}")}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: apt-cache
+        with:
+          path: /tmp/vayren-apt-debs
+          key: apt-slint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.img-ver.outputs.ver }}
       - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev lld
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls /tmp/vayren-apt-debs/*.deb >/dev/null 2>&1; then
+            sudo dpkg -i /tmp/vayren-apt-debs/*.deb || (sudo apt-get update && sudo apt-get install -y --no-install-recommends -f pkg-config libfontconfig1-dev lld)
+          else
+            mkdir -p /tmp/vayren-apt-debs/partial
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends -d -o dir::cache::archives=/tmp/vayren-apt-debs pkg-config libfontconfig1-dev lld
+            sudo dpkg -i /tmp/vayren-apt-debs/*.deb || sudo apt-get install -y --no-install-recommends -f pkg-config libfontconfig1-dev lld
+            rm -rf /tmp/vayren-apt-debs/partial /tmp/vayren-apt-debs/lock
+          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - id: rust-ver
         run: echo "rustc=$(rustc --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
@@ -273,12 +341,97 @@ jobs:
             ~/.cargo/.crates.toml
           key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: rviews-deps
         with:
-          path: target
-          key: target-rviews-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-${{ needs.plan.outputs.rust_src_hash }}
+          path: |
+            target/debug/deps
+            target/debug/.fingerprint
+            target/debug/build
+            !target/debug/build/vayren-*
+          key: deps-rviews-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: rviews-slint
+        with:
+          path: .vayren-slint-cache-views
+          key: slint-rviews-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}-${{ needs.plan.outputs.slint_views_hash }}
           restore-keys: |
-            target-rviews-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-
-      - run: cargo test ${{ needs.plan.outputs.rust_views_args }} --manifest-path Cargo.toml
+            slint-rviews-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}-
+      - name: Restore cached Slint codegen
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil
+          src = pathlib.Path(".vayren-slint-cache-views")
+          dst_root = pathlib.Path("target/debug/build")
+          restored = 0
+          if src.is_dir():
+              for f in sorted(src.rglob("*")):
+                  if f.is_file() and f.suffix in (".rs", ".hash"):
+                      rel = f.relative_to(src)
+                      dst = dst_root / rel
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(f, dst)
+                      restored += 1
+          print(f"SLINT_RESTORED_VIEWS={restored}")
+          PY
+      - run: |
+          cargo test ${{ needs.plan.outputs.rust_views_args }} --manifest-path Cargo.toml \
+            --config 'profile.dev.package.vayren-live-view.codegen-units=16' \
+            --config 'profile.test.package.vayren-live-view.codegen-units=16' \
+            --config 'profile.dev.package.vayren-market-view.codegen-units=16' \
+            --config 'profile.test.package.vayren-market-view.codegen-units=16' \
+            --config 'profile.dev.package.vayren-portfolio-view.codegen-units=16' \
+            --config 'profile.test.package.vayren-portfolio-view.codegen-units=16' \
+            --config 'profile.dev.package.vayren-research-view.codegen-units=16' \
+            --config 'profile.test.package.vayren-research-view.codegen-units=16' \
+            --config 'profile.dev.package.vayren-strategy-lab-view.codegen-units=16' \
+            --config 'profile.test.package.vayren-strategy-lab-view.codegen-units=16' \
+            --config 'profile.dev.package.vayren-system-view.codegen-units=16' \
+            --config 'profile.test.package.vayren-system-view.codegen-units=16'
+      - name: Stage Slint codegen for cache save
+        if: steps.rviews-slint.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil
+          dst_root = pathlib.Path(".vayren-slint-cache-views")
+          if dst_root.exists():
+              shutil.rmtree(dst_root, ignore_errors=True)
+          dst_root.mkdir(parents=True, exist_ok=True)
+          build_dir = pathlib.Path("target/debug/build")
+          staged = 0
+          total_b = 0
+          for d in sorted(build_dir.glob("vayren-*-view*")):
+              for f in sorted(d.rglob("*")):
+                  if f.is_file() and f.parent.name == "out" and f.suffix in (".rs", ".hash"):
+                      rel = f.relative_to(build_dir)
+                      dst = dst_root / rel
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(f, dst)
+                      staged += 1
+                      total_b += f.stat().st_size
+          print(f"SLINT_STAGED_VIEWS={staged} BYTES={total_b}")
+          PY
+      - name: Prune workspace artifacts before deps cache save
+        if: steps.rviews-deps.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, shutil
+          root = pathlib.Path("target/debug")
+          ws = {p.name.replace("-", "_") for p in pathlib.Path("crates").iterdir() if p.is_dir()}
+          for t in pathlib.Path("crates").glob("*/tests/*.rs"):
+              ws.add(t.stem.replace("-", "_"))
+          for d in ("incremental", "examples"):
+              if (root / d).exists():
+                  shutil.rmtree(root / d, ignore_errors=True)
+          pat = re.compile(r"^(?:lib)?([a-z0-9_-]+)-[0-9a-f]{16}(?:$|\.)")
+          for sub in ("deps", ".fingerprint"):
+              base = root / sub
+              if not base.exists():
+                  continue
+              for item in list(base.iterdir()):
+                  m = pat.match(item.name)
+                  if m and m.group(1).replace("-", "_") in ws:
+                      shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
+          PY
 
   build-test:
     needs: [plan, build-core]
@@ -529,14 +682,33 @@ jobs:
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       CARGO_BUILD_JOBS: "4"
-      CARGO_INCREMENTAL: "1"
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: img-ver
+        if: needs.plan.outputs.run_rust_shell == 'true'
+        run: echo "ver=${ImageVersion:-$(. /etc/os-release && echo "${ID}-${VERSION_ID}")}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: apt-cache
+        if: needs.plan.outputs.run_rust_shell == 'true'
+        with:
+          path: /tmp/vayren-apt-debs
+          key: apt-slint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.img-ver.outputs.ver }}
       - name: Install Linux build dependencies
         if: needs.plan.outputs.run_rust_shell == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev lld
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls /tmp/vayren-apt-debs/*.deb >/dev/null 2>&1; then
+            sudo dpkg -i /tmp/vayren-apt-debs/*.deb || (sudo apt-get update && sudo apt-get install -y --no-install-recommends -f pkg-config libfontconfig1-dev lld)
+          else
+            mkdir -p /tmp/vayren-apt-debs/partial
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends -d -o dir::cache::archives=/tmp/vayren-apt-debs pkg-config libfontconfig1-dev lld
+            sudo dpkg -i /tmp/vayren-apt-debs/*.deb || sudo apt-get install -y --no-install-recommends -f pkg-config libfontconfig1-dev lld
+            rm -rf /tmp/vayren-apt-debs/partial /tmp/vayren-apt-debs/lock
+          fi
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: needs.plan.outputs.run_rust_shell == 'true'
       - id: rust-ver
@@ -551,25 +723,78 @@ jobs:
             ~/.cargo/.crates.toml
           key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: rshell-deps
         if: needs.plan.outputs.run_rust_shell == 'true'
         with:
-          path: target
-          key: target-rshell-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-${{ needs.plan.outputs.rust_src_hash }}
+          path: |
+            target/debug/deps
+            target/debug/.fingerprint
+            target/debug/build
+            !target/debug/build/vayren-*
+          key: deps-rshell-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: rshell-slint
+        if: needs.plan.outputs.run_rust_shell == 'true'
+        with:
+          path: .vayren-slint-cache-shell
+          key: slint-rshell-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}-${{ needs.plan.outputs.slint_shell_hash }}
           restore-keys: |
-            target-rshell-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_lock_hash }}-
+            slint-rshell-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}-
+      - name: Restore cached Slint codegen
+        if: needs.plan.outputs.run_rust_shell == 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil
+          src = pathlib.Path(".vayren-slint-cache-shell")
+          dst_root = pathlib.Path("target/debug/build")
+          restored = 0
+          if src.is_dir():
+              for f in sorted(src.rglob("*")):
+                  if f.is_file() and f.suffix in (".rs", ".hash"):
+                      rel = f.relative_to(src)
+                      dst = dst_root / rel
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(f, dst)
+                      restored += 1
+          print(f"SLINT_RESTORED_SHELL={restored}")
+          PY
       - name: Run shell crate verification
         if: needs.plan.outputs.run_rust_shell == 'true'
         run: |
           set -euo pipefail
+          CGU_FLAGS=(--config 'profile.dev.package.vayren-shell.codegen-units=16' --config 'profile.test.package.vayren-shell.codegen-units=16')
           MODE="${{ needs.plan.outputs.rust_shell_mode }}"
           if [ "$MODE" = "all" ]; then
-            cargo test -p vayren-shell --all-targets --manifest-path Cargo.toml
+            cargo test -p vayren-shell --all-targets --manifest-path Cargo.toml "${CGU_FLAGS[@]}"
           elif [ "$MODE" = "lib" ]; then
-            cargo test -p vayren-shell --lib --manifest-path Cargo.toml
-            cargo check -p vayren-shell --bins --manifest-path Cargo.toml
+            cargo test -p vayren-shell --lib --manifest-path Cargo.toml "${CGU_FLAGS[@]}"
+            cargo check -p vayren-shell --bins --manifest-path Cargo.toml "${CGU_FLAGS[@]}"
           elif [ "$MODE" = "check" ]; then
-            cargo check -p vayren-shell --bins --lib --manifest-path Cargo.toml
+            cargo check -p vayren-shell --bins --lib --manifest-path Cargo.toml "${CGU_FLAGS[@]}"
           fi
+      - name: Stage Slint codegen for cache save
+        if: needs.plan.outputs.run_rust_shell == 'true' && steps.rshell-slint.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil
+          dst_root = pathlib.Path(".vayren-slint-cache-shell")
+          if dst_root.exists():
+              shutil.rmtree(dst_root, ignore_errors=True)
+          dst_root.mkdir(parents=True, exist_ok=True)
+          build_dir = pathlib.Path("target/debug/build")
+          staged = 0
+          total_b = 0
+          for d in sorted(build_dir.glob("vayren-shell*")):
+              for f in sorted(d.rglob("*")):
+                  if f.is_file() and f.parent.name == "out" and f.suffix in (".rs", ".hash"):
+                      rel = f.relative_to(build_dir)
+                      dst = dst_root / rel
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(f, dst)
+                      staged += 1
+                      total_b += f.stat().st_size
+          print(f"SLINT_STAGED_SHELL={staged} BYTES={total_b}")
+          PY
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         if: needs.plan.outputs.run_desktop_test == 'true'
         with:
@@ -580,6 +805,28 @@ jobs:
             pip install --no-cache-dir pytest
             python -m pytest tools/tests/test_desktop.py -q --no-header
           fi
+      - name: Prune workspace artifacts before deps cache save
+        if: needs.plan.outputs.run_rust_shell == 'true' && steps.rshell-deps.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, shutil
+          root = pathlib.Path("target/debug")
+          ws = {p.name.replace("-", "_") for p in pathlib.Path("crates").iterdir() if p.is_dir()}
+          for t in pathlib.Path("crates").glob("*/tests/*.rs"):
+              ws.add(t.stem.replace("-", "_"))
+          for d in ("incremental", "examples"):
+              if (root / d).exists():
+                  shutil.rmtree(root / d, ignore_errors=True)
+          pat = re.compile(r"^(?:lib)?([a-z0-9_-]+)-[0-9a-f]{16}(?:$|\.)")
+          for sub in ("deps", ".fingerprint"):
+              base = root / sub
+              if not base.exists():
+                  continue
+              for item in list(base.iterdir()):
+                  m = pat.match(item.name)
+                  if m and m.group(1).replace("-", "_") in ws:
+                      shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
+          PY
 
   gate:
     name: CI gate
