@@ -1555,7 +1555,7 @@
       "to": "src/data"
     }
   ],
-  "entity_count": 8884,
+  "entity_count": 8887,
   "files": [
     {
       "domain": "CORE",
@@ -9870,7 +9870,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 23650,
+  "relationship_count": 23659,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -93792,7 +93792,7 @@
       "file": "src/data/nse_calendar.py",
       "kind": "function",
       "language": "RUST",
-      "line": 1583,
+      "line": 1599,
       "module": "src/data",
       "name": "get_smart_nse_calendar",
       "public": true,
@@ -148161,7 +148161,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 192,
+      "line": 277,
       "module": "tools",
       "name": "_aggregate_hash",
       "public": false,
@@ -148181,11 +148181,30 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 269,
+      "line": 354,
       "module": "tools",
       "name": "_artifact_sha",
       "public": false,
       "qualified": "tools.run_tests:_artifact_sha",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:_hardware_worker_budget"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.run_tests._available_ram_gb",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 117,
+      "module": "tools",
+      "name": "_available_ram_gb",
+      "public": false,
+      "qualified": "tools.run_tests:_available_ram_gb",
       "tests": [
         "tools/tests/test_run_tests.py"
       ]
@@ -148200,7 +148219,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 447,
+      "line": 532,
       "module": "tools",
       "name": "_build_steps",
       "public": false,
@@ -148220,7 +148239,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 183,
+      "line": 268,
       "module": "tools",
       "name": "_core_input_files",
       "public": false,
@@ -148241,7 +148260,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 336,
+      "line": 421,
       "module": "tools",
       "name": "_expected_artifact",
       "public": false,
@@ -148263,11 +148282,32 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 117,
+      "line": 202,
       "module": "tools",
       "name": "_expected_artifacts",
       "public": false,
       "qualified": "tools.run_tests:_expected_artifacts",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:main"
+      ],
+      "callers_complete": true,
+      "calls": [
+        "tools.run_tests:_available_ram_gb"
+      ],
+      "dotted": "tools.run_tests._hardware_worker_budget",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 153,
+      "module": "tools",
+      "name": "_hardware_worker_budget",
+      "public": false,
+      "qualified": "tools.run_tests:_hardware_worker_budget",
       "tests": [
         "tools/tests/test_run_tests.py"
       ]
@@ -148284,7 +148324,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 151,
+      "line": 236,
       "module": "tools",
       "name": "_input_files",
       "public": false,
@@ -148306,7 +148346,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 219,
+      "line": 304,
       "module": "tools",
       "name": "_inputs_hash",
       "public": false,
@@ -148327,7 +148367,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 351,
+      "line": 436,
       "module": "tools",
       "name": "_load_for_handshake",
       "public": false,
@@ -148348,11 +148388,30 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 361,
+      "line": 446,
       "module": "tools",
       "name": "_post_build_freshness_error",
       "public": false,
       "qualified": "tools.run_tests:_post_build_freshness_error",
+      "tests": [
+        "tools/tests/test_run_tests.py"
+      ]
+    },
+    {
+      "called_by": [
+        "tools.run_tests:main"
+      ],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.run_tests._rebalance_wave_workers",
+      "file": "tools/run_tests.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 168,
+      "module": "tools",
+      "name": "_rebalance_wave_workers",
+      "public": false,
+      "qualified": "tools.run_tests:_rebalance_wave_workers",
       "tests": [
         "tools/tests/test_run_tests.py"
       ]
@@ -148369,7 +148428,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 341,
+      "line": 426,
       "module": "tools",
       "name": "_resolve_library",
       "public": false,
@@ -148390,7 +148449,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 147,
+      "line": 232,
       "module": "tools",
       "name": "_stamp_path",
       "public": false,
@@ -148410,7 +148469,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 224,
+      "line": 309,
       "module": "tools",
       "name": "_touch_changed_inputs",
       "public": false,
@@ -148433,7 +148492,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 374,
+      "line": 459,
       "module": "tools",
       "name": "_verify_loaded_artifact",
       "public": false,
@@ -148457,7 +148516,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 273,
+      "line": 358,
       "module": "tools",
       "name": "_write_build_stamp",
       "public": false,
@@ -148478,7 +148537,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 413,
+      "line": 498,
       "module": "tools",
       "name": "ensure_native",
       "public": true,
@@ -148492,7 +148551,9 @@
       "callers_complete": true,
       "calls": [
         "tools.run_tests:_build_steps",
+        "tools.run_tests:_hardware_worker_budget",
         "tools.run_tests:_post_build_freshness_error",
+        "tools.run_tests:_rebalance_wave_workers",
         "tools.run_tests:_verify_loaded_artifact",
         "tools.run_tests:ensure_native"
       ],
@@ -148500,7 +148561,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 507,
+      "line": 592,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -148528,7 +148589,7 @@
       "file": "tools/run_tests.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 306,
+      "line": 391,
       "module": "tools",
       "name": "native_fresh",
       "public": true,
