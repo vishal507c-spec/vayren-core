@@ -1555,7 +1555,7 @@
       "to": "src/data"
     }
   ],
-  "entity_count": 8877,
+  "entity_count": 8879,
   "files": [
     {
       "domain": "CORE",
@@ -9870,7 +9870,7 @@
       "required_language": "PYTHON"
     }
   ],
-  "relationship_count": 23636,
+  "relationship_count": 23638,
   "repository": {
     "name": "vayren-core",
     "root": "."
@@ -138142,6 +138142,23 @@
         "tools.benchmark:main"
       ],
       "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.benchmark.cmd_doctor",
+      "file": "tools/benchmark.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 2635,
+      "module": "tools",
+      "name": "cmd_doctor",
+      "public": true,
+      "qualified": "tools.benchmark:cmd_doctor",
+      "tests": []
+    },
+    {
+      "called_by": [
+        "tools.benchmark:main"
+      ],
+      "callers_complete": true,
       "calls": [
         "tools.benchmark:_env_info",
         "tools.benchmark:_now_iso",
@@ -138345,6 +138362,7 @@
         "tools.benchmark:_add_phase_args",
         "tools.benchmark:cmd_begin",
         "tools.benchmark:cmd_ci_plan",
+        "tools.benchmark:cmd_doctor",
         "tools.benchmark:cmd_gate",
         "tools.benchmark:cmd_impact",
         "tools.benchmark:cmd_phases",
@@ -138358,7 +138376,7 @@
       "file": "tools/benchmark.py",
       "kind": "function",
       "language": "PYTHON",
-      "line": 2635,
+      "line": 2743,
       "module": "tools",
       "name": "main",
       "public": true,
@@ -155566,6 +155584,21 @@
       "name": "test_shard_jobs_exist",
       "public": true,
       "qualified": "tools.tests.test_shard_contract:test_shard_jobs_exist",
+      "tests": []
+    },
+    {
+      "called_by": [],
+      "callers_complete": true,
+      "calls": [],
+      "dotted": "tools.tests.test_shard_contract.test_shell_suite_covers_every_integration_test_file",
+      "file": "tools/tests/test_shard_contract.py",
+      "kind": "function",
+      "language": "PYTHON",
+      "line": 143,
+      "module": "tools",
+      "name": "test_shell_suite_covers_every_integration_test_file",
+      "public": true,
+      "qualified": "tools.tests.test_shard_contract:test_shell_suite_covers_every_integration_test_file",
       "tests": []
     },
     {

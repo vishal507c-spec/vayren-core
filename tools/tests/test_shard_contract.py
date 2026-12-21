@@ -138,3 +138,19 @@ def test_desktop_runs_beside_its_binary() -> None:
 
 def test_local_serial_path_intact() -> None:
     assert "tools/tests" in run_tests.PARTS
+
+
+def test_shell_suite_covers_every_integration_test_file() -> None:
+    """Prevent silent omission when `autotests = false` is enabled on vayren-shell."""
+    tests_dir = ROOT / "crates" / "vayren-shell" / "tests"
+    suite_path = tests_dir / "shell_suite.rs"
+    cargo_toml = (ROOT / "crates" / "vayren-shell" / "Cargo.toml").read_text(encoding="utf-8")
+    if "autotests = false" not in cargo_toml:
+        return
+    assert suite_path.is_file(), "shell_suite.rs missing while autotests = false"
+    on_disk = sorted(p.name for p in tests_dir.glob("*.rs") if p.name != "shell_suite.rs")
+    suite_text = suite_path.read_text(encoding="utf-8")
+    registered = sorted(re.findall(r'#\[path\s*=\s*"([^"]+)"\]', suite_text))
+    missing = sorted(set(on_disk) - set(registered))
+    unknown = sorted(set(registered) - set(on_disk))
+    assert not missing and not unknown, f"shell_suite.rs drift: missing={missing} unknown={unknown}"

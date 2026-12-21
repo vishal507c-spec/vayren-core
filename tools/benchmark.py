@@ -2632,6 +2632,114 @@ def cmd_ci_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor() -> int:
+    """Report self-aware environment, tool, cache, graph, and test-harness health."""
+    import shutil as _shutil
+
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import run_tests
+
+    tool_status: dict[str, dict[str, str | bool]] = {}
+    for name, ver_args in (
+        ("python", ["--version"]),
+        ("uv", ["--version"]),
+        ("ruff", ["--version"]),
+        ("pyright", ["--version"]),
+        ("pytest", ["--version"]),
+        ("rustc", ["--version"]),
+        ("cargo", ["--version"]),
+        ("sccache", ["--version"]),
+        ("slint-viewer", ["--version"]),
+        ("gh", ["--version"]),
+        ("make", ["--version"]),
+    ):
+        found = _shutil.which(name) is not None
+        ver = ""
+        if found:
+            try:
+                proc = subprocess.run(
+                    [name, *ver_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                raw = (proc.stdout or proc.stderr).strip().splitlines()
+                ver = raw[0] if raw else ""
+            except (OSError, subprocess.SubprocessError):
+                ver = "error"
+        tool_status[name] = {"installed": found, "version": ver}
+
+    disk = _shutil.disk_usage(ROOT)
+    graph_path = ROOT / "docs" / "repo_graph.json"
+    graph_info: dict[str, object] = {"exists": graph_path.is_file()}
+    if graph_path.is_file():
+        graph_info["bytes"] = graph_path.stat().st_size
+        try:
+            g = json.loads(graph_path.read_text(encoding="utf-8"))
+            graph_info["entity_count"] = g.get("entity_count", len(g.get("entities", [])))
+        except (OSError, ValueError):
+            graph_info["error"] = "unreadable"
+
+    shell_tests_dir = ROOT / "crates" / "vayren-shell" / "tests"
+    suite_path = shell_tests_dir / "shell_suite.rs"
+    on_disk = sorted(p.name for p in shell_tests_dir.glob("*.rs") if p.name != "shell_suite.rs")
+    registered: list[str] = []
+    if suite_path.is_file():
+        registered = sorted(
+            re.findall(r'#\[path\s*=\s*"([^"]+)"\]', suite_path.read_text(encoding="utf-8"))
+        )
+    shell_suite_ok = on_disk == registered
+
+    git_branch = subprocess.run(
+        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    git_head = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    git_dirty = len(
+        [
+            line
+            for line in subprocess.run(
+                ["git", "status", "--short"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.splitlines()
+            if line.strip()
+        ]
+    )
+
+    report = {
+        "cpu_logical": os.cpu_count() or 1,
+        "disk_free_gb": round(disk.free / (1024**3), 1),
+        "git": {"branch": git_branch, "head": git_head, "dirty_files": git_dirty},
+        "repo_graph": graph_info,
+        "core_dll_fresh": run_tests.native_fresh(core_only=True),
+        "shell_suite": {
+            "ok": shell_suite_ok,
+            "on_disk": len(on_disk),
+            "registered": len(registered),
+            "missing": sorted(set(on_disk) - set(registered)),
+            "unknown": sorted(set(registered) - set(on_disk)),
+        },
+        "tools": tool_status,
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if shell_suite_ok else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AEOS benchmark harness (stdlib only)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -2693,6 +2801,7 @@ def main() -> int:
     p_phases.add_argument("--task", required=True)
     _add_phase_args(p_phases)
     sub.add_parser("scoreboard", help="regenerate the scoreboard md from the log")
+    sub.add_parser("doctor", help="report environment, toolchain, cache, graph, and suite health")
     p_ci = sub.add_parser("ci-plan", help="compute GitHub Actions dependency-aware job plan")
     p_ci.add_argument("--event-name", default="push")
     p_ci.add_argument("--ref", default="")
@@ -2720,6 +2829,8 @@ def main() -> int:
         return cmd_phases(args)
     if args.cmd == "ci-plan":
         return cmd_ci_plan(args)
+    if args.cmd == "doctor":
+        return cmd_doctor()
     return cmd_scoreboard()
 
 
