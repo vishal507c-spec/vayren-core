@@ -1143,12 +1143,19 @@ def owning_parent_module(module_id: str, modules: list[str]) -> str | None:
     return max(candidates, key=len) if candidates else None
 
 
+def graph_text(graph: dict) -> str:
+    """Canonical on-disk encoding of the graph artifact (single source of truth).
+
+    Compact JSON keeps identical content while staying well inside the absolute
+    artifact cap; every writer (repo_graph, repo_index, validate) must use this
+    so parallel tooling never rewrites the artifact in a different encoding.
+    """
+    return json.dumps(graph, separators=(",", ":"), sort_keys=True) + "\n"
+
+
 def write_graph(graph: dict, path: Path | None = None) -> int:
     path = path or GRAPH_PATH
-    # Compact encoding: identical graph content, ~18% smaller artifact. The
-    # absolute byte cap in tools/tests/test_repo_graph.py guards against prose
-    # bloat; whitespace was pure overhead and is not information.
-    text = json.dumps(graph, separators=(",", ":"), sort_keys=True) + "\n"
+    text = graph_text(graph)
     newline = "\n"
     if path.is_file():
         try:
