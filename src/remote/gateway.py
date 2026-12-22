@@ -11,6 +11,7 @@ mode, capital/risk validation, broker health, or reconciliation.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import logging
 import os
@@ -889,28 +890,42 @@ class HeadlessGateway(BackendGateway):
                 # opt-in): the child owns WS+REST collection against the
                 # same buffer DB; this gateway keeps in-process loops OFF.
                 # Rollback is simply unsetting the env var + restart.
-                src_dir = str(Path(__file__).resolve().parents[1])
-                env = dict(os.environ)
-                env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
-                argv = [
-                    sys.executable,
-                    "-m",
-                    "remote.candle_engine_process",
-                    "--data-dir",
-                    str(self._data_dir),
-                    "--strategy-dir",
-                    str(self._strategy_dir),
-                ]
-                if os.environ.get("VAYREN_MARKET_RING", "").strip() == "1":
-                    # Ring transport: the candle child forms candles from
-                    # the shared-memory ring the live fanout writes into.
-                    argv += [
-                        "--ring-name",
-                        os.environ.get("VAYREN_MARKET_RING_NAME", "").strip() or "vayren_tick_ring",
+                try:
+                    engine_spec = importlib.util.find_spec("remote.candle_engine_process")
+                except (ImportError, AttributeError, ValueError):
+                    engine_spec = None
+                if engine_spec is None:
+                    # Unsupported setting: keep the supported in-process path
+                    # alive instead of silently disabling candle collection.
+                    logger.warning(
+                        "VAYREN_CANDLE_ENGINE_PROCESS=1 ignored: "
+                        "remote.candle_engine_process is not available; "
+                        "using in-process candle collection"
+                    )
+                else:
+                    src_dir = str(Path(__file__).resolve().parents[1])
+                    env = dict(os.environ)
+                    env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
+                    argv = [
+                        sys.executable,
+                        "-m",
+                        "remote.candle_engine_process",
+                        "--data-dir",
+                        str(self._data_dir),
+                        "--strategy-dir",
+                        str(self._strategy_dir),
                     ]
-                self._buffer_process = subprocess.Popen(argv, env=env)
-                logger.info("candle engine process started pid=%s", self._buffer_process.pid)
-                return
+                    if os.environ.get("VAYREN_MARKET_RING", "").strip() == "1":
+                        # Ring transport: the candle child forms candles from
+                        # the shared-memory ring the live fanout writes into.
+                        argv += [
+                            "--ring-name",
+                            os.environ.get("VAYREN_MARKET_RING_NAME", "").strip()
+                            or "vayren_tick_ring",
+                        ]
+                    self._buffer_process = subprocess.Popen(argv, env=env)
+                    logger.info("candle engine process started pid=%s", self._buffer_process.pid)
+                    return
             self._buffer_stop.clear()
             self._buffer_reconnect_event.clear()
             poll_s = max(5.0, float(interval_s))

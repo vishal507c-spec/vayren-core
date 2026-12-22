@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from app.services.candle_sync_v2_state import (
     candle_sync_v2_enabled,
     sync_worker_lock,
     try_acquire_sync_worker_lock,
+    v2_state_path,
 )
 from app.services.candle_sync_v2_writer import CandleSyncV2Writer
 from app.services.ec2_candle_buffer_service import EC2CandleBufferService
@@ -88,6 +89,10 @@ class _InProcessV2Client:
         self.partial_ack_reason = "stale_revision"
         self.reject_ack_permanently = False
         self.lease_busy_times = 0
+        self.latency_s = 0.0
+        self.jitter_s = 0.0
+        self.reset_pull_times = 0
+        self.reset_ack_times = 0
         self.closed = False
 
     def status(self) -> dict[str, Any]:
@@ -106,6 +111,12 @@ class _InProcessV2Client:
         include_status: bool = True,
     ) -> dict[str, Any]:
         self.pull_calls += 1
+        # Deterministic latency + jitter (no random): delays rotate 0, 1/2, 1× jitter.
+        if self.latency_s > 0:
+            time.sleep(self.latency_s + (self.pull_calls % 3) * self.jitter_s / 2.0)
+        if self.reset_pull_times > 0:
+            self.reset_pull_times -= 1
+            raise ConnectionResetError("Simulated connection reset during pull")
         if self.fail_pull_times > 0:
             self.fail_pull_times -= 1
             raise ConnectionError("Simulated pull network failure")
@@ -149,6 +160,11 @@ class _InProcessV2Client:
         include_status: bool = False,
     ) -> dict[str, Any]:
         self.ack_calls += 1
+        if self.latency_s > 0:
+            time.sleep(self.latency_s + (self.ack_calls % 3) * self.jitter_s / 2.0)
+        if self.reset_ack_times > 0:
+            self.reset_ack_times -= 1
+            raise ConnectionResetError("Simulated connection reset during ACK")
         if self.reject_ack_permanently:
             return {
                 "ok": False,
@@ -1136,3 +1152,559 @@ def test_legacy_sync_yields_while_v2_worker_lock_held(tmp_path: Path) -> None:
     rep2 = legacy.sync_once(now_ist=now)
     assert rep2.get("collector_health") != "YIELDED"
     assert len(_local_rows(pc_dir, "KEC")) == 1
+
+
+def test_v2_modified_candle_detected_despite_same_count_and_bounds(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 10, 5)
+    stamps = ["2026-12-15 09:15:00", "2026-12-15 09:30:00", "2026-12-15 09:45:00"]
+    _ingest(ec2, "KEC", [_bar(s) for s in stamps], now=now)
+    client = _InProcessV2Client(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, full_identity_check_interval_s=3600.0)
+    rep = svc.sync_once(now_ist=now)
+    assert rep["acked_rows"] == 3
+    # Modify ONE middle candle value in place: row count and date bounds unchanged.
+    con = sqlite3.connect(str(store_path(pc_dir, "KEC")))
+    try:
+        con.execute(
+            "UPDATE ohlcv SET close = close + 5.0 WHERE candle_time = ?",
+            (stamps[1],),
+        )
+        con.commit()
+    finally:
+        con.close()
+    rep2 = svc.sync_once(now_ist=now)
+    assert "KEC" in rep2["identity_invalidated_symbols"]
+    rows = {r[0]: r for r in _local_rows(pc_dir, "KEC")}
+    # Modified local value is kept (never silently overwritten by EC2).
+    assert rows[stamps[1]][4] == _bar(stamps[1])["close"] + 5.0
+    assert rep2["conflict_rows"] >= 1
+    svc.close()
+
+
+def test_v2_missing_internal_candle_not_hidden_by_bounds(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 10, 5)
+    stamps = ["2026-12-15 09:15:00", "2026-12-15 09:30:00", "2026-12-15 09:45:00"]
+    _ingest(ec2, "KEC", [_bar(s) for s in stamps], now=now)
+    client = _InProcessV2Client(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, full_identity_check_interval_s=3600.0)
+    assert svc.sync_once(now_ist=now)["acked_rows"] == 3
+    # Swap an internal candle for a different in-range stamp: count/min/max stay
+    # identical, so only content evidence can detect it.
+    con = sqlite3.connect(str(store_path(pc_dir, "KEC")))
+    try:
+        con.execute("DELETE FROM ohlcv WHERE candle_time = ?", (stamps[1],))
+        con.execute(
+            "INSERT INTO ohlcv VALUES ('2026-12-15 09:20:00', 100.0, 101.0, 99.0, 100.5, 1000)"
+        )
+        con.commit()
+    finally:
+        con.close()
+    rep2 = svc.sync_once(now_ist=now)
+    assert "KEC" in rep2["identity_invalidated_symbols"]
+    got = {r[0] for r in _local_rows(pc_dir, "KEC")}
+    # Missing internal candle is restored; the unexpected local row is kept.
+    assert stamps[1] in got
+    assert "2026-12-15 09:20:00" in got
+    svc.close()
+
+
+def test_v2_restart_after_wal_checkpoint_does_not_invalidate(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 10, 5)
+    _ingest(ec2, "KEC", [_bar("2026-12-15 09:15:00")], now=now)
+    client = _InProcessV2Client(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, full_identity_check_interval_s=3600.0)
+    assert svc.sync_once(now_ist=now)["acked_rows"] == 1
+    # Closing the writer checkpoints the WAL: file stats move, content does not.
+    svc.close()
+    svc2 = CandleSyncV2Service(pc_dir, buffer_client=client, full_identity_check_interval_s=3600.0)
+    rep2 = svc2.sync_once(now_ist=now)
+    assert rep2["identity_invalidated_symbols"] == []
+    assert rep2["collector_health"] == "HEALTHY"
+    svc2.close()
+
+
+class _OldServerClient(_InProcessV2Client):
+    """Simulates a pre-v2 server: no ``max_event_id_by_symbol`` in pulls."""
+
+    def pull_delta(self, **kwargs: Any) -> dict[str, Any]:
+        res = super().pull_delta(**kwargs)
+        res.pop("max_event_id_by_symbol", None)
+        return res
+
+
+def test_v2_corrupt_state_db_quarantined_and_rebuilt(tmp_path: Path) -> None:
+    pc_dir, _ec2_dir = _make_env(tmp_path, ["KEC"])
+    state_path = v2_state_path(pc_dir)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_bytes(b"this is definitely not a sqlite database\n" * 200)
+    state = CandleSyncV2State(pc_dir)
+    assert state.get_cursor("KEC") == 0
+    assert state.snapshot()["ack_outbox_pending"] == 0
+    quarantined = list(state_path.parent.glob("candle_sync_v2_state.db.corrupt-*"))
+    assert quarantined, "corrupt state file must be quarantined, not deleted"
+
+
+def test_v2_duplicate_event_and_duplicate_ack_idempotent(tmp_path: Path) -> None:
+    ec2_dir = tmp_path / "ec2"
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 10, 5)
+    _ingest(ec2, "KEC", [_bar("2026-12-15 09:15:00")], now=now)
+    p1 = ec2.pull_delta(symbols=["KEC"], cursors={"KEC": 0}, limit=100)
+    p2 = ec2.pull_delta(symbols=["KEC"], cursors={"KEC": 0}, limit=100)
+    assert [c["event_id"] for c in p1["candles"]] == [c["event_id"] for c in p2["candles"]]
+    row = p1["candles"][0]
+    items = [
+        {
+            "symbol": "KEC",
+            "candle_time": row["candle_time"],
+            "revision": row["revision"],
+            "event_id": row["event_id"],
+        }
+    ]
+    a1 = ec2.ack_delta(batch_id="dup-batch", items=items)
+    a2 = ec2.ack_delta(batch_id="dup-batch", items=items)
+    assert a1["acked_count"] == 1
+    assert a2.get("idempotent_replay") is True
+    assert ec2.status()["unacked_rows"] == 0
+
+
+def test_v2_multi_day_offline_catch_up_no_duplicates(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    stamps: list[str] = []
+    for day in range(5):
+        for k in range(2):
+            dt = datetime(2026, 12, 14, 9, 15) + timedelta(days=day, minutes=15 * k)
+            stamps.append(dt.strftime("%Y-%m-%d %H:%M:%S"))
+    _ingest(ec2, "KEC", [_bar(s) for s in stamps], now=datetime(2026, 12, 21, 16, 0))
+    client = _InProcessV2Client(lambda: ec2)
+    # Small pull limit forces many bounded batches.
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, pull_limit=3)
+    rep = svc.sync_once(now_ist=datetime(2026, 12, 21, 16, 0))
+    assert rep["inserted_from_delta"] == 10
+    assert rep["acked_rows"] == 10
+    rows = _local_rows(pc_dir, "KEC")
+    assert len(rows) == 10 and len({r[0] for r in rows}) == 10
+    assert ec2.status()["unacked_rows"] == 0
+    svc.close()
+
+
+def test_v2_old_server_without_max_event_map_compatible(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 10, 5)
+    _ingest(
+        ec2,
+        "KEC",
+        [_bar("2026-12-15 09:15:00"), _bar("2026-12-15 09:30:00")],
+        now=now,
+    )
+    client = _OldServerClient(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, pull_limit=1)
+    rep = svc.sync_once(now_ist=now)
+    assert rep["inserted_from_delta"] == 2
+    assert rep["acked_rows"] == 2
+    assert len(_local_rows(pc_dir, "KEC")) == 2
+    # Second cycle is a no-op: cursor advanced from the rows themselves.
+    rep2 = svc.sync_once(now_ist=now)
+    assert rep2["inserted_from_delta"] == 0
+    assert len(_local_rows(pc_dir, "KEC")) == 2
+    svc.close()
+
+
+def test_v2_storage_pressure_never_deletes_and_recovers(tmp_path: Path) -> None:
+    ec2_dir = tmp_path / "ec2"
+    space = {"free": 10 * 1024**3}
+    svc = EC2CandleBufferService(
+        ec2_dir,
+        broker_status_fn=lambda: (True, "fyers"),
+        disk_usage_fn=lambda _p: (10**12, 10**12 - space["free"], space["free"]),
+        retry_delay_s=0.0,
+    )
+    svc.set_subscription(["KEC"], source="test")
+    now = datetime(2026, 12, 15, 10, 5)
+    _ingest(svc, "KEC", [_bar("2026-12-15 09:15:00")], now=now)
+    con = sqlite3.connect(str(svc._db_path))
+    try:
+        con.execute("UPDATE candle_buffer SET ack_at = '2026-12-14T00:00:00'")
+        con.commit()
+    finally:
+        con.close()
+    space["free"] = 1  # Disk full
+    guard = svc._storage_guard_light(now_ist=now)
+    assert guard["storage_blocked"] is True
+    assert guard["pruned_acked_rows"] == 0
+    assert guard["retention_deletion_enabled"] is False
+    assert guard["retention_dry_run"] is True
+    con = sqlite3.connect(str(svc._db_path))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM candle_buffer").fetchone()[0] == 1
+    finally:
+        con.close()
+    space["free"] = 10 * 1024**3  # Storage available again
+    guard2 = svc._storage_guard_light(now_ist=now)
+    assert guard2["storage_blocked"] is False
+    assert guard2["alert_level"] == "NONE"
+
+
+def test_v2_120_cycles_bounded_state_no_accumulation(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["S0", "S1", "S2", "S3", "S4", "S5"])
+    symbols = ["S0", "S1", "S2", "S3", "S4", "S5"]
+    ec2 = _make_ec2(ec2_dir, symbols)
+    client = _InProcessV2Client(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, full_identity_check_interval_s=3600.0)
+    base = datetime(2026, 12, 15, 9, 15)
+    for i in range(120):
+        sym = symbols[i % len(symbols)]
+        ts = (base + timedelta(minutes=15 * (i // len(symbols)))).strftime("%Y-%m-%d %H:%M:%S")
+        _ingest(ec2, sym, [_bar(ts)], now=base + timedelta(days=1))
+        rep = svc.sync_once(now_ist=base + timedelta(days=1))
+        assert rep["acked_rows"] == 1
+    state = CandleSyncV2State(pc_dir)
+    snap = state.snapshot()
+    assert snap["pending_by_state"] == {"ACKED": 120}
+    assert snap["ack_outbox_pending"] == 0
+    assert ec2.status()["unacked_rows"] == 0
+    total_local = sum(len(_local_rows(pc_dir, s)) for s in symbols)
+    assert total_local == 120
+    svc.close()
+
+
+def test_candle_engine_process_missing_module_falls_back_in_process(
+    tmp_path: Path, monkeypatch: Any, caplog: Any
+) -> None:
+    import logging
+
+    from remote.gateway import HeadlessGateway
+
+    monkeypatch.setenv("VAYREN_CANDLE_ENGINE_PROCESS", "1")
+
+    def _no_spawn(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("must not spawn a missing candle engine module")
+
+    monkeypatch.setattr("remote.gateway.subprocess.Popen", _no_spawn)
+    gw = object.__new__(HeadlessGateway)
+    gw._candle_buffer_lock = threading.Lock()
+    gw._buffer_thread = None
+    gw._buffer_rest_thread = None
+    gw._buffer_process = None
+    gw._buffer_stop = threading.Event()
+    gw._buffer_reconnect_event = threading.Event()
+    gw._data_dir = str(tmp_path)
+    gw._strategy_dir = str(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="remote.gateway"):
+        gw.start_candle_buffer_loop(interval_s=30.0)
+        try:
+            assert gw._buffer_process is None
+            assert gw._buffer_thread is not None
+            assert any(
+                "candle_engine_process is not available" in r.message for r in caplog.records
+            )
+        finally:
+            gw._buffer_stop.set()
+            gw._buffer_reconnect_event.set()
+            for th in (gw._buffer_thread, gw._buffer_rest_thread):
+                if th is not None:
+                    th.join(timeout=5)
+
+
+def test_v2_old_acked_rows_not_reprocessed_or_conflicted(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    # Old client ACKed this row before v2 existed: no revision/event metadata.
+    con = sqlite3.connect(str(ec2._db_path))
+    try:
+        con.execute(
+            "INSERT INTO candle_buffer (symbol, candle_time, interval, open, high, low, "
+            "close, volume, source, collected_at, ack_at, ack_token) VALUES "
+            "('KEC','2026-12-14 09:15:00','15m',100.0,101.0,99.0,100.5,1000,'fyers',"
+            "'2026-12-14T10:00:00','2026-12-14T10:01:00','old-client')"
+        )
+        con.commit()
+    finally:
+        con.close()
+    client = _InProcessV2Client(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, full_identity_check_interval_s=3600.0)
+    rep = svc.sync_once(now_ist=datetime(2026, 12, 15, 10, 5))
+    assert rep["inserted_from_delta"] == 0
+    assert rep["acked_rows"] == 0
+    assert rep["conflict_rows"] == 0
+    assert rep["collector_health"] == "HEALTHY"
+    assert _local_rows(pc_dir, "KEC") == []
+    svc.close()
+
+
+def test_candle_boundary_0945_only_after_1000_and_utc_conversion() -> None:
+    from app.services.ec2_candle_buffer_service import validate_and_partition_15m_candles
+
+    rows = [
+        {
+            "candle_time": "2026-12-15 09:45:00",
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.5,
+            "volume": 1000,
+        }
+    ]
+    # 09:45 is the OPENING stamp of the 09:45-10:00 bar: not closed before 10:00.
+    early = validate_and_partition_15m_candles(
+        "KEC", rows, now_ist=datetime(2026, 12, 15, 9, 59, 59)
+    )
+    assert early.valid_rows == ()
+    assert early.quarantined and early.quarantined[0].reason == "unclosed_or_future_bar"
+    on_time = validate_and_partition_15m_candles(
+        "KEC", rows, now_ist=datetime(2026, 12, 15, 10, 0, 0)
+    )
+    assert len(on_time.valid_rows) == 1
+    # Broker UTC stamp 03:45Z means 09:15 IST (same opening-stamp convention).
+    utc_rows = [{**rows[0], "candle_time": "2026-12-15T03:45:00Z"}]
+    utc = validate_and_partition_15m_candles(
+        "KEC", utc_rows, now_ist=datetime(2026, 12, 15, 10, 0, 0)
+    )
+    assert utc.valid_rows[0].candle_time == "2026-12-15 09:15:00"
+
+
+def test_candle_boundary_zero_volume_valid_and_duplicates_collapse() -> None:
+    from app.services.ec2_candle_buffer_service import validate_and_partition_15m_candles
+
+    row = {
+        "candle_time": "2026-12-15 09:15:00",
+        "open": 100.0,
+        "high": 101.0,
+        "low": 99.0,
+        "close": 100.5,
+        "volume": 0,
+    }
+    batch = validate_and_partition_15m_candles(
+        "KEC", [row, dict(row)], now_ist=datetime(2026, 12, 15, 10, 0)
+    )
+    assert len(batch.valid_rows) == 1
+    assert batch.valid_rows[0].volume == 0
+    assert batch.duplicates == 1
+
+
+def test_candle_boundary_invalid_ohlcv_rejected() -> None:
+    from app.services.ec2_candle_buffer_service import validate_and_partition_15m_candles
+
+    bad = {
+        "candle_time": "2026-12-15 09:15:00",
+        "open": 100.0,
+        "high": 98.0,
+        "low": 101.0,
+        "close": 100.5,
+        "volume": 10,
+    }
+    batch = validate_and_partition_15m_candles("KEC", [bad], now_ist=datetime(2026, 12, 15, 10, 0))
+    assert batch.valid_rows == ()
+    assert batch.quarantined and batch.quarantined[0].reason == "invalid_ohlcv_or_grid"
+
+
+def test_v2_simulated_network_latency_completes(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    stamps = [
+        "2026-12-15 09:15:00",
+        "2026-12-15 09:30:00",
+        "2026-12-15 09:45:00",
+        "2026-12-15 10:00:00",
+    ]
+    _ingest(ec2, "KEC", [_bar(s) for s in stamps], now=datetime(2026, 12, 15, 16, 0))
+
+    class _SlowClient(_InProcessV2Client):
+        def pull_delta(self, **kwargs: Any) -> dict[str, Any]:
+            time.sleep(0.1)
+            return super().pull_delta(**kwargs)
+
+        def ack_delta(self, **kwargs: Any) -> dict[str, Any]:
+            time.sleep(0.1)
+            return super().ack_delta(**kwargs)
+
+    client = _SlowClient(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, pull_limit=2)
+    rep = svc.sync_once(now_ist=datetime(2026, 12, 15, 16, 0))
+    assert rep["inserted_from_delta"] == 4
+    assert rep["acked_rows"] == 4
+    assert len(_local_rows(pc_dir, "KEC")) == 4
+    svc.close()
+
+
+def test_v2_combined_storage_pressure_and_offline_recovers(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    space = {"free": 10 * 1024**3}
+    ec2 = EC2CandleBufferService(
+        ec2_dir,
+        broker_status_fn=lambda: (True, "fyers"),
+        disk_usage_fn=lambda _p: (10**12, 10**12 - space["free"], space["free"]),
+        retry_delay_s=0.0,
+    )
+    ec2.set_subscription(["KEC"], source="test")
+    now = datetime(2026, 12, 15, 10, 5)
+    _ingest(ec2, "KEC", [_bar("2026-12-15 09:15:00")], now=now)
+    space["free"] = 1  # storage pressure
+    client = _InProcessV2Client(lambda: ec2)
+    client.fail_pull_times = 1  # internet down at the same time
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client)
+    rep = svc.sync_once(now_ist=now)
+    assert rep["collector_health"] in ("DEGRADED", "OFFLINE", "STORAGE_BLOCKED")
+    assert _local_rows(pc_dir, "KEC") == []
+    assert ec2.status()["unacked_rows"] == 1
+    space["free"] = 10 * 1024**3  # both failures removed
+    rep2 = svc.sync_once(now_ist=now)
+    assert rep2["inserted_from_delta"] == 1
+    assert rep2["acked_rows"] == 1
+    assert len(_local_rows(pc_dir, "KEC")) == 1
+    svc.close()
+
+
+@pytest.mark.parametrize("latency_ms", [10, 50, 100, 250, 500])
+def test_v2_network_latency_matrix(tmp_path: Path, latency_ms: int) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 16, 0)
+    _ingest(ec2, "KEC", [_bar("2026-12-15 09:15:00")], now=now)
+    client = _InProcessV2Client(lambda: ec2)
+    client.latency_s = latency_ms / 1000.0
+    client.jitter_s = 0.002
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client)
+    rep = svc.sync_once(now_ist=now)
+    assert rep["inserted_from_delta"] == 1
+    assert rep["acked_rows"] == 1
+    svc.close()
+
+
+def test_v2_latency_beyond_deadline_reports_timeout_and_recovers(tmp_path: Path) -> None:
+    # 1/3/5/10 s latencies exceed the transport deadline in real operation; the
+    # client raises TimeoutError instead of sleeping. Recovery must stay clean.
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 16, 0)
+    _ingest(ec2, "KEC", [_bar("2026-12-15 09:15:00")], now=now)
+
+    class _TimeoutClient(_InProcessV2Client):
+        timeout_times = 0
+
+        def pull_delta(self, **kwargs: Any) -> dict[str, Any]:
+            if self.timeout_times > 0:
+                self.timeout_times -= 1
+                raise TimeoutError("Simulated request deadline exceeded")
+            return super().pull_delta(**kwargs)
+
+    client = _TimeoutClient(lambda: ec2)
+    client.timeout_times = 1
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client)
+    rep1 = svc.sync_once(now_ist=now)
+    assert rep1["inserted_from_delta"] == 0
+    assert rep1["acked_rows"] == 0
+    assert rep1["collector_health"] in ("DEGRADED", "OFFLINE")
+    assert ec2.status()["unacked_rows"] == 1
+    rep2 = svc.sync_once(now_ist=now)
+    assert rep2["inserted_from_delta"] == 1
+    assert rep2["acked_rows"] == 1
+    svc.close()
+
+
+def test_v2_repeated_connection_resets_no_storm_no_duplicate(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 16, 0)
+    _ingest(ec2, "KEC", [_bar("2026-12-15 09:15:00")], now=now)
+    client = _InProcessV2Client(lambda: ec2)
+    client.reset_pull_times = 2
+    client.reset_ack_times = 1
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client)
+    for _ in range(5):
+        svc.sync_once(now_ist=now)
+    state = CandleSyncV2State(pc_dir)
+    assert state.snapshot()["ack_outbox_pending"] == 0
+    assert ec2.status()["unacked_rows"] == 0
+    rows = _local_rows(pc_dir, "KEC")
+    assert len(rows) == 1 and len({r[0] for r in rows}) == 1
+    svc.close()
+
+
+def test_v2_30_day_outage_reconnect(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now_collect = datetime(2026, 12, 21, 16, 0)
+    accepted = 0
+    base = datetime(2026, 11, 16, 9, 15)  # Monday
+    for d in range(30):
+        day = base + timedelta(days=d)
+        if day.weekday() >= 5:
+            continue
+        for k in range(2):
+            stamp = (day + timedelta(minutes=15 * k)).strftime("%Y-%m-%d %H:%M:%S")
+            res = _ingest(ec2, "KEC", [_bar(stamp)], now=now_collect)
+            accepted += int(res.get("inserted") or 0)
+    assert accepted > 20, "30-day backlog seed unexpectedly small"
+    client = _InProcessV2Client(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, pull_limit=7)
+    rep = svc.sync_once(now_ist=now_collect)
+    assert rep["inserted_from_delta"] == accepted
+    assert rep["acked_rows"] == accepted
+    rows = _local_rows(pc_dir, "KEC")
+    assert len(rows) == accepted
+    assert len({r[0] for r in rows}) == accepted
+    assert ec2.status()["unacked_rows"] == 0
+    svc.close()
+
+
+def test_v2_delayed_candle_no_duplicate_and_revision_conflict(tmp_path: Path) -> None:
+    pc_dir, ec2_dir = _make_env(tmp_path, ["KEC"])
+    ec2 = _make_ec2(ec2_dir, ["KEC"])
+    now = datetime(2026, 12, 15, 16, 0)
+    stamp = "2026-12-15 09:15:00"
+    _ingest(ec2, "KEC", [_bar(stamp, 100.0)], now=now)
+    client = _InProcessV2Client(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client)
+    assert svc.sync_once(now_ist=now)["acked_rows"] == 1
+    # Broker republishes the same closed candle later: no duplicate row/event.
+    again = _ingest(ec2, "KEC", [_bar(stamp, 100.0)], now=now)
+    assert again["inserted"] == 0
+    assert again["events_created"] == 0
+    svc.sync_once(now_ist=now)
+    rows = _local_rows(pc_dir, "KEC")
+    assert len(rows) == 1
+    # A late CORRECTED value for an already-ACKed candle is a conflict on EC2:
+    # the verified value is kept, no revision event, never overwritten.
+    corrected = _ingest(ec2, "KEC", [_bar(stamp, 105.0)], now=now)
+    assert corrected["conflicts"] == 1
+    assert corrected["events_created"] == 0
+    rep = svc.sync_once(now_ist=now)
+    assert rep["conflict_rows"] == 0
+    assert _local_rows(pc_dir, "KEC")[0][4] == _bar(stamp, 100.0)["close"]
+    assert ec2.status()["unacked_rows"] == 0
+    svc.close()
+
+
+def test_v2_one_rejected_symbol_among_21(tmp_path: Path) -> None:
+    symbols = [f"S{i:02d}" for i in range(21)]
+    pc_dir, ec2_dir = _make_env(tmp_path, symbols)
+    ec2 = _make_ec2(ec2_dir, symbols)
+    now = datetime(2026, 12, 15, 16, 0)
+    for sym in symbols:
+        _ingest(ec2, sym, [_bar("2026-12-15 09:15:00")], now=now)
+
+    def hook(stage: str, payload: Mapping[str, Any]) -> None:
+        if stage == "before_commit" and payload.get("symbol") == "S10":
+            raise RuntimeError("Simulated bad symbol DB failure")
+
+    writer = CandleSyncV2Writer(pc_dir, fault_hook=hook)
+    client = _InProcessV2Client(lambda: ec2)
+    svc = CandleSyncV2Service(pc_dir, buffer_client=client, writer=writer)
+    rep = svc.sync_once(now_ist=now)
+    assert rep["inserted_from_delta"] == 20
+    assert rep["acked_rows"] == 20
+    assert "S10" in rep["symbol_errors"]
+    assert ec2.status()["unacked_rows"] == 1
+    healthy = [s for s in symbols if s != "S10"]
+    assert all(len(_local_rows(pc_dir, s)) == 1 for s in healthy)
+    assert _local_rows(pc_dir, "S10") == []
+    svc.close()

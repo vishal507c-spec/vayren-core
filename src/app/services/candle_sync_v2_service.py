@@ -79,7 +79,9 @@ def _identity_full_changed(stored_json: str, full: Mapping[str, Any]) -> bool:
     for key in ("path", "schema_version", "row_count", "min_stamp", "max_stamp"):
         if stored.get(key) != full.get(key):
             return True
-    return False
+    stored_xor = str(stored.get("xor_hash") or "")
+    full_xor = str(full.get("xor_hash") or "")
+    return bool(stored_xor and full_xor and stored_xor != full_xor)
 
 
 def _default_checkpoint(symbol: str) -> dict[str, Any]:
@@ -121,7 +123,7 @@ class CandleSyncV2Service:
         full_identity_check_interval_s: float = 300.0,
         lease_seconds: int = 90,
         max_drain_batches: int = 100,
-        flush_rows_total: int = 30000,
+        flush_rows_total: int = 10000,
         max_rows_per_commit: int = 5000,
         ack_chunk_items: int = 2000,
         fallback_interval_s: float = 5.0,
@@ -662,41 +664,47 @@ class CandleSyncV2Service:
                 or (time.monotonic() - self._last_full_identity_at)
                 >= self._full_identity_interval_s
             )
+            identity_refreshes: list[dict[str, Any]] = []
             for sym in selected:
                 cp = checkpoint_cache[sym]
                 db_path = store_path(self._dir, sym)
                 current_stat = db_stat_identity(db_path)
                 stored_identity = str(cp.get("db_identity") or "")
-                if (
-                    stored_identity
-                    and bool(cp.get("identity_valid"))
-                    and identity_stat_changed(stored_identity, current_stat)
-                ):
+                if not stored_identity or not bool(cp.get("identity_valid")):
+                    continue
+                stat_changed = identity_stat_changed(stored_identity, current_stat)
+                if not stat_changed and not full_check_due:
+                    continue
+                full_identity = compute_db_identity(db_path)
+                if _identity_full_changed(stored_identity, full_identity):
                     self._state.invalidate_identity(
                         sym,
-                        "Local DB changed/restored/replaced since last checkpoint",
+                        "Local DB full evidence mismatch (counts/watermarks/schema)",
                         now_iso=now_iso,
                     )
                     cp["last_event_id"] = 0
                     cp["db_identity"] = ""
                     cp["identity_valid"] = False
-                    cp["identity_note"] = "Local DB changed/restored/replaced since last checkpoint"
+                    cp["identity_note"] = (
+                        "Local DB full evidence mismatch (counts/watermarks/schema)"
+                    )
                     identity_invalidated.append(sym)
-                elif stored_identity and bool(cp.get("identity_valid")) and full_check_due:
-                    full_identity = compute_db_identity(db_path)
-                    if _identity_full_changed(stored_identity, full_identity):
-                        self._state.invalidate_identity(
-                            sym,
-                            "Local DB full evidence mismatch (counts/watermarks/schema)",
-                            now_iso=now_iso,
-                        )
-                        cp["last_event_id"] = 0
-                        cp["db_identity"] = ""
-                        cp["identity_valid"] = False
-                        cp["identity_note"] = (
-                            "Local DB full evidence mismatch (counts/watermarks/schema)"
-                        )
-                        identity_invalidated.append(sym)
+                elif stat_changed:
+                    # File stats moved but content evidence is unchanged (e.g. our
+                    # own WAL checkpoint/close); refresh stat instead of invalidating.
+                    refreshed = identity_json(full_identity)
+                    cp["db_identity"] = refreshed
+                    identity_refreshes.append(
+                        {
+                            "symbol": sym,
+                            "event_id": 0,
+                            "db_identity": refreshed,
+                            "identity_valid": True,
+                            "identity_note": "",
+                        }
+                    )
+            if identity_refreshes:
+                self._state.update_checkpoints_batch(identity_refreshes, now_iso=now_iso)
             if full_check_due:
                 self._last_full_identity_at = time.monotonic()
 
@@ -759,7 +767,10 @@ class CandleSyncV2Service:
                 for _batch_idx in range(self._max_drain_batches):
                     pull_batches += 1
                     cursors = {
-                        sym: max(self._state.get_cursor(sym), queued_max_eid.get(sym, 0))
+                        sym: max(
+                            int((checkpoint_cache.get(sym) or {}).get("last_event_id") or 0),
+                            queued_max_eid.get(sym, 0),
+                        )
                         for sym in selected
                     }
                     try:
@@ -841,7 +852,7 @@ class CandleSyncV2Service:
                             if skipped_terminal:
                                 max_eid_skip = int(max_event_map.get(sym) or 0)
                                 if max_eid_skip > int(cursors.get(sym, 0)):
-                                    cp_skip = self._state.get_checkpoint(sym)
+                                    cp_skip = checkpoint_cache.get(sym) or _default_checkpoint(sym)
                                     cp_only_updates.append(
                                         {
                                             "symbol": sym,
@@ -867,10 +878,21 @@ class CandleSyncV2Service:
                         for row in fresh_rows:
                             ts = str(row.get("candle_time") or "")
                             prev = bucket.get(ts)
-                            if prev is None or max(1, int(row.get("revision") or 1)) >= max(
-                                1, int(prev.get("revision") or 1)
-                            ):
-                                bucket[ts] = row
+                            rev = max(1, int(row.get("revision") or 1))
+                            if prev is None or rev >= max(1, int(prev.get("revision") or 1)):
+                                # Keep only fields the writer needs: bounded RAM.
+                                bucket[ts] = {
+                                    "symbol": sym,
+                                    "candle_time": ts,
+                                    "open": row.get("open"),
+                                    "high": row.get("high"),
+                                    "low": row.get("low"),
+                                    "close": row.get("close"),
+                                    "volume": row.get("volume"),
+                                    "revision": rev,
+                                    "event_id": int(row.get("event_id") or 0),
+                                    "source": str(row.get("source") or ""),
+                                }
                         queued_rows_total += len(bucket) - bucket_before
                         queued_max_eid[sym] = max(queued_max_eid.get(sym, 0), max_eid)
                         batch_advanced = True
@@ -881,7 +903,7 @@ class CandleSyncV2Service:
                             continue
                         if max_eid_only <= int(cursors.get(sym, 0)):
                             continue
-                        cp_only = self._state.get_checkpoint(sym)
+                        cp_only = checkpoint_cache.get(sym) or _default_checkpoint(sym)
                         cp_only_updates.append(
                             {
                                 "symbol": sym,
@@ -905,6 +927,7 @@ class CandleSyncV2Service:
                             now_naive=now_naive,
                             now_iso=now_iso,
                             symbol_errors=symbol_errors,
+                            checkpoint_cache=checkpoint_cache,
                         )
                         inserted_total += deltas["inserted"]
                         verified_total += deltas["verified"]
@@ -929,6 +952,7 @@ class CandleSyncV2Service:
                         now_naive=now_naive,
                         now_iso=now_iso,
                         symbol_errors=symbol_errors,
+                        checkpoint_cache=checkpoint_cache,
                     )
                     inserted_total += deltas["inserted"]
                     verified_total += deltas["verified"]
@@ -1012,6 +1036,7 @@ class CandleSyncV2Service:
         now_naive: datetime,
         now_iso: str,
         symbol_errors: dict[str, str],
+        checkpoint_cache: dict[str, dict[str, Any]],
     ) -> tuple[dict[str, int], str]:
         """Write gathered per-symbol rows in bounded durable chunks, then ACK.
 
@@ -1032,17 +1057,19 @@ class CandleSyncV2Service:
         if not queued:
             return deltas, ""
         sym_order = [s for s in selected if s in queued] + [s for s in queued if s not in selected]
-        cp_batch = self._state.get_checkpoints_batch(sym_order)
         ack_items: list[dict[str, Any]] = []
         cp_updates: list[dict[str, Any]] = []
         health_ok: list[tuple[str, str]] = []
         health_err: list[tuple[str, str]] = []
+        verified_all: list[dict[str, Any]] = []
+        conflict_all: list[dict[str, Any]] = []
+        rejected_all: list[dict[str, Any]] = []
         for sym in sym_order:
             bucket = queued.pop(sym, None) or {}
             max_eid = int(queued_max_eid.pop(sym, 0))
             if not bucket:
                 continue
-            cp = cp_batch.get(sym) or _default_checkpoint(sym)
+            cp = checkpoint_cache.get(sym) or _default_checkpoint(sym)
             stored_identity = str(cp.get("db_identity") or "")
             identity_valid = bool(cp.get("identity_valid"))
             db_path = store_path(self._dir, sym)
@@ -1070,11 +1097,7 @@ class CandleSyncV2Service:
                 verified_rows = [dict(r) for r in outcome.verified_rows]
                 deltas["verified"] += len(verified_rows)
                 if verified_rows:
-                    self._state.mark_pending_many(
-                        verified_rows,
-                        "VERIFIED",
-                        now_iso=now_iso,
-                    )
+                    verified_all.extend(verified_rows)
                     for vr in verified_rows:
                         ack_items.append(
                             {
@@ -1086,23 +1109,11 @@ class CandleSyncV2Service:
                         )
                 if outcome.conflicts:
                     deltas["conflicts"] += len(outcome.conflicts)
-                    conflict_rows = [dict(c) for c in outcome.conflicts]
-                    self._state.mark_pending_many(
-                        conflict_rows,
-                        "CONFLICT",
-                        detail="conflict_kept_local",
-                        now_iso=now_iso,
-                    )
+                    conflict_all.extend(dict(c) for c in outcome.conflicts)
                     symbol_errors[sym] = f"conflict_count={len(outcome.conflicts)}"
                 if outcome.rejected:
                     deltas["rejected"] += len(outcome.rejected)
-                    rejected_rows = [dict(r) for r in outcome.rejected]
-                    self._state.mark_pending_many(
-                        rejected_rows,
-                        "REJECTED",
-                        detail="local_validation_rejected",
-                        now_iso=now_iso,
-                    )
+                    rejected_all.extend(dict(r) for r in outcome.rejected)
                 if outcome.error:
                     symbol_errors[sym] = outcome.error
                     health_err.append((sym, outcome.error))
@@ -1128,6 +1139,9 @@ class CandleSyncV2Service:
                         db_path,
                         inserted=outcome.inserted,
                         stamps=[str(vr["candle_time"]) for vr in verified_rows],
+                        inserted_rows=[
+                            vr for vr in verified_rows if str(vr.get("status") or "") == "inserted"
+                        ],
                     )
                 elif not outcome.error:
                     new_identity = identity_json(compute_db_identity(db_path))
@@ -1153,6 +1167,23 @@ class CandleSyncV2Service:
                     break
                 stored_identity = new_identity
                 identity_valid = True
+        # Batch pending-state transitions: one durable transaction per state.
+        if verified_all:
+            self._state.mark_pending_many(verified_all, "VERIFIED", now_iso=now_iso)
+        if conflict_all:
+            self._state.mark_pending_many(
+                conflict_all,
+                "CONFLICT",
+                detail="conflict_kept_local",
+                now_iso=now_iso,
+            )
+        if rejected_all:
+            self._state.mark_pending_many(
+                rejected_all,
+                "REJECTED",
+                detail="local_validation_rejected",
+                now_iso=now_iso,
+            )
         # Durable ACK outbox chunks first, then send; failures stay queued.
         outboxes: list[dict[str, Any]] = []
         for start in range(0, len(ack_items), self._ack_chunk_items):
@@ -1173,6 +1204,18 @@ class CandleSyncV2Service:
                 symbol_errors.setdefault("_ack", f"ack_rejected_count={rejected}")
         if cp_updates:
             self._state.update_checkpoints_batch(cp_updates, now_iso=now_iso)
+            for item in cp_updates:
+                sym_u = str(item.get("symbol") or "").upper()
+                cur = dict(checkpoint_cache.get(sym_u) or _default_checkpoint(sym_u))
+                cur["last_event_id"] = max(
+                    int(cur.get("last_event_id") or 0),
+                    int(item.get("event_id") or 0),
+                )
+                if str(item.get("db_identity") or ""):
+                    cur["db_identity"] = str(item["db_identity"])
+                cur["identity_valid"] = bool(item.get("identity_valid"))
+                cur["identity_note"] = str(item.get("identity_note") or "")
+                checkpoint_cache[sym_u] = cur
         if health_ok or health_err:
             self._state.update_symbol_health_batch(
                 successes=health_ok,

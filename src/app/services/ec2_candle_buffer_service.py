@@ -2418,6 +2418,9 @@ class EC2CandleBufferService:
             return empty
         max_rows = max(1, min(5000, int(limit)))
         cursor_map = {str(k).upper(): max(0, int(v or 0)) for k, v in (cursors or {}).items()}
+        # Global lower bound: no event at or below the smallest per-symbol cursor
+        # can match any requested symbol, so the ordered scan can start there.
+        min_cursor = min((cursor_map.get(sym, 0) for sym in target_syms), default=0)
         fetched_events: list[tuple[Any, ...]] = []
         pending_all: list[tuple[Any, ...]] = []
         has_more = False
@@ -2429,13 +2432,14 @@ class EC2CandleBufferService:
                 params: list[Any] = []
                 for sym in chunk:
                     params.extend([sym, cursor_map.get(sym, 0)])
-                params.append(max_rows + 1)
+                params.extend([min_cursor, max_rows + 1])
                 rows = con.execute(
                     f"WITH c(symbol, cursor) AS (VALUES {values}) "
                     "SELECT e.event_id, e.symbol, e.candle_time, e.interval, e.revision, e.kind, "
                     "b.open, b.high, b.low, b.close, b.volume, b.source, b.collected_at, b.ack_at "
                     "FROM c JOIN candle_delta_events e "
                     "ON e.symbol = c.symbol AND e.event_id > c.cursor "
+                    "AND e.event_id > ? "
                     "LEFT JOIN candle_buffer b ON b.symbol = e.symbol "
                     "AND b.candle_time = e.candle_time AND b.interval = e.interval "
                     "ORDER BY e.event_id ASC LIMIT ?",

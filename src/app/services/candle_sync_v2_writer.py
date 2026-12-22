@@ -160,6 +160,8 @@ class CandleSyncV2Writer:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("PRAGMA synchronous=FULL")
         con.execute(f"PRAGMA busy_timeout={int(self._busy_timeout_s * 1000)}")
+        # Bounded page cache: 64 pooled connections must not cost 128 MiB RSS.
+        con.execute("PRAGMA cache_size=-512")
         self._ensure_schema(con)
         return con
 

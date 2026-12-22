@@ -215,6 +215,15 @@ def test_5_ui_latency_measurement_and_idle_stability(tmp_path: Path) -> None:
         ],
     }
 
+    # Warm-up call: the very first snapshot pays one-time lazy initialization
+    # (imports, cache creation). UI frame latency is the steady-state cost, so
+    # measure that deterministically instead of folding a cold-start outlier
+    # into the average. The cold start itself stays bounded and visible.
+    t_cold = time.perf_counter()
+    svc.snapshot()
+    cold_ms = (time.perf_counter() - t_cold) * 1000.0
+    assert cold_ms < 500.0, f"Cold-start snapshot too slow: {cold_ms:.2f}ms"
+
     # Measure real snapshot generation latency over 100 iterations
     durations = []
     for _ in range(100):

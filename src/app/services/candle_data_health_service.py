@@ -124,17 +124,21 @@ def _count_local_quarantine(path: Path) -> int:
 
 
 def _count_quarantine_split(path: Path, now_dt: datetime, within_days: int) -> tuple[int, int]:
-    """Split quarantine records into (recent, historical) by ``recorded_at``.
+    """Split quarantine records into (recent unique, historical) by ``recorded_at``.
 
     Recent records (inside the checked window) are active evidence and can
     drive alerts/ERROR. Historical records stay visible as a count but must
     not pin a currently-healthy system in ERROR forever. Unparseable lines
-    count as recent (never silently dropped).
+    count as recent (never silently dropped). Identical rejection events
+    (same symbol/stamp/reason/payload) are counted once so re-validating the
+    same bad candle every cycle cannot inflate the alert count or keep it
+    active forever.
     """
     if not path.is_file():
         return 0, 0
     cutoff = now_dt - timedelta(days=max(1, int(within_days)))
-    recent = 0
+    recent_keys: set[tuple[str, str, str, str]] = set()
+    recent_unkeyed = 0
     historical = 0
     with contextlib.suppress(OSError):
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -142,24 +146,33 @@ def _count_quarantine_split(path: Path, now_dt: datetime, within_days: int) -> t
             if not ln.strip():
                 continue
             stamp = ""
+            key: tuple[str, str, str, str] | None = None
             with contextlib.suppress(ValueError):
                 rec = json.loads(ln)
                 if isinstance(rec, dict):
                     stamp = str(rec.get("recorded_at") or "")
+                    sym = str(rec.get("symbol") or "")
+                    raw_stamp = str(rec.get("raw_stamp") or "")
+                    reason = str(rec.get("reason") or "")
+                    if sym or raw_stamp or reason:
+                        payload = json.dumps(rec.get("payload"), sort_keys=True, default=str)
+                        key = (sym, raw_stamp, reason, payload)
             if not stamp:
-                recent += 1
+                recent_unkeyed += 1
                 continue
+            is_recent = True
             with contextlib.suppress(ValueError):
                 rec_dt = datetime.fromisoformat(stamp[:19])
                 if rec_dt.tzinfo is not None:
                     rec_dt = rec_dt.replace(tzinfo=None)
-                if rec_dt >= cutoff:
-                    recent += 1
-                else:
-                    historical += 1
-                continue
-            recent += 1
-    return recent, historical
+                is_recent = rec_dt >= cutoff
+            if not is_recent:
+                historical += 1
+            elif key is not None:
+                recent_keys.add(key)
+            else:
+                recent_unkeyed += 1
+    return len(recent_keys) + recent_unkeyed, historical
 
 
 class CandleDataHealthService:

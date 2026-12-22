@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -30,6 +31,8 @@ from data.candle_store import (
 SYNC_V2_ENV = "VAYREN_CANDLE_SYNC_V2"
 SYNC_TIMEFRAME = BASE_STORE_INTERVAL
 DEFAULT_WORKER_LOCK_TIMEOUT_S = 0.0
+
+logger = logging.getLogger(__name__)
 
 _V2_STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -230,6 +233,19 @@ def db_stat_identity(db_path: str | Path) -> dict[str, Any]:
     return out
 
 
+def _row_fingerprint(
+    candle_time: Any,
+    o: Any,
+    h: Any,
+    low: Any,
+    c: Any,
+    v: Any,
+) -> int:
+    """Stable 64-bit fingerprint of one OHLCV row (content evidence)."""
+    payload = f"{candle_time}|{float(o)!r}|{float(h)!r}|{float(low)!r}|{float(c)!r}|{int(v)}"
+    return int.from_bytes(hashlib.blake2b(payload.encode("utf-8"), digest_size=8).digest(), "big")
+
+
 def compute_db_identity(db_path: str | Path) -> dict[str, Any]:
     """Full evidence identity: file stats + SQLite schema/row-count/watermarks."""
     path = Path(db_path)
@@ -239,6 +255,7 @@ def compute_db_identity(db_path: str | Path) -> dict[str, Any]:
     identity["row_count"] = 0
     identity["min_stamp"] = ""
     identity["max_stamp"] = ""
+    identity["xor_hash"] = ""
     identity["error"] = ""
     if not path.is_file():
         return identity
@@ -257,6 +274,14 @@ def compute_db_identity(db_path: str | Path) -> dict[str, Any]:
                 identity["row_count"] = int(row[0] or 0)
                 identity["min_stamp"] = str(row[1] or "")
                 identity["max_stamp"] = str(row[2] or "")
+            # Order-independent content digest: detects modified values and
+            # missing internal candles even when count/bounds are unchanged.
+            xor_hash = 0
+            for ts, o, h, low, c, v in con.execute(
+                "SELECT candle_time, open, high, low, close, volume FROM ohlcv"
+            ):
+                xor_hash ^= _row_fingerprint(ts, o, h, low, c, v)
+            identity["xor_hash"] = f"{xor_hash:016x}"
     except sqlite3.Error as exc:
         identity["error"] = str(exc)
     finally:
@@ -289,6 +314,7 @@ def merge_identity_after_write(
     *,
     inserted: int = 0,
     stamps: Sequence[str] = (),
+    inserted_rows: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """Update identity evidence after our own verified local write."""
     try:
@@ -308,6 +334,21 @@ def merge_identity_after_write(
             cur_max = str(base.get("max_stamp") or "")
             base["min_stamp"] = min(cur_min, lo) if cur_min else lo
             base["max_stamp"] = max(cur_max, hi) if cur_max else hi
+        # Keep the content digest accurate incrementally for inserted rows so a
+        # later full check does not mistake our own write for external change.
+        stored_xor = str(base.get("xor_hash") or "")
+        if stored_xor and inserted_rows:
+            xor_hash = int(stored_xor, 16)
+            for row in inserted_rows:
+                xor_hash ^= _row_fingerprint(
+                    row.get("candle_time"),
+                    row.get("open"),
+                    row.get("high"),
+                    row.get("low"),
+                    row.get("close"),
+                    row.get("volume"),
+                )
+            base["xor_hash"] = f"{xor_hash:016x}"
     return json.dumps(base, sort_keys=True, separators=(",", ":"))
 
 
@@ -331,7 +372,22 @@ class CandleSyncV2State:
         (self._dir / "live").mkdir(parents=True, exist_ok=True)
         self._path = v2_state_path(self._dir)
         self._lock = threading.RLock()
-        self._ensure_schema()
+        try:
+            self._ensure_schema()
+        except sqlite3.DatabaseError:
+            # Corrupt sidecar state must never block candle sync: quarantine
+            # the bad file and rebuild. Cursors reset to 0, so events replay
+            # and writes stay idempotent (verified candles are never overwritten).
+            quarantine = self._path.with_name(
+                f"{self._path.name}.corrupt-{datetime.now(VENUE_TZ).strftime('%Y%m%d%H%M%S')}"
+            )
+            with contextlib.suppress(OSError):
+                self._path.replace(quarantine)
+            for suffix in ("-wal", "-shm"):
+                with contextlib.suppress(OSError):
+                    Path(f"{self._path}{suffix}").replace(Path(f"{quarantine}{suffix}"))
+            logger.warning("Corrupt candle sync state quarantined to %s; rebuilding", quarantine)
+            self._ensure_schema()
 
     @property
     def path(self) -> Path:
@@ -339,9 +395,16 @@ class CandleSyncV2State:
 
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(str(self._path), timeout=20.0)
-        con.execute("PRAGMA journal_mode=WAL")
-        con.execute("PRAGMA synchronous=FULL")
-        con.execute("PRAGMA busy_timeout=20000")
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=FULL")
+            con.execute("PRAGMA busy_timeout=20000")
+        except Exception:
+            # Never leak an open handle on a corrupt/incompatible state file:
+            # the recovery path must be able to quarantine and rebuild it.
+            with contextlib.suppress(Exception):
+                con.close()
+            raise
         return con
 
     def _ensure_schema(self) -> None:

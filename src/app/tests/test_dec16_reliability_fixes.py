@@ -246,7 +246,15 @@ def test_quarantine_historical_records_age_out_of_error(tmp_path: Path) -> None:
     assert snap["overall_state"] != "ERROR"
     assert all(a["code"] != "REPEATED_REJECTS" for a in snap["alerts"])
 
-    recent = [{"recorded_at": "2026-12-15T09:00:00+05:30", "symbol": "KEC", "reason": "x"}] * 6
+    recent = [
+        {
+            "recorded_at": "2026-12-15T09:00:00+05:30",
+            "symbol": "KEC",
+            "raw_stamp": f"2026-12-15 09:{i:02d}:00",
+            "reason": "x",
+        }
+        for i in range(6)
+    ]
     qpath.write_text("\n".join(json.dumps(r) for r in recent), encoding="utf-8")
     snap2 = CandleDataHealthService(data_dir).build_health_snapshot(
         now_ist=datetime(2026, 12, 15, 16, 0),
@@ -256,6 +264,25 @@ def test_quarantine_historical_records_age_out_of_error(tmp_path: Path) -> None:
     assert snap2["quarantine_recent_count"] == 6
     assert snap2["overall_state"] == "ERROR"
     assert any(a["code"] == "REPEATED_REJECTS" for a in snap2["alerts"])
+
+    # The SAME rejection event repeated many times counts once: duplicates must
+    # not inflate the alert or keep it active forever.
+    dup = [
+        {
+            "recorded_at": "2026-12-15T09:00:00+05:30",
+            "symbol": "KEC",
+            "raw_stamp": "2026-12-15 09:45:00",
+            "reason": "x",
+        }
+    ] * 13
+    qpath.write_text("\n".join(json.dumps(r) for r in dup), encoding="utf-8")
+    snap3 = CandleDataHealthService(data_dir).build_health_snapshot(
+        now_ist=datetime(2026, 12, 15, 16, 0),
+        ec2_status={},
+        broker_connected=True,
+    )
+    assert snap3["quarantine_recent_count"] == 1
+    assert all(a["code"] != "REPEATED_REJECTS" for a in snap3["alerts"])
 
 
 def test_worker_last_error_persists_across_restore(tmp_path: Path) -> None:
