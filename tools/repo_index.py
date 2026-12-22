@@ -870,7 +870,7 @@ def _publish(
         raise IndexError("lookup payload must not contain sets (determinism)")
 
     pid = os.getpid()
-    graph_text = json.dumps(graph, indent=2, sort_keys=True) + "\n"
+    graph_text = repo_graph.graph_text(graph)
     graph_lf_bytes = graph_text.encode("utf-8")
     write_graph_needed = True
     graph_newline = "\n"

@@ -1143,9 +1143,19 @@ def owning_parent_module(module_id: str, modules: list[str]) -> str | None:
     return max(candidates, key=len) if candidates else None
 
 
+def graph_text(graph: dict) -> str:
+    """Canonical on-disk encoding of the graph artifact (single source of truth).
+
+    Compact JSON preserves identical graph content while staying well under the
+    artifact byte cap; every writer (repo_graph, repo_index, validate) must use
+    this helper so tooling never rewrites the artifact in a different encoding.
+    """
+    return json.dumps(graph, separators=(",", ":"), sort_keys=True) + "\n"
+
+
 def write_graph(graph: dict, path: Path | None = None) -> int:
     path = path or GRAPH_PATH
-    text = json.dumps(graph, indent=2, sort_keys=True) + "\n"
+    text = graph_text(graph)
     newline = "\n"
     if path.is_file():
         try:
