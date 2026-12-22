@@ -259,10 +259,10 @@ def authed_client(
 ) -> tuple[WsClient, dict[str, Any], dict[str, Any]]:
     client = WsClient(server.port)
     client.send_obj({"type": "hello", "v": 1, "payload": {"token": token}})
-    welcome = client.recv_obj()
-    assert welcome is not None and welcome["type"] == "welcome"
-    snapshot = client.recv_obj()
-    assert snapshot is not None and snapshot["type"] == "snapshot"
+    welcome = _recv_until(client, "welcome")
+    # Heartbeat ``pong`` frames and state pushes may interleave with the
+    # initial snapshot; drain until the snapshot arrives (never fail on order).
+    snapshot = _recv_until(client, "snapshot")
     return client, welcome, snapshot
 
 

@@ -3478,6 +3478,8 @@ export component MarketScreen inherits Rectangle {
     in property <string> perf-direction;
     in property <[MarketPerfRow]> perf-rows;
     in property <string> perf-footer;
+    // Final row below the footer: formatted "Total Tested Days" count ("" = none).
+    in property <string> perf-total-days;
     in property <bool> perf-loading: false;
     in property <string> perf-message;
     // Local collapse state of the performance table header (session only).
@@ -4603,7 +4605,7 @@ export component MarketScreen inherits Rectangle {
                                         return accept;
                                     }
                                     if ev.delta-y != 0px {
-                                        let steps = (ev.delta-y / 1px) / 120.0;
+                                        let steps = Math.max(-3.0, Math.min(3.0, (ev.delta-y / 1px) / 120.0));
                                         root.wheel-zoom(self.mouse-x / self.width, -steps);
                                         return accept;
                                     }
@@ -5023,7 +5025,8 @@ export component MarketScreen inherits Rectangle {
                             property <bool> active-unverified: (root.has-hover && root.cross-visible)
                                 ? root.hover-volume-unverified : root.last-volume-unverified;
                             property <string> active-vol-text: (root.has-hover && root.cross-visible && root.hover-volume != "")
-                                ? root.hover-volume : root.last-volume;
+                                ? (root.hover-volume-axis != "" ? root.hover-volume-axis : root.hover-volume)
+                                : root.last-volume;
                             property <string> active-ma-text: (root.has-hover && root.cross-visible)
                                 ? root.hover-vol-ma : root.last-vol-ma;
                             property <bool> active-bull: (root.has-hover && root.cross-visible && root.hover-volume != "")
@@ -5365,12 +5368,13 @@ export component MarketScreen inherits Rectangle {
                 if root.perf-visible: Rectangle {
                     x: Math.max(8px, parent.width - root.price-strip - self.width - 8px);
                     y: 8px;
-                    width: 236px;
+                    width: 178px;
                     height: root.perf-collapsed
                         ? 24px
                         : 24px + root.perf-rows.length * 16px
                             + (root.perf-message != "" ? 16px : 0px)
-                            + (root.perf-footer != "" ? 18px : 0px) + 4px;
+                            + (root.perf-footer != "" ? 18px : 0px)
+                            + (root.perf-total-days != "" ? 16px : 0px) + 4px;
                     border-radius: 6px;
                     background: VayrenPalette.bg1;
                     border-width: 1px;
@@ -5387,7 +5391,7 @@ export component MarketScreen inherits Rectangle {
                         Text {
                             x: 8px;
                             y: 0;
-                            width: parent.width - 70px;
+                            width: parent.width - 66px;
                             height: parent.height;
                             text: root.perf-title;
                             color: VayrenPalette.text-bright;
@@ -5397,7 +5401,7 @@ export component MarketScreen inherits Rectangle {
                             overflow: elide;
                         }
                         if root.perf-direction != "": Rectangle {
-                            x: parent.width - 52px;
+                            x: parent.width - 50px;
                             y: 5px;
                             width: 30px;
                             height: 14px;
@@ -5456,7 +5460,7 @@ export component MarketScreen inherits Rectangle {
                             Text {
                                 x: 8px;
                                 y: 0;
-                                width: parent.width - 92px;
+                                width: parent.width - 80px;
                                 height: parent.height;
                                 text: row.label;
                                 color: VayrenPalette.muted;
@@ -5465,9 +5469,9 @@ export component MarketScreen inherits Rectangle {
                                 overflow: elide;
                             }
                             Text {
-                                x: parent.width - 92px;
+                                x: parent.width - 78px;
                                 y: 0;
-                                width: 84px;
+                                width: 70px;
                                 height: parent.height;
                                 text: row.value;
                                 color: row.tone == 1 ? VayrenPalette.pos
@@ -5505,6 +5509,41 @@ export component MarketScreen inherits Rectangle {
                             horizontal-alignment: right;
                             vertical-alignment: center;
                             overflow: elide;
+                        }
+                        // Final row immediately below the footer: same label/value
+                        // geometry and typography as the metric rows above.
+                        if root.perf-total-days != "": Rectangle {
+                            height: 16px;
+                            Text {
+                                x: 8px;
+                                y: 0;
+                                width: parent.width - 80px;
+                                height: parent.height;
+                                text: "Total Tested Days";
+                                color: VayrenPalette.muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                x: parent.width - 78px;
+                                y: 0;
+                                width: 70px;
+                                height: parent.height;
+                                text: root.perf-total-days;
+                                color: VayrenPalette.text;
+                                font-size: 11px;
+                                font-weight: 600;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                x: 8px;
+                                y: parent.height - 1px;
+                                width: parent.width - 16px;
+                                height: 1px;
+                                background: VayrenPalette.hairline-soft;
+                            }
                         }
                     }
                 }

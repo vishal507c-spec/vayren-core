@@ -1164,7 +1164,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Market(MarketFetchMeta, Option<serde_json::Value>),
         MarketDelta(u64, Option<serde_json::Value>),
         RecoveryHealth(u64, bool, Option<serde_json::Value>),
-        CandleDataHealth(u64, bool, Option<serde_json::Value>),
         /// Viewport-only overlay answer. Coalesced by the viewport gate so at
         /// most one request is in flight and the latest generation wins.
         MarketViewport(MarketFetchMeta, Option<serde_json::Value>),
@@ -1200,7 +1199,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let market_seq = Arc::new(AtomicU64::new(0));
     let market_delta_seq = Arc::new(AtomicU64::new(0));
     let recovery_health_seq = Arc::new(AtomicU64::new(0));
-    let candle_health_seq = Arc::new(AtomicU64::new(0));
     let download_seq = Arc::new(AtomicU64::new(0));
     let live_seq = Arc::new(AtomicU64::new(0));
     let lab_coverage_seq = Arc::new(AtomicU64::new(0));
@@ -1224,7 +1222,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | BackendResponse::DownloadSnapshot { data }
                     | BackendResponse::LabSnapshot { data }
                     | BackendResponse::LabCoverage { data }
-                    | BackendResponse::CandleDataHealth { data }
                     | BackendResponse::SystemSnapshot { data } => Some(data),
                     BackendResponse::Error { data } => {
                         eprintln!("Fetch backend error: {}", data.message);
@@ -1468,10 +1465,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     shell::apply(&ui, &shell::demo_snapshot());
     let connection_workspace = BrokerWorkspace::empty();
-    let candle_health_state = Rc::new(RefCell::new(
-        vayren_shell::broker_connection::CandleDataHealthState::default(),
-    ));
-    shell::apply_candle_data_health(&ui, &candle_health_state.borrow());
     // Viewport-only overlay recompiles: declare generation/pending state before `fetch_market`
     // so switching symbols/timeframes immediately invalidates older async overlay work.
     let viewport_in_flight = Arc::new(AtomicBool::new(false));
@@ -1904,7 +1897,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let research_state = research_state.clone();
         let live_state = live_state.clone();
         let current_workspace = current_workspace.clone();
-        let candle_health_state = candle_health_state.clone();
         let startup_banner_timer = startup_banner_state.clone();
         let startup_gen_timer = Arc::clone(&startup_gen);
         let saved_ui_timer = saved_ui.clone();
@@ -1925,7 +1917,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut last_market: u64 = 0;
         let mut last_market_delta: u64 = 0;
         let mut last_recovery_health: u64 = 0;
-        let mut last_candle_health: u64 = 0;
         let mut market_delta_busy: u32 = 0;
         let mut next_market_delta_poll =
             std::time::Instant::now() + std::time::Duration::from_millis(250);
@@ -2759,7 +2750,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut latest_market: Option<(MarketFetchMeta, Option<serde_json::Value>)> = None;
                 let mut latest_market_delta: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_recovery_health: Option<(u64, bool, Option<serde_json::Value>)> = None;
-                let mut latest_candle_health: Option<(u64, bool, Option<serde_json::Value>)> = None;
                 let mut latest_download: Option<(u64, bool, Option<serde_json::Value>)> = None;
                 let mut latest_market_viewport: Option<(MarketFetchMeta, Option<serde_json::Value>)> =
                     None;
@@ -2967,15 +2957,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .map_or(true, |(prev_id, _, _)| id > *prev_id)
                             {
                                 latest_recovery_health = Some((id, is_run, data));
-                            }
-                        }
-                        FetchResult::CandleDataHealth(id, is_restore_exec, data) => {
-                            if id > last_candle_health
-                                && latest_candle_health
-                                    .as_ref()
-                                    .map_or(true, |(prev_id, _, _)| id > *prev_id)
-                            {
-                                latest_candle_health = Some((id, is_restore_exec, data));
                             }
                         }
                         FetchResult::MarketViewport(meta, data) => {
@@ -3458,30 +3439,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
-                if let Some((id, is_restore_exec, data)) = latest_candle_health {
-                    last_candle_health = id;
-                    let mut restored_ok = false;
-                    {
-                        let mut st = candle_health_state.borrow_mut();
-                        if let Some(ref payload) = data {
-                            let parsed =
-                                vayren_shell::broker_connection::CandleDataHealthState::from_json(
-                                    payload,
-                                );
-                            restored_ok = is_restore_exec && parsed.action_ok;
-                            *st = parsed;
-                        } else {
-                            st.loading = false;
-                            st.action_ok = false;
-                            st.action_feedback =
-                                "Failed to fetch candle data health from local backend".into();
-                        }
-                    }
-                    shell::apply_candle_data_health(&ui, &candle_health_state.borrow());
-                    if restored_ok {
-                        reload_market(None, None);
-                    }
-                }
                 if let Some((id, _is_poll, data)) = latest_download {
                     if id > last_download {
                         last_download = id;
@@ -3738,105 +3695,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         restart_sm.clone(),
         silent_health_inflight.clone(),
     );
-    {
-        let backend = Arc::clone(&backend);
-        let tx = fetch_tx.clone();
-        let seq = Arc::clone(&candle_health_seq);
-        let state = candle_health_state.clone();
-        let handle = ui.as_weak();
-        ui.on_candle_health_refresh(move |fast: bool| {
-            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            {
-                let mut st = state.borrow_mut();
-                st.loading = true;
-                if let Some(ui) = handle.upgrade() {
-                    shell::apply_candle_data_health(&ui, &st);
-                }
-            }
-            spawn_fetch(
-                &backend,
-                &tx,
-                BackendCommand::GetCandleDataHealth { fast },
-                move |data| FetchResult::CandleDataHealth(id, false, data),
-            );
-        });
-    }
-    {
-        let backend = Arc::clone(&backend);
-        let tx = fetch_tx.clone();
-        let seq = Arc::clone(&candle_health_seq);
-        let state = candle_health_state.clone();
-        let handle = ui.as_weak();
-        ui.on_candle_backup_run(move |scope: slint::SharedString| {
-            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            {
-                let mut st = state.borrow_mut();
-                st.loading = true;
-                if let Some(ui) = handle.upgrade() {
-                    shell::apply_candle_data_health(&ui, &st);
-                }
-            }
-            spawn_fetch(
-                &backend,
-                &tx,
-                BackendCommand::RunCandleBackup {
-                    scope: scope.to_string(),
-                },
-                move |data| FetchResult::CandleDataHealth(id, false, data),
-            );
-        });
-    }
-    {
-        let backend = Arc::clone(&backend);
-        let tx = fetch_tx.clone();
-        let seq = Arc::clone(&candle_health_seq);
-        let state = candle_health_state.clone();
-        let handle = ui.as_weak();
-        ui.on_candle_restore_preview(move |backup_id: slint::SharedString| {
-            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            {
-                let mut st = state.borrow_mut();
-                st.loading = true;
-                if let Some(ui) = handle.upgrade() {
-                    shell::apply_candle_data_health(&ui, &st);
-                }
-            }
-            spawn_fetch(
-                &backend,
-                &tx,
-                BackendCommand::PreviewCandleRestore {
-                    backup_id: backup_id.to_string(),
-                },
-                move |data| FetchResult::CandleDataHealth(id, false, data),
-            );
-        });
-    }
-    {
-        let backend = Arc::clone(&backend);
-        let tx = fetch_tx.clone();
-        let seq = Arc::clone(&candle_health_seq);
-        let state = candle_health_state.clone();
-        let handle = ui.as_weak();
-        ui.on_candle_restore_execute(move |backup_id: slint::SharedString, confirm: bool| {
-            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
-            {
-                let mut st = state.borrow_mut();
-                st.loading = true;
-                if let Some(ui) = handle.upgrade() {
-                    shell::apply_candle_data_health(&ui, &st);
-                }
-            }
-            spawn_fetch(
-                &backend,
-                &tx,
-                BackendCommand::ExecuteCandleRestore {
-                    backup_id: backup_id.to_string(),
-                    confirm,
-                },
-                move |data| FetchResult::CandleDataHealth(id, true, data),
-            );
-        });
-    }
     {
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
@@ -4464,7 +4322,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tx = fetch_tx.clone();
         let startup_gen = Arc::clone(&startup_gen);
         let window_closed = Arc::clone(&window_closed);
-        let candle_health_seq = Arc::clone(&candle_health_seq);
         let data_dir = data_dir.clone();
         let strategy_dir = strategy_dir.clone();
         let snapshot_symbol = snapshot_symbol.clone();
@@ -4477,7 +4334,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tx = tx.clone();
             let startup_gen = Arc::clone(&startup_gen);
             let window_closed = Arc::clone(&window_closed);
-            let candle_health_seq = Arc::clone(&candle_health_seq);
             let data_dir = data_dir.clone();
             let strategy_dir = strategy_dir.clone();
             let snapshot_symbol = snapshot_symbol.clone();
@@ -4683,23 +4539,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Err(format!("System snapshot failed: {err}")),
                         ));
                         return;
-                    }
-                }
-                if !stale() {
-                    let ch_id = candle_health_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                    match SharedBackend::lock_send(
-                        &backend,
-                        BackendCommand::GetCandleDataHealth { fast: true },
-                    ) {
-                        Ok(BackendResponse::CandleDataHealth { data }) => {
-                            let _ =
-                                tx.send(FetchResult::CandleDataHealth(ch_id, false, Some(data)));
-                        }
-                        Ok(BackendResponse::Error { data }) => {
-                            eprintln!("Candle health startup failed: {}", data.message);
-                        }
-                        Ok(_) => {}
-                        Err(err) => eprintln!("Candle health startup error: {err}"),
                     }
                 }
                 if !stale() {

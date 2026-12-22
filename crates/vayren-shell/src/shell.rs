@@ -7,7 +7,7 @@
 //! to Slint properties: every displayed value comes from backend facts,
 //! never from UI inference.
 
-use crate::broker_connection::{BrokerWorkspace, CandleDataHealthState, ConnectionState};
+use crate::broker_connection::{BrokerWorkspace, ConnectionState};
 use crate::lab::{self, LabMode, LabState, LibFilter, RunState};
 use crate::live::{self, ExecMode, Gate, GateStatus, LiveState, SymbolPick};
 use crate::market;
@@ -18,22 +18,21 @@ use crate::view_model::{BrokerPanel, CapabilityStatus, Environment};
 use crate::viewport::ChartViewportZoom;
 pub use crate::ShellScreen;
 use crate::{
-    ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CandleDataHealthView,
-    CandleHealthAlertView, CandleHealthBackupView, CandleHealthStageView, CandleHealthSymbolView,
-    CapabilityRowView, CredentialFieldView, DlCalDay, DlPlan, DlSourceItem, DlStatus, DlStock,
-    DlSymbolRow, LabBoardCell, LabCheckData, LabDetailMetric, LabHeader, LabKpi, LabLibraryRow,
-    LabMatrixRow, LabParam, LabPoint, LabPreset, LabRankRow, LabTradeMetric, LabTradeRow,
-    LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow, LiveEventRow, LiveFill,
-    LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder, LivePipelineStep,
-    LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow,
-    LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle, MarketIndicator,
-    MarketLiveLevel, MarketMarker, MarketPerfRow, MarketPlotSeg, MarketPopupRow, MarketRayLevel,
-    MarketRecoveryHealth, MarketRecoveryStage, MarketSettingsRow, MarketTick, MarketTimeframe,
-    MarketTradeContext, MarketWatchRow, PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi,
-    PortfolioOrder, PortfolioPosition, PortfolioRisk, ProgressStepView, RankWindow,
-    ResearchCompareRow, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy,
-    ResearchExperimentRow, ResearchField, ResearchKv, ResearchKvGroup, ResearchMetric,
-    ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
+    ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CapabilityRowView, CredentialFieldView,
+    DlCalDay, DlPlan, DlSourceItem, DlStatus, DlStock, DlSymbolRow, LabBoardCell, LabCheckData,
+    LabDetailMetric, LabHeader, LabKpi, LabLibraryRow, LabMatrixRow, LabParam, LabPoint, LabPreset,
+    LabRankRow, LabTradeMetric, LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility,
+    LiveEligibilityRow, LiveEventRow, LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket,
+    LiveMarketData, LiveOrder, LivePipelineStep, LivePosition, LiveRemoteGateway,
+    LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow, LiveWatchlistRow, LiveWebSocket,
+    MarketAddStockRow, MarketCandle, MarketIndicator, MarketLiveLevel, MarketMarker, MarketPerfRow,
+    MarketPlotSeg, MarketPopupRow, MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage,
+    MarketSettingsRow, MarketTick, MarketTimeframe, MarketTradeContext, MarketWatchRow,
+    PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition,
+    PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup,
+    ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv,
+    ResearchKvGroup, ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow,
+    ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -360,121 +359,6 @@ pub fn apply_connection(ui: &AppWindow, workspace: &BrokerWorkspace) {
             .unwrap_or("");
         setter(ui, value.into());
     }
-}
-
-/// Bind the Phase 6 Candle Data Health, Backup & Restore view-model to the
-/// SYSTEM screen without touching LIVE trading or order state.
-pub fn apply_candle_data_health(ui: &AppWindow, state: &CandleDataHealthState) {
-    ui.set_candle_health(CandleDataHealthView {
-        loading: state.loading,
-        overall_state: state.overall_state.clone().into(),
-        overall_tone: state.overall_tone,
-        zero_gaps_verified: state.zero_gaps_verified,
-        collector_selection_active: state.collector_selection_active,
-        live_trading_isolated: state.live_trading_isolated,
-        live_isolation_note: state.live_isolation_note.clone().into(),
-        selection_source: state.selection_source.clone().into(),
-        data_dir: state.data_dir.clone().into(),
-        scanned_db_count: state.scanned_db_count,
-        selected_count: state.selected_count,
-        selected_summary: state.selected_summary.clone().into(),
-        checked_range_label: state.checked_range_label.clone().into(),
-        fyers_floor: state.fyers_floor.clone().into(),
-        total_missing_slots: state.total_missing_slots,
-        oldest_gap: state.oldest_gap.clone().into(),
-        last_verified_candle: state.last_verified_candle.clone().into(),
-        ec2_buffer_summary: state.ec2_buffer_summary.clone().into(),
-        ec2_unacked_rows: state.ec2_unacked_rows,
-        oldest_unacked: state.oldest_unacked.clone().into(),
-        sync_lag_label: state.sync_lag_label.clone().into(),
-        broker_available: state.broker_available,
-        broker_feed_label: state.broker_feed_label.clone().into(),
-        last_successful_sync_at: state.last_successful_sync_at.clone().into(),
-        last_error: state.last_error.clone().into(),
-        scan_duration_label: state.scan_duration_label.clone().into(),
-        latest_backup_id: state.latest_backup_id.clone().into(),
-        has_verified_backup: state.has_verified_backup,
-        backup_summary: state.backup_summary.clone().into(),
-        action_feedback: state.action_feedback.clone().into(),
-        action_ok: state.action_ok,
-        preview_ready: state.restore_preview.ready,
-        preview_can_restore: state.restore_preview.can_restore,
-        preview_backup_id: state.restore_preview.backup_id.clone().into(),
-        preview_summary_line: state.restore_preview.summary_line.clone().into(),
-    });
-    ui.set_candle_health_symbols(
-        Rc::new(slint::VecModel::from(
-            state
-                .symbols
-                .iter()
-                .map(|r| CandleHealthSymbolView {
-                    symbol: r.symbol.clone().into(),
-                    last_verified_candle: r.last_verified_candle.clone().into(),
-                    missing_slots_count: r.missing_slots_count,
-                    oldest_gap: r.oldest_gap.clone().into(),
-                    interval_status: r.interval_status.clone().into(),
-                    status: r.status.clone().into(),
-                    tone: r.tone,
-                    integrity_ok: r.integrity_ok,
-                })
-                .collect::<Vec<_>>(),
-        ))
-        .into(),
-    );
-    ui.set_candle_health_alerts(
-        Rc::new(slint::VecModel::from(
-            state
-                .alerts
-                .iter()
-                .map(|a| CandleHealthAlertView {
-                    code: a.code.clone().into(),
-                    severity: a.severity.clone().into(),
-                    symbol: a.symbol.clone().into(),
-                    first_seen_at: a.first_seen_at.clone().into(),
-                    occurrences: a.occurrences,
-                    evidence: a.evidence.clone().into(),
-                    next_action: a.next_action.clone().into(),
-                })
-                .collect::<Vec<_>>(),
-        ))
-        .into(),
-    );
-    ui.set_candle_health_backups(
-        Rc::new(slint::VecModel::from(
-            state
-                .backups
-                .iter()
-                .map(|b| CandleHealthBackupView {
-                    backup_id: b.backup_id.clone().into(),
-                    scope: b.scope.clone().into(),
-                    created_at: b.created_at.clone().into(),
-                    db_count: b.db_count,
-                    size_label: b.size_label.clone().into(),
-                    verified: b.verified,
-                })
-                .collect::<Vec<_>>(),
-        ))
-        .into(),
-    );
-    ui.set_candle_health_stages(
-        Rc::new(slint::VecModel::from(
-            state
-                .stages
-                .iter()
-                .map(|s| CandleHealthStageView {
-                    name: s.name.clone().into(),
-                    owner: s.owner.clone().into(),
-                    last_event_time: s.last_event_time.clone().into(),
-                    last_verified_candle: s.last_verified_candle.clone().into(),
-                    pending_gaps: s.pending_gaps,
-                    status: s.status.clone().into(),
-                    tone: s.tone,
-                    error_source: s.error_source.clone().into(),
-                })
-                .collect::<Vec<_>>(),
-        ))
-        .into(),
-    );
 }
 
 /// Testing-backend init shared with headless perf/UI tests (test-only).
@@ -872,6 +756,7 @@ fn apply_market_levels_props(ui: &AppWindow, view: &market::MarketView) {
             .collect::<Vec<_>>(),
     ));
     ui.set_market_perf_footer(perf.footer.clone().into());
+    ui.set_market_perf_total_days(perf.total_tested_days.clone().into());
     ui.set_market_perf_loading(perf.loading);
     ui.set_market_perf_message(perf.message.clone().into());
 }

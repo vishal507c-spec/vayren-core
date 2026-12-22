@@ -494,16 +494,20 @@ def test_ec2_storage_pressure_prunes_acked_only_and_blocks_safely(tmp_path: Path
     assert st_mid["acked_rows"] == 25
     assert st_mid["unacked_rows"] == 25
 
-    # Simulate severe disk pressure (< 1 GiB min free disk) -> prunes ONLY ACKed Dec 3 rows,
-    # preserves all 25 UNACKED Dec 4 rows, enters STORAGE_BLOCKED, & blocks new writes.
+    # Simulate severe disk pressure (< 1 GiB min free disk) -> dry-run only:
+    # NO rows are deleted (ACK alone is not deletion proof), all 25 ACKed and 25
+    # UNACKED rows are preserved, STORAGE_BLOCKED still pauses new writes.
     fake_free[0] = 512 * 1024 * 1024  # 512 MiB free (< 1 GiB reserve)
     blocked = ec2.collect_once(now_ist=datetime(2026, 12, 4, 16, 5, 0), lookback_days=2)
     assert blocked["ok"] is False
     assert blocked["blocked_reason"] == "STORAGE_BLOCKED"
     assert blocked["state"] == "STORAGE_BLOCKED"
     assert blocked["unacked_rows"] == 25
-    assert blocked["acked_rows"] == 0
-    assert blocked["pruned_acked_rows"] == 25
+    assert blocked["acked_rows"] == 25
+    assert blocked["pruned_acked_rows"] == 0
+    assert blocked["retention_dry_run"] is True
+    assert blocked["retention_deletion_enabled"] is False
+    assert blocked["retention_candidate_rows"] == 25
     plan = blocked["recovery_plan"]
     assert plan["fyers_lookback_days"] == 366
     assert plan["oldest_unacked_day"] == "2026-12-04"

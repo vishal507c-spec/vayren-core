@@ -11,6 +11,7 @@ mode, capital/risk validation, broker health, or reconciliation.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import logging
 import os
@@ -889,28 +890,42 @@ class HeadlessGateway(BackendGateway):
                 # opt-in): the child owns WS+REST collection against the
                 # same buffer DB; this gateway keeps in-process loops OFF.
                 # Rollback is simply unsetting the env var + restart.
-                src_dir = str(Path(__file__).resolve().parents[1])
-                env = dict(os.environ)
-                env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
-                argv = [
-                    sys.executable,
-                    "-m",
-                    "remote.candle_engine_process",
-                    "--data-dir",
-                    str(self._data_dir),
-                    "--strategy-dir",
-                    str(self._strategy_dir),
-                ]
-                if os.environ.get("VAYREN_MARKET_RING", "").strip() == "1":
-                    # Ring transport: the candle child forms candles from
-                    # the shared-memory ring the live fanout writes into.
-                    argv += [
-                        "--ring-name",
-                        os.environ.get("VAYREN_MARKET_RING_NAME", "").strip() or "vayren_tick_ring",
+                try:
+                    engine_spec = importlib.util.find_spec("remote.candle_engine_process")
+                except (ImportError, AttributeError, ValueError):
+                    engine_spec = None
+                if engine_spec is None:
+                    # Unsupported setting: keep the supported in-process path
+                    # alive instead of silently disabling candle collection.
+                    logger.warning(
+                        "VAYREN_CANDLE_ENGINE_PROCESS=1 ignored: "
+                        "remote.candle_engine_process is not available; "
+                        "using in-process candle collection"
+                    )
+                else:
+                    src_dir = str(Path(__file__).resolve().parents[1])
+                    env = dict(os.environ)
+                    env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
+                    argv = [
+                        sys.executable,
+                        "-m",
+                        "remote.candle_engine_process",
+                        "--data-dir",
+                        str(self._data_dir),
+                        "--strategy-dir",
+                        str(self._strategy_dir),
                     ]
-                self._buffer_process = subprocess.Popen(argv, env=env)
-                logger.info("candle engine process started pid=%s", self._buffer_process.pid)
-                return
+                    if os.environ.get("VAYREN_MARKET_RING", "").strip() == "1":
+                        # Ring transport: the candle child forms candles from
+                        # the shared-memory ring the live fanout writes into.
+                        argv += [
+                            "--ring-name",
+                            os.environ.get("VAYREN_MARKET_RING_NAME", "").strip()
+                            or "vayren_tick_ring",
+                        ]
+                    self._buffer_process = subprocess.Popen(argv, env=env)
+                    logger.info("candle engine process started pid=%s", self._buffer_process.pid)
+                    return
             self._buffer_stop.clear()
             self._buffer_reconnect_event.clear()
             poll_s = max(5.0, float(interval_s))
@@ -1057,10 +1072,12 @@ class HeadlessGateway(BackendGateway):
                 )
                 since = action.get("since_by_symbol")
                 limit = int(action.get("limit") or 1500)
+                include_status = bool(action.get("include_status", True))
                 return svc.pull_candles(
                     symbols=symbols,
                     since_by_symbol=dict(since) if isinstance(since, dict) else None,
                     limit=limit,
+                    include_status=include_status,
                 )
             if op == "ack_candles":
                 raw_items = action.get("items") or []
@@ -1069,10 +1086,98 @@ class HeadlessGateway(BackendGateway):
                     for e in raw_items
                     if isinstance(e, (list, tuple)) and len(e) >= 2
                 ]
+                include_status = bool(action.get("include_status", True))
                 return svc.ack_candles(
                     items,
                     ack_token=str(action.get("ack_token") or ""),
+                    include_status=include_status,
                 )
+            if op == "pull_delta":
+                raw_syms = action.get("symbols")
+                symbols = (
+                    [str(s).strip().upper() for s in raw_syms if str(s).strip()]
+                    if isinstance(raw_syms, list)
+                    else None
+                )
+                raw_cursors = action.get("cursors")
+                cursors = (
+                    {str(k).strip().upper(): max(0, int(v or 0)) for k, v in raw_cursors.items()}
+                    if isinstance(raw_cursors, dict)
+                    else {}
+                )
+                return svc.pull_delta(
+                    symbols=symbols,
+                    cursors=cursors,
+                    limit=int(action.get("limit") or 1500),
+                    include_pending=bool(action.get("include_pending", True)),
+                    include_status=bool(action.get("include_status", True)),
+                )
+            if op == "reconcile_delta":
+                raw_syms = action.get("symbols")
+                symbols = (
+                    [str(s).strip().upper() for s in raw_syms if str(s).strip()]
+                    if isinstance(raw_syms, list)
+                    else None
+                )
+                return svc.reconcile_delta(
+                    symbols=symbols,
+                    limit=int(action.get("limit") or 1500),
+                    include_status=bool(action.get("include_status", True)),
+                )
+            if op == "ack_delta":
+                raw_items = action.get("items") or []
+                delta_items: list[Any] = [
+                    dict(e) if isinstance(e, dict) else e
+                    for e in raw_items
+                    if isinstance(e, (dict, list, tuple))
+                ]
+                return svc.ack_delta(
+                    batch_id=str(action.get("batch_id") or ""),
+                    items=delta_items,
+                    digest=str(action.get("digest") or ""),
+                    consumer_id=str(action.get("consumer_id") or ""),
+                    ack_token=str(action.get("ack_token") or ""),
+                    include_status=bool(action.get("include_status", False)),
+                )
+            if op == "wait_for_delta":
+                raw_syms = action.get("symbols")
+                symbols = (
+                    [str(s).strip().upper() for s in raw_syms if str(s).strip()]
+                    if isinstance(raw_syms, list)
+                    else None
+                )
+                raw_cursors = action.get("cursors")
+                cursors = (
+                    {str(k).strip().upper(): max(0, int(v or 0)) for k, v in raw_cursors.items()}
+                    if isinstance(raw_cursors, dict)
+                    else {}
+                )
+                return svc.wait_for_delta(
+                    symbols=symbols,
+                    cursors=cursors,
+                    timeout_s=float(action.get("timeout_s") or 5.0),
+                )
+            if op == "acquire_worker_lease":
+                return svc.acquire_worker_lease(
+                    consumer_id=str(action.get("consumer_id") or ""),
+                    mode=str(action.get("mode") or "v2"),
+                    lease_seconds=int(action.get("lease_seconds") or 90),
+                )
+            if op == "release_worker_lease":
+                return svc.release_worker_lease(consumer_id=str(action.get("consumer_id") or ""))
+            if op == "delta_status":
+                now_raw = str(action.get("now_iso") or "").strip()
+                now_dt = datetime.fromisoformat(now_raw) if now_raw else None
+                return svc.delta_status(now_ist=now_dt)
+            if op == "retention_dry_run":
+                now_raw = str(action.get("now_iso") or "").strip()
+                now_dt = datetime.fromisoformat(now_raw) if now_raw else None
+                report = svc.retention_dry_run(
+                    now_ist=now_dt,
+                    warmup_days=int(action.get("warmup_days") or 30),
+                    retention_days=int(action.get("retention_days") or 7),
+                )
+                return {"ok": True, "dry_run": True, "report": report}
             if op == "collect_once":
                 now_raw = str(action.get("now_iso") or "").strip()
                 now_dt = datetime.fromisoformat(now_raw) if now_raw else None

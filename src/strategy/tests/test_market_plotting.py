@@ -806,7 +806,17 @@ def test_strategy_performance_reuses_authoritative_trade_records() -> None:
         SimpleNamespace(day_points=0.0, day_type=-1, direction=0, exit_time="2026-01-09 15:15:00"),
     ]
     logic = SimpleNamespace(engine=SimpleNamespace(trades=rows))
-    perf = _strategy_performance(logic, "OBR C1C4", ())
+    bars = [
+        SimpleNamespace(timestamp="2026-01-05 09:15:00"),
+        SimpleNamespace(timestamp="2026-01-05 15:15:00"),
+        SimpleNamespace(timestamp="2026-01-06 09:15:00"),
+        SimpleNamespace(timestamp="2026-01-07 09:15:00"),
+        SimpleNamespace(timestamp="2026-01-08 09:15:00"),
+        SimpleNamespace(timestamp="2026-01-09 09:15:00"),
+        SimpleNamespace(timestamp="2026-01-12 09:15:00"),
+        SimpleNamespace(timestamp="2026-01-13 09:15:00"),
+    ]
+    perf = _strategy_performance(logic, "OBR C1C4", (), bars=bars)
     assert perf is not None
     assert perf["name"] == "OBR C1C4"
     assert perf["direction"] == "SELL"
@@ -820,6 +830,9 @@ def test_strategy_performance_reuses_authoritative_trade_records() -> None:
     assert perf["max_losing_streak"] == 2
     assert perf["days"] == 5
     assert perf["no_trade_days"] == 1
+    # Total tested days comes from evaluated bars, not trading records:
+    # 7 unique bar dates (5 traded/no-trade + 2 evaluated-only days).
+    assert perf["total_tested_days"] == 7
 
 
 def test_strategy_performance_is_none_without_trade_records() -> None:
