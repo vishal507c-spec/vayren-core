@@ -1145,7 +1145,10 @@ def owning_parent_module(module_id: str, modules: list[str]) -> str | None:
 
 def write_graph(graph: dict, path: Path | None = None) -> int:
     path = path or GRAPH_PATH
-    text = json.dumps(graph, indent=2, sort_keys=True) + "\n"
+    # Compact encoding: identical graph content, ~18% smaller artifact. The
+    # absolute byte cap in tools/tests/test_repo_graph.py guards against prose
+    # bloat; whitespace was pure overhead and is not information.
+    text = json.dumps(graph, separators=(",", ":"), sort_keys=True) + "\n"
     newline = "\n"
     if path.is_file():
         try:
