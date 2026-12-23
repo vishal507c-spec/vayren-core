@@ -49,7 +49,8 @@ IST = ZoneInfo("Asia/Kolkata")
 @dataclass
 class StrategyConfig:
     # -- ENGINE --
-    maxDays: int = 1000  # "Rolling Market Days"
+    # 0 = full history (unbounded statistical records); >0 keeps a rolling window of N market days.
+    maxDays: int = 0
     showExportTable: bool = True
     exportMaxRows: int = 100
     exportRowsPerCol: int = 20
@@ -301,12 +302,28 @@ class OBREngine:
         ) and key not in self._sharedMarketDays_set:
             self.sharedMarketDays.append(key)
             self._sharedMarketDays_set.add(key)
-        while len(self.sharedMarketDays) > self.cfg.rollingDays:
-            rem = self.sharedMarketDays.pop(0)
-            self._sharedMarketDays_set.discard(rem)
+        if self.cfg.rollingDays > 0:
+            while len(self.sharedMarketDays) > self.cfg.rollingDays:
+                rem = self.sharedMarketDays.pop(0)
+                self._sharedMarketDays_set.discard(rem)
 
     def _trim_storage(self) -> None:
         # f_trimStorage()
+        if self.cfg.rollingDays <= 0:
+            # Preserve all market-day and trade records for accurate full-history
+            # backtest statistics; keep unused-in-Python label arrays bounded in
+            # amortized O(1) time without using `del` (disallowed in sandbox).
+            if len(self.dayEntryPriceLabelArr) > 2000:
+                self.dayEntryPriceLabelArr = self.dayEntryPriceLabelArr[-1000:]
+            if len(self.dayEntryShapeLabelArr) > 2000:
+                self.dayEntryShapeLabelArr = self.dayEntryShapeLabelArr[-1000:]
+            if len(self.dayExitTextLabelArr) > 2000:
+                self.dayExitTextLabelArr = self.dayExitTextLabelArr[-1000:]
+            if len(self.dayExitShapeLabelArr) > 2000:
+                self.dayExitShapeLabelArr = self.dayExitShapeLabelArr[-1000:]
+            if len(self.dayNTLabelArr) > 2000:
+                self.dayNTLabelArr = self.dayNTLabelArr[-1000:]
+            return
         allowed_size = len(self.sharedMarketDays)
         while len(self.trades) > allowed_size:
             self.trades.pop(0)
@@ -1067,6 +1084,8 @@ class Strategy(PythonStrategy):
         # Last day that produced a real entry/exit marker: invalidation is a
         # pre-trade concept and must never be plotted on such a day.
         self._traded_day = None
+        self._last_day_str = ""
+        self._last_day_obj = None
 
     @property
     def slPrice(self) -> float | None:
@@ -1075,7 +1094,11 @@ class Strategy(PythonStrategy):
     def _engine_bar(self, view):
         bar = view.bar
         s = str(bar.timestamp)
-        d = date(int(s[:4]), int(s[5:7]), int(s[8:10]))
+        day_s = s[:10]
+        if day_s != self._last_day_str:
+            self._last_day_str = day_s
+            self._last_day_obj = date(int(day_s[:4]), int(day_s[5:7]), int(day_s[8:10]))
+        d = self._last_day_obj
         h = int(s[11:13])
         m = int(s[14:16])
         return Bar(

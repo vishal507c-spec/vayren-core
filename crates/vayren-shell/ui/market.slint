@@ -3516,6 +3516,11 @@ export component MarketScreen inherits Rectangle {
     in property <bool> countdown-visible: false;
     in property <bool> countdown-live: false;
     in property <float> countdown-pos: 0.5;
+    // Verified Start of History marker anchored directly to the earliest DB candle.
+    in property <bool> history-start-visible: false;
+    in property <float> history-start-x: -1.0;
+    in property <float> history-start-y: 0.0;
+    in property <string> history-start-label: "";
     // TradingView parity: volume scale (visible-window max + latest bar).
     in property <string> volume-max-label;
     in property <string> last-volume;
@@ -4614,6 +4619,138 @@ export component MarketScreen inherits Rectangle {
                                         return accept;
                                     }
                                     reject
+                                }
+                            }
+
+                            // Approved Start of History Marker (verified earliest local candle).
+                            if root.history-start-visible && root.has-data: hs-layer := Rectangle {
+                                property <length> fx: root.history-start-x * plot.width;
+                                property <length> flag-d: 30px;
+                                property <length> raw-top: root.history-start-y * plot.grid-h + 10px;
+                                property <length> flag-top: Math.max(4px, Math.min(raw-top, plot.grid-h - flag-d - 6px));
+                                property <length> guide-top: flag-top + flag-d;
+                                property <length> guide-h: Math.max(0px, plot.grid-h - guide-top);
+                                property <int> guide-dots: Math.max(0, Math.floor(guide-h / 6px));
+                                property <length> tip-w: 178px;
+                                property <length> tip-h: 44px;
+                                property <length> tip-x: (fx + flag-d / 2 + 10px + tip-w <= plot.width - 6px)
+                                    ? (fx + flag-d / 2 + 10px)
+                                    : Math.max(6px, fx - flag-d / 2 - 10px - tip-w);
+                                property <length> tip-y: (flag-top + tip-h <= plot.grid-h - 6px)
+                                    ? flag-top
+                                    : Math.max(6px, plot.grid-h - tip-h - 6px);
+                                x: 0px;
+                                y: 0px;
+                                width: plot.width;
+                                height: plot.grid-h;
+                                background: transparent;
+
+                                // Subtle teal dotted vertical guide down toward the time axis.
+                                for gi in hs-layer.guide-dots: Rectangle {
+                                    x: hs-layer.fx - 0.5px;
+                                    y: hs-layer.guide-top + gi * 6px;
+                                    width: 1px;
+                                    height: 3px;
+                                    background: VayrenPalette.history-guide;
+                                }
+
+                                // 30px circular badge directly beneath the earliest candle's lower wick.
+                                Rectangle {
+                                    x: hs-layer.fx - hs-layer.flag-d / 2;
+                                    y: hs-layer.flag-top;
+                                    width: hs-layer.flag-d;
+                                    height: hs-layer.flag-d;
+                                    border-radius: hs-layer.flag-d / 2;
+                                    background: VayrenPalette.bg1;
+                                    border-width: 1.25px;
+                                    border-color: flag-ta.has-hover ? VayrenPalette.accent-hover : VayrenPalette.history-teal;
+
+                                    // Lightweight vector teal flag icon (pole + pennant).
+                                    Path {
+                                        x: 8px;
+                                        y: 7px;
+                                        width: 14px;
+                                        height: 16px;
+                                        viewbox-width: 14;
+                                        viewbox-height: 16;
+                                        stroke: VayrenPalette.history-teal;
+                                        stroke-width: 1.6px;
+                                        fill: VayrenPalette.history-teal;
+                                        commands: "M 3 1 L 3 15 M 3 2 L 12 5 L 3 9 Z";
+                                    }
+
+                                    // Hover-only hit target (forwards chart drag/zoom/crosshair cleanly).
+                                    flag-ta := TouchArea {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        mouse-cursor: default;
+                                        pointer-event(ev) => {
+                                            if plot.width > 0px && plot.grid-h > 0px {
+                                                let gx = (hs-layer.fx - hs-layer.flag-d / 2 + self.mouse-x) / plot.width;
+                                                let gy = (hs-layer.flag-top + self.mouse-y) / plot.grid-h;
+                                                if ev.kind == PointerEventKind.move {
+                                                    if root.dragging {
+                                                        root.drag-move(gx, gy);
+                                                    } else {
+                                                        root.hover-moved(gx, gy);
+                                                    }
+                                                } else if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                                    root.dragging = true;
+                                                    root.drag-start(gx, gy);
+                                                } else if ev.kind == PointerEventKind.up && root.dragging {
+                                                    root.drag-end();
+                                                    root.dragging = false;
+                                                }
+                                            }
+                                        }
+                                        scroll-event(ev) => {
+                                            if plot.width <= 0px || root.candles.length == 0 {
+                                                return reject;
+                                            }
+                                            if ev.delta-y != 0px {
+                                                let steps = Math.max(-3.0, Math.min(3.0, (ev.delta-y / 1px) / 120.0));
+                                                root.wheel-zoom((hs-layer.fx - hs-layer.flag-d / 2 + self.mouse-x) / plot.width, -steps);
+                                                return accept;
+                                            }
+                                            if ev.delta-x != 0px {
+                                                root.wheel-pan((ev.delta-x / 1px) / (plot.width / 1px));
+                                                return accept;
+                                            }
+                                            reject
+                                        }
+                                    }
+                                }
+
+                                // Compact dark graphite hover tooltip (edge-clamped into empty chart space).
+                                if flag-ta.has-hover && root.history-start-label != "": Rectangle {
+                                    x: hs-layer.tip-x;
+                                    y: hs-layer.tip-y;
+                                    width: hs-layer.tip-w;
+                                    height: hs-layer.tip-h;
+                                    border-radius: VayrenDesign.radius-lg;
+                                    background: VayrenPalette.surface;
+                                    border-width: 1px;
+                                    border-color: VayrenPalette.crosshair-border;
+
+                                    VerticalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+                                        spacing: 2px;
+                                        Text {
+                                            text: "Start of history";
+                                            color: VayrenPalette.text-bright;
+                                            font-size: VayrenDesign.fs-label;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.history-start-label;
+                                            color: VayrenPalette.accent-hover;
+                                            font-size: VayrenDesign.fs-label;
+                                            font-weight: 500;
+                                        }
+                                    }
                                 }
                             }
 

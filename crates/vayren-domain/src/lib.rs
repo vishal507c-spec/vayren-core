@@ -8,6 +8,7 @@ pub mod live;
 pub mod market;
 pub mod market_download;
 pub mod portfolio;
+pub mod render_perf;
 pub mod research_state;
 pub mod view_model;
 pub mod viewport;
