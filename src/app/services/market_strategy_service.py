@@ -1415,7 +1415,8 @@ class MarketStrategyService:
             ):
                 cached_eval = self._overlay_cache
             if cached_eval is None and callable(load_full_bars_fn):
-                full_bars = tuple(load_full_bars_fn() or ())
+                raw_full: Any = load_full_bars_fn()
+                full_bars = tuple(raw_full) if raw_full else ()
                 if full_bars:
                     self._build_overlay_locked(
                         symbol=clean_sym,

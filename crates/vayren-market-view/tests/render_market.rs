@@ -846,7 +846,7 @@ fn market_trade_overlay_paints_parity_markers() {
          \"exchange\":\"NSE\",\"status\":\"ready\",\"indicators\":{{}},\"bars\":[{}],\
          \"plot_series\":[],\
          \"trades\":[{{\"side\":\"LONG\",\"entry_price\":101.0,\"exit_price\":104.0,\
-         \"winning\":true,\"entry_pos\":20,\"exit_pos\":40,\
+         \"winning\":true,\"entry_pos\":30,\"exit_pos\":40,\
          \"entry_covered\":false,\"exit_covered\":false,\"exit_reason\":\"SIGNAL\"}},\
          {{\"side\":\"LONG\",\"entry_price\":106.0,\"exit_price\":103.0,\
          \"winning\":false,\"entry_pos\":60,\"exit_pos\":80,\
