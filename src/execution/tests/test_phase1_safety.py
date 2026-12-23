@@ -747,11 +747,12 @@ def test_recovered_session_reconciles_before_live() -> None:
 # ── §10.10: Healthy path submits exactly one order ────────────────────────
 
 
-def test_healthy_path_submits_exactly_one_order_per_signal() -> None:
+def test_healthy_path_submits_exactly_one_order_per_signal(monkeypatch) -> None:
     """Healthy paper session: one signal must produce exactly one ORDER_SUBMITTED."""
-    candles = bars_to_candles(make_bars("TEST", 60), "15m")
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-01-01")
+    candles = bars_to_candles(make_bars("TEST", 24), "15m")
     session = _paper_session(candles)
-    assert session.start(("TEST",), "15m", _warmup()).ready
+    assert session.start(("TEST",), "15m", _warmup(5)).ready
     session.arm("test operator")
     _drain(session)
 
@@ -1010,8 +1011,9 @@ def test_safety_gate_failure_never_falls_through_to_live() -> None:
     assert session.mode == ExecutionMode.BACKTEST
 
 
-def test_live_unarmed_blocks_order_submission() -> None:
+def test_live_unarmed_blocks_order_submission(monkeypatch) -> None:
     """LIVE mode without explicit arm must block every order submission."""
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-01-01")
     from broker.capabilities import CapabilitySet, Caps, Domain
     from broker.faces import FactoryPlugin
     from broker.registry import BrokerRecord, default_registry
@@ -1063,7 +1065,7 @@ def test_live_unarmed_blocks_order_submission() -> None:
         def open_orders(self):
             return []
 
-    candles = bars_to_candles(make_bars("TEST", 60), "15m")
+    candles = bars_to_candles(make_bars("TEST", 24), "15m")
     provider = ReplayProvider(candles, chunk_size=1000)
     gates = ModeGates(True, True, True, True, True)
     session = LiveSession(
@@ -1093,7 +1095,7 @@ def test_live_unarmed_blocks_order_submission() -> None:
         )
     )
     session.register_strategy("sma", "1.0", _live_logic, StrategyParameters({}))
-    assert session.start(("TEST",), "15m", _warmup()).ready
+    assert session.start(("TEST",), "15m", _warmup(5)).ready
     # Do NOT arm — orders must be blocked.
     _drain(session)
     blocked = session.journal.of_kind("ORDER_BLOCKED_UNARMED")

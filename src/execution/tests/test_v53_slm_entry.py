@@ -592,13 +592,14 @@ def test_sl_cancel_deferred_until_ack_then_cancelled_exactly_once_100_runs() -> 
         assert venue.cancelled == ["VENUE-SL-1"], run
 
 
-def test_prearm_down_then_ref_high_touch_blocks_slm() -> None:
+def test_prearm_down_then_ref_high_touch_blocks_slm(monkeypatch: Any) -> None:
     """v5.3.0 parity (reference case down_then_equal_high_before_close):
     ticks go DOWN below REF LOW first, then touch REF HIGH exactly —
     all before the break-candle close. The reference invalidates the
     setup pre-arm, so NO SLM may be placed at the close even though the
     candle itself breaks the low. Drives the REAL ObrC1C4Strategy engine
     through the real session tick path."""
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-12-15")
     from execution.events import TradeEvent
     from strategy.obr_c1c4_engine import Strategy as RealStrategy
 

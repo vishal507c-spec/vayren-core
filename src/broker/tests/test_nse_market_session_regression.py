@@ -381,6 +381,9 @@ class TestNseMarketSessionRegression:
         mock_session._normalizer.is_stale.return_value = False
         mock_session._reconciliation = MagicMock()
         mock_session._reconciliation.blocks_live = False
+        mock_session._sl_attention = set()
+        mock_session._sl_tracker = MagicMock()
+        mock_session._sl_tracker.has_attention = False
         mock_session._engine = MagicMock()
         mock_session._engine.by_intent.return_value = None
         mock_session._engine.open_orders.return_value = []

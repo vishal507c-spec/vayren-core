@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
-from math import floor
+from math import ceil, floor
 from pathlib import Path
 from typing import Any, cast
 
@@ -49,8 +49,11 @@ from execution.events import (
 )
 from execution.journal import ExecutionJournal, LatencyTracker
 from execution.market_data.health_policy import (
+    DEFAULT_SESSION_END,
     DEFAULT_SESSION_START,
     MarketDataHealthPolicy,
+    active_session_window,
+    is_post_session_candle,
     is_pre_session_candle,
     session_interval_index,
     venue_datetime,
@@ -121,6 +124,31 @@ def ist_session_date() -> str:
     return datetime.now(VENUE_TZ).strftime("%Y-%m-%d")
 
 
+def _compact_session_date(day: str | None = None) -> str:
+    """Compact YYYYMMDD token for session-qualified order identities."""
+    return str(day or ist_session_date()).replace("-", "")[:8]
+
+
+def _engine_date_key_iso(eng: Any) -> str | None:
+    """Normalize strategy engine ``prev_date_key`` to ``YYYY-MM-DD`` or ``None``."""
+    raw = getattr(eng, "prev_date_key", None)
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date().isoformat()
+    if hasattr(raw, "isoformat"):
+        try:
+            text = str(raw.isoformat())[:10]
+            if len(text) == 10 and text[4] == "-" and text[7] == "-":
+                return text
+        except Exception:
+            return None
+    text = str(raw).strip()[:10]
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        return text
+    return None
+
+
 def _overflow_count(value: object) -> int:
     """Coerce a provider's drop counter to a non-negative int (fail closed)."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -142,6 +170,10 @@ class _RealClock:
 _BROKER_CLOSED_STATUSES = frozenset(
     {"FILLED", "TRADED", "COMPLETE", "REJECTED", "REJECT", "CANCELLED", "CANCELED", "EXPIRED"}
 )
+_BROKER_WORKING_STATUSES = frozenset(
+    {"OPEN", "WORKING", "PENDING", "TRIGGER_PENDING", "ACKNOWLEDGED", "TRANSIT", "6"}
+)
+_STOP_ORDER_TYPES = frozenset({"STOP_MARKET", "SL-M", "SL", "STOP_LIMIT", "SL-L", "3", "4"})
 
 
 def _candle_key(symbol: str, timeframe: str, timestamp: str) -> tuple[str, str, str]:
@@ -252,6 +284,7 @@ def _normalize_fill_symbol(fill: Any, symbol: str) -> Fill:
         commission=float(getattr(fill, "commission", 0.0) or 0.0),
         timestamp=str(getattr(fill, "timestamp", "") or ""),
         partial=bool(getattr(fill, "partial", False)),
+        fill_id=str(getattr(fill, "fill_id", "") or ""),
     )
 
 
@@ -514,6 +547,7 @@ class SessionConfig:
     session_start: str | None = None
     session_end: str | None = None
     market_holidays: tuple[str, ...] = ()
+    market_special_sessions: dict[str, Any] | None = None
     adapter_name: str = ""  # sandbox/live venue key for resolve_broker; "" = none
     shared_account_symbols: tuple[str, ...] = ()  # sibling sessions' symbols on shared broker
     account_id: str = ""
@@ -660,6 +694,8 @@ class LiveSession:
         self._protection_lifecycle: dict[str, str] = {}
         self._protection_retry_after: dict[str, float] = {}
         self._day_key_cache: tuple[float, str] = (0.0, "")
+        self._active_trading_date: str = ""
+        self._eod_cancelling_sl: set[str] = set()
         self._mode = ExecutionMode.BACKTEST
         self._armed = LiveArm.DISARMED
         # Dispatch guard: the final armed+submit sequence holds this lock so
@@ -972,6 +1008,7 @@ class LiveSession:
             reasons = (f"market-data health policy invalid: {exc}",)
             self._journal.record("NOT_LIVE_READY", reasons=list(reasons))
             return ReadinessReport(ready=False, reasons=reasons)
+        self._ensure_trading_day()
         self._provider.open(symbols, timeframe)
         self._overflow_baseline = _overflow_count(getattr(self._provider, "overflow_dropped", 0))
         self._trading_drop_baseline = _overflow_count(
@@ -1160,6 +1197,8 @@ class LiveSession:
         """Poll once; drive every deliverable event through the pipeline."""
         if self._broker is None:
             raise RuntimeError("session not started")
+        if self._mode == ExecutionMode.LIVE:
+            self._ensure_trading_day()
         # Periodic broker reconciliation in LIVE mode
         if self._mode == ExecutionMode.LIVE and (now_epoch - self._last_reconcile_epoch >= 30.0):
             self._last_reconcile_epoch = now_epoch
@@ -1243,6 +1282,38 @@ class LiveSession:
                 return
             self._update_market_state(event)
             return
+        if self._mode == ExecutionMode.LIVE and self._active_trading_date:
+            parsed_ev = venue_datetime(event.timestamp)
+            if parsed_ev is None:
+                self._journal.record(
+                    "CANDLE_WRONG_SESSION_SKIPPED",
+                    symbol=event.symbol,
+                    timestamp=event.timestamp,
+                    reason="unparseable candle timestamp",
+                )
+                return
+            event_day = parsed_ev.date()
+            win = active_session_window(
+                event_day,
+                session_start=self._config.session_start or DEFAULT_SESSION_START,
+                session_end=self._config.session_end or DEFAULT_SESSION_END,
+                holidays=self._config.market_holidays,
+                special_sessions=self._config.market_special_sessions,
+            )
+            if (
+                event_day.isoformat() != self._active_trading_date
+                or win is None
+                or is_pre_session_candle(event.timestamp, win[0])
+                or is_post_session_candle(event.timestamp, win[1])
+            ):
+                self._journal.record(
+                    "CANDLE_WRONG_SESSION_SKIPPED",
+                    symbol=event.symbol,
+                    timestamp=event.timestamp,
+                    active_date=self._active_trading_date,
+                    reason="candle outside active trading session",
+                )
+                return
         c_key = _candle_key(event.symbol, event.timeframe, event.timestamp)
         last_ts = self._seen_candle_stamps.get(event.symbol)
         if (last_ts is not None and is_older_or_equal(event.timestamp, last_ts)) or (
@@ -1371,13 +1442,17 @@ class LiveSession:
             self._last_tick_epoch[symbol] = parse_iso_epoch(
                 str(getattr(event, "timestamp", "") or "")
             )
-        key = f"{symbol}|{ist_session_date()}"
+        key = f"{symbol}|{self._active_trading_date or ist_session_date()}"
+        today = self._active_trading_date or ist_session_date()
         for ctx in self._contexts.values():
             instruments = tuple(getattr(ctx.contract, "instruments", ()) or ())
             if instruments and symbol not in instruments:
                 continue
             eng = getattr(ctx.logic, "engine", None)
             if eng is None:
+                continue
+            ready_ok, _ = self._engine_ready_for_today(eng, today, require_c4=False)
+            if not ready_ok:
                 continue
             ref_high = getattr(eng, "refHigh", None)
             ref_low = getattr(eng, "refLow", None)
@@ -1420,8 +1495,133 @@ class LiveSession:
                 )
             return
 
+    def _engine_ready_for_today(
+        self, eng: Any, today: str, *, require_c4: bool
+    ) -> tuple[bool, str]:
+        """Verify engine state belongs to ``today`` and required candles finished.
+
+        Uses the strategy's own ``refIndex`` config (no hardcoded clock hour).
+        Minimal duck-typed stubs lacking engine state fields remain supported.
+        """
+        if hasattr(eng, "prev_date_key"):
+            dk = _engine_date_key_iso(eng)
+            if dk != today:
+                return False, f"engine state date {dk or 'none'} != {today}"
+        if hasattr(eng, "refSet") and not bool(eng.refSet):
+            return False, "reference candle not complete for current session"
+        ref_idx = 3
+        with suppress(TypeError, ValueError):
+            ref_idx = max(1, int(getattr(getattr(eng, "cfg", None), "refIndex", 3) or 3))
+        if require_c4:
+            if hasattr(eng, "dayDone") and bool(eng.dayDone):
+                return False, "strategy day already completed"
+            if hasattr(eng, "candleCount") and int(eng.candleCount or 0) < ref_idx:
+                return False, f"required setup candle not complete ({eng.candleCount} < {ref_idx})"
+        elif hasattr(eng, "candleCount") and int(eng.candleCount or 0) < (ref_idx - 1):
+            return (
+                False,
+                f"reference candle index not reached ({eng.candleCount} < {ref_idx - 1})",
+            )
+        return True, ""
+
+    def _max_sl_seq_for_day(self, day: str) -> int:
+        """Recover highest SL/EOD sequence used for ``day`` across orders and links."""
+        compact = _compact_session_date(day)
+        max_seq = 0
+        seen_cids: list[tuple[str, str]] = [
+            (o.client_order_id, o.session_date) for o in self._engine._orders.values()
+        ]
+        for lcid, linfo in self._sl_links.items():
+            seen_cids.append((str(lcid), str(linfo.get("session_date") or "")))
+        for cid, sdate in seen_cids:
+            parts = str(cid or "").split(":")
+            if len(parts) >= 2 and parts[-1].startswith("o"):
+                if compact in parts:
+                    idx = parts.index(compact)
+                    if idx + 1 < len(parts) and parts[idx + 1].isdigit():
+                        max_seq = max(max_seq, int(parts[idx + 1]))
+                elif sdate == day and len(parts) >= 2 and parts[-2].isdigit():
+                    max_seq = max(max_seq, int(parts[-2]))
+        return max_seq
+
+    def _reset_engine_for_new_day(self) -> None:
+        """Reset expired intraday strategy setup state while preserving ``lastBarClose``."""
+        for ctx in self._contexts.values():
+            eng = getattr(getattr(ctx, "logic", None), "engine", None)
+            if eng is not None and callable(getattr(eng, "reset_for_new_day", None)):
+                with suppress(Exception):
+                    # Leave prev_date_key untouched (never pre-seed today) so
+                    # the first candle of the new day still triggers C1 capture
+                    # and prevDayClose = lastBarClose identically to replay.
+                    eng.reset_for_new_day(None)
+            has_open_pos = any(
+                not p.flat
+                for p in self._ledger.all_positions()
+                if not getattr(ctx.contract, "instruments", ())
+                or p.symbol in ctx.contract.instruments
+            )
+            if not has_open_pos:
+                ctx.state = StrategyState()
+
+    def _ensure_trading_day(self, day: str | None = None) -> str:
+        """Idempotently initialize session-scoped strategy state for ``day``."""
+        today = str(day or ist_session_date())
+        if self._active_trading_date == today:
+            return today
+        prior_date = self._active_trading_date
+        suffix = f"|{today}"
+        self._day_key_cache = (0.0, "")
+        self._slm_done = {k for k in self._slm_done if k.endswith(suffix)}
+        self._meta_candidates = {
+            k: v for k, v in self._meta_candidates.items() if k.endswith(suffix)
+        }
+        self._first_touch = {k: v for k, v in self._first_touch.items() if k.endswith(suffix)}
+        self._ambiguous_entries = {k for k in self._ambiguous_entries if k.endswith(suffix)}
+        self._invalidation_cancelled.clear()
+        self._protection_plans = {
+            k: p
+            for k, p in self._protection_plans.items()
+            if k.endswith(suffix) and p.trading_date == today
+        }
+        self._protection_lifecycle = {
+            k: v for k, v in self._protection_lifecycle.items() if k.endswith(suffix)
+        }
+        self._last_entry_block.clear()
+        open_entry_syms = {
+            o.symbol
+            for o in self._engine.open_orders()
+            if not o.intent_id.startswith("sl:") and (o.session_date or today) == today
+        }
+        self._slm_pending_symbols = {s for s in self._slm_pending_symbols if s in open_entry_syms}
+        if self._eod_date != today:
+            has_open_eod = any(
+                (t := self._engine.get(cid)) is not None and t.state not in TERMINAL_STATES
+                for cid in self._eod_exit_order.values()
+            )
+            if not has_open_eod:
+                self._eod_date = today
+                self._eod_done = set()
+                self._eod_attempts = {}
+                self._eod_exit_order = {}
+                self._eod_cancelling_sl.clear()
+        if prior_date:
+            # Overnight in-process rollover: clear strategy setup state without
+            # disturbing open positions, working orders, or protection records.
+            self._reset_engine_for_new_day()
+        self._sl_seq = max(
+            0 if (prior_date and self._max_sl_seq_for_day(today) == 0) else self._sl_seq,
+            self._max_sl_seq_for_day(today),
+        )
+        self._active_trading_date = today
+        self._journal.record(
+            "TRADING_DAY_INITIALIZED",
+            trading_date=today,
+            prior_date=prior_date or "",
+        )
+        return today
+
     def _slm_key(self, symbol: str) -> str:
-        return f"{symbol}|{ist_session_date()}"
+        return f"{symbol}|{self._active_trading_date or ist_session_date()}"
 
     def _maybe_place_slm_entry(
         self, context: StrategyContext, event: Any, now_epoch: float
@@ -1443,9 +1643,17 @@ class LiveSession:
                     self._entry_block_reason or "strategy candle state rebuild pending"
                 )
                 return
+            today = self._active_trading_date or ist_session_date()
+            parsed_ev = venue_datetime(getattr(event, "timestamp", ""))
+            if parsed_ev is not None and parsed_ev.date().isoformat() != today:
+                return
             logic = getattr(context, "logic", None)
             eng = getattr(logic, "engine", None)
             if eng is None or not getattr(eng, "ccSellSet", False):
+                return
+            ready_ok, ready_reason = self._engine_ready_for_today(eng, today, require_c4=True)
+            if not ready_ok:
+                self._last_entry_block[event.symbol] = ready_reason
                 return
             if getattr(eng, "ccInvalidated", False) or not getattr(eng, "metaLabelPass", False):
                 return
@@ -1760,8 +1968,15 @@ class LiveSession:
         first build, so nothing is recomputed per tick. New trading days use
         new keys (old plans pruned), so stale plans can never be reused.
         """
+        today = self._active_trading_date or ist_session_date()
+        parsed_ev = venue_datetime(getattr(event, "timestamp", ""))
+        if parsed_ev is not None and parsed_ev.date().isoformat() != today:
+            return
         eng = getattr(context.logic, "engine", None)
         if eng is None:
+            return
+        ready_ok, _ = self._engine_ready_for_today(eng, today, require_c4=False)
+        if not ready_ok:
             return
         ref_high = getattr(eng, "refHigh", None)
         ref_low = getattr(eng, "refLow", None)
@@ -1771,13 +1986,21 @@ class LiveSession:
         key = self._protection_key(symbol)
         current_version = self._metadata_version()
         existing_plan = self._protection_plans.get(key)
-        if existing_plan is not None and existing_plan.instrument_master_version == current_version:
+        if (
+            existing_plan is not None
+            and existing_plan.trading_date == today
+            and existing_plan.instrument_master_version == current_version
+        ):
             return
         revalidating = existing_plan is not None
         # Prune yesterday's plans/lifecycle (bounded memory, no stale reuse).
-        for stale in [k for k in self._protection_plans if not k.endswith(ist_session_date())]:
+        for stale in [
+            k
+            for k, p in self._protection_plans.items()
+            if not k.endswith(today) or p.trading_date != today
+        ]:
             self._protection_plans.pop(stale, None)
-        for stale in [k for k in self._protection_lifecycle if not k.endswith(ist_session_date())]:
+        for stale in [k for k in self._protection_lifecycle if not k.endswith(today)]:
             self._protection_lifecycle.pop(stale, None)
         tick = self._tick_size(symbol)
         generation = 0
@@ -1830,6 +2053,8 @@ class LiveSession:
         self._journal.record(
             "PROTECTION_PLAN_PREPARED",
             symbol=symbol,
+            trading_date=plan.trading_date,
+            ref_candle_date=parsed_ev.date().isoformat() if parsed_ev is not None else "",
             ref_high=plan.ref_high,
             ref_low=plan.ref_low,
             tick_size=plan.tick_size,
@@ -1844,6 +2069,9 @@ class LiveSession:
         plan = self._protection_plan(symbol)
         if plan is None:
             return "protection plan not prepared (REF candle not final)"
+        today = self._active_trading_date or ist_session_date()
+        if plan.trading_date != today:
+            return f"protection plan stale: trading_date {plan.trading_date} != {today}"
         if not plan.valid:
             return f"protection plan invalid: {plan.validation_reason}"
         return ""
@@ -1936,6 +2164,10 @@ class LiveSession:
             if eng is None:
                 continue
             if not self._meta_gate_ready(eng):
+                continue
+            today = self._active_trading_date or ist_session_date()
+            ready_ok, _ = self._engine_ready_for_today(eng, today, require_c4=True)
+            if not ready_ok:
                 continue
             # Gate ready: the candidate now lives or dies on fresh checks.
             self._meta_candidates.pop(key, None)
@@ -2036,6 +2268,10 @@ class LiveSession:
                 continue
             eng = getattr(ctx.logic, "engine", None)
             if eng is None or not getattr(eng, "ccSellSet", False):
+                continue
+            today = self._active_trading_date or ist_session_date()
+            ready_ok, _ = self._engine_ready_for_today(eng, today, require_c4=False)
+            if not ready_ok:
                 continue
             if not getattr(eng, "isIdle", lambda: False)():
                 continue  # already filled — the SL owns the exit, not a cancel
@@ -2205,11 +2441,16 @@ class LiveSession:
                     reason="no broker order id",
                 )
                 return False
+            is_sl = order.intent_id.startswith("sl:") or order.client_order_id.startswith("sl:")
+            if is_sl:
+                self._eod_cancelling_sl.add(order.client_order_id)
             self._sync_journal_durable()
             try:
                 confirmed = bool(self._broker.cancel_order(broker_id))
             except Exception as exc:  # noqa: BLE001 - cancellation is risk reducing
                 confirmed = False
+                if is_sl:
+                    self._eod_cancelling_sl.discard(order.client_order_id)
                 self._journal.record(
                     "EOD_CANCEL_FAILED",
                     symbol=symbol,
@@ -2217,6 +2458,8 @@ class LiveSession:
                     reason=str(exc),
                 )
             if not confirmed:
+                if is_sl:
+                    self._eod_cancelling_sl.discard(order.client_order_id)
                 self._journal.record(
                     "EOD_CANCEL_UNCONFIRMED",
                     symbol=symbol,
@@ -2228,6 +2471,10 @@ class LiveSession:
                 self._engine.reconcile(
                     order.client_order_id, OrderState.CANCELLED.value, reason="eod sweep"
                 )
+            if is_sl:
+                prot = self._stop_protection.get(symbol)
+                if prot is not None and prot.get("client_order_id") == order.client_order_id:
+                    prot["state"] = "CANCELLED_FOR_EOD"
             self._journal.record(
                 "EOD_ORDER_CANCELLED",
                 symbol=symbol,
@@ -2248,8 +2495,9 @@ class LiveSession:
             return False
         # Convention: BUY fills -> +qty (LONG), SELL fills -> -qty (SHORT).
         side = "SELL" if position.quantity > 0 else "BUY"
-        self._sl_seq += 1
-        intent_id = f"{reason}:{symbol}:{self._sl_seq}"
+        day = self._active_trading_date or ist_session_date()
+        self._sl_seq = max(self._sl_seq, self._max_sl_seq_for_day(day)) + 1
+        intent_id = f"{reason}:{symbol}:{_compact_session_date(day)}:{self._sl_seq}"
         client_order_id = f"{intent_id}:o1"
         plan = OrderPlan(
             intent_id=intent_id,
@@ -2617,7 +2865,25 @@ class LiveSession:
             now_epoch=now_epoch,
         )
         if not verdict.ready:
-            self._journal.record("RISK_DENIED", intent_id=intent_id, reasons=[verdict.reason])
+            entry_px = float(signal.price) if signal.price is not None else None
+            rps = (
+                abs(entry_px - float(stop_price))
+                if (entry_px is not None and stop_price is not None)
+                else None
+            )
+            self._journal.record(
+                "RISK_DENIED",
+                intent_id=intent_id,
+                symbol=signal.symbol,
+                trading_date=self._active_trading_date or ist_session_date(),
+                reasons=[verdict.reason],
+                broker_capital=verdict.broker_capital,
+                effective_capital=verdict.effective_capital,
+                max_risk_per_stock=verdict.max_risk_per_stock,
+                entry_price=entry_px,
+                stop_price=stop_price,
+                risk_per_share=rps,
+            )
             self._emit(RiskDenied(self._request_id, intent_id, (verdict.reason,)))
             return None
         self._journal.record(
@@ -2778,6 +3044,12 @@ class LiveSession:
                 f"quantity must be whole integer units, got {plan.quantity}",
             )
         is_entry = intent.target_position_qty != 0.0
+        if live and is_entry and (self._sl_attention or self._sl_tracker.has_attention):
+            attn = ", ".join(sorted(self._sl_attention)) or "SL_ATTENTION"
+            return (
+                "ORDER_BLOCKED",
+                f"unresolved protective-stop failure ({attn}) blocks new entries",
+            )
         if live and is_entry and intent.intent_id not in self._sized_risk:
             return ("ORDER_BLOCKED", "risk not validated for live order")
 
@@ -3279,40 +3551,137 @@ class LiveSession:
         return tracked.state not in TERMINAL_STATES
 
     @staticmethod
-    def _broker_working_sl(
+    def _order_remaining_qty(raw_o: dict[str, Any]) -> float:
+        """Compute confirmed remaining working quantity (never exceeds qty - filled)."""
+        try:
+            qty = float(raw_o.get("quantity", raw_o.get("qty", 0.0)) or 0.0)
+        except (TypeError, ValueError):
+            qty = 0.0
+        try:
+            filled = float(raw_o.get("filled_qty", raw_o.get("filledQty", 0.0)) or 0.0)
+        except (TypeError, ValueError):
+            filled = 0.0
+        if filled < 0.0:
+            filled = 0.0
+        rem_present = raw_o.get("remaining_qty", raw_o.get("remainingQuantity"))
+        if rem_present is not None:
+            try:
+                rem = float(rem_present)
+            except (TypeError, ValueError):
+                return 0.0
+            if rem <= 0.0:
+                return 0.0
+            if qty > 0.0:
+                return max(0.0, min(rem, qty - filled))
+            return max(0.0, rem)
+        return max(0.0, qty - filled)
+
+    @classmethod
+    def _broker_working_sl_check(
+        cls,
         symbol: str,
         pos_qty: float,
         orders_raw: list[dict[str, Any]],
         existing: dict[str, Any] | None,
-    ) -> dict[str, Any] | None:
-        """Return matching working protective SL row from broker open orders, if present."""
+        *,
+        expected_stop: float | None = None,
+    ) -> tuple[dict[str, Any] | None, float, str]:
+        """Validate ALL broker working protective stop candidates strictly.
+
+        Order ID matching alone NEVER establishes protection: every candidate
+        must prove an explicitly working status, exact equivalent symbol,
+        protective stop order type, risk-reducing side, valid positive trigger
+        matching ``expected_stop`` (when known), and positive remaining qty.
+        Returns ``(primary_row, total_remaining_qty, failure_reason)``.
+        """
         required_side = "SELL" if pos_qty > 0 else "BUY"
-        required_qty = abs(pos_qty)
         existing_cid = str((existing or {}).get("client_order_id") or "")
         existing_bid = str((existing or {}).get("broker_order_id") or "")
+        matched_rows: list[tuple[dict[str, Any], float]] = []
+        primary_row: dict[str, Any] | None = None
+        last_reject_reason = ""
         for raw_o in orders_raw:
-            status = str(raw_o.get("status", "") or "").upper()
-            if status in _BROKER_CLOSED_STATUSES:
-                continue
-            raw_sym = str(raw_o.get("symbol", "") or "")
-            if raw_sym and not _symbols_equivalent(raw_sym, symbol):
-                continue
             cid = str(raw_o.get("client_order_id", "") or "")
             bid = str(raw_o.get("broker_order_id", "") or "")
-            if (existing_cid and cid == existing_cid) or (existing_bid and bid == existing_bid):
-                return raw_o
-            otype = str(raw_o.get("order_type", raw_o.get("type", "")) or "").upper()
-            oside = str(raw_o.get("side", "") or "").upper()
+            id_match = bool(
+                (existing_cid and cid == existing_cid) or (existing_bid and bid == existing_bid)
+            )
+            status = str(raw_o.get("status", "") or "").strip().upper()
+            if status not in _BROKER_WORKING_STATUSES:
+                if id_match:
+                    last_reject_reason = f"broker SL status not working ({status or 'missing'})"
+                continue
+            raw_sym = str(raw_o.get("symbol", "") or "").strip()
+            if not raw_sym or not _symbols_equivalent(raw_sym, symbol):
+                if id_match:
+                    last_reject_reason = f"broker SL symbol mismatch ({raw_sym or 'missing'})"
+                continue
+            otype_raw = str(raw_o.get("order_type", raw_o.get("type", "")) or "").strip().upper()
+            if otype_raw not in _STOP_ORDER_TYPES:
+                if id_match:
+                    last_reject_reason = (
+                        f"broker order type not protective stop ({otype_raw or 'missing'})"
+                    )
+                continue
+            oside_raw = str(raw_o.get("side", "") or "").strip().upper()
+            oside = {"1": "BUY", "-1": "SELL"}.get(oside_raw, oside_raw)
+            if oside != required_side:
+                if id_match:
+                    last_reject_reason = (
+                        f"broker SL side mismatch ({oside or 'missing'} != {required_side})"
+                    )
+                continue
+            rem_qty = cls._order_remaining_qty(raw_o)
+            if rem_qty <= 1e-6:
+                if id_match:
+                    last_reject_reason = "broker SL has zero remaining working quantity"
+                continue
+            if "trigger_price" not in raw_o and "stopPrice" not in raw_o:
+                if id_match:
+                    last_reject_reason = "broker SL missing trigger price"
+                continue
             try:
-                oqty = float(raw_o.get("quantity", raw_o.get("qty", 0.0)) or 0.0)
+                otrig = float(raw_o.get("trigger_price", raw_o.get("stopPrice", 0.0)) or 0.0)
             except (TypeError, ValueError):
-                oqty = 0.0
+                otrig = 0.0
+            if otrig <= 0.0:
+                if id_match:
+                    last_reject_reason = f"broker SL invalid trigger price ({otrig})"
+                continue
             if (
-                otype in ("STOP_MARKET", "SL-M", "SL", "3", "4")
-                and (not oside or oside == required_side)
-                and (oqty <= 0 or abs(oqty - required_qty) <= 1e-6)
+                expected_stop is not None
+                and expected_stop > 0.0
+                and abs(otrig - expected_stop) > 1e-4
             ):
-                return raw_o
+                if id_match:
+                    last_reject_reason = (
+                        f"broker SL trigger mismatch ({otrig:.4f} != {expected_stop:.4f})"
+                    )
+                continue
+            matched_rows.append((raw_o, rem_qty))
+            if id_match or primary_row is None:
+                primary_row = raw_o
+        total_qty = sum(q for _, q in matched_rows)
+        if primary_row is None:
+            return None, 0.0, last_reject_reason or "working SL missing from broker order book"
+        return primary_row, total_qty, ""
+
+    @classmethod
+    def _broker_working_sl(
+        cls,
+        symbol: str,
+        pos_qty: float,
+        orders_raw: list[dict[str, Any]],
+        existing: dict[str, Any] | None,
+        *,
+        expected_stop: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Return matching working SL row ONLY when it fully covers ``pos_qty``."""
+        row, covered_qty, _reason = cls._broker_working_sl_check(
+            symbol, pos_qty, orders_raw, existing, expected_stop=expected_stop
+        )
+        if row is not None and covered_qty >= abs(pos_qty) - 1e-6:
+            return row
         return None
 
     def _place_protective_stop(self, symbol: str) -> None:
@@ -3330,13 +3699,38 @@ class LiveSession:
         if position.flat:
             return
         required_qty = abs(position.quantity)
-        # Precomputed plan (built at 10:45) is authoritative for the short
-        # side: trigger is EXACTLY REF HIGH, never re-derived or rounded.
+        # Validate stop reference integrity: sizing and protection placement
+        # must share the exact same setup reference. A stale/mismatched plan
+        # must NEVER silently widen an entry's intended stop loss.
+        today = self._active_trading_date or ist_session_date()
+        entry_intent = self._entry_intents.get(symbol, "")
+        entry_stop = self._entry_stop_prices.get(entry_intent) if entry_intent else None
+        if entry_stop is None or entry_stop <= 0:
+            entry_stop = self._resolve_stop_level(symbol)
         plan = self._protection_plan(symbol)
-        if plan is not None and plan.valid and position.quantity < 0:
-            stop = plan.protective_trigger
+        plan_valid_today = (
+            plan is not None
+            and plan.valid
+            and plan.trading_date == today
+            and _symbols_equivalent(plan.symbol, symbol)
+            and position.quantity < 0
+        )
+        if entry_stop is not None and entry_stop > 0:
+            stop: float | None = float(entry_stop)
+            if plan_valid_today and plan is not None and plan.protective_trigger > stop + 1e-6:
+                self._journal.record(
+                    "SL_PLAN_STOP_MISMATCH",
+                    symbol=symbol,
+                    trading_date=today,
+                    entry_stop=stop,
+                    plan_stop=float(plan.protective_trigger),
+                    plan_date=plan.trading_date,
+                    action="kept tighter entry_stop_prices reference",
+                )
+        elif plan_valid_today and plan is not None:
+            stop = float(plan.protective_trigger)
         else:
-            stop = self._resolve_stop_level(symbol)
+            stop = None
         if stop is None or stop <= 0:
             self._journal.record("SL_SKIPPED", symbol=symbol, reason="no strategy stop known")
             if self._mode == ExecutionMode.LIVE:
@@ -3415,18 +3809,25 @@ class LiveSession:
         ):
             return
         side = "SELL" if position.quantity > 0 else "BUY"
-        self._sl_seq += 1
-        intent_id = f"sl:{symbol}:{self._sl_seq}"
+        day = self._active_trading_date or ist_session_date()
+        day_compact = _compact_session_date(day)
+        self._sl_seq = max(self._sl_seq, self._max_sl_seq_for_day(day)) + 1
+        intent_id = f"sl:{symbol}:{day_compact}:{self._sl_seq}"
         client_order_id = f"{intent_id}:o1"
-        # Protective stop tick alignment: a protective order MUST reach the
-        # venue, so an off-grid stop is floored to the tick grid (toward the
-        # market = earlier trigger = at least as protective) and the change
-        # is journaled explicitly, never silent. Unknown tick keeps the
-        # original price (protection is never delayed by metadata).
+        while (
+            self._engine.get(client_order_id) is not None
+            or self._engine.by_intent(intent_id) is not None
+        ):
+            self._sl_seq += 1
+            intent_id = f"sl:{symbol}:{day_compact}:{self._sl_seq}"
+            client_order_id = f"{intent_id}:o1"
+        # Protective stop tick alignment: round toward the market (floor for
+        # SHORT BUY-stop, ceil for LONG SELL-stop) so alignment is always at
+        # least as protective, and journal explicitly — never silent.
         tick = self._tick_size(symbol)
         if tick is not None and not self._price_on_tick(stop, tick):
-            aligned = floor(stop / tick) * tick
-            aligned = round(aligned, 10)
+            rounded = ceil(stop / tick) * tick if side == "SELL" else floor(stop / tick) * tick
+            aligned = round(rounded, 10)
             self._journal.record(
                 "SL_TICK_ALIGNED",
                 symbol=symbol,
@@ -3507,10 +3908,10 @@ class LiveSession:
             quantity=required_qty,
             session_date=ist_session_date(),
         )
-        entry_intent = self._entry_intents.get(symbol, "")
-        if entry_intent:
-            with suppress(Exception):
-                self._sl_tracker.confirm_sl(entry_intent, str(broker_id))
+        # Do NOT call _sl_tracker.confirm_sl() here: SL_SENT only proves the
+        # request returned an id, never active broker-confirmed protection.
+        # Promotion to PROTECTED happens exclusively on broker ACK or REST
+        # orderbook verification of a working protective order.
         self._journal.record(
             "SL_SENT",
             symbol=symbol,
@@ -3518,8 +3919,20 @@ class LiveSession:
             broker_order_id=broker_id,
             quantity=required_qty,
             stop_price=stop,
+            confirmed=False,
         )
         self._persist_checkpoint_now()
+
+    def _confirmed_working_protection_qty(self, symbol: str) -> float:
+        """Quantity covered strictly by broker-confirmed working/partial SL orders."""
+        record = self._stop_protection.get(symbol) or {}
+        state = str(record.get("state") or "").upper()
+        if state in ("ACKNOWLEDGED", "WORKING", "PARTIALLY_PROTECTED"):
+            try:
+                return max(0.0, float(record.get("quantity") or 0.0))
+            except (TypeError, ValueError):
+                return 0.0
+        return 0.0
 
     def _working_protection_qty(self, symbol: str) -> float:
         """Working protective quantity, mirroring broker-confirmed state.
@@ -3622,6 +4035,8 @@ class LiveSession:
         A rate-limited venue respects the governor cooldown.
         """
         kind = str(record.get("last_failure_kind") or "").lower()
+        if kind == "local_id":
+            return 1.0
         if kind in ("metadata", "tick", "validation"):
             return 60.0
         if kind == "margin":
@@ -3681,6 +4096,8 @@ class LiveSession:
     def _classify_protection_failure(reason: str) -> str:
         """Map an exact failure reason to a bounded-retry policy bucket."""
         r = str(reason or "").lower()
+        if "duplicate client order id" in r or "duplicate intent" in r:
+            return "local_id"
         if "tick" in r or "trigger" in r or "price" in r:
             return "metadata"
         if "margin" in r or "fund" in r or "buying power" in r:
@@ -3721,15 +4138,20 @@ class LiveSession:
     def _fail_stop_protection(
         self, symbol: str, stop: float, quantity: float, client_order_id: str, reason: str
     ) -> None:
-        """Record unprotected exposure: FAILED state + attention flag."""
-        self._stop_protection[symbol] = {
+        """Record unprotected exposure: FAILED state + attention flag + backoff."""
+        failure_kind = self._classify_protection_failure(reason)
+        record = {
             "stop_price": stop,
             "quantity": quantity,
             "state": "FAILED",
             "client_order_id": client_order_id,
             "broker_order_id": None,
-            "last_failure_kind": self._classify_protection_failure(reason),
+            "last_failure_kind": failure_kind,
         }
+        self._stop_protection[symbol] = record
+        # Arm retry backoff immediately so _retry_missing_protection() in the
+        # same step() never storms a second attempt 0.2ms later.
+        self._protection_retry_after[symbol] = time.monotonic() + self._protection_backoff_s(record)
         self._sl_attention.add(symbol)
         self._set_protection_state(symbol, ProtectionState.PROTECTION_FAILED)
         entry_intent = self._entry_intents.get(symbol, "")
@@ -4119,6 +4541,25 @@ class LiveSession:
                 elif kind in ("reject", "cancel", "expired"):
                     reason_text = str(event.get("reason", kind))
                     pos = self._ledger.position(symbol)
+                    if kind == "cancel" and client_order_id in self._eod_cancelling_sl:
+                        self._eod_cancelling_sl.discard(client_order_id)
+                        prot["state"] = "CANCELLED_FOR_EOD" if not pos.flat else "CANCELLED"
+                        self._record_sl_link(
+                            client_order_id,
+                            symbol=symbol,
+                            broker_order_id=prot.get("broker_order_id"),
+                            status=tracked.state.value if tracked is not None else "CANCELLED",
+                            filled_qty=tracked.filled_qty if tracked is not None else None,
+                        )
+                        self._journal.record(
+                            "SL_CANCELLED_FOR_EOD",
+                            symbol=symbol,
+                            client_order_id=client_order_id,
+                            quantity=abs(pos.quantity),
+                            reason="intentional EOD exit sweep cancel",
+                        )
+                        self._persist_checkpoint_now()
+                        break
                     is_partial = tracked is not None and float(tracked.filled_qty or 0.0) > 0.0
                     prot["state"] = (
                         "PARTIALLY_FILLED_UNPROTECTED"
@@ -5068,6 +5509,7 @@ class LiveSession:
         self._recovery_consistency = {}
         self._rebuild_pending = False
         self._entry_block_reason = ""
+        today_date_str = ist_session_date()
         for key, ctx in self._contexts.items():
             # Fresh operational lifecycle; data comes from the checkpoint.
             # Position state rebuilds from fills (ledger is the truth).
@@ -5087,8 +5529,7 @@ class LiveSession:
                 )
                 for b in raw
             )
-            LiveStrategyDriver(ctx).restore_window(bars)
-        today_date_str = ist_session_date()
+            LiveStrategyDriver(ctx).restore_window(bars, active_date=today_date_str)
         cp_date = str(checkpoint.get("session_date") or "")
         is_same_day = cp_date == today_date_str
         try:
@@ -5190,11 +5631,19 @@ class LiveSession:
                     if not isinstance(praw, dict):
                         continue
                     parsed_plan = ProtectionPlan.from_checkpoint(praw)
-                    if parsed_plan is not None:
+                    if (
+                        parsed_plan is not None
+                        and str(pkey).endswith(f"|{today_date_str}")
+                        and parsed_plan.trading_date == today_date_str
+                    ):
                         self._protection_plans[str(pkey)] = parsed_plan
             raw_lifecycle = checkpoint.get("protection_lifecycle", {})
             if isinstance(raw_lifecycle, dict):
-                self._protection_lifecycle = {str(k): str(v) for k, v in raw_lifecycle.items()}
+                self._protection_lifecycle = {
+                    str(k): str(v)
+                    for k, v in raw_lifecycle.items()
+                    if str(k).endswith(f"|{today_date_str}")
+                }
             raw_last_block = checkpoint.get("last_entry_block", {})
             if isinstance(raw_last_block, dict):
                 self._last_entry_block = {
@@ -5237,6 +5686,13 @@ class LiveSession:
             self._entry_stop_prices.clear()
             self._entry_intents.clear()
             self._slm_done.clear()
+            self._slm_pending_symbols.clear()
+            self._meta_candidates.clear()
+            self._first_touch.clear()
+            self._ambiguous_entries.clear()
+            self._invalidation_cancelled.clear()
+            self._protection_plans.clear()
+            self._protection_lifecycle.clear()
             self._last_entry_block.clear()
             self._stop_protection.clear()
             self._sl_seq = 0
@@ -5244,6 +5700,9 @@ class LiveSession:
             self._eod_done = set()
             self._eod_attempts = {}
             self._eod_exit_order = {}
+            self._eod_cancelling_sl.clear()
+            self._reset_engine_for_new_day()
+        self._active_trading_date = today_date_str
         self._unresolved_prior_day.clear()
         self._incomplete_confirmations.clear()
         self._pending_strategy_attributions.clear()
@@ -5297,6 +5756,7 @@ class LiveSession:
                         session_date=eng_ord.session_date or cp_date or today_date_str,
                     )
             restored = self._engine.snapshot()["orders"]
+            self._sl_seq = max(self._sl_seq, self._max_sl_seq_for_day(today_date_str))
             unknowns = sum(1 for o in restored if o["state"] == OrderState.UNKNOWN.value)
             self._journal.record(
                 "IDEMPOTENCY_RESTORED",
@@ -6646,7 +7106,20 @@ class LiveSession:
             with suppress(Exception):
                 self._sl_tracker.close_position(entry_intent)
         self._sl_attention.discard(symbol)
-        self._journal.record("SL_CLEARED", symbol=symbol, reason="manual broker exit reconciled")
+        clear_reason = "manual broker exit reconciled"
+        today = self._active_trading_date or ist_session_date()
+        for eng_ord in self._engine._orders.values():
+            if not _symbols_equivalent(eng_ord.symbol, symbol):
+                continue
+            if (eng_ord.session_date or today) != today or float(eng_ord.filled_qty or 0.0) <= 0.0:
+                continue
+            if eng_ord.intent_id.startswith("sl:"):
+                clear_reason = "protective stop filled (reconciled)"
+                break
+            if eng_ord.intent_id.startswith(("eod_exit_time:", "fno_exit_time:")):
+                clear_reason = "EOD exit filled (reconciled)"
+                break
+        self._journal.record("SL_CLEARED", symbol=symbol, reason=clear_reason)
 
     def update_broker(self, broker: BrokerAdapter) -> None:
         """Update the underlying broker adapter (e.g. after venue re-authentication)."""
@@ -7251,45 +7724,157 @@ class LiveSession:
                 tracked_sl = self._engine.get(existing_cid) if existing_cid else None
                 if tracked_sl is not None and tracked_sl.state in TERMINAL_STATES:
                     continue
-                if (
-                    tracked_sl is not None
-                    and existing is not None
-                    and existing.get("state")
-                    in ("SENT", "ACKNOWLEDGED", "WORKING", "UNKNOWN", "RESIZE_NEEDED")
+                if existing is not None and existing.get("state") in (
+                    "UNKNOWN",
+                    "CANCEL_UNCONFIRMED",
+                    "CANCELLED_FOR_EOD",
                 ):
                     continue
-                working_row = self._broker_working_sl(
-                    position.symbol, position.quantity, scoped_orders_raw, existing
+                required_qty = abs(position.quantity)
+                expected_stop_raw = (existing or {}).get("stop_price")
+                if expected_stop_raw is None:
+                    expected_stop_raw = self._resolve_stop_level(position.symbol)
+                expected_stop = (
+                    float(expected_stop_raw)
+                    if expected_stop_raw is not None and float(expected_stop_raw) > 0.0
+                    else None
                 )
-                if working_row is not None:
+                working_row, covered_qty, sl_reason = self._broker_working_sl_check(
+                    position.symbol,
+                    position.quantity,
+                    scoped_orders_raw,
+                    existing,
+                    expected_stop=expected_stop,
+                )
+                eid = self._entry_intents.get(position.symbol, "")
+                if working_row is not None and abs(covered_qty - required_qty) <= 1e-6:
                     if existing is None:
                         default_stop = self._resolve_stop_level(position.symbol)
                         self._stop_protection[position.symbol] = {
                             "stop_price": working_row.get(
                                 "trigger_price",
-                                working_row.get("stop_price", default_stop),
+                                working_row.get("stopPrice", default_stop),
                             ),
-                            "quantity": abs(position.quantity),
+                            "quantity": covered_qty,
                             "state": "WORKING",
                             "client_order_id": working_row.get("client_order_id"),
                             "broker_order_id": working_row.get("broker_order_id"),
                         }
                     else:
                         existing["state"] = "WORKING"
+                        existing["quantity"] = covered_qty
                         if working_row.get("broker_order_id"):
                             existing["broker_order_id"] = working_row["broker_order_id"]
                         if working_row.get("client_order_id"):
                             existing["client_order_id"] = working_row["client_order_id"]
+                    if eid:
+                        with suppress(Exception):
+                            self._sl_tracker.confirm_sl(
+                                eid,
+                                str(
+                                    working_row.get("broker_order_id")
+                                    or working_row.get("client_order_id")
+                                    or existing_cid
+                                ),
+                            )
                     self._sl_attention.discard(position.symbol)
+                elif working_row is not None and covered_qty > required_qty + 1e-6:
+                    if existing is None:
+                        self._stop_protection[position.symbol] = {
+                            "stop_price": working_row.get(
+                                "trigger_price", working_row.get("stopPrice", expected_stop)
+                            ),
+                            "quantity": covered_qty,
+                            "state": "OVER_PROTECTED",
+                            "client_order_id": working_row.get("client_order_id"),
+                            "broker_order_id": working_row.get("broker_order_id"),
+                        }
+                    else:
+                        existing["state"] = "OVER_PROTECTED"
+                        existing["quantity"] = covered_qty
+                    self._sl_attention.add(position.symbol)
+                    if eid:
+                        with suppress(Exception):
+                            self._sl_tracker.mark_sl_attention(
+                                eid,
+                                reason=(
+                                    f"overlapping protective orders cover {covered_qty:g} "
+                                    f"> position {required_qty:g}"
+                                ),
+                            )
+                    self._journal.record(
+                        "UNPROTECTED_LIVE_POSITION",
+                        symbol=position.symbol,
+                        quantity=required_qty,
+                        covered_qty=covered_qty,
+                        reason=(
+                            f"overlapping protective orders cover {covered_qty:g} "
+                            f"> position {required_qty:g}"
+                        ),
+                    )
+                elif working_row is not None and covered_qty > 0.0:
+                    gap_qty = max(0.0, required_qty - covered_qty)
+                    if existing is None:
+                        self._stop_protection[position.symbol] = {
+                            "stop_price": working_row.get(
+                                "trigger_price", working_row.get("stopPrice", expected_stop)
+                            ),
+                            "quantity": covered_qty,
+                            "state": "PARTIALLY_PROTECTED",
+                            "client_order_id": working_row.get("client_order_id"),
+                            "broker_order_id": working_row.get("broker_order_id"),
+                        }
+                    else:
+                        existing["state"] = "PARTIALLY_PROTECTED"
+                        existing["quantity"] = covered_qty
+                        if working_row.get("broker_order_id"):
+                            existing["broker_order_id"] = working_row["broker_order_id"]
+                        if working_row.get("client_order_id"):
+                            existing["client_order_id"] = working_row["client_order_id"]
+                    self._sl_attention.add(position.symbol)
+                    self._set_protection_state(position.symbol, ProtectionState.PARTIALLY_PROTECTED)
+                    if eid:
+                        with suppress(Exception):
+                            self._sl_tracker.mark_protection_failed(
+                                eid,
+                                reason=(
+                                    f"partial protection only: {covered_qty:g}/{required_qty:g} "
+                                    f"shares covered ({gap_qty:g} unprotected)"
+                                ),
+                            )
+                    self._journal.record(
+                        "UNPROTECTED_LIVE_POSITION",
+                        symbol=position.symbol,
+                        quantity=gap_qty,
+                        covered_qty=covered_qty,
+                        required_qty=required_qty,
+                        reason=(
+                            f"partial protection only: {covered_qty:g}/{required_qty:g} "
+                            f"shares covered"
+                        ),
+                    )
                 elif existing is not None and existing.get("state") in (
                     "PENDING",
                     "SENT",
                     "ACKNOWLEDGED",
                     "WORKING",
                     "SAFE",
+                    "PARTIALLY_PROTECTED",
+                    "OVER_PROTECTED",
                 ):
                     existing["state"] = "FAILED"
+                    existing["quantity"] = 0.0
                     existing["broker_order_id"] = None
+                    self._sl_attention.add(position.symbol)
+                    if eid:
+                        with suppress(Exception):
+                            self._sl_tracker.mark_protection_failed(eid, reason=sl_reason)
+                    self._journal.record(
+                        "UNPROTECTED_LIVE_POSITION",
+                        symbol=position.symbol,
+                        quantity=required_qty,
+                        reason=sl_reason,
+                    )
             if any_mutated:
                 self._persist_checkpoint_now()
             return self._reconciliation

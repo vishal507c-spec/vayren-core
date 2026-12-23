@@ -591,6 +591,25 @@ def _build_adapter(transport: _ReplayFyersTransport) -> FyersSessionAdapter:
     return adapter
 
 
+def _to_warmup(symbol: str) -> tuple[Any, ...]:
+    """Previous-day close bar delivered via historical warmup (not live feed)."""
+    from market import Bar
+
+    ts, o, h, low, c, v = _NOV26_BARS_BY_SYMBOL[symbol][0]
+    return (
+        Bar(
+            symbol=symbol,
+            timestamp=ts,
+            open=o,
+            high=h,
+            low=low,
+            close=c,
+            volume=v,
+            bar_size="30m",
+        ),
+    )
+
+
 def _to_events(symbol: str) -> list[CandleEvent]:
     return [
         CandleEvent(
@@ -606,7 +625,7 @@ def _to_events(symbol: str) -> list[CandleEvent]:
             timeframe="30m",
             is_closed=True,
         )
-        for idx, (ts, o, h, low, c, v) in enumerate(_NOV26_BARS_BY_SYMBOL[symbol])
+        for idx, (ts, o, h, low, c, v) in enumerate(_NOV26_BARS_BY_SYMBOL[symbol][1:])
     ]
 
 
@@ -636,7 +655,7 @@ def _make_session(
         request_id=f"replay-{symbol}",
     )
     session.register_strategy("obr-c1c4", "1", _obr_live, StrategyParameters({}))
-    report = session.start((symbol,), "30m")
+    report = session.start((symbol,), "30m", {"obr-c1c4": _to_warmup(symbol)})
     assert report.ready, f"Failed to start {symbol}: {report.reasons}"
     session.arm("replay operator confirmation")
     return session
@@ -654,6 +673,7 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
         "execution.runtime.session.resolve_broker",
         lambda *_a, **_kw: (adapter, ExecutionMode.LIVE, ()),
     )
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-11-26")
     monkeypatch.setattr(
         "broker.providers.fyers.live_market_data.is_nse_market_open",
         lambda *_a, **_kw: True,
@@ -670,7 +690,7 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
     }
     bars = {sym: _to_events(sym) for sym in _SYMBOLS}
 
-    # Replay chronologically: prior close + 09:15..14:45 IST bars (bars 0..12)
+    # Replay chronologically: 09:15..14:45 IST bars (prior close loaded via warmup)
     entry_fills_done: set[str] = set()
     sl_acked: set[str] = set()
     entry_fill_prices = {
@@ -684,7 +704,7 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
         "NSE:VIKRAN-EQ": "NSE:VIKRAN",
         "NSE:ZEEL-EQ": "NSE:ZEEL",
     }
-    for bar_idx in range(13):
+    for bar_idx in range(12):
         now = time.time()
         for sym in _SYMBOLS:
             feeds[sym].feed(bars[sym][bar_idx])
@@ -821,7 +841,7 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
     # 6. 15:15 IST candle triggers OBR time-exit for all 4 open shorts -> flatten & cancel SL
     now = time.time()
     for sym in _SYMBOLS:
-        feeds[sym].feed(bars[sym][13])
+        feeds[sym].feed(bars[sym][12])
         sessions[sym].step(now)
     exit_reqs = {
         r["symbol"]: r
@@ -851,7 +871,7 @@ def test_nov26_all_22_symbols_full_day_replay_and_sl_protection(monkeypatch: Any
                 str(row["id"]),
                 status=2,
                 fill_qty=int(row["qty"]),
-                fill_price=float(bars[csym][13].close),
+                fill_price=float(bars[csym][12].close),
             )
             sessions[csym].step(time.time())
     # Bounded settle: deferred SL clears retry on following steps (real
@@ -910,6 +930,7 @@ def test_nov26_midday_restart_requires_consent_and_adopts_open_ifci_sl(
         "execution.runtime.session.resolve_broker",
         lambda *_a, **_kw: (adapter, ExecutionMode.LIVE, ()),
     )
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-11-26")
     monkeypatch.setattr(
         "broker.providers.fyers.live_market_data.is_nse_market_open",
         lambda *_a, **_kw: True,
@@ -917,7 +938,7 @@ def test_nov26_midday_restart_requires_consent_and_adopts_open_ifci_sl(
 
     feed1 = _FeedQueue()
     s1 = _make_session("NSE:IFCI", feed1, shared=())
-    for b in _to_events("NSE:IFCI")[:6]:  # morning bars up to 11:45
+    for b in _to_events("NSE:IFCI")[:5]:  # morning bars up to 11:45
         feed1.feed(b)
         s1.step(time.time())
     transport.emit_order_update(

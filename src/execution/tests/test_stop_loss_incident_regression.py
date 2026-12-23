@@ -292,10 +292,15 @@ def _build_session(
     logic: Any,
     *,
     shared_symbols: tuple[str, ...] = (),
+    warmup: tuple[Any, ...] = (),
 ) -> LiveSession:
     monkeypatch.setattr(
         "execution.runtime.session.resolve_broker",
         lambda *_a, **_kw: (broker, ExecutionMode.LIVE, ()),
+    )
+    monkeypatch.setattr(
+        "execution.runtime.session.ist_session_date",
+        lambda: "2026-11-26",
     )
     monkeypatch.setattr(
         "broker.providers.fyers.live_market_data.is_nse_market_open",
@@ -325,20 +330,37 @@ def _build_session(
         logic_factory=_factory,
         params=StrategyParameters({}),
     )
-    report = session.start((symbol,), "30m")
+    report = session.start((symbol,), "30m", {"obr-c1c4": warmup} if warmup else None)
     assert report.ready, f"session failed start readiness: {report.reasons}"
     session.arm(reason="test operator confirm")
     return session
 
 
+def _nov26_ifci_warmup() -> tuple[Any, ...]:
+    """Previous-day close bar delivered via historical warmup (not live feed)."""
+    from market import Bar
+
+    return (
+        Bar(
+            symbol="NSE:IFCI",
+            timestamp="2026-11-25 15:15:00",
+            open=57.50,
+            high=57.60,
+            low=57.40,
+            close=57.47,
+            volume=100_000,
+            bar_size="30m",
+        ),
+    )
+
+
 def _nov26_ifci_candles() -> tuple[CandleEvent, ...]:
-    """Recorded NSE:IFCI 30m candles for 25 Nov close + 26 Nov 09:15..10:45 IST."""
+    """Recorded NSE:IFCI 30m candles for 26 Nov 09:15..10:45 IST."""
     raw = (
-        (1, "2026-11-25T15:15:00+05:30", 57.50, 57.60, 57.40, 57.47),
-        (2, "2026-11-26T09:15:00+05:30", 58.05, 58.84, 57.65, 58.39),
-        (3, "2026-11-26T09:45:00+05:30", 58.34, 58.50, 58.18, 58.20),
-        (4, "2026-11-26T10:15:00+05:30", 58.20, 58.40, 58.05, 58.14),
-        (5, "2026-11-26T10:45:00+05:30", 58.14, 58.20, 57.80, 57.87),
+        (1, "2026-11-26T09:15:00+05:30", 58.05, 58.84, 57.65, 58.39),
+        (2, "2026-11-26T09:45:00+05:30", 58.34, 58.50, 58.18, 58.20),
+        (3, "2026-11-26T10:15:00+05:30", 58.20, 58.40, 58.05, 58.14),
+        (4, "2026-11-26T10:45:00+05:30", 58.14, 58.20, 57.80, 57.87),
     )
     return tuple(
         CandleEvent(
@@ -367,7 +389,7 @@ def _nov26_ifci_fill_candle() -> CandleEvent:
     return CandleEvent(
         symbol="NSE:IFCI",
         timestamp="2026-11-26T11:15:00+05:30",
-        seq=6,
+        seq=5,
         source="test-fyers",
         open=57.90,
         high=58.00,
@@ -418,6 +440,7 @@ def test_nov26_ifci_incident_reproduction_places_and_protects_sl_end_to_end(
         "NSE:IFCI",
         ObrC1C4Strategy(),
         shared_symbols=("NSE:IFCI", "NSE:VIKRAN"),
+        warmup=_nov26_ifci_warmup(),
     )
 
     for candle in (*_nov26_ifci_candles(), _nov26_ifci_fill_candle()):
@@ -468,19 +491,25 @@ def test_nov26_ifci_incident_reproduction_places_and_protects_sl_end_to_end(
     assert sl_req["productType"] == "INTRADAY"
 
     prot = session._stop_protection["NSE:IFCI"]
-    assert prot["state"] in ("SENT", "ACKNOWLEDGED", "WORKING")
+    assert prot["state"] == "SENT"
     assert session._sl_attention == set()
-    assert session.sl_tracker.summary_status() == "CLEAN"
     entry_intent = session._entry_intents["NSE:IFCI"]
     sl_rec = next(
         (r for r in session.sl_tracker.all_records() if r.intent_id == entry_intent),
         None,
     )
-    assert sl_rec is not None and sl_rec.status == SlProtectionStatus.PROTECTED
+    # Phase 7: SL_SENT alone must NEVER falsely claim PROTECTED before broker confirmation.
+    assert sl_rec is not None and sl_rec.status == SlProtectionStatus.PENDING
 
-    # Reconcile against real FYERS netQty=-1 (no "quantity" key): must match cleanly!
+    # Reconcile against real FYERS netQty=-1 + working SL row -> promotes to PROTECTED!
     recon = session.reconcile_now()
     assert not recon.blocks_live
+    assert session.sl_tracker.summary_status() == "CLEAN"
+    sl_rec = next(
+        (r for r in session.sl_tracker.all_records() if r.intent_id == entry_intent),
+        None,
+    )
+    assert sl_rec is not None and sl_rec.status == SlProtectionStatus.PROTECTED
 
     # Sibling session sharing same FYERS account must NOT get blocked by NSE:IFCI position
     sibling_feed = _CandleFeed()
@@ -509,7 +538,9 @@ def test_nov26_ifci_eod_sweep_cancels_working_sl_and_exits(monkeypatch: Any) -> 
     transport = _FakeFyersTransport(available_funds=171.60)
     adapter = _build_fyers_adapter(transport)
     feed = _CandleFeed()
-    session = _build_session(monkeypatch, adapter, feed, "NSE:IFCI", ObrC1C4Strategy())
+    session = _build_session(
+        monkeypatch, adapter, feed, "NSE:IFCI", ObrC1C4Strategy(), warmup=_nov26_ifci_warmup()
+    )
 
     for candle in (*_nov26_ifci_candles(), _nov26_ifci_fill_candle()):
         feed.feed(candle)
@@ -543,7 +574,7 @@ def test_partial_fills_resize_sl_and_prevent_duplicate_protection(monkeypatch: A
         _OneShotSignalLogic(SignalKind.SELL, 57.80, 58.40),
     )
 
-    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[-1].__dict__, "seq": 1}))
+    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[0].__dict__, "seq": 1}))
     session.step(time.time())
     assert transport.placed_payloads[0]["qty"] == 10
 
@@ -609,7 +640,7 @@ def test_sl_rejection_and_missing_stop_escalate_as_unprotected_live_position(
         _OneShotSignalLogic(SignalKind.SELL, 57.80, 58.40),
     )
     transport.sl_place_reject = True
-    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[-1].__dict__, "seq": 1}))
+    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[0].__dict__, "seq": 1}))
     session.step(time.time())
 
     entry_id = str(transport.order_book[0]["id"])
@@ -634,7 +665,7 @@ def test_sl_rejection_and_missing_stop_escalate_as_unprotected_live_position(
         "NSE:IFCI",
         _OneShotSignalLogic(SignalKind.SELL, 57.80, 58.40),
     )
-    feed_b.feed(CandleEvent(**{**_nov26_ifci_candles()[-1].__dict__, "seq": 1}))
+    feed_b.feed(CandleEvent(**{**_nov26_ifci_candles()[0].__dict__, "seq": 1}))
     session_b.step(time.time())
     session_b._stop_levels.clear()
     session_b._entry_stop_prices.clear()
@@ -659,7 +690,7 @@ def test_sl_rejection_and_missing_stop_escalate_as_unprotected_live_position(
         "NSE:IFCI",
         _OneShotSignalLogic(SignalKind.SELL, 57.80, 58.40),
     )
-    feed_c.feed(CandleEvent(**{**_nov26_ifci_candles()[-1].__dict__, "seq": 1}))
+    feed_c.feed(CandleEvent(**{**_nov26_ifci_candles()[0].__dict__, "seq": 1}))
     session_c.step(time.time())
     entry_c = str(transport_c.order_book[0]["id"])
     transport_c.emit_fill(entry_c, fill_qty=1, fill_price=57.89, total_qty=1, filled_qty=1)
@@ -686,7 +717,7 @@ def test_sl_submit_timeout_marks_unknown_blocks_duplicate_and_recovers_on_reconc
         "NSE:IFCI",
         _OneShotSignalLogic(SignalKind.SELL, 57.80, 58.40),
     )
-    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[-1].__dict__, "seq": 1}))
+    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[0].__dict__, "seq": 1}))
     session.step(time.time())
 
     transport.sl_place_error = TimeoutError("broker timeout placing SL")
@@ -738,7 +769,9 @@ def test_midday_restart_recovery_preserves_open_sl_or_rearms_missing_sl(
     transport = _FakeFyersTransport(available_funds=171.60)
     adapter1 = _build_fyers_adapter(transport)
     feed1 = _CandleFeed()
-    s1 = _build_session(monkeypatch, adapter1, feed1, "NSE:IFCI", ObrC1C4Strategy())
+    s1 = _build_session(
+        monkeypatch, adapter1, feed1, "NSE:IFCI", ObrC1C4Strategy(), warmup=_nov26_ifci_warmup()
+    )
     for candle in (*_nov26_ifci_candles(), _nov26_ifci_fill_candle()):
         feed1.feed(candle)
         s1.step(time.time())
@@ -831,7 +864,7 @@ def test_live_trading_service_activity_and_snapshot_surface_unprotected_position
         _OneShotSignalLogic(SignalKind.SELL, 57.80, 58.40),
     )
     transport.sl_place_reject = True
-    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[-1].__dict__, "seq": 1}))
+    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[0].__dict__, "seq": 1}))
     session.step(time.time())
     entry_id = str(transport.order_book[0]["id"])
     transport.emit_fill(entry_id, fill_qty=1, fill_price=57.89, total_qty=1, filled_qty=1)
@@ -887,7 +920,7 @@ def test_ws_sl_ack_clears_attention_and_ws_reject_escalates_immediately(
         "NSE:IFCI",
         _OneShotSignalLogic(SignalKind.SELL, 57.80, 58.40),
     )
-    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[-1].__dict__, "seq": 1}))
+    feed.feed(CandleEvent(**{**_nov26_ifci_candles()[0].__dict__, "seq": 1}))
     session.step(time.time())
     entry_id = str(transport.order_book[0]["id"])
     transport.emit_fill(entry_id, fill_qty=1, fill_price=57.89, total_qty=1, filled_qty=1)

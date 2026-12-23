@@ -100,3 +100,4 @@ class Fill:
     commission: float
     timestamp: str
     partial: bool = False
+    fill_id: str = ""

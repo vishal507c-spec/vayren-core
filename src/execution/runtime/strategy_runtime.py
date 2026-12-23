@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from execution.events import CandleEvent
-from execution.market_data.health_policy import DEFAULT_SESSION_START, is_pre_session_candle
+from execution.market_data.health_policy import (
+    DEFAULT_SESSION_START,
+    is_pre_session_candle,
+    venue_datetime,
+)
 from execution.market_data.native_normalizer import watermark
 from execution.models.contract import StrategyRuntimeContract
 from execution.models.intent import StrategySignal
@@ -100,7 +104,15 @@ class LiveStrategyDriver:
     def context(self) -> StrategyContext:
         return self._ctx
 
-    def warmup(self, bars: tuple[Bar, ...]) -> int:
+    def _effective_session_start(self, timestamp: object, active_date: str = "") -> str:
+        """Use regular 09:15 floor for prior-day history during late special sessions."""
+        if active_date and self._ctx.session_start > DEFAULT_SESSION_START:
+            parsed = venue_datetime(timestamp)
+            if parsed is not None and parsed.date().isoformat() != active_date:
+                return DEFAULT_SESSION_START
+        return self._ctx.session_start
+
+    def warmup(self, bars: tuple[Bar, ...], *, active_date: str = "") -> int:
         """Feed history through the logic, discarding signals. Returns fed count.
 
         Deduplicates against existing bars and enforces strict chronological order.
@@ -110,7 +122,9 @@ class LiveStrategyDriver:
         last_ts = self._ctx.bars[-1].timestamp if self._ctx.bars else None
 
         for bar in bars:
-            if is_pre_session_candle(bar.timestamp, self._ctx.session_start):
+            if is_pre_session_candle(
+                bar.timestamp, self._effective_session_start(bar.timestamp, active_date)
+            ):
                 continue
             norm = normalize_stamp(bar.timestamp)
             if norm in seen_stamps:
@@ -183,7 +197,7 @@ class LiveStrategyDriver:
         """Persistable warmup window for restart recovery (re-warm, no pickling)."""
         return tuple(self._ctx.bars)
 
-    def restore_window(self, bars: tuple[Bar, ...]) -> int:
+    def restore_window(self, bars: tuple[Bar, ...], *, active_date: str = "") -> int:
         """Recovery path: re-feed persisted bars through warmup.
 
         Cleans, sorts chronologically, and deduplicates bars before restoring.
@@ -194,11 +208,13 @@ class LiveStrategyDriver:
         seen: set[str] = set()
         clean_bars: list[Bar] = []
         for b in sorted_bars:
-            if is_pre_session_candle(b.timestamp, self._ctx.session_start):
+            if is_pre_session_candle(
+                b.timestamp, self._effective_session_start(b.timestamp, active_date)
+            ):
                 continue
             norm = normalize_stamp(b.timestamp)
             if norm in seen:
                 continue
             seen.add(norm)
             clean_bars.append(b)
-        return self.warmup(tuple(clean_bars))
+        return self.warmup(tuple(clean_bars), active_date=active_date)

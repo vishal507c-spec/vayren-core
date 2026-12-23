@@ -28,7 +28,13 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from execution.events import CandleEvent, MarketEvent
-from execution.market_data.health_policy import DEFAULT_SESSION_START, is_pre_session_candle
+from execution.market_data.health_policy import (
+    DEFAULT_SESSION_END,
+    DEFAULT_SESSION_START,
+    active_session_window,
+    is_post_session_candle,
+    is_pre_session_candle,
+)
 from execution.market_data.native_normalizer import (
     candle_stale_after,
     gap_reason,
@@ -115,18 +121,22 @@ class BrokerFeedProvider(MarketDataProvider):
         timeframe: str = "15m",
         session_anchor: str = "09:15",
         session_start: str = DEFAULT_SESSION_START,
+        session_end: str = DEFAULT_SESSION_END,
         clock: Callable[[], float] | None = None,
         stale_after_s: float | None = None,
         history_face: Any | None = None,
         holidays: Collection[str] = (),
         special_sessions: dict[str, Any] | None = None,
         excluded_dates: Collection[date | str] = (date(2026, 12, 5),),
+        session_date_fn: Callable[[], str] | None = None,
     ) -> None:
         self._face = face
         self._timeframe = timeframe
         self._anchor_s = session_anchor_seconds(session_anchor)
         self._session_start = session_start
+        self._session_end = session_end
         self._clock = clock or time.time
+        self._session_date_fn = session_date_fn
         self._holidays = tuple(holidays)
         self._special_sessions = special_sessions
         self._excluded_dates = tuple(excluded_dates)
@@ -445,11 +455,30 @@ class BrokerFeedProvider(MarketDataProvider):
         stamp = _normalize_venue_stamp(quote.get("timestamp"))
         if stamp is None or len(stamp) < 19:
             return None
-        if stamp[:10] in self._excluded_iso:
+        stamp_iso = stamp[:10]
+        if stamp_iso in self._excluded_iso:
             return None
-        # Pre-open ticks must never form a candle: a 08:45 bucket shifts C1,
-        # reference and C4 by one bar and silently disables MetaLabel.
-        if is_pre_session_candle(stamp, self._session_start):
+        try:
+            stamp_day = date.fromisoformat(stamp_iso)
+        except ValueError:
+            return None
+        if self._session_date_fn is not None:
+            expected_iso = str(self._session_date_fn() or "")[:10]
+            if expected_iso and stamp_iso != expected_iso:
+                return None
+        window = active_session_window(
+            stamp_day,
+            session_start=self._session_start,
+            session_end=self._session_end,
+            holidays=self._holidays,
+            special_sessions=self._special_sessions,
+        )
+        if window is None:
+            return None
+        start_hm, end_hm = window
+        # Pre-open and post-close ticks must never form a candle: a 08:45
+        # bucket shifts C1/C4, and a 15:45 bucket flushes into the next day.
+        if is_pre_session_candle(stamp, start_hm) or is_post_session_candle(stamp, end_hm):
             return None
         try:
             price = float(quote.get("price", 0.0) or 0.0)
@@ -493,12 +522,15 @@ class BrokerFeedProvider(MarketDataProvider):
 
         fresh = held is None or held[0] != bucket
         emitted: CandleEvent | None = None
-        if (
-            held is not None
-            and fresh
-            and (symbol not in self._emitted or held[0] > self._emitted[symbol])
-        ):
-            emitted = self._close_bucket(symbol, held)
+        if held is not None and fresh:
+            if held[0][:10] != bucket[:10]:
+                # Day boundary: never flush a prior trading day's partial bucket
+                # as an executable live candle on the next day's opening tick.
+                self._buckets.pop(symbol, None)
+                self._last_dayvol.pop(symbol, None)
+                held = None
+            elif symbol not in self._emitted or held[0] > self._emitted[symbol]:
+                emitted = self._close_bucket(symbol, held)
         previous = held[1] if held is not None and not fresh else None
         self._buckets[symbol] = (
             bucket,
