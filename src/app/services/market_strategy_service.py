@@ -14,10 +14,17 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+from app.services.market_strategy_cache import BacktestCacheKey, PersistentBacktestCache
+from app.services.market_strategy_scheduler import (
+    P2_NEIGHBOR,
+    BacktestScheduler,
+    select_preload_neighbors,
+)
 from market import Bar
 from strategy.manifest import StrategyManifest
 from strategy.market_runtime import (
@@ -32,6 +39,7 @@ from strategy.market_runtime import (
     MarketPlotRunRecord,
     MarketStrategyRunResult,
     MarketStrategyRuntime,
+    _hash_bars_raw,
 )
 from strategy.models.parameters import ParameterSpec, StrategyParameters
 from strategy.models.plot_event import PlotEvent
@@ -155,6 +163,7 @@ class _OverlayCache:
     payload: dict[str, Any]
     eval_key: tuple[str, ...] = ()
     eval_events: tuple[PlotEvent, ...] = ()
+    eval_bars_ref: tuple[Bar, ...] = ()
 
 
 def parse_indicator_command(raw: str) -> ParsedIndicatorCommand:
@@ -277,11 +286,28 @@ def _reindex_events_for_chart(
     for ev in events:
         kind = ev.event_kind.upper()
         if kind in ("MARKER", "TEXT", "SIGNAL"):
-            mapped = _map_idx(ev.bar_index, ev.timestamp)
-            if mapped is None or mapped < 0 or mapped >= chart_len:
-                continue
-            new_start = _map_idx(ev.start_bar) if ev.start_bar is not None else None
-            new_end = _map_idx(ev.end_bar) if ev.end_bar is not None else None
+            if offset is not None:
+                raw_idx = ev.bar_index
+                if raw_idx is None:
+                    continue
+                mapped = raw_idx - offset
+                if mapped < 0 or mapped >= chart_len:
+                    continue
+                if (
+                    offset == 0
+                    and (ev.start_bar is None or 0 <= ev.start_bar < chart_len)
+                    and (ev.end_bar is None or 0 <= ev.end_bar < chart_len)
+                ):
+                    out.append(ev)
+                    continue
+                new_start = (ev.start_bar - offset) if ev.start_bar is not None else None
+                new_end = (ev.end_bar - offset) if ev.end_bar is not None else None
+            else:
+                mapped = _map_idx(ev.bar_index, ev.timestamp)
+                if mapped is None or mapped < 0 or mapped >= chart_len:
+                    continue
+                new_start = _map_idx(ev.start_bar) if ev.start_bar is not None else None
+                new_end = _map_idx(ev.end_bar) if ev.end_bar is not None else None
             if new_start is not None and (new_start < 0 or new_start >= chart_len):
                 new_start = mapped
             if new_end is not None and (new_end < 0 or new_end >= chart_len):
@@ -289,6 +315,26 @@ def _reindex_events_for_chart(
             out.append(replace(ev, bar_index=mapped, start_bar=new_start, end_bar=new_end))
         elif kind == "RAY":
             raw_start = ev.start_bar if ev.start_bar is not None else ev.bar_index
+            if offset is not None:
+                if raw_start is None:
+                    continue
+                s_mapped = raw_start - offset
+                if s_mapped >= chart_len:
+                    continue
+                e_mapped = (ev.end_bar - offset) if ev.end_bar is not None else None
+                if e_mapped is not None and e_mapped < 0:
+                    continue
+                if s_mapped < 0:
+                    ext = int(ev.extend_bars) if ev.extend_bars is not None else 0
+                    # Skip rays whose visual segment ended before the chart window even begins.
+                    if ext > 0 and s_mapped + ext - 1 < 0:
+                        continue
+                    s_mapped = 0
+                if offset == 0 and raw_start == s_mapped and ev.bar_index == s_mapped:
+                    out.append(ev)
+                    continue
+                out.append(replace(ev, bar_index=s_mapped, start_bar=s_mapped, end_bar=e_mapped))
+                continue
             s_mapped = _map_idx(raw_start, ev.timestamp)
             e_mapped = _map_idx(ev.end_bar) if ev.end_bar is not None else None
             if s_mapped is None:
@@ -355,6 +401,28 @@ def _plot_signature(payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+_OVERLAY_LRU_LIMIT = 16
+
+
+def _eval_bars_digest(bars: Sequence[Bar]) -> str:
+    """Exact cryptographic content digest over ALL bars (catches any mid-history edit)."""
+    return _hash_bars_raw(bars)
+
+
+def _strategy_source_hash(strategy_ids: Sequence[str], reg: StrategyRegistry) -> str:
+    """Deterministic implementation hash so code edits invalidate L2 cache."""
+    h = hashlib.sha256()
+    for sid in strategy_ids:
+        try:
+            defn = reg.get(sid)
+            src = str(getattr(defn, "source", "") or "")
+            ver = str(getattr(defn, "version", "") or "")
+            h.update(f"{sid}|{ver}|{hashlib.sha256(src.encode('utf-8')).hexdigest()};".encode())
+        except Exception:  # noqa: BLE001 - best-effort hash
+            h.update(f"{sid}|unknown;".encode())
+    return h.hexdigest()[:16]
+
+
 class MarketStrategyService:
     """Central stateful coordinator for MARKET chart strategy plots."""
 
@@ -368,6 +436,9 @@ class MarketStrategyService:
         runtime: MarketStrategyRuntime | None = None,
         bus: PlotEventBus | None = None,
         compiler: PlotCompiler | None = None,
+        persistent_cache: PersistentBacktestCache | None = None,
+        scheduler: BacktestScheduler | None = None,
+        memory_probe: Any | None = None,
     ) -> None:
         self._injected_registry = registry
         self._strategy_dir = strategy_dir
@@ -395,6 +466,19 @@ class MarketStrategyService:
         self._last_restore_error: str = ""
         self._plot_revision: int = 0
         self._overlay_cache: _OverlayCache | None = None
+        self._overlay_lru: OrderedDict[tuple[str, ...], _OverlayCache] = OrderedDict()
+        self._eval_digest_by_ref: OrderedDict[int, tuple[tuple[Bar, ...], str]] = OrderedDict()
+        self._persistent_cache = persistent_cache
+        self._scheduler = scheduler
+        self._memory_probe = memory_probe
+        self._low_memory_mode = False
+        self._memory_evictions = 0
+        self._preload_scheduled = 0
+        self._preload_skipped_pressure = 0
+        self._last_free_ram_ratio: float | None = None
+        self._l1_hits = 0
+        self._l1_misses = 0
+        self._l2_hits = 0
         self._lock = threading.RLock()
 
     def _get_registry(self, strategy_dir: str | None = None) -> StrategyRegistry:
@@ -431,11 +515,202 @@ class MarketStrategyService:
             self._last_restore_error = ""
             self._plot_revision = 0
             self._overlay_cache = None
+            self._overlay_lru.clear()
+            self._eval_digest_by_ref.clear()
             self._bus.clear()
 
     def active_strategy_ids(self) -> tuple[str, ...]:
         """Currently attached executable strategy IDs in display order."""
         return tuple(sid for sid in self._active_ids if sid not in _BUILTIN_IDS)
+
+    def has_cached_overlay(self, symbol: str, timeframe: str, data_sig: str) -> bool:
+        """True when L1 cache already owns a valid overlay for this chart series."""
+        sym_u = str(symbol or "").strip().upper()
+        tf_l = str(timeframe or "").strip().lower()
+        with self._lock:
+            for entry in self._overlay_lru.values():
+                key = entry.key
+                if len(key) >= 5 and key[-5:-3] == (sym_u, tf_l) and key[-2] == data_sig:
+                    return True
+            if self._overlay_cache is not None:
+                key = self._overlay_cache.key
+                return len(key) >= 5 and key[-5:-3] == (sym_u, tf_l) and key[-2] == data_sig
+            return False
+
+    def bump_selection_generation(self) -> int:
+        """Advance P0 selection generation and cancel obsolete speculative preloads."""
+        if self._scheduler is None:
+            return 0
+        return self._scheduler.bump_generation()
+
+    def _sample_free_ram_ratio(self) -> float | None:
+        probe = self._memory_probe
+        if probe is None:
+            from app.services.memory_probe import available_memory_ratio
+
+            probe = available_memory_ratio
+        try:
+            ratio = probe()
+        except Exception:  # noqa: BLE001 - best-effort resource probe
+            return None
+        if ratio is None:
+            return None
+        return float(ratio)
+
+    def apply_memory_pressure(self, *, protect_symbol: str = "", keep: int = 4) -> bool:
+        """Adaptive RAM management with hysteresis (<12% enter, >=18% exit)."""
+        ratio = self._sample_free_ram_ratio()
+        with self._lock:
+            self._last_free_ram_ratio = ratio
+            if ratio is not None:
+                if not self._low_memory_mode and ratio < 0.12:
+                    self._low_memory_mode = True
+                elif self._low_memory_mode and ratio >= 0.18:
+                    self._low_memory_mode = False
+            low = self._low_memory_mode
+            if not low:
+                return False
+            # Protect current symbol and most recent entries; evict unused LRU overlays.
+            prot = str(protect_symbol or "").strip().upper()
+            target = max(1, int(keep))
+            if len(self._overlay_lru) <= target:
+                return True
+            removable = [
+                k
+                for k in list(self._overlay_lru.keys())
+                if not (prot and len(k) >= 5 and k[-5] == prot)
+            ]
+            for k in removable:
+                if len(self._overlay_lru) <= target:
+                    break
+                entry = self._overlay_lru.pop(k, None)
+                if entry is not None:
+                    self._memory_evictions += 1
+                    if self._overlay_cache is entry:
+                        self._overlay_cache = None
+            while len(self._eval_digest_by_ref) > target:
+                self._eval_digest_by_ref.popitem(last=False)
+            return True
+
+    def cache_stats(self) -> dict[str, Any]:
+        """Return bounded L1, L2, memory pressure, and scheduler observability counters."""
+        with self._lock:
+            stats: dict[str, Any] = {
+                "l1_hits": self._l1_hits,
+                "l1_misses": self._l1_misses,
+                "l1_entries": len(self._overlay_lru),
+                "l2_hits": self._l2_hits,
+                "low_memory_mode": self._low_memory_mode,
+                "memory_evictions": self._memory_evictions,
+                "free_ram_ratio": (
+                    round(self._last_free_ram_ratio, 4)
+                    if self._last_free_ram_ratio is not None
+                    else None
+                ),
+                "preload_scheduled": self._preload_scheduled,
+                "preload_skipped_pressure": self._preload_skipped_pressure,
+            }
+            l2 = self._persistent_cache
+            sched = self._scheduler
+        if l2 is not None:
+            stats["l2"] = l2.stats()
+        if sched is not None:
+            stats["scheduler"] = sched.stats()
+        return stats
+
+    def schedule_preload(
+        self,
+        *,
+        watchlist: Sequence[str],
+        selected_symbol: str,
+        timeframe: str,
+        load_bars_fn: Any,
+        strategy_dir: str | None = None,
+        chart_limit: int = 500,
+        radius: int = 2,
+    ) -> list[str]:
+        """Speculatively warm only the nearest 1-2 watchlist neighbors in the background."""
+        if self._scheduler is None or not self.active_strategy_ids():
+            return []
+        if self.apply_memory_pressure(protect_symbol=selected_symbol):
+            with self._lock:
+                self._preload_skipped_pressure += 1
+            return []
+        neighbors = select_preload_neighbors(watchlist, selected_symbol, radius=radius)
+        scheduled: list[str] = []
+        gen = self._scheduler.current_generation()
+        with self._lock:
+            snap_ids = list(self._active_ids)
+            snap_visible = dict(self._visible)
+            snap_params = {k: dict(v) for k, v in self._param_overrides.items()}
+            l2_cache = self._persistent_cache
+        for sym in neighbors:
+            key = f"preload:{sym}:{timeframe.lower()}:{','.join(snap_ids)}"
+
+            def _run(
+                is_cancelled: Any,
+                target_sym: str = sym,
+                active_ids_snap: list[str] = snap_ids,
+                visible_snap: dict[str, bool] = snap_visible,
+                params_snap: dict[str, dict[str, float]] = snap_params,
+            ) -> Any:
+                if is_cancelled():
+                    return None
+                all_bars = load_bars_fn(target_sym, timeframe)
+                if is_cancelled() or not all_bars:
+                    return None
+                chart = all_bars[-chart_limit:] if chart_limit > 0 else all_bars
+                # Isolated worker instance prevents P2 speculative work from holding
+                # self._lock or mutating self._bus/self._last_series_key during P0 clicks.
+                worker_svc = MarketStrategyService(
+                    registry=self._injected_registry,
+                    strategy_dir=strategy_dir or self._strategy_dir,
+                    persistent_cache=l2_cache,
+                )
+                worker_svc._active_ids = list(active_ids_snap)
+                worker_svc._visible = dict(visible_snap)
+                worker_svc._param_overrides = {k: dict(v) for k, v in params_snap.items()}
+                res = worker_svc.build_overlay(
+                    symbol=target_sym,
+                    timeframe=timeframe,
+                    bars=chart,
+                    backtest_bars=all_bars,
+                    strategy_dir=strategy_dir,
+                )
+                if is_cancelled():
+                    return None
+                with self._lock:
+                    if list(self._active_ids) == active_ids_snap:
+                        for ck, entry in worker_svc._overlay_lru.items():
+                            self._overlay_lru[ck] = entry
+                            self._overlay_lru.move_to_end(ck)
+                            while len(self._overlay_lru) > _OVERLAY_LRU_LIMIT:
+                                self._overlay_lru.popitem(last=False)
+                        for rk, rval in worker_svc._eval_digest_by_ref.items():
+                            self._eval_digest_by_ref[rk] = rval
+                            self._eval_digest_by_ref.move_to_end(rk)
+                            while len(self._eval_digest_by_ref) > _OVERLAY_LRU_LIMIT:
+                                self._eval_digest_by_ref.popitem(last=False)
+                        if worker_svc._runtime is not None and self._runtime is None:
+                            self._runtime = worker_svc._runtime
+                return res
+
+            flight, is_new = self._scheduler.submit(
+                key,
+                _run,
+                priority=P2_NEIGHBOR,
+                generation=gen,
+            )
+            if flight is not None and is_new:
+                scheduled.append(sym)
+                with self._lock:
+                    self._preload_scheduled += 1
+        return scheduled
+
+    def shutdown_scheduler(self, *, wait: bool = True) -> None:
+        """Cleanly cancel speculative preload tasks and join background workers."""
+        if self._scheduler is not None:
+            self._scheduler.shutdown(wait=wait)
 
     def active_indicator_ids(self) -> tuple[str, ...]:
         """All attached indicator IDs (built-ins + strategies) in display order."""
@@ -661,6 +936,31 @@ class MarketStrategyService:
 
     def _invalidate_cache(self) -> None:
         self._overlay_cache = None
+        self._overlay_lru.clear()
+        self._eval_digest_by_ref.clear()
+
+    def _fast_eval_digest(self, eval_bars: Sequence[Bar]) -> str:
+        """O(1) identity hit for retained immutable tuples; exact blake2b otherwise."""
+        if isinstance(eval_bars, tuple):
+            ref_id = id(eval_bars)
+            cached = self._eval_digest_by_ref.get(ref_id)
+            if cached is not None and cached[0] is eval_bars:
+                self._eval_digest_by_ref.move_to_end(ref_id)
+                return cached[1]
+            digest = _eval_bars_digest(eval_bars)
+            self._eval_digest_by_ref[ref_id] = (eval_bars, digest)
+            self._eval_digest_by_ref.move_to_end(ref_id)
+            while len(self._eval_digest_by_ref) > _OVERLAY_LRU_LIMIT:
+                self._eval_digest_by_ref.popitem(last=False)
+            return digest
+        return _eval_bars_digest(eval_bars)
+
+    def _store_overlay_cache(self, entry: _OverlayCache) -> None:
+        self._overlay_cache = entry
+        self._overlay_lru[entry.key] = entry
+        self._overlay_lru.move_to_end(entry.key)
+        while len(self._overlay_lru) > _OVERLAY_LRU_LIMIT:
+            self._overlay_lru.popitem(last=False)
 
     def dispatch(
         self,
@@ -1228,17 +1528,58 @@ class MarketStrategyService:
             ).encode("utf-8")
         ).hexdigest()[:16]
         data_sig = hashlib.sha256(f"{clean_sym}|{clean_tf}|{identity}".encode()).hexdigest()[:12]
+        use_full_backtest = (
+            bool(bars) and bool(backtest_bars) and len(backtest_bars or ()) > len(bars)
+        )
+        eval_bars: Sequence[Bar] = backtest_bars if (use_full_backtest and backtest_bars) else bars
+        if use_full_backtest:
+            eval_digest = self._fast_eval_digest(eval_bars)
+            eval_identity = f"{eval_digest}|{bars_revision or ''}"
+            eval_data_sig = hashlib.sha256(
+                f"{clean_sym}|{clean_tf}|{eval_identity}".encode()
+            ).hexdigest()[:12]
+        else:
+            eval_digest = self._fast_eval_digest(eval_bars) if eval_bars else "0"
+            eval_data_sig = data_sig
         cache_key = (
             *strategy_ids,
             clean_sym.upper(),
             clean_tf.lower(),
             params_sig,
             data_sig,
+            eval_data_sig,
+        )
+        eval_key = (
+            *strategy_ids,
+            clean_sym.upper(),
+            clean_tf.lower(),
+            params_sig,
+            eval_data_sig,
         )
         visible_key = (visible_start, visible_end)
 
-        cached = self._overlay_cache
-        if cached is not None and cached.key == cache_key:
+        cached = self._overlay_lru.get(cache_key)
+        if cached is None and not bars:
+            # Viewport-only calls omit `bars`/`backtest_bars`: match chart series key.
+            chart_prefix = cache_key[:-1]
+            cached = next(
+                (e for e in reversed(self._overlay_lru.values()) if e.key[:-1] == chart_prefix),
+                None,
+            )
+            if cached is not None:
+                cache_key = cached.key
+        if cached is not None:
+            self._overlay_lru.move_to_end(cache_key)
+            self._overlay_cache = cached
+        elif self._overlay_cache is not None and (
+            self._overlay_cache.key == cache_key
+            or (not bars and self._overlay_cache.key[:-1] == cache_key[:-1])
+        ):
+            cached = self._overlay_cache
+        if cached is not None and (
+            cached.key == cache_key or (not bars and cached.key[:-1] == cache_key[:-1])
+        ):
+            self._l1_hits += 1
             if cached.visible == visible_key:
                 payload = dict(cached.payload)
                 payload["indicators"] = indicators_map
@@ -1302,43 +1643,81 @@ class MarketStrategyService:
             status["plot_revision"] = revision
             status["plots_unchanged"] = unchanged
             payload["strategy_status"] = status
-            self._overlay_cache = _OverlayCache(
-                key=cache_key,
-                visible=visible_key,
-                events=cached.events,
-                run_results=cached.run_results,
-                output_sig=output_sig,
-                plot_revision=revision,
-                payload=payload,
+            self._store_overlay_cache(
+                _OverlayCache(
+                    key=cache_key,
+                    visible=visible_key,
+                    events=cached.events,
+                    run_results=cached.run_results,
+                    output_sig=output_sig,
+                    plot_revision=revision,
+                    payload=payload,
+                    eval_key=cached.eval_key,
+                    eval_events=cached.eval_events,
+                    eval_bars_ref=cached.eval_bars_ref,
+                )
             )
             return payload
 
-        use_full_backtest = (
-            bool(bars) and bool(backtest_bars) and len(backtest_bars or ()) > len(bars)
-        )
-        eval_bars: Sequence[Bar] = backtest_bars if (use_full_backtest and backtest_bars) else bars
-        if use_full_backtest:
-            eval_identity = f"{len(eval_bars)}|{eval_bars[0].timestamp}|{eval_bars[-1].timestamp}"
-            eval_data_sig = hashlib.sha256(
-                f"{clean_sym}|{clean_tf}|{eval_identity}".encode()
-            ).hexdigest()[:12]
-        else:
-            eval_data_sig = data_sig
-        eval_key = (
-            *strategy_ids,
-            clean_sym.upper(),
-            clean_tf.lower(),
-            params_sig,
-            eval_data_sig,
-        )
+        self._l1_misses += 1
+        # L2 persistent derived cache lookup (restart-safe, pure JSON + SHA-256).
+        l2_key: BacktestCacheKey | None = None
+        if self._persistent_cache is not None and self._persistent_cache.enabled and eval_bars:
+            impl_hash = _strategy_source_hash(strategy_ids, reg)
+            strat_ver = ",".join(
+                str(getattr(reg.get(sid), "version", "1.0")) for sid in strategy_ids
+            )
+            bar_range_key = f"{len(eval_bars)}|{eval_bars[0].timestamp}|{eval_bars[-1].timestamp}"
+            chart_range_key = (
+                f"{count}|{date_range[0]}|{date_range[1]}|{visible_start}|{visible_end}"
+            )
+            l2_key = BacktestCacheKey(
+                exchange="NSE",
+                symbol=clean_sym.upper(),
+                timeframe=clean_tf.lower(),
+                strategy_id=",".join(strategy_ids),
+                strategy_version=strat_ver,
+                strategy_impl_hash=impl_hash,
+                params_hash=params_sig,
+                bar_range_key=bar_range_key,
+                data_digest=eval_digest,
+                chart_range_key=chart_range_key,
+            )
+            l2_hit = self._persistent_cache.get(l2_key)
+            if l2_hit is not None:
+                self._l2_hits += 1
+                self._plot_revision += 1
+                payload = dict(l2_hit)
+                payload["indicators"] = indicators_map
+                payload["indicator_rows"] = indicator_rows
+                payload["indicator_params"] = indicator_params
+                payload["removed_indicators"] = removed
+                payload["plot_revision"] = self._plot_revision
+                payload["plots_unchanged"] = False
+                status = dict(payload.get("strategy_status") or {})
+                status.update(self._restore_fields())
+                status["plot_revision"] = self._plot_revision
+                status["plots_unchanged"] = False
+                payload["strategy_status"] = status
+                return payload
 
         # Execute each visible active strategy on the full eligible dataset (or
         # reuse cached full-history execution when only the chart window grew).
-        cached_eval = (
-            cached
-            if (cached is not None and cached.eval_key == eval_key and cached.run_results)
-            else None
+        cached_eval = next(
+            (
+                entry
+                for entry in reversed(self._overlay_lru.values())
+                if entry.eval_key == eval_key and entry.run_results
+            ),
+            None,
         )
+        if (
+            cached_eval is None
+            and cached is not None
+            and cached.eval_key == eval_key
+            and cached.run_results
+        ):
+            cached_eval = cached
         last_err = self._last_action_error
         self._last_action_error = ""
         if cached_eval is not None:
@@ -1366,8 +1745,10 @@ class MarketStrategyService:
                     param_overrides=self._param_overrides.get(sid),
                     visible_start=None if use_full_backtest else visible_start,
                     visible_end=None if use_full_backtest else visible_end,
-                    bus=PlotEventBus(),
+                    bus=None,
                     compiler=self._compiler,
+                    compile_output=not use_full_backtest,
+                    precomputed_data_hash=eval_digest,
                 )
                 run_results.append(res)
                 if res.run_record is not None:
@@ -1382,31 +1763,46 @@ class MarketStrategyService:
             if use_full_backtest
             else raw_eval_events
         )
-        self._bus.clear()
-        self._bus.set_context(
-            symbol=clean_sym,
-            timeframe=clean_tf,
-            strategy_id=",".join(strategy_ids),
-            date_range=date_range,
-        )
-        bar_timestamps = tuple(b.timestamp for b in bars) if bars else None
-        collected = self._bus.collect(
-            list(chart_events),
-            symbol=clean_sym,
-            timeframe=clean_tf,
-            strategy_id=",".join(strategy_ids),
-            date_range=date_range,
-            bar_timestamps=bar_timestamps,
-            strict=False,
-        )
-        if self._bus.errors:
-            last_err = self._bus.errors[-1]
-        compiled = self._compiler.compile(
-            collected,
-            visible_start=visible_start,
-            visible_end=visible_end,
-            total_bars=count,
-        )
+        # Single-strategy events were already validated by runtime.run(); only
+        # re-run the service bus when merging multiple strategies or handling errors.
+        if len(run_results) == 1 and not last_err:
+            collected = chart_events
+            compiled = (
+                run_results[0].compiled
+                if (not use_full_backtest and run_results[0].compiled.rendered_event_count >= 0)
+                else self._compiler.compile(
+                    collected,
+                    visible_start=visible_start,
+                    visible_end=visible_end,
+                    total_bars=count,
+                )
+            )
+        else:
+            self._bus.clear()
+            self._bus.set_context(
+                symbol=clean_sym,
+                timeframe=clean_tf,
+                strategy_id=",".join(strategy_ids),
+                date_range=date_range,
+            )
+            bar_timestamps = tuple(b.timestamp for b in bars) if bars else None
+            collected = self._bus.collect(
+                list(chart_events),
+                symbol=clean_sym,
+                timeframe=clean_tf,
+                strategy_id=",".join(strategy_ids),
+                date_range=date_range,
+                bar_timestamps=bar_timestamps,
+                strict=False,
+            )
+            if self._bus.errors:
+                last_err = self._bus.errors[-1]
+            compiled = self._compiler.compile(
+                collected,
+                visible_start=visible_start,
+                visible_end=visible_end,
+                total_bars=count,
+            )
 
         payload, output_sig = self._payload_from_compiled(
             compiled=compiled,
@@ -1439,16 +1835,21 @@ class MarketStrategyService:
         payload["strategy_status"] = status
         if last_record is not None:
             self._last_run_record = last_record
-        self._overlay_cache = _OverlayCache(
-            key=cache_key,
-            visible=visible_key,
-            events=collected,
-            run_results=tuple(run_results),
-            output_sig=output_sig,
-            plot_revision=revision,
-            payload=payload,
-            eval_key=eval_key,
-            eval_events=raw_eval_events,
+        if l2_key is not None and self._persistent_cache is not None and not last_err:
+            self._persistent_cache.put(l2_key, payload)
+        self._store_overlay_cache(
+            _OverlayCache(
+                key=cache_key,
+                visible=visible_key,
+                events=collected,
+                run_results=tuple(run_results),
+                output_sig=output_sig,
+                plot_revision=revision,
+                payload=payload,
+                eval_key=eval_key,
+                eval_events=raw_eval_events,
+                eval_bars_ref=eval_bars if isinstance(eval_bars, tuple) else (),
+            )
         )
         return payload
 

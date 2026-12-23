@@ -31,6 +31,7 @@ import threading
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,17 @@ class DiscoveryReport:
     symbols: tuple[str, ...]
     valid_sources: int
     skipped: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class HistoryPage:
+    """Keyset-paginated historical slice with verified DB boundary metadata."""
+
+    bars: tuple[Any, ...]
+    has_older: bool
+    history_start_verified: bool
+    history_start_time: str
+    oldest_source_ts: str
 
 
 def resolve_data_dir(explicit: str | Path | None = None) -> Path:
@@ -631,6 +643,345 @@ class MarketDataService:
         if first is None or last is None:
             raise MarketDataError(f"{symbol} database has no ordered candle timestamps")
         return first.strftime("%Y-%m-%d"), last.strftime("%Y-%m-%d")
+
+    def _read_rows_before(
+        self,
+        symbol: str,
+        cutoff_stamp: str,
+        limit: int,
+    ) -> list[tuple[str, float, float, float, float, int]]:
+        """Indexed keyset read of validated rows strictly before ``cutoff_stamp`` ascending."""
+        if limit <= 0:
+            return []
+        path = self._db_path(symbol)
+        if not path.is_file():
+            raise MarketDataError(f"No database found for symbol {symbol}")
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10.0)
+        except sqlite3.Error as exc:
+            raise MarketDataError(f"Cannot open {symbol} database: {exc}") from exc
+        try:
+            try:
+                raw = con.execute(
+                    "SELECT candle_time, open, high, low, close, volume FROM ohlcv "
+                    "WHERE candle_time < ? ORDER BY candle_time DESC LIMIT ?",
+                    (cutoff_stamp, int(limit)),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise MarketDataError(
+                    f"{symbol} database has no readable OHLCV records: {exc}"
+                ) from exc
+        finally:
+            con.close()
+        from data.candle_policy import EXCLUDED_SESSIONS
+
+        excluded_days = frozenset(day.isoformat() for day in EXCLUDED_SESSIONS)
+        by_stamp: dict[str, tuple[str, float, float, float, float, int]] = {}
+        for row in raw:
+            stamp_raw, o, h, lo, c, v = row[0], row[1], row[2], row[3], row[4], row[5]
+            if (
+                isinstance(stamp_raw, str)
+                and len(stamp_raw) == 19
+                and stamp_raw[4] == "-"
+                and stamp_raw[7] == "-"
+                and stamp_raw[10] == " "
+                and stamp_raw[13] == ":"
+                and stamp_raw[16] == ":"
+            ):
+                stamp = stamp_raw
+            else:
+                moment = _parse_stamp(stamp_raw)
+                if moment is None:
+                    continue
+                stamp = _format_stamp(moment)
+            if stamp >= cutoff_stamp or stamp[:10] in excluded_days:
+                continue
+            if (
+                isinstance(o, bool)
+                or isinstance(h, bool)
+                or isinstance(lo, bool)
+                or isinstance(c, bool)
+                or isinstance(v, bool)
+            ):
+                continue
+            try:
+                fo, fh, fl, fc = float(o), float(h), float(lo), float(c)
+            except (TypeError, ValueError):
+                continue
+            if not _valid_ohlcv(fo, fh, fl, fc):
+                continue
+            if v is None:
+                volume = 0
+            else:
+                try:
+                    v_num = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(v_num) or v_num < 0 or v_num != int(v_num):
+                    continue
+                volume = int(v_num)
+            if stamp not in by_stamp:
+                by_stamp[stamp] = (stamp, fo, fh, fl, fc, volume)
+        rows = list(by_stamp.values())
+        rows.reverse()
+        return rows
+
+    def has_rows_before(self, symbol: str, cutoff_stamp: str) -> bool:
+        """True iff at least one valid non-excluded OHLCV row exists before ``cutoff_stamp``.
+
+        Raises ``MarketDataError`` on locks/IO errors so callers never treat a
+        transient database failure as the beginning of history.
+        """
+        moment = _parse_stamp(cutoff_stamp)
+        if moment is None:
+            raise MarketDataError(f"Invalid history cursor for {symbol}: {cutoff_stamp!r}")
+        cursor = _format_stamp(moment)
+        path = self._db_path(symbol)
+        if not path.is_file():
+            raise MarketDataError(f"No database found for symbol {symbol}")
+        from data.candle_policy import EXCLUDED_SESSIONS
+
+        excluded_days = frozenset(day.isoformat() for day in EXCLUDED_SESSIONS)
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            while True:
+                batch = con.execute(
+                    "SELECT candle_time, open, high, low, close, volume FROM ohlcv "
+                    "WHERE candle_time < ? ORDER BY candle_time DESC LIMIT 64",
+                    (cursor,),
+                ).fetchall()
+                if not batch:
+                    return False
+                next_cursor: str | None = None
+                for row in batch:
+                    raw_ts, o, h, lo, c, v = row[0], row[1], row[2], row[3], row[4], row[5]
+                    ts_m = _parse_stamp(raw_ts)
+                    next_cursor = str(raw_ts)
+                    if ts_m is None:
+                        continue
+                    stamp = _format_stamp(ts_m)
+                    if stamp >= cursor or stamp[:10] in excluded_days:
+                        continue
+                    if (
+                        isinstance(o, bool)
+                        or isinstance(h, bool)
+                        or isinstance(lo, bool)
+                        or isinstance(c, bool)
+                        or isinstance(v, bool)
+                    ):
+                        continue
+                    try:
+                        fo, fh, fl, fc = float(o), float(h), float(lo), float(c)
+                    except (TypeError, ValueError):
+                        continue
+                    if not _valid_ohlcv(fo, fh, fl, fc):
+                        continue
+                    if v is not None:
+                        try:
+                            v_num = float(v)
+                        except (TypeError, ValueError):
+                            continue
+                        if not math.isfinite(v_num) or v_num < 0 or v_num != int(v_num):
+                            continue
+                    return True
+                if next_cursor is None or next_cursor >= cursor:
+                    return False
+                cursor = next_cursor
+        except sqlite3.Error as exc:
+            raise MarketDataError(f"{symbol} database boundary check failed: {exc}") from exc
+        finally:
+            con.close()
+
+    def history_boundary(
+        self,
+        symbol: str,
+        timeframe: str,  # noqa: ARG002 - kept for uniform repository contract
+        bars: tuple[Any, ...] | list[Any],
+    ) -> tuple[bool, bool, str]:
+        """Return ``(has_older, history_start_verified, history_start_time)``."""
+        if not bars:
+            return False, False, ""
+        first_ts = str(bars[0].timestamp)
+        try:
+            has_older = self.has_rows_before(symbol, first_ts)
+        except (MarketDataError, sqlite3.Error, OSError):
+            return True, False, ""
+        if has_older:
+            return True, False, ""
+        return False, True, first_ts
+
+    def get_history_page(
+        self,
+        symbol: str,
+        timeframe: str | None = None,
+        *,
+        before: str | None = None,
+        limit: int = 2000,
+    ) -> HistoryPage:
+        """Load one keyset-paginated page of bars with boundary-safe aggregation.
+
+        Uses indexed ``WHERE candle_time < ? ORDER BY candle_time DESC LIMIT ?``
+        reads and trims incomplete boundary sessions/weeks only when older raw
+        rows exist, so every aggregated candle matches full-history aggregation.
+        """
+        from market import Bar, native_aggregate, native_timeframe
+
+        page_limit = max(1, min(10_000, int(limit)))
+        if before is None or not str(before).strip():
+            bars = self.get_bars(symbol, timeframe, limit=page_limit)
+            has_older, verified, start_ts = self.history_boundary(
+                symbol, timeframe or self.base_timeframe(symbol), bars
+            )
+            oldest_src = str(bars[0].timestamp) if bars else ""
+            return HistoryPage(
+                bars=bars,
+                has_older=has_older,
+                history_start_verified=verified,
+                history_start_time=start_ts,
+                oldest_source_ts=oldest_src,
+            )
+        moment = _parse_stamp(before)
+        if moment is None:
+            raise MarketDataError(f"Invalid history cursor for {symbol}: {before!r}")
+        cursor = _format_stamp(moment)
+        base = self._base_seconds(symbol)
+        base_label = native_timeframe.name_of(base) or f"{base}s"
+        wanted = (timeframe or "").strip() or base_label
+        seconds = native_timeframe.seconds_of(wanted)
+        frames = native_timeframe.available_timeframes(base)
+        if seconds is None or seconds not in {
+            native_timeframe.seconds_of(frame) for frame in frames
+        }:
+            valid = ", ".join(frames)
+            raise MarketDataError(
+                f"Unsupported timeframe {wanted!r} for {symbol} (available: {valid or base_label})"
+            )
+        sym = sys.intern(symbol.upper())
+        if seconds == base:
+            rows = self._read_rows_before(symbol, cursor, page_limit)
+            if not rows:
+                has_older = self.has_rows_before(symbol, cursor)
+                return HistoryPage(
+                    bars=(),
+                    has_older=has_older,
+                    history_start_verified=not has_older,
+                    history_start_time="" if has_older else cursor,
+                    oldest_source_ts=cursor,
+                )
+            bars = tuple(
+                Bar.from_trusted(
+                    symbol=sym,
+                    open=o,
+                    high=h,
+                    low=lo,
+                    close=c,
+                    volume=v,
+                    timestamp=stamp,
+                    bar_size=wanted,
+                    source="zerodha-sqlite",
+                )
+                for stamp, o, h, lo, c, v in rows
+            )
+            has_older = self.has_rows_before(symbol, rows[0][0])
+            return HistoryPage(
+                bars=bars,
+                has_older=has_older,
+                history_start_verified=not has_older,
+                history_start_time="" if has_older else str(bars[0].timestamp),
+                oldest_source_ts=rows[0][0],
+            )
+        ratio = max(1, seconds // max(1, base))
+        # Extra session padding guarantees we can trim an incomplete oldest day/week.
+        row_budget = min(250_000, page_limit * ratio + max(64, ratio * 8))
+        raw_cursor = cursor
+        rows = self._read_rows_before(symbol, raw_cursor, row_budget)
+        if not rows:
+            has_older = self.has_rows_before(symbol, raw_cursor)
+            return HistoryPage(
+                bars=(),
+                has_older=has_older,
+                history_start_verified=not has_older,
+                history_start_time="" if has_older else cursor,
+                oldest_source_ts=cursor,
+            )
+        has_more_raw = self.has_rows_before(symbol, rows[0][0])
+        did_trim = False
+        if has_more_raw:
+            if seconds >= 7 * 86_400:
+                first_wk = date(
+                    int(rows[0][0][0:4]), int(rows[0][0][5:7]), int(rows[0][0][8:10])
+                ).isocalendar()[:2]
+                trimmed = [
+                    r
+                    for r in rows
+                    if date(int(r[0][0:4]), int(r[0][5:7]), int(r[0][8:10])).isocalendar()[:2]
+                    != first_wk
+                ]
+                if trimmed:
+                    rows = trimmed
+                    did_trim = True
+            else:
+                first_day = rows[0][0][:10]
+                trimmed = [r for r in rows if r[0][:10] != first_day]
+                if trimmed:
+                    rows = trimmed
+                    did_trim = True
+        anchor = native_aggregate.session_anchor_seconds(_SESSION_ANCHOR)
+        days: list[int] = []
+        secs: list[int] = []
+        opens: list[float] = []
+        highs: list[float] = []
+        lows: list[float] = []
+        closes: list[float] = []
+        volumes: list[float] = []
+        last_day_key = ""
+        last_day_ord = 0
+        for stamp, o, h, lo, c, v in rows:
+            dk = stamp[0:10]
+            if dk != last_day_key:
+                last_day_key = dk
+                last_day_ord = date(int(dk[0:4]), int(dk[5:7]), int(dk[8:10])).toordinal()
+            days.append(last_day_ord)
+            secs.append(int(stamp[11:13]) * 3600 + int(stamp[14:16]) * 60 + int(stamp[17:19]))
+            opens.append(o)
+            highs.append(h)
+            lows.append(lo)
+            closes.append(c)
+            volumes.append(float(v))
+        buckets = native_aggregate.aggregate(
+            days,
+            secs,
+            opens,
+            highs,
+            lows,
+            closes,
+            volumes,
+            seconds,
+            anchor,
+        )
+        bars_list = [self._bucket_bar(sym, wanted, seconds, anchor, b) for b in buckets]
+        bars_list.sort(key=lambda bar: bar.timestamp)
+        bars_list = [b for b in bars_list if str(b.timestamp) < cursor]
+        if not bars_list:
+            has_older = has_more_raw
+            return HistoryPage(
+                bars=(),
+                has_older=has_older,
+                history_start_verified=not has_older,
+                history_start_time="" if has_older else cursor,
+                oldest_source_ts=rows[0][0],
+            )
+        has_older = has_more_raw or did_trim
+        if did_trim and not has_more_raw:
+            has_older = self.has_rows_before(symbol, str(bars_list[0].timestamp))
+        out = tuple(bars_list)
+        return HistoryPage(
+            bars=out,
+            has_older=has_older,
+            history_start_verified=not has_older,
+            history_start_time="" if has_older else str(out[0].timestamp),
+            oldest_source_ts=rows[0][0],
+        )
 
     def get_bars(
         self,

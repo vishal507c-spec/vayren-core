@@ -56,17 +56,17 @@ _MARKER_KIND_COLOR: dict[str, int] = {
 }
 
 
-def resolve_semantic_style(event: PlotEvent) -> dict[str, Any]:
-    """Map semantic style (or fallback plot kind) to UI palette/layer metadata."""
-    style_key = str(event.semantic_style or "").strip().lower()
+def _style_for_event(event: PlotEvent) -> dict[str, Any]:
+    """Read-only semantic style lookup without per-event dict copying."""
+    style_key = event.semantic_style.strip().lower() if event.semantic_style else ""
     if style_key in SEMANTIC_STYLE_SPECS:
-        return dict(SEMANTIC_STYLE_SPECS[style_key])
+        return SEMANTIC_STYLE_SPECS[style_key]
     if event.event_kind == "SIGNAL":
-        return dict(SEMANTIC_STYLE_SPECS["signal"])
+        return SEMANTIC_STYLE_SPECS["signal"]
     if event.event_kind == "TEXT":
-        return dict(SEMANTIC_STYLE_SPECS["text"])
+        return SEMANTIC_STYLE_SPECS["text"]
     if event.event_kind == "ZONE":
-        return dict(SEMANTIC_STYLE_SPECS["zone"])
+        return SEMANTIC_STYLE_SPECS["zone"]
     if event.marker_type is not None:
         return {
             "color": _MARKER_KIND_COLOR.get(event.marker_type.value, 2),
@@ -81,10 +81,29 @@ def resolve_semantic_style(event: PlotEvent) -> dict[str, Any]:
     }
 
 
+def resolve_semantic_style(event: PlotEvent) -> dict[str, Any]:
+    """Map semantic style (or fallback plot kind) to UI palette/layer metadata."""
+    return dict(_style_for_event(event))
+
+
 def _parse_iso_timestamp(stamp: object) -> datetime | None:
-    if not isinstance(stamp, str) or not stamp.strip():
+    if not isinstance(stamp, str) or not stamp:
         return None
-    text = stamp.strip()
+    text = stamp if (stamp[0] != " " and stamp[-1] != " ") else stamp.strip()
+    if not text:
+        return None
+    if len(text) == 19 and text[4] == "-" and text[7] == "-" and text[13] == ":":
+        try:
+            return datetime(
+                int(text[0:4]),
+                int(text[5:7]),
+                int(text[8:10]),
+                int(text[11:13]),
+                int(text[14:16]),
+                int(text[17:19]),
+            )
+        except ValueError:
+            return None
     try:
         return datetime.fromisoformat(text)
     except ValueError:
@@ -259,18 +278,30 @@ class PlotEventBus:
                 )
             expected_ts = bar_timestamps[anchor]
             if event.timestamp and expected_ts:
-                dt_evt = _parse_iso_timestamp(event.timestamp)
-                dt_bar = _parse_iso_timestamp(expected_ts)
-                end_match = False
-                if event.end_bar is not None and 0 <= event.end_bar < len(bar_timestamps):
-                    dt_end = _parse_iso_timestamp(bar_timestamps[event.end_bar])
-                    if dt_evt is not None and dt_end is not None:
-                        end_match = dt_evt.replace(tzinfo=None) == dt_end.replace(tzinfo=None)
-                anchor_match = (
-                    dt_evt is not None
-                    and dt_bar is not None
-                    and dt_evt.replace(tzinfo=None) == dt_bar.replace(tzinfo=None)
-                )
+                # Exact string match avoids three datetime parses per event on the hot path.
+                if event.timestamp == expected_ts:
+                    anchor_match = True
+                    end_match = False
+                elif (
+                    event.end_bar is not None
+                    and 0 <= event.end_bar < len(bar_timestamps)
+                    and event.timestamp == bar_timestamps[event.end_bar]
+                ):
+                    anchor_match = False
+                    end_match = True
+                else:
+                    dt_evt = _parse_iso_timestamp(event.timestamp)
+                    dt_bar = _parse_iso_timestamp(expected_ts)
+                    end_match = False
+                    if event.end_bar is not None and 0 <= event.end_bar < len(bar_timestamps):
+                        dt_end = _parse_iso_timestamp(bar_timestamps[event.end_bar])
+                        if dt_evt is not None and dt_end is not None:
+                            end_match = dt_evt.replace(tzinfo=None) == dt_end.replace(tzinfo=None)
+                    anchor_match = (
+                        dt_evt is not None
+                        and dt_bar is not None
+                        and dt_evt.replace(tzinfo=None) == dt_bar.replace(tzinfo=None)
+                    )
                 if not anchor_match and not end_match:
                     raise PlotValidationError(
                         f"PlotEvent {event.event_id} timestamp {event.timestamp!r} "
@@ -432,19 +463,9 @@ class PlotCompiler:
         plot_segments: list[dict[str, Any]] = []
         markers: list[dict[str, Any]] = []
 
-        ordered = sorted(
-            events,
-            key=lambda e: (
-                e.anchor_bar,
-                e.sequence_number,
-                e.layer.value if e.layer is not None else RenderLayer.MARKER.value,
-                e.event_id,
-            ),
-        )
-        rendered_count = 0
-        last_event_time = ""
-
-        for idx, event in enumerate(ordered):
+        # Filter invisible/out-of-range events before sorting (avoids sorting 13k+ offscreen rows).
+        visible_events: list[tuple[PlotEvent, str, tuple[int, int]]] = []
+        for event in events:
             if not event.visibility or event.lifecycle in (
                 PlotLifecycle.HIDDEN,
                 PlotLifecycle.REMOVED,
@@ -453,12 +474,24 @@ class PlotCompiler:
             owner = event.source_strategy or event.strategy_id
             if visible_owners is not None and owner not in visible_owners:
                 continue
-
             span = self._visible_span(event, total_bars)
             if not self._in_visible_range(span, visible_start, visible_end):
                 continue
+            visible_events.append((event, owner, span))
 
-            style = resolve_semantic_style(event)
+        visible_events.sort(
+            key=lambda item: (
+                item[0].anchor_bar,
+                item[0].sequence_number,
+                item[0].layer.value if item[0].layer is not None else RenderLayer.MARKER.value,
+                item[0].event_id,
+            )
+        )
+        rendered_count = 0
+        last_event_time = ""
+
+        for idx, (event, owner, span) in enumerate(visible_events):
+            style = _style_for_event(event)
             layer_val = int(
                 event.layer.value if event.layer is not None else style.get("layer", 60)
             )

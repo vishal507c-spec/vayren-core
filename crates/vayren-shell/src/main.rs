@@ -874,24 +874,30 @@ fn market_reply_context_matches(
         .unwrap_or("");
     let response_timeframe = data.get("timeframe").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(expected) = meta.symbol.as_deref() {
-        if !response_symbol.is_empty() && response_symbol != expected {
+        if !current_symbol.is_empty() && !expected.eq_ignore_ascii_case(current_symbol) {
+            return false;
+        }
+        if !response_symbol.is_empty() && !response_symbol.eq_ignore_ascii_case(expected) {
             return false;
         }
     }
     if let Some(expected) = meta.timeframe.as_deref() {
-        if !response_timeframe.is_empty() && response_timeframe != expected {
+        if !current_timeframe.is_empty() && !expected.eq_ignore_ascii_case(current_timeframe) {
+            return false;
+        }
+        if !response_timeframe.is_empty() && !response_timeframe.eq_ignore_ascii_case(expected) {
             return false;
         }
     }
     if !current_symbol.is_empty()
         && !response_symbol.is_empty()
-        && response_symbol != current_symbol
+        && !response_symbol.eq_ignore_ascii_case(current_symbol)
     {
         return false;
     }
     if !current_timeframe.is_empty()
         && !response_timeframe.is_empty()
-        && response_timeframe != current_timeframe
+        && !response_timeframe.eq_ignore_ascii_case(current_timeframe)
     {
         return false;
     }
@@ -1102,7 +1108,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         market_state.timeframe,
         market_view.watchlists.len(),
     );
-    let ui = vayren_shell::AppWindow::new()?;
+    let (ui, renderer_report) = vayren_shell::shell::init_renderer_with_fallback(
+        || vayren_shell::AppWindow::new().map_err(|e| e.to_string()),
+        || std::env::set_var("SLINT_BACKEND", "winit-software"),
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    println!(
+        "Renderer initialized: backend={} fallback={} attempts={}",
+        renderer_report.backend_used, renderer_report.used_fallback, renderer_report.attempts
+    );
     // Restore the saved window bounds (clamped into the visible work
     // area by window_geometry) before forcing the maximized launch
     // state below; the plan's size is the restore size, so no fixed
@@ -1167,6 +1181,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         /// Viewport-only overlay answer. Coalesced by the viewport gate so at
         /// most one request is in flight and the latest generation wins.
         MarketViewport(MarketFetchMeta, Option<serde_json::Value>),
+        /// Keyset-paginated older historical candles strictly before cursor.
+        OlderBars(MarketFetchMeta, Option<serde_json::Value>),
         /// Historical-Download snapshot from the composition service: `(seq, is_poll, data)`.
         Download(u64, bool, Option<serde_json::Value>),
         LabSelect(u64, Option<serde_json::Value>),
@@ -1219,6 +1235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | BackendResponse::MarketDelta { data }
                     | BackendResponse::RecoveryHealth { data }
                     | BackendResponse::ViewportUpdate { data }
+                    | BackendResponse::OlderBars { data }
                     | BackendResponse::DownloadSnapshot { data }
                     | BackendResponse::LabSnapshot { data }
                     | BackendResponse::LabCoverage { data }
@@ -1470,6 +1487,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let viewport_in_flight = Arc::new(AtomicBool::new(false));
     let viewport_generation = Arc::new(AtomicU64::new(0));
     let viewport_pending = Arc::new(std::sync::Mutex::new(None::<(usize, usize, u64)>));
+    let older_generation = Arc::new(AtomicU64::new(0));
+    let older_in_flight = Rc::new(RefCell::new(String::new()));
     let backfill_key = Rc::new(RefCell::new(String::new()));
 
     // Phase-1 fast symbol/timeframe snapshot: bounded recent bars first (`include_strategy=false`),
@@ -1480,12 +1499,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let seq = Arc::clone(&market_seq);
         let vp_gen = Arc::clone(&viewport_generation);
         let vp_pending = Arc::clone(&viewport_pending);
+        let older_gen = Arc::clone(&older_generation);
+        let older_key = older_in_flight.clone();
         let bf_key = backfill_key.clone();
         let limit_tracker = snapshot_limit_tracker.clone();
         move |symbol: Option<String>, timeframe: Option<String>| {
             limit_tracker.record(interactive_limit);
             vp_gen.fetch_add(1, Ordering::SeqCst);
+            older_gen.fetch_add(1, Ordering::SeqCst);
             *vp_pending.lock().unwrap() = None;
+            older_key.borrow_mut().clear();
             bf_key.borrow_mut().clear();
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
             let meta = MarketFetchMeta {
@@ -1777,42 +1800,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&market_seq);
-        let bf_key = backfill_key.clone();
-        let limit_tracker = snapshot_limit_tracker.clone();
+        let older_gen = Arc::clone(&older_generation);
+        let older_key = older_in_flight.clone();
+        let _bf_key = backfill_key.clone();
+        let _limit_tracker = snapshot_limit_tracker.clone();
         Rc::new(move |first: usize, count: usize| {
-            if let Some((sym, tf, cur_len)) = state.borrow().needs_older_bars() {
-                let key = format!("{sym}\u{1}{tf}\u{1}{cur_len}");
-                if *bf_key.borrow() != key {
-                    *bf_key.borrow_mut() = key;
-                    let next_limit = if cur_len >= 9000 {
-                        snapshot_limit
-                    } else {
-                        snapshot_limit.or(Some((cur_len as i64).saturating_add(6000)))
-                    };
-                    // The backfill snapshot replaces the bars basis —
-                    // later viewport requests must reuse this exact limit.
-                    limit_tracker.record(next_limit);
-                    let has_ind = state.borrow().has_strategy_indicators();
+            // True keyset cursor pagination: NEVER race a full-history
+            // `GetMarketSnapshot` against a `ViewportUpdate` sharing `last_market`.
+            let older_req = {
+                let st = state.borrow();
+                st.older_bars_request().map(|(sym, tf, before_ts)| {
+                    let chunk = if st.count >= 600 { 4000 } else { 2000 };
+                    (sym, tf, before_ts, chunk)
+                })
+            };
+            if let Some((sym, tf, before_ts, chunk)) = older_req {
+                let key = format!("{sym}\u{1}{tf}\u{1}{before_ts}");
+                let already_in_flight = *older_key.borrow() == key;
+                if !already_in_flight {
+                    *older_key.borrow_mut() = key;
+                    state.borrow_mut().older_loading = true;
                     let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let g = older_gen.load(Ordering::SeqCst);
                     let meta = MarketFetchMeta {
                         id,
-                        generation: 0,
+                        generation: g,
                         symbol: Some(sym.clone()),
                         timeframe: Some(tf.clone()),
                     };
                     spawn_fetch(
                         &backend,
                         &tx,
-                        BackendCommand::GetMarketSnapshot {
-                            symbol: Some(sym),
-                            timeframe: Some(tf),
-                            limit: next_limit,
-                            restore: None,
-                            include_symbols: Some(false),
-                            include_strategy: Some(has_ind),
-                            fast_switch: Some(!has_ind),
+                        BackendCommand::LoadOlderBars {
+                            symbol: sym,
+                            timeframe: tf,
+                            before: before_ts,
+                            limit: chunk,
+                            generation: g,
                         },
-                        move |data| FetchResult::Market(meta, data),
+                        move |data| FetchResult::OlderBars(meta, data),
                     );
                 }
             }
@@ -1911,10 +1937,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let live_seq = Arc::clone(&live_seq);
         let viewport_done = viewport_finished.clone();
         let viewport_generation = viewport_generation.clone();
+        let older_generation = older_generation.clone();
+        let older_in_flight = older_in_flight.clone();
         // Reload the visible chart when a verified download completes so the
         // candles that were just committed are the ones on screen.
         let reload_market = fetch_market.clone();
         let mut last_market: u64 = 0;
+        let mut last_market_viewport: u64 = 0;
         let mut last_market_delta: u64 = 0;
         let mut last_recovery_health: u64 = 0;
         let mut market_delta_busy: u32 = 0;
@@ -2753,6 +2782,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut latest_download: Option<(u64, bool, Option<serde_json::Value>)> = None;
                 let mut latest_market_viewport: Option<(MarketFetchMeta, Option<serde_json::Value>)> =
                     None;
+                let mut older_bars_replies: Vec<(MarketFetchMeta, Option<serde_json::Value>)> =
+                    Vec::new();
                 // Set by the last full snapshot. A viewport reply carrying a
                 // different revision means bars changed and overlays must not
                 // be applied until a fresh full snapshot arrives.
@@ -2988,12 +3019,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &current_timeframe,
                             );
                             if accepted
-                                && meta.id > last_market
+                                && meta.id > last_market_viewport
                                 && latest_market_viewport
                                     .as_ref()
                                     .map_or(true, |(prev, _)| meta.id > prev.id)
                             {
                                 latest_market_viewport = Some((meta, data));
+                            }
+                        }
+                        FetchResult::OlderBars(meta, data) => {
+                            if meta.generation == older_generation.load(Ordering::SeqCst) {
+                                older_bars_replies.push((meta, data));
                             }
                         }
                         FetchResult::Download(id, is_poll, data) => {
@@ -3298,10 +3334,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Some((meta, data)) = latest_market_viewport {
                     let mut applied = false;
-                    if meta.id > last_market
+                    if meta.id > last_market_viewport
                         && meta.generation >= viewport_generation.load(Ordering::SeqCst)
                     {
-                        last_market = meta.id;
+                        last_market_viewport = meta.id;
                         if let Some(data) = data {
                             let revision = data
                                 .get("bars_revision")
@@ -3373,6 +3409,95 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // handled (applied or deliberately rejected); a pending
                     // window then starts immediately.
                     viewport_done();
+                }
+                for (meta, data) in older_bars_replies {
+                    if meta.generation != older_generation.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    older_in_flight.borrow_mut().clear();
+                    let Some(payload) = data else {
+                        let mut st = market_state.borrow_mut();
+                        st.older_loading = false;
+                        st.older_error = "History page request failed".to_string();
+                        continue;
+                    };
+                    let rec_err = payload
+                        .get("recoverable_error")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if rec_err {
+                        let mut st = market_state.borrow_mut();
+                        st.older_loading = false;
+                        st.older_error = payload
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Database busy")
+                            .to_string();
+                        continue;
+                    }
+                    let sym = payload.get("symbol").and_then(|v| v.as_str()).unwrap_or("");
+                    let tf = payload.get("timeframe").and_then(|v| v.as_str()).unwrap_or("");
+                    let has_older = payload
+                        .get("has_more_bars")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let start_verified = payload
+                        .get("history_start_verified")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let start_time = payload
+                        .get("history_start_time")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let older: Vec<market::MarketBar> = payload
+                        .get("bars")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|b| {
+                                    let t = b.get("time").and_then(|v| v.as_str())?;
+                                    Some(market::MarketBar {
+                                        time: t.to_string(),
+                                        open: b.get("open").and_then(|v| v.as_f64())?,
+                                        high: b.get("high").and_then(|v| v.as_f64())?,
+                                        low: b.get("low").and_then(|v| v.as_f64())?,
+                                        close: b.get("close").and_then(|v| v.as_f64())?,
+                                        volume: b
+                                            .get("volume")
+                                            .and_then(|v| v.as_f64())
+                                            .unwrap_or(0.0),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let prev_len = market_state.borrow().bars.len();
+                    let ok = market_state.borrow_mut().prepend_older_bars(
+                        sym,
+                        tf,
+                        older,
+                        has_older,
+                        start_verified,
+                        start_time,
+                    );
+                    if ok {
+                        let (new_len, should_chain, first, count) = {
+                            let st = market_state.borrow();
+                            shell::apply_market_viewport(&ui, &st);
+                            let nl = st.bars.len();
+                            (
+                                nl,
+                                nl > prev_len && st.first <= 20.0 && st.bars_has_older,
+                                st.first_floor(),
+                                st.window_size().max(1),
+                            )
+                        };
+                        let _ = new_len;
+                        if should_chain {
+                            dispatch_viewport_timer(first, count);
+                        }
+                    }
                 }
                 if let Some((id, data)) = latest_market_delta {
                     last_market_delta = id;
@@ -6045,6 +6170,21 @@ mod tests {
             &meta,
             "AAA",
             "15m"
+        ));
+        // An untagged reply (no symbol/timeframe fields) for an earlier
+        // request cannot land after the user switched to another symbol.
+        let untagged = serde_json::json!({"plots_unchanged": false});
+        assert!(!market_reply_context_matches(
+            &Some(untagged),
+            &meta,
+            "CCC",
+            "15m"
+        ));
+        assert!(!market_reply_context_matches(
+            &Some(serde_json::json!({"plots_unchanged": false})),
+            &meta,
+            "AAA",
+            "30m"
         ));
     }
 }

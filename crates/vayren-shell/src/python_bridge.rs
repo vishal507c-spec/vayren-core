@@ -156,6 +156,14 @@ pub enum BackendCommand {
         visible_end: i64,
         generation: u64,
     },
+    /// Keyset-paginated read of older historical candles strictly before `before`.
+    LoadOlderBars {
+        symbol: String,
+        timeframe: String,
+        before: String,
+        limit: i64,
+        generation: u64,
+    },
     /// Incremental live 15m candle delta for the active MARKET symbol/timeframe.
     GetMarketDelta {
         symbol: String,
@@ -318,6 +326,7 @@ pub enum BackendResponse {
     MarketDelta { data: serde_json::Value },
     RecoveryHealth { data: serde_json::Value },
     ViewportUpdate { data: serde_json::Value },
+    OlderBars { data: serde_json::Value },
     DownloadSnapshot { data: serde_json::Value },
     SystemSnapshot { data: serde_json::Value },
     PortfolioSnapshot { data: serde_json::Value },

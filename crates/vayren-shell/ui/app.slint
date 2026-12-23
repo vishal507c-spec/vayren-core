@@ -493,6 +493,10 @@ export component AppWindow inherits Window {
     in-out property <bool> market-countdown-visible: false;
     in-out property <bool> market-countdown-live: false;
     in-out property <float> market-countdown-pos: 0.5;
+    in-out property <bool> market-history-start-visible: false;
+    in-out property <float> market-history-start-x: -1.0;
+    in-out property <float> market-history-start-y: 0.0;
+    in-out property <string> market-history-start-label: "";
     in-out property <string> market-volume-max-label: "";
     in-out property <string> market-last-volume: "";
     in-out property <float> market-last-volume-pos: 0.0;
@@ -999,6 +1003,10 @@ export component AppWindow inherits Window {
                     countdown-visible: root.market-countdown-visible;
                     countdown-live: root.market-countdown-live;
                     countdown-pos: root.market-countdown-pos;
+                    history-start-visible: root.market-history-start-visible;
+                    history-start-x: root.market-history-start-x;
+                    history-start-y: root.market-history-start-y;
+                    history-start-label: root.market-history-start-label;
                     volume-max-label: root.market-volume-max-label;
                     last-volume: root.market-last-volume;
                     last-volume-pos: root.market-last-volume-pos;

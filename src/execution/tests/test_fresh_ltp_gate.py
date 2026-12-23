@@ -115,7 +115,8 @@ def test_previous_session_exchange_ts_blocks_entry() -> None:
 
 
 def test_future_exchange_ts_blocks_entry() -> None:
-    venue, p, _l, session = _armed(_state(exchange_ts=time.time() + 3600))
+    # 1 hour ahead of the simulated 10:15 IST dispatch bar (clock-independent).
+    venue, p, _l, session = _armed(_state(exchange_ts=_today_epoch(11, 15)))
     p.feed(slm._candle(1, 121.60))
     session.step(slm._bar_epoch(1))
     assert venue.placed == []

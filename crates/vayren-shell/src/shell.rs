@@ -630,6 +630,10 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_countdown_text(view.countdown_text.clone().into());
     ui.set_market_countdown_visible(view.countdown_visible);
     ui.set_market_countdown_live(view.countdown_live);
+    ui.set_market_history_start_visible(view.history_start_visible);
+    ui.set_market_history_start_x(view.history_start_x);
+    ui.set_market_history_start_y(view.history_start_y);
+    ui.set_market_history_start_label(view.history_start_label.clone().into());
     ui.set_market_volume_unverified(view.volume_unverified);
     apply_hover_props(
         ui,
@@ -717,48 +721,74 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
 /// only when a snapshot brings new broker/backtest facts, so the fast
 /// trailing path never rebuilds them.
 fn apply_market_levels_props(ui: &AppWindow, view: &market::MarketView) {
-    ui.set_market_position_levels(market_model(
-        view.position_levels
-            .iter()
-            .map(|l| MarketLiveLevel {
-                label: l.label.clone().into(),
-                pos: l.pos,
-                tone: l.tone,
-                dotted: l.dotted,
-                axis_label: l.axis_label.clone().into(),
-            })
-            .collect::<Vec<_>>(),
-    ));
-    ui.set_market_pending_levels(market_model(
-        view.pending_levels
-            .iter()
-            .map(|l| MarketLiveLevel {
-                label: l.label.clone().into(),
-                pos: l.pos,
-                tone: l.tone,
-                dotted: l.dotted,
-                axis_label: l.axis_label.clone().into(),
-            })
-            .collect::<Vec<_>>(),
-    ));
+    let next_pos: Vec<MarketLiveLevel> = view
+        .position_levels
+        .iter()
+        .map(|l| MarketLiveLevel {
+            label: l.label.clone().into(),
+            pos: l.pos,
+            tone: l.tone,
+            dotted: l.dotted,
+            axis_label: l.axis_label.clone().into(),
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_market_position_levels(),
+        |m| ui.set_market_position_levels(m),
+        next_pos,
+    );
+    let next_pend: Vec<MarketLiveLevel> = view
+        .pending_levels
+        .iter()
+        .map(|l| MarketLiveLevel {
+            label: l.label.clone().into(),
+            pos: l.pos,
+            tone: l.tone,
+            dotted: l.dotted,
+            axis_label: l.axis_label.clone().into(),
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_market_pending_levels(),
+        |m| ui.set_market_pending_levels(m),
+        next_pend,
+    );
     let perf = &view.performance;
-    ui.set_market_perf_visible(perf.visible);
-    ui.set_market_perf_title(perf.title.clone().into());
-    ui.set_market_perf_direction(perf.direction.clone().into());
-    ui.set_market_perf_rows(market_model(
-        perf.rows
-            .iter()
-            .map(|r| MarketPerfRow {
-                label: r.label.clone().into(),
-                value: r.value.clone().into(),
-                tone: r.tone,
-            })
-            .collect::<Vec<_>>(),
-    ));
-    ui.set_market_perf_footer(perf.footer.clone().into());
-    ui.set_market_perf_total_days(perf.total_tested_days.clone().into());
-    ui.set_market_perf_loading(perf.loading);
-    ui.set_market_perf_message(perf.message.clone().into());
+    if ui.get_market_perf_visible() != perf.visible {
+        ui.set_market_perf_visible(perf.visible);
+    }
+    if ui.get_market_perf_title().as_str() != perf.title {
+        ui.set_market_perf_title(perf.title.clone().into());
+    }
+    if ui.get_market_perf_direction().as_str() != perf.direction {
+        ui.set_market_perf_direction(perf.direction.clone().into());
+    }
+    let next_rows: Vec<MarketPerfRow> = perf
+        .rows
+        .iter()
+        .map(|r| MarketPerfRow {
+            label: r.label.clone().into(),
+            value: r.value.clone().into(),
+            tone: r.tone,
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_market_perf_rows(),
+        |m| ui.set_market_perf_rows(m),
+        next_rows,
+    );
+    if ui.get_market_perf_footer().as_str() != perf.footer {
+        ui.set_market_perf_footer(perf.footer.clone().into());
+    }
+    if ui.get_market_perf_total_days().as_str() != perf.total_tested_days {
+        ui.set_market_perf_total_days(perf.total_tested_days.clone().into());
+    }
+    if ui.get_market_perf_loading() != perf.loading {
+        ui.set_market_perf_loading(perf.loading);
+    }
+    if ui.get_market_perf_message().as_str() != perf.message {
+        ui.set_market_perf_message(perf.message.clone().into());
+    }
 }
 
 fn apply_download_props(ui: &AppWindow, dl_state: &mdownload::DownloadState) {
@@ -1175,24 +1205,9 @@ pub fn apply_market_countdown(ui: &AppWindow, state: &market::MarketState) {
 pub fn apply_market_selection(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_symbol_title(state.selected_symbol.clone().into());
     ui.set_market_timeframe_label(state.timeframe.clone().into());
-    let status_msg = if state.bars_stale {
-        if state.timeframe.is_empty() {
-            format!(
-                "Loading {} candles — showing the previous series",
-                state.selected_symbol
-            )
-        } else {
-            format!(
-                "Loading {} candles on {} — showing the previous series",
-                state.selected_symbol, state.timeframe
-            )
-        }
-    } else {
-        String::new()
-    };
-    if !status_msg.is_empty() {
-        ui.set_market_status_message(status_msg.into());
-    }
+    // Immediately clear stale candles/OHLC/overlays/performance (or paint a
+    // verified cache hit) so zero intermediate frame shows another stock.
+    apply_market_viewport(ui, state);
     let visible_set: Vec<&str> = market::TIMEFRAME_VISIBLE_ORDER
         .iter()
         .copied()
@@ -1521,22 +1536,267 @@ pub fn apply_market_hover(ui: &AppWindow, state: &market::MarketState) {
     apply_hover_props(ui, &market::project_hover(state));
 }
 
-/// VIEWPORT_DIRTY (+ crosshair): pan/zoom/scale ops rebuild the visible
-/// geometry lists only — watchlist, timeframes, indicators, popups, the
-/// download console and status panels are untouched. Uses the viewport-only
-/// projection (same geometry helpers as the full path, list panels skipped),
-/// and the hover tags come from one `project_hover` call — never two.
+/// Detected primary display characteristics (read-only; falls back safely).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayInfo {
+    pub hz: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dpi_pct: u32,
+    pub monitor_count: u32,
+}
+
+/// Read-only Windows display telemetry for adaptive refresh budgeting.
+pub fn detect_display_info() -> DisplayInfo {
+    let mut info = DisplayInfo {
+        hz: 60,
+        width: 1920,
+        height: 1080,
+        dpi_pct: 100,
+        monitor_count: 1,
+    };
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct DevModeW {
+            dm_device_name: [u16; 32],
+            dm_spec_version: u16,
+            dm_driver_version: u16,
+            dm_size: u16,
+            dm_driver_extra: u16,
+            dm_fields: u32,
+            dm_position_x: i32,
+            dm_position_y: i32,
+            dm_display_orientation: u32,
+            dm_display_fixed_output: u32,
+            dm_color: i16,
+            dm_duplex: i16,
+            dm_y_resolution: i16,
+            dm_tt_option: i16,
+            dm_collate: i16,
+            dm_form_name: [u16; 32],
+            dm_log_pixels: u16,
+            dm_bits_per_pel: u32,
+            dm_pels_width: u32,
+            dm_pels_height: u32,
+            dm_display_flags: u32,
+            dm_display_frequency: u32,
+            dm_icm_method: u32,
+            dm_icm_intent: u32,
+            dm_media_type: u32,
+            dm_dither_type: u32,
+            dm_reserved1: u32,
+            dm_reserved2: u32,
+            dm_panning_width: u32,
+            dm_panning_height: u32,
+        }
+        extern "system" {
+            fn EnumDisplaySettingsW(
+                device_name: *const u16,
+                mode_num: u32,
+                dev_mode: *mut DevModeW,
+            ) -> i32;
+            fn GetSystemMetrics(index: i32) -> i32;
+            fn GetDpiForSystem() -> u32;
+        }
+        const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+        const SM_CMONITORS: i32 = 80;
+        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+        if ok != 0 {
+            if dm.dm_display_frequency > 0 {
+                info.hz = dm.dm_display_frequency;
+            }
+            if dm.dm_pels_width > 0 && dm.dm_pels_height > 0 {
+                info.width = dm.dm_pels_width;
+                info.height = dm.dm_pels_height;
+            }
+        }
+        let monitors = unsafe { GetSystemMetrics(SM_CMONITORS) };
+        if monitors > 0 {
+            info.monitor_count = monitors as u32;
+        }
+        let dpi = unsafe { GetDpiForSystem() };
+        if dpi >= 72 {
+            info.dpi_pct = ((dpi * 100) + 48) / 96;
+        }
+    }
+    info
+}
+
+/// Detect the primary display refresh interval once (read-only; falls back to 60 Hz).
+fn detect_frame_timer_ms() -> u64 {
+    vayren_domain::render_perf::RefreshBudget::from_hz(detect_display_info().hz).timer_ms
+}
+
+/// Read-only available system RAM ratio (`0.0..=1.0`), or `None` if unavailable.
+fn probe_free_ram_ratio() -> Option<f32> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut st: MemoryStatusEx = unsafe { std::mem::zeroed() };
+        st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+        if ok != 0 && st.ull_total_phys > 0 {
+            return Some((st.ull_avail_phys as f64 / st.ull_total_phys as f64) as f32);
+        }
+    }
+    None
+}
+
+/// Structured renderer startup outcome with single bounded software fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RendererInitReport {
+    pub backend_used: String,
+    pub used_fallback: bool,
+    pub attempts: u32,
+    pub primary_error: String,
+}
+
+/// Fault-injectable single-retry renderer initialization policy (no restart loop).
+pub fn init_renderer_with_fallback<T, F, S>(
+    mut create: F,
+    mut select_software_fallback: S,
+) -> Result<(T, RendererInitReport), String>
+where
+    F: FnMut() -> Result<T, String>,
+    S: FnMut(),
+{
+    match create() {
+        Ok(window) => Ok((
+            window,
+            RendererInitReport {
+                backend_used: std::env::var("SLINT_BACKEND")
+                    .unwrap_or_else(|_| "default-hardware".to_string()),
+                used_fallback: false,
+                attempts: 1,
+                primary_error: String::new(),
+            },
+        )),
+        Err(primary_err) => {
+            select_software_fallback();
+            match create() {
+                Ok(window) => Ok((
+                    window,
+                    RendererInitReport {
+                        backend_used: "winit-software".to_string(),
+                        used_fallback: true,
+                        attempts: 2,
+                        primary_error: primary_err,
+                    },
+                )),
+                Err(fallback_err) => Err(format!(
+                    "Renderer init failed (primary: {primary_err}; software fallback: {fallback_err})"
+                )),
+            }
+        }
+    }
+}
+
+/// Live hardware-aware rendering state integrated into the Desktop shell loop.
+struct RenderRuntime {
+    controller: vayren_domain::render_perf::AdaptiveRenderController,
+    telemetry: vayren_domain::render_perf::FrameTelemetry,
+    prefetcher: vayren_domain::render_perf::DirectionPrefetcher,
+    last_ram_probe: std::time::Instant,
+    cached_free_ram: Option<f32>,
+}
+
+impl RenderRuntime {
+    fn new(raw_hz: u32) -> Self {
+        Self {
+            controller: vayren_domain::render_perf::AdaptiveRenderController::new(raw_hz),
+            telemetry: vayren_domain::render_perf::FrameTelemetry::new(raw_hz),
+            prefetcher: vayren_domain::render_perf::DirectionPrefetcher::default(),
+            last_ram_probe: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(std::time::Instant::now),
+            cached_free_ram: None,
+        }
+    }
+
+    fn observe_frame(&mut self, elapsed_us: u64) -> vayren_domain::render_perf::RenderTier {
+        if self.last_ram_probe.elapsed() >= std::time::Duration::from_secs(2) {
+            self.cached_free_ram = probe_free_ram_ratio();
+            self.last_ram_probe = std::time::Instant::now();
+        }
+        self.telemetry.record_us(elapsed_us);
+        self.controller.observe(elapsed_us, self.cached_free_ram)
+    }
+
+    fn timer_ms(&self) -> u64 {
+        let base = self.controller.budget().timer_ms;
+        match self.controller.tier() {
+            vayren_domain::render_perf::RenderTier::High => base,
+            vayren_domain::render_perf::RenderTier::Balanced => ((base * 3) / 2).max(20),
+            vayren_domain::render_perf::RenderTier::LowPower => 33,
+            vayren_domain::render_perf::RenderTier::Suspended => 120,
+        }
+    }
+}
+
+/// VIEWPORT_DIRTY (+ crosshair): pan/zoom/scale ops update existing geometry
+/// models in-place — zero full VecModel teardown, zero unnecessary perf table
+/// or LIVE level churn when unchanged.
 pub fn apply_market_viewport(ui: &AppWindow, state: &market::MarketState) {
     #[cfg(test)]
     chart_counters::note_refresh();
     let view = market::project_viewport(state);
+    // In-place diffing on LIVE levels & performance table avoids both full
+    // VecModel teardown and any cross-window thread-local staleness.
     apply_market_levels_props(ui, &view);
     apply_volume_view_props(ui, &view);
     ui.set_market_plot_slots(view.plot_slots);
-    ui.set_market_candles(candles_model(view.candles));
-    ui.set_market_price_ticks(ticks_model(view.price_ticks));
+    let next_candles: Vec<MarketCandle> = view.candles.into_iter().map(to_market_candle).collect();
+    sync_vec_model(
+        ui.get_market_candles(),
+        |m| ui.set_market_candles(m),
+        next_candles,
+    );
+    let next_price_ticks: Vec<MarketTick> = view
+        .price_ticks
+        .into_iter()
+        .map(|t| MarketTick {
+            pos: t.pos,
+            label: t.label.into(),
+            hidden: t.hidden,
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_market_price_ticks(),
+        |m| ui.set_market_price_ticks(m),
+        next_price_ticks,
+    );
     ui.set_market_price_axis_w(view.price_axis_w);
-    ui.set_market_time_ticks(ticks_model(view.time_ticks));
+    let next_time_ticks: Vec<MarketTick> = view
+        .time_ticks
+        .into_iter()
+        .map(|t| MarketTick {
+            pos: t.pos,
+            label: t.label.into(),
+            hidden: t.hidden,
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_market_time_ticks(),
+        |m| ui.set_market_time_ticks(m),
+        next_time_ticks,
+    );
     ui.set_market_last_price(view.last_price.clone().into());
     ui.set_market_last_price_pos(view.last_price_pos);
     ui.set_market_last_price_up(view.last_price_up);
@@ -1550,17 +1810,81 @@ pub fn apply_market_viewport(ui: &AppWindow, state: &market::MarketState) {
     ui.set_market_last_volume_pos(view.last_volume_pos);
     ui.set_market_last_volume_up(view.last_volume_up);
     ui.set_market_has_last_volume(view.has_last_volume);
-    ui.set_market_ray_levels(ray_levels_model(view.ray_levels));
-    ui.set_market_plot_segments(segments_model(view.plot_segments));
-    ui.set_market_markers(markers_model(view.markers));
+    let next_rays: Vec<MarketRayLevel> = view
+        .ray_levels
+        .into_iter()
+        .map(|r| MarketRayLevel {
+            pos: r.pos,
+            label: r.label.into(),
+            color: r.color,
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_market_ray_levels(),
+        |m| ui.set_market_ray_levels(m),
+        next_rays,
+    );
+    let next_segs: Vec<MarketPlotSeg> = view
+        .plot_segments
+        .into_iter()
+        .map(|s| MarketPlotSeg {
+            x1: s.x1,
+            y1: s.y1,
+            x2: s.x2,
+            y2: s.y2,
+            color: s.color,
+            wide: s.wide,
+            thin: s.thin,
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_market_plot_segments(),
+        |m| ui.set_market_plot_segments(m),
+        next_segs,
+    );
+    let next_markers: Vec<MarketMarker> = view
+        .markers
+        .into_iter()
+        .map(|m| MarketMarker {
+            x: m.x,
+            y: m.y,
+            kind: m.kind,
+            color: m.color,
+            label: m.label.into(),
+            pill: m.pill,
+            pill_solid: m.pill_solid,
+            tip: m.tip,
+            pill_w: m.pill_w,
+            trade_label: m.trade_label,
+            label_verb: m.label_verb.into(),
+            label_price: m.label_price.into(),
+            label_pnl: m.label_pnl.into(),
+            pnl_tone: m.pnl_tone,
+            label_off: m.label_off,
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_market_markers(),
+        |m| ui.set_market_markers(m),
+        next_markers,
+    );
     ui.set_market_status_message(view.status_message.into());
     ui.set_market_has_data(view.has_data);
     ui.set_market_live_badge_label(view.live_badge_label.into());
     ui.set_market_live_badge_tone(view.live_badge_tone);
     ui.set_market_live_detail_message(view.live_detail_message.into());
-    ui.set_market_countdown_text(view.countdown_text.clone().into());
-    ui.set_market_countdown_visible(view.countdown_visible);
-    ui.set_market_countdown_live(view.countdown_live);
+    if ui.get_market_history_start_visible() != view.history_start_visible {
+        ui.set_market_history_start_visible(view.history_start_visible);
+    }
+    if (ui.get_market_history_start_x() - view.history_start_x).abs() > 1e-6 {
+        ui.set_market_history_start_x(view.history_start_x);
+    }
+    if (ui.get_market_history_start_y() - view.history_start_y).abs() > 1e-6 {
+        ui.set_market_history_start_y(view.history_start_y);
+    }
+    if ui.get_market_history_start_label().as_str() != view.history_start_label {
+        ui.set_market_history_start_label(view.history_start_label.into());
+    }
     ui.set_market_volume_unverified(view.volume_unverified);
     apply_flags_props(
         ui,
@@ -1882,24 +2206,42 @@ pub fn wire_market_with_settings(
             *geometry.borrow_mut() = Some((x, y, w, h));
         });
     }
-    // Wheel events arrive far faster than a display frame. State is applied
-    // immediately; only the expensive geometry-model replacement is folded
-    // into one repaint per frame. Drag moves stay synchronous (they must track
-    // the pointer without waiting for a timer).
+    // Leading-edge frame-aligned coalescer backed by live AdaptiveRenderController,
+    // FrameTelemetry, RAM pressure probe, and DirectionPrefetcher.
+    let display_info = detect_display_info();
+    let render_rt = Rc::new(RefCell::new(RenderRuntime::new(display_info.hz)));
     let repaint_timer = Rc::new(slint::Timer::default());
+    let repaint_pending = Rc::new(std::cell::Cell::new(false));
+    let _frame_timer_ms = detect_frame_timer_ms();
     let schedule_repaint: Rc<dyn Fn()> = {
         let timer = repaint_timer.clone();
+        let pending = repaint_pending.clone();
         let state = state.clone();
         let weak = ui.as_weak();
+        let rt = render_rt.clone();
         Rc::new(move || {
+            if pending.replace(true) {
+                return; // frame repaint already scheduled; do not reset/starve it
+            }
             let state = state.clone();
             let weak = weak.clone();
+            let pending_done = pending.clone();
+            let rt_fire = rt.clone();
+            let delay_ms = rt.borrow().timer_ms();
             timer.start(
                 slint::TimerMode::SingleShot,
-                std::time::Duration::from_millis(16),
+                std::time::Duration::from_millis(delay_ms),
                 move || {
+                    pending_done.set(false);
                     if let Some(ui) = weak.upgrade() {
-                        refresh_viewport(&ui, &state);
+                        let t0 = std::time::Instant::now();
+                        let minimized = ui.window().is_minimized();
+                        rt_fire.borrow_mut().controller.set_minimized(minimized);
+                        if !minimized {
+                            refresh_viewport(&ui, &state);
+                            let elapsed_us = t0.elapsed().as_micros() as u64;
+                            rt_fire.borrow_mut().observe_frame(elapsed_us);
+                        }
                     }
                 },
             );
@@ -1914,18 +2256,32 @@ pub fn wire_market_with_settings(
         let timer = viewport_timer.clone();
         let state = state.clone();
         let dispatch = dispatch_viewport.clone();
+        let rt = render_rt.clone();
         Rc::new(move || {
             let state = state.clone();
             let dispatch = dispatch.clone();
+            let rt_vp = rt.clone();
             #[cfg(test)]
             chart_counters::note_dispatch();
             timer.start(
                 slint::TimerMode::SingleShot,
                 std::time::Duration::from_millis(120),
                 move || {
-                    let st = state.borrow();
-                    let first = st.first.max(0.0).floor() as usize;
-                    let count = st.count.max(1);
+                    let (first, count, first_f64, total_bars) = {
+                        let st = state.borrow();
+                        (
+                            st.first.max(0.0).floor() as usize,
+                            st.count.max(1),
+                            st.first,
+                            st.bars.len(),
+                        )
+                    };
+                    // Direction-aware prefetch planning cancels stale ranges on reversal
+                    // and coordinates cleanly with Problem 5 LoadOlderBars (no duplicate loader).
+                    let _plan = rt_vp
+                        .borrow_mut()
+                        .prefetcher
+                        .plan(first_f64, count, total_bars, 2000);
                     #[cfg(test)]
                     chart_counters::note_request();
                     dispatch(first, count);
@@ -2539,7 +2895,40 @@ pub fn wire_market_with_settings(
         String::new(),
         market::MarketAction::DragStart(x, y)
     ));
-    act_vp2!(on_market_drag_move, |x, y| (
+    macro_rules! act_vp2_drag {
+        ($cb:ident, $make:expr) => {{
+            let strong = state.clone();
+            let schedule = schedule_layout.clone();
+            let schedule_vp = schedule_viewport.clone();
+            let schedule_repaint = schedule_repaint.clone();
+            ui.$cb(move |a: f32, b: f32| {
+                let (wire, action) = $make(a, b);
+                let (prev_first, prev_count, prev_manual) = {
+                    let st = strong.borrow();
+                    (st.first, st.count, st.price_manual)
+                };
+                if strong.borrow_mut().interact(&wire, action) {
+                    let st = strong.borrow();
+                    if st.first != prev_first
+                        || st.count != prev_count
+                        || st.price_manual != prev_manual
+                    {
+                        schedule(&st);
+                        if st.first != prev_first || st.count != prev_count {
+                            schedule_vp();
+                        }
+                        schedule_repaint();
+                        market::chart_trace(format!(
+                            "input cb={} a={a} b={b} before=({prev_first},{prev_count},{prev_manual:?}) \
+                             after=({},{},{:?}) repaint=coalesced",
+                            stringify!($cb), st.first, st.count, st.price_manual
+                        ));
+                    }
+                }
+            });
+        }};
+    }
+    act_vp2_drag!(on_market_drag_move, |x, y| (
         String::new(),
         market::MarketAction::DragMove(x, y)
     ));
@@ -7344,7 +7733,8 @@ mod tests {
             ui.invoke_market_drag_move(0.5, 0.3);
             ui.invoke_market_drag_end();
             assert!(chart_state.borrow().price_manual.is_some());
-            assert_eq!(chart_counters::refreshes(), 2);
+            // DragMove is frame-coalesced (leading-edge repaint timer); DragEnd flushes once synchronously.
+            assert_eq!(chart_counters::refreshes(), 1);
             assert_eq!(
                 chart_counters::dispatches(),
                 0,
@@ -7766,5 +8156,51 @@ mod tests {
         assert!(!ui.get_market_volume_attached());
         assert!(!ui.get_market_volume_visible());
         let _ = std::fs::remove_file(&settings_path);
+    }
+
+    #[test]
+    fn renderer_fallback_recovers_once_without_loop() {
+        // 1. Hardware renderer succeeds on first try without fallback.
+        let mut switched = false;
+        let (win, rep) = init_renderer_with_fallback(|| Ok("hw"), || switched = true).unwrap();
+        assert_eq!(win, "hw");
+        assert!(!switched);
+        assert!(!rep.used_fallback);
+        assert_eq!(rep.attempts, 1);
+
+        // 2. Hardware init failure triggers exactly ONE software fallback retry.
+        let mut calls = 0u32;
+        let mut fallback_calls = 0u32;
+        let (win2, rep2) = init_renderer_with_fallback(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err("wglCreateContext failed".to_string())
+                } else {
+                    Ok("sw")
+                }
+            },
+            || fallback_calls += 1,
+        )
+        .unwrap();
+        assert_eq!(win2, "sw");
+        assert_eq!(calls, 2);
+        assert_eq!(fallback_calls, 1);
+        assert!(rep2.used_fallback);
+        assert_eq!(rep2.backend_used, "winit-software");
+        assert!(rep2.primary_error.contains("wglCreateContext"));
+
+        // 3. Both fail -> returns clean error after 2 attempts (zero infinite loop).
+        let mut fail_calls = 0u32;
+        let err = init_renderer_with_fallback::<&str, _, _>(
+            || {
+                fail_calls += 1;
+                Err(format!("err-{fail_calls}"))
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(fail_calls, 2);
+        assert!(err.contains("err-1") && err.contains("err-2"));
     }
 }

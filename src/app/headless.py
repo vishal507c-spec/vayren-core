@@ -472,6 +472,7 @@ def _viewport_update(
         limit = None
     with _MARKET_CTX_LOCK:
         context = _MARKET_BARS_CONTEXT.get((symbol.upper(), timeframe.lower(), limit))
+    cache_hit = False
     if context is not None:
         # The authoritative full snapshot already loaded and hashed these bars.
         # A viewport change must NOT re-read or re-sort the whole history.
@@ -491,18 +492,26 @@ def _viewport_update(
         expected_data_sig = hashlib.sha256(
             f"{symbol.upper()}|{timeframe.lower()}|{identity}".encode()
         ).hexdigest()[:12]
-        cached_overlay = (
-            getattr(strategy_service, "_overlay_cache", None)
+        has_cached_fn = (
+            getattr(strategy_service, "has_cached_overlay", None)
             if strategy_service is not None
             else None
         )
-        cache_hit = bool(
-            cached_overlay is not None
-            and getattr(cached_overlay, "key", None) is not None
-            and len(cached_overlay.key) >= 4
-            and cached_overlay.key[-4:-2] == (symbol.upper(), timeframe.lower())
-            and cached_overlay.key[-1] == expected_data_sig
-        )
+        if callable(has_cached_fn):
+            cache_hit = bool(has_cached_fn(symbol, timeframe, expected_data_sig))
+        else:
+            cached_overlay = (
+                getattr(strategy_service, "_overlay_cache", None)
+                if strategy_service is not None
+                else None
+            )
+            cache_hit = bool(
+                cached_overlay is not None
+                and getattr(cached_overlay, "key", None) is not None
+                and len(cached_overlay.key) >= 5
+                and cached_overlay.key[-5:-3] == (symbol.upper(), timeframe.lower())
+                and cached_overlay.key[-2] == expected_data_sig
+            )
         bars: Sequence[Any] = cached_bars if (has_active and not cache_hit) else ()
         backtest_bars: Sequence[Any] | None = None
         if (
@@ -526,7 +535,14 @@ def _viewport_update(
                 bars = repository.get_bars(symbol, timeframe, limit)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Viewport bars unavailable for %s %s: %s", symbol, timeframe, exc)
-        has_more = bool(limit is not None and limit > 0 and len(bars) >= limit)
+        boundary_fn: Any = (
+            getattr(repository, "history_boundary", None) if repository is not None else None
+        )
+        if callable(boundary_fn) and bars:
+            boundary: Any = boundary_fn(symbol, timeframe, bars)
+            has_more, _, _ = boundary
+        else:
+            has_more = bool(limit is not None and limit > 0 and len(bars) >= limit)
         _store_market_bars_context(symbol, timeframe, limit, bars, has_more_bars=has_more)
         with _MARKET_CTX_LOCK:
             context = _MARKET_BARS_CONTEXT[(symbol.upper(), timeframe.lower(), limit)]
@@ -568,7 +584,101 @@ def _viewport_update(
     overlay["generation"] = int(command.get("generation") or 0)
     overlay["visible_start"] = command.get("visible_start")
     overlay["visible_end"] = command.get("visible_end")
+    if strategy_service is not None and repository is not None and symbol:
+        bump_fn: Any = getattr(strategy_service, "bump_selection_generation", None)
+        mem_fn: Any = getattr(strategy_service, "apply_memory_pressure", None)
+        preload_fn: Any = getattr(strategy_service, "schedule_preload", None)
+        if callable(mem_fn):
+            with suppress(Exception):
+                mem_fn(protect_symbol=symbol)
+        if callable(preload_fn) and getattr(strategy_service, "active_strategy_ids", None):
+            with suppress(Exception):
+                if strategy_service.active_strategy_ids():
+                    syms = repository.list_symbols()
+                    if callable(bump_fn) and not cache_hit:
+                        bump_fn()
+                    preload_fn(
+                        watchlist=syms,
+                        selected_symbol=symbol,
+                        timeframe=timeframe,
+                        load_bars_fn=lambda s, tf: repository.get_bars(s, tf, None),
+                        strategy_dir=strategy_dir,
+                        chart_limit=limit or 1500,
+                        radius=2,
+                    )
+        stats_fn: Any = getattr(strategy_service, "cache_stats", None)
+        if callable(stats_fn):
+            with suppress(Exception):
+                overlay["cache_stats"] = stats_fn()
     return overlay
+
+
+def _load_older_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]:
+    """Read-only keyset pagination for older historical candles."""
+    symbol = str(command.get("symbol") or "").strip().upper()
+    timeframe = str(command.get("timeframe") or "").strip()
+    before = str(command.get("before") or "").strip() or None
+    generation = int(command.get("generation") or 0)
+    try:
+        limit = max(100, min(10_000, int(command.get("limit") or 2000)))
+    except (TypeError, ValueError):
+        limit = 2000
+    if repository is None or not symbol:
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "before": before or "",
+            "generation": generation,
+            "bars": [],
+            "has_more_bars": False,
+            "history_start_verified": False,
+            "history_start_time": "",
+            "recoverable_error": True,
+            "error": "Repository unavailable",
+        }
+    page_fn: Any = getattr(repository, "get_history_page", None)
+    if not callable(page_fn):
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "before": before or "",
+            "generation": generation,
+            "bars": [],
+            "has_more_bars": True,
+            "history_start_verified": False,
+            "history_start_time": "",
+            "recoverable_error": True,
+            "error": "History pagination unavailable",
+        }
+    try:
+        page: Any = page_fn(symbol, timeframe or None, before=before, limit=limit)
+    except Exception as exc:  # noqa: BLE001 - DB lock/IO must stay recoverable
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "before": before or "",
+            "generation": generation,
+            "bars": [],
+            "has_more_bars": True,
+            "history_start_verified": False,
+            "history_start_time": "",
+            "recoverable_error": True,
+            "error": str(exc),
+        }
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "before": before or "",
+        "generation": generation,
+        "bars": [_bar_to_dict(bar) for bar in page.bars],
+        "bars_revision": _bars_revision(page.bars),
+        "has_more_bars": bool(page.has_older),
+        "history_start_verified": bool(page.history_start_verified),
+        "history_start_time": str(page.history_start_time),
+        "oldest_source_ts": str(page.oldest_source_ts),
+        "recoverable_error": False,
+        "error": "",
+    }
 
 
 def _market_snapshot(
@@ -703,7 +813,16 @@ def _market_snapshot(
             command=command,
             strategy_service=strategy_service,
         )
-    has_more = bool(limit is not None and limit > 0 and len(bars) >= limit)
+    boundary_fn: Any = (
+        getattr(repository, "history_boundary", None) if repository is not None else None
+    )
+    if callable(boundary_fn) and bars:
+        boundary: Any = boundary_fn(symbol, timeframe, bars)
+        has_more, history_start_verified, history_start_time = boundary
+    else:
+        has_more = bool(limit is not None and limit > 0 and len(bars) >= limit)
+        history_start_verified = False
+        history_start_time = ""
     snap = {
         **_empty_market_snapshot("", strategies, strategy_stocks),
         "selected_symbol": symbol,
@@ -713,6 +832,8 @@ def _market_snapshot(
         "bars": [_bar_to_dict(bar) for bar in bars],
         "bars_revision": _bars_revision(bars),
         "has_more_bars": has_more,
+        "history_start_verified": history_start_verified,
+        "history_start_time": history_start_time,
         "bars_window_limit": limit,
     }
     if include_symbols:
@@ -743,12 +864,21 @@ def _market_snapshot(
             "indicator:"
         )
     )
+    if strategy_service is not None:
+        bump_fn: Any = getattr(strategy_service, "bump_selection_generation", None)
+        mem_fn: Any = getattr(strategy_service, "apply_memory_pressure", None)
+        if callable(bump_fn):
+            with suppress(Exception):
+                bump_fn()
+        if callable(mem_fn):
+            with suppress(Exception):
+                mem_fn(protect_symbol=symbol)
     if has_more and has_strat and repository is not None:
         try:
             backtest_bars = repository.get_bars(symbol, timeframe, None)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Full backtest bars unavailable for %s %s: %s", symbol, timeframe, exc)
-    return _merge_strategy_overlay(
+    merged = _merge_strategy_overlay(
         snap,
         symbol=symbol,
         timeframe=timeframe,
@@ -758,6 +888,20 @@ def _market_snapshot(
         command={**command, "restore": None} if isinstance(restore_payload, dict) else command,
         strategy_service=strategy_service,
     )
+    if has_strat and strategy_service is not None and repository is not None:
+        preload_fn: Any = getattr(strategy_service, "schedule_preload", None)
+        if callable(preload_fn):
+            with suppress(Exception):
+                preload_fn(
+                    watchlist=symbols,
+                    selected_symbol=symbol,
+                    timeframe=timeframe,
+                    load_bars_fn=lambda s, tf: repository.get_bars(s, tf, None),
+                    strategy_dir=strategy_dir,
+                    chart_limit=limit or 1500,
+                    radius=2,
+                )
+    return merged
 
 
 def _credential_field_rows(record: dict, saved_keys: set | None = None) -> list:
@@ -4027,9 +4171,15 @@ def run_headless_backend(args: argparse.Namespace) -> int:
     from app.services.candle_backup_service import CandleBackupService
     from app.services.candle_data_health_service import CandleDataHealthService
     from app.services.live_market_candle_service import MarketLiveCoordinator
+    from app.services.market_strategy_cache import PersistentBacktestCache
+    from app.services.market_strategy_scheduler import BacktestScheduler
     from app.services.market_strategy_service import MarketStrategyService
 
-    market_strategy_service = MarketStrategyService(strategy_dir=str(strategy_dir))
+    market_strategy_service = MarketStrategyService(
+        strategy_dir=str(strategy_dir),
+        persistent_cache=PersistentBacktestCache(),
+        scheduler=BacktestScheduler(max_workers=2),
+    )
     market_live = MarketLiveCoordinator(
         data_dir,
         broker_manager,
@@ -4527,6 +4677,22 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                     else:
                         market_pool.submit(_run_market_snap, command, req_id, gen)
                     continue
+                if cmd_type == "load_older_bars":
+
+                    def _do_older(c: dict = command, r: Any = req_id) -> None:
+                        _emit(
+                            {
+                                "type": "older_bars",
+                                "data": _load_older_bars(repository, c),
+                            },
+                            r,
+                        )
+
+                    if req_id is None:
+                        _do_older()
+                    else:
+                        market_pool.submit(_do_older)
+                    continue
                 if cmd_type == "viewport_update":
 
                     def _do_vp(c: dict = command, r: Any = req_id) -> None:
@@ -4576,6 +4742,8 @@ def run_headless_backend(args: argparse.Namespace) -> int:
         if _DOWNLOAD_SERVICE is not None and hasattr(_DOWNLOAD_SERVICE, "shutdown"):
             with suppress(Exception):
                 _DOWNLOAD_SERVICE.shutdown(timeout_s=1.5)
+        with suppress(Exception):
+            market_strategy_service.shutdown_scheduler(wait=True)
         delta_pool.shutdown(wait=True)
         market_pool.shutdown(wait=True)
         download_pool.shutdown(wait=False, cancel_futures=True)
