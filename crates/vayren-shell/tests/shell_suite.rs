@@ -8,6 +8,12 @@
 #[path = "download_ui_render.rs"]
 mod download_ui_render;
 
+#[path = "history_start_tooltip.rs"]
+mod history_start_tooltip;
+
+#[path = "obr_threshold_decimal_settings.rs"]
+mod obr_threshold_decimal_settings;
+
 #[path = "lab_config_render.rs"]
 mod lab_config_render;
 

@@ -509,6 +509,10 @@ pub enum MarketAction {
     /// Settings panel: one SpinBox edit (key, new value) — kept in the local
     /// buffer until SAVE or RESET.
     SettingsEdit(String, f64),
+    /// Settings panel: manual decimal text edit (strictly parsed, never turns invalid text into 0).
+    SettingsEditText(String, String),
+    /// Settings panel: increment (+1) or decrement (-1) by the parameter's exact step.
+    SettingsStep(String, i32),
     /// Settings panel SAVE (name, json payload) — committed to the backend,
     /// which stores the parameters and re-runs the indicator's plots with
     /// them merged over the strategy's own defaults.
@@ -810,6 +814,16 @@ pub struct MarketState {
     /// Non-zero means the UI and the backend have diverged and the host is
     /// not draining fast enough — never a silent loss.
     pub dropped_pending_actions: u64,
+    /// Navigation intents dispatched directly by the native shell and
+    /// acknowledged out of `pending_actions` (never dropped).
+    pub consumed_nav_actions: u64,
+    /// Superseded `symbol:select:*` / `timeframe:select:*` intents coalesced
+    /// in-place before dispatch (latest-selection-wins; never touches arrows
+    /// or trading/risk/safety/indicator/download commands).
+    pub coalesced_nav_actions: u64,
+    /// Live plot width in logical px (0 = unset, nominal 1000 px fallback).
+    /// Drives collision-free clamped time-axis label layout.
+    pub plot_width_px: f32,
     /// Chart display settings (engine-owned, Slint renders them verbatim):
     /// price-scale mode plus crosshair visibility. Toggles never touch
     /// data, viewport or caches — geometry rebuilds only for scale changes.
@@ -949,6 +963,9 @@ impl Default for MarketState {
             download: DownloadState::default(),
             pending_actions: Vec::new(),
             dropped_pending_actions: 0,
+            consumed_nav_actions: 0,
+            coalesced_nav_actions: 0,
+            plot_width_px: 0.0,
             scale_mode: ChartScaleMode::Regular,
             cross_visible: true,
             price_axis_h: 0.0,
@@ -1042,11 +1059,34 @@ impl MarketState {
         start_verified: bool,
         start_time: String,
     ) -> bool {
+        self.prepend_older_bars_with_shift(
+            symbol,
+            timeframe,
+            older,
+            has_older,
+            start_verified,
+            start_time,
+        )
+        .is_some()
+    }
+
+    /// Same as [`Self::prepend_older_bars`], returning the exact prepended bar
+    /// shift (`0` when `older` was empty or overlapped entirely) so callers can
+    /// merge page-scoped historical overlays strictly into `[0..shift)`.
+    pub fn prepend_older_bars_with_shift(
+        &mut self,
+        symbol: &str,
+        timeframe: &str,
+        older: Vec<MarketBar>,
+        has_older: bool,
+        start_verified: bool,
+        start_time: String,
+    ) -> Option<i32> {
         if self.bars_stale
             || !symbol.eq_ignore_ascii_case(&self.selected_symbol)
             || !timeframe.eq_ignore_ascii_case(&self.timeframe)
         {
-            return false;
+            return None;
         }
         self.older_loading = false;
         self.older_error.clear();
@@ -1080,7 +1120,7 @@ impl MarketState {
                 String::new()
             };
             self.cached_price_range.set(None);
-            return true;
+            return Some(0);
         }
 
         let prev_first_ts = self.bars.first().map(|b| b.time.clone());
@@ -1179,7 +1219,293 @@ impl MarketState {
             }
         }
         self.cached_price_range.set(None);
-        true
+        Some(prepended_shift)
+    }
+
+    /// Merge page-scoped historical overlays returned by `load_older_bars`
+    /// strictly into the newly prepended bar range `[0..prepended_shift)`.
+    ///
+    /// Matches rows by exact bar timestamp when provided (falling back to the
+    /// page bar index), deduplicates safely at page boundaries, and replaces
+    /// rays/lines clipped at `prepended_shift` with their unclipped origins.
+    pub fn merge_older_overlays(
+        &mut self,
+        symbol: &str,
+        timeframe: &str,
+        prepended_shift: i32,
+        payload: &serde_json::Value,
+    ) -> usize {
+        if self.bars_stale
+            || prepended_shift <= 0
+            || !symbol.eq_ignore_ascii_case(&self.selected_symbol)
+            || !timeframe.eq_ignore_ascii_case(&self.timeframe)
+        {
+            return 0;
+        }
+        let shift = (prepended_shift as usize).min(self.bars.len());
+        if shift == 0 {
+            return 0;
+        }
+        let mut ts_to_bar: std::collections::HashMap<&str, i32> =
+            std::collections::HashMap::with_capacity(shift);
+        for (idx, bar) in self.bars.iter().take(shift).enumerate() {
+            ts_to_bar.insert(bar.time.as_str(), idx as i32);
+        }
+        let resolve_bar = |row: &serde_json::Value, ts_key: &str, idx_key: &str| -> Option<i32> {
+            let ts = row.get(ts_key).and_then(|v| v.as_str()).unwrap_or("");
+            if !ts.is_empty() {
+                return ts_to_bar.get(ts).copied();
+            }
+            let idx = row.get(idx_key)?.as_i64()? as i32;
+            (0 <= idx && idx < prepended_shift).then_some(idx)
+        };
+        let price_key = |p: f64| -> i64 { (p * 1_000_000.0).round() as i64 };
+        let mut merged_count = 0usize;
+
+        if let Some(rows) = payload.get("strategy_markers").and_then(|v| v.as_array()) {
+            let mut seen: std::collections::HashSet<(i32, String, i64, String, String)> = self
+                .strategy_markers
+                .iter()
+                .map(|m| {
+                    (
+                        m.bar,
+                        m.kind.clone(),
+                        price_key(m.price),
+                        m.semantic.clone(),
+                        m.text.clone(),
+                    )
+                })
+                .collect();
+            let mut added = Vec::new();
+            for row in rows {
+                let Some(bar) = resolve_bar(row, "time", "bar") else {
+                    continue;
+                };
+                let Some(price) = row.get("price").and_then(|v| v.as_f64()) else {
+                    continue;
+                };
+                if !price.is_finite() {
+                    continue;
+                }
+                let kind = snap_str(row, "kind");
+                let text = snap_str(row, "text");
+                let semantic = semantic_of(row);
+                let key = (
+                    bar,
+                    kind.clone(),
+                    price_key(price),
+                    semantic.clone(),
+                    text.clone(),
+                );
+                if seen.insert(key) {
+                    added.push(StrategyMarker {
+                        bar,
+                        price,
+                        kind,
+                        text,
+                        layer: row.get("layer").and_then(|v| v.as_i64()).unwrap_or(60) as i32,
+                        order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        semantic,
+                    });
+                }
+            }
+            if !added.is_empty() {
+                merged_count += added.len();
+                self.strategy_markers.extend(added);
+                self.strategy_markers
+                    .sort_by_key(|m| (m.bar, m.order, m.layer));
+            }
+        }
+
+        if let Some(rows) = payload.get("strategy_rays").and_then(|v| v.as_array()) {
+            let mut seen: std::collections::HashSet<(i32, i64, String)> = self
+                .strategy_rays
+                .iter()
+                .map(|r| (r.start, price_key(r.price), r.semantic.clone()))
+                .collect();
+            let mut added = Vec::new();
+            for row in rows {
+                let Some(start) = resolve_bar(row, "time", "start") else {
+                    continue;
+                };
+                let Some(price) = row.get("price").and_then(|v| v.as_f64()) else {
+                    continue;
+                };
+                if !price.is_finite() {
+                    continue;
+                }
+                let cap = row.get("cap").and_then(|v| v.as_i64()).unwrap_or(-1) as i32;
+                let layer = row.get("layer").and_then(|v| v.as_i64()).unwrap_or(60) as i32;
+                let order = row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let semantic = semantic_of(row);
+                // Replace a tail ray previously clipped at `prepended_shift` with its
+                // true unclipped earlier origin instead of leaving a duplicate stub.
+                if let Some(clipped) = self.strategy_rays.iter_mut().find(|r| {
+                    r.start == prepended_shift
+                        && r.semantic == semantic
+                        && (r.price - price).abs() <= 1e-6
+                }) {
+                    clipped.start = start;
+                    clipped.cap = cap;
+                    clipped.layer = layer;
+                    clipped.order = order;
+                    seen.insert((start, price_key(price), semantic));
+                    merged_count += 1;
+                    continue;
+                }
+                let key = (start, price_key(price), semantic.clone());
+                if seen.insert(key) {
+                    added.push(StrategyRay {
+                        start,
+                        price,
+                        cap,
+                        layer,
+                        order,
+                        semantic,
+                    });
+                }
+            }
+            if !added.is_empty() {
+                merged_count += added.len();
+                self.strategy_rays.extend(added);
+                self.strategy_rays
+                    .sort_by_key(|r| (r.start, r.order, r.layer));
+            }
+        }
+
+        if let Some(rows) = payload.get("strategy_lines").and_then(|v| v.as_array()) {
+            let mut seen: std::collections::HashSet<(i32, i32, i64, i64, i32, String)> = self
+                .strategy_lines
+                .iter()
+                .map(|l| {
+                    (
+                        l.start_bar,
+                        l.end_bar,
+                        price_key(l.start_price),
+                        price_key(l.end_price),
+                        l.color,
+                        l.owner.clone(),
+                    )
+                })
+                .collect();
+            let mut added = Vec::new();
+            for row in rows {
+                let Some(start_bar) = resolve_bar(row, "start_time", "start_bar") else {
+                    continue;
+                };
+                let end_bar = resolve_bar(row, "end_time", "end_bar")
+                    .unwrap_or(start_bar)
+                    .max(start_bar);
+                let Some(start_price) = row
+                    .get("start_price")
+                    .or_else(|| row.get("price"))
+                    .and_then(|v| v.as_f64())
+                else {
+                    continue;
+                };
+                let end_price = row
+                    .get("end_price")
+                    .or_else(|| row.get("price2"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(start_price);
+                if !start_price.is_finite() || !end_price.is_finite() {
+                    continue;
+                }
+                let layer = row.get("layer").and_then(|v| v.as_i64()).unwrap_or(30) as i32;
+                let order = row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let color = row.get("color").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let wide = row.get("wide").and_then(|v| v.as_bool()).unwrap_or(false);
+                let owner = snap_str(row, "owner");
+                if end_bar == prepended_shift - 1 {
+                    if let Some(clipped) = self.strategy_lines.iter_mut().find(|l| {
+                        l.start_bar == prepended_shift
+                            && l.owner == owner
+                            && l.color == color
+                            && l.layer == layer
+                            && l.wide == wide
+                            && (l.start_price - end_price).abs() <= 1e-6
+                            && (l.start_price - l.end_price).abs() <= 1e-6
+                            && (start_price - end_price).abs() <= 1e-6
+                    }) {
+                        clipped.start_bar = start_bar;
+                        merged_count += 1;
+                        continue;
+                    }
+                }
+                let key = (
+                    start_bar,
+                    end_bar,
+                    price_key(start_price),
+                    price_key(end_price),
+                    color,
+                    owner.clone(),
+                );
+                if seen.insert(key) {
+                    added.push(StrategyLine {
+                        start_bar,
+                        end_bar,
+                        start_price,
+                        end_price,
+                        layer,
+                        order,
+                        color,
+                        wide,
+                        owner,
+                    });
+                }
+            }
+            if !added.is_empty() {
+                merged_count += added.len();
+                self.strategy_lines.extend(added);
+                self.strategy_lines
+                    .sort_by_key(|l| (l.start_bar, l.end_bar, l.order, l.layer));
+            }
+        }
+
+        if let Some(rows) = payload.get("strategy_text").and_then(|v| v.as_array()) {
+            let mut seen: std::collections::HashSet<(i32, i64, String, String)> = self
+                .strategy_text
+                .iter()
+                .map(|t| (t.bar, price_key(t.price), t.text.clone(), t.owner.clone()))
+                .collect();
+            let mut added = Vec::new();
+            for row in rows {
+                let Some(bar) = resolve_bar(row, "time", "bar") else {
+                    continue;
+                };
+                let Some(price) = row.get("price").and_then(|v| v.as_f64()) else {
+                    continue;
+                };
+                let text = snap_str(row, "text");
+                if !price.is_finite() || text.is_empty() {
+                    continue;
+                }
+                let owner = snap_str(row, "owner");
+                let key = (bar, price_key(price), text.clone(), owner.clone());
+                if seen.insert(key) {
+                    added.push(StrategyText {
+                        bar,
+                        price,
+                        text,
+                        layer: row.get("layer").and_then(|v| v.as_i64()).unwrap_or(70) as i32,
+                        order: row.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        color: row.get("color").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        owner,
+                    });
+                }
+            }
+            if !added.is_empty() {
+                merged_count += added.len();
+                self.strategy_text.extend(added);
+                self.strategy_text
+                    .sort_by_key(|t| (t.bar, t.order, t.layer));
+            }
+        }
+
+        if merged_count > 0 {
+            self.cached_price_range.set(None);
+        }
+        merged_count
     }
 
     /// Compute the right-axis MM:SS candle close countdown at `now_ms`.
@@ -1294,7 +1620,33 @@ impl MarketState {
     /// case does not exist — the other direction still stops at the oldest bar
     /// (`first = 0`), never showing empty space left of it. The newest bar
     /// always stays visible, so the viewport is never fully blank.
+    /// Record the live logical chart plot width for collision-free X-axis ticks.
+    pub fn set_plot_width(&mut self, width_px: f32) {
+        self.plot_width_px = if width_px.is_finite() && width_px > 0.0 {
+            width_px
+        } else {
+            0.0
+        };
+    }
+
+    /// Acknowledge `symbol:*` / `timeframe:*` intents already dispatched
+    /// directly by the native shell so `pending_actions` never saturates
+    /// with dead navigation wires. Never touches `dl:*`, `indicator:*`,
+    /// or any other action.
+    pub fn ack_dispatched_nav(&mut self) -> usize {
+        let before = self.pending_actions.len();
+        self.pending_actions
+            .retain(|w| !w.starts_with("symbol:") && !w.starts_with("timeframe:"));
+        let removed = before.saturating_sub(self.pending_actions.len());
+        self.consumed_nav_actions += removed as u64;
+        removed
+    }
+
     fn max_pan_first(&self) -> usize {
+        // Intentional, test-locked one-sided free pan (legacy TradingView-style
+        // future area): dragging left keeps the newest 6 bars visible so the
+        // chart is never blank while still allowing crosshair/zoom in the
+        // future margin (see `free_pan_left_opens_large_empty_right_space`).
         const MIN_EDGE_VISIBLE_BARS: usize = 6;
         let keep = self.bars.len().min(MIN_EDGE_VISIBLE_BARS);
         self.bars.len().saturating_sub(keep)
@@ -2509,7 +2861,28 @@ impl MarketState {
             MarketAction::SettingsEdit(key, value) => {
                 // Local buffer only — nothing reaches the backend until SAVE.
                 if let Some(row) = self.settings_rows.iter_mut().find(|r| r.key == key) {
-                    row.value = value;
+                    if value.is_finite() {
+                        row.value = clamp_and_round_setting(value, row);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            MarketAction::SettingsEditText(key, raw) => {
+                // Strict parse: empty, partial ("0."), or invalid text keeps the
+                // prior valid f64 intact instead of silently corrupting to 0.
+                if let Some(row) = self.settings_rows.iter_mut().find(|r| r.key == key) {
+                    if let Some(parsed) = parse_and_clamp_setting(&raw, row) {
+                        row.value = parsed;
+                        return true;
+                    }
+                }
+                false
+            }
+            MarketAction::SettingsStep(key, direction) => {
+                if let Some(row) = self.settings_rows.iter_mut().find(|r| r.key == key) {
+                    row.value = step_setting_value(row, direction);
                     true
                 } else {
                     false
@@ -2985,6 +3358,24 @@ impl MarketState {
     /// drop is now counted in `dropped_pending_actions` and logged, so the
     /// condition is observable instead of pretending success.
     fn queue_pending(&mut self, wire: &str) {
+        // Latest-selection-wins coalescing ONLY for direct symbol/timeframe
+        // selections (never cumulative arrow steps, indicator, download, or
+        // any trading/risk/order/safety command).
+        if wire.starts_with("symbol:select:") {
+            let before = self.pending_actions.len();
+            self.pending_actions
+                .retain(|w| !w.starts_with("symbol:select:"));
+            self.coalesced_nav_actions += (before - self.pending_actions.len()) as u64;
+        } else if wire.starts_with("timeframe:select:") {
+            let before = self.pending_actions.len();
+            self.pending_actions
+                .retain(|w| !w.starts_with("timeframe:select:"));
+            self.coalesced_nav_actions += (before - self.pending_actions.len()) as u64;
+        } else if wire == "reset" {
+            let before = self.pending_actions.len();
+            self.pending_actions.retain(|w| w != "reset");
+            self.coalesced_nav_actions += (before - self.pending_actions.len()) as u64;
+        }
         if self.pending_actions.len() < PENDING_ACTIONS_CAP {
             self.pending_actions.push(wire.to_string());
             return;
@@ -3516,6 +3907,72 @@ pub fn is_volume_entry(entry: &IndicatorEntry) -> bool {
 /// restored under any legacy spelling still hides/removes/settings correctly.
 fn indicator_alias_matches(entry: &IndicatorEntry, key: &str) -> bool {
     entry.name.eq_ignore_ascii_case(key) || (key == "Vol" && is_volume_entry(entry))
+}
+
+pub fn clamp_and_round_setting(value: f64, row: &SettingsRow) -> f64 {
+    let lo = row.min.min(row.max);
+    let hi = row.min.max(row.max);
+    let clamped = value.clamp(lo, hi);
+    let dec = row.decimals.clamp(0, 6);
+    if dec == 0 {
+        clamped.round()
+    } else {
+        let scale = 10_f64.powi(dec);
+        let rounded = (clamped * scale).round() / scale;
+        if rounded == 0.0 {
+            0.0
+        } else {
+            rounded.clamp(lo, hi)
+        }
+    }
+}
+
+/// Strictly parse manual numeric input without ever turning invalid/blank text into 0.
+pub fn parse_and_clamp_setting(raw: &str, row: &SettingsRow) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val = trimmed.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some(clamp_and_round_setting(val, row))
+}
+
+/// Increment or decrement a parameter by its declared decimal step (zero float drift).
+pub fn step_setting_value(row: &SettingsRow, direction: i32) -> f64 {
+    let step = if row.step.is_finite() && row.step > 0.0 {
+        row.step
+    } else if row.decimals > 0 {
+        10_f64.powi(-row.decimals.clamp(0, 6))
+    } else {
+        1.0
+    };
+    clamp_and_round_setting(row.value + (direction as f64) * step, row)
+}
+
+/// Format an `f64` parameter cleanly at its declared precision (never integer-truncated).
+pub fn format_setting_value(value: f64, decimals: i32) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    let dec = decimals.clamp(0, 6);
+    if dec == 0 {
+        return (value.round() as i64).to_string();
+    }
+    let scale = 10_f64.powi(dec);
+    let rounded = (value * scale).round() / scale;
+    if rounded == 0.0 {
+        return "0".to_string();
+    }
+    let raw = format!("{rounded:.prec$}", prec = dec as usize);
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn default_volume_settings_rows() -> Vec<SettingsRow> {
@@ -6024,19 +6481,37 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
         );
         let mut last_time_label = String::new();
         let (multi_day_span, span_macro) = window_time_span_flags(window);
-        // Adaptive tick generation (Problem 2):
-        // Calculate available plot fraction and min spacing to never allow label collision.
-        // At 80px label width on ~1000px nominal width, min readable spacing is 0.085.
-        let min_spacing_pos = 0.085f32;
+        // Collision-free clamped pixel-interval time-axis layout (Task 3):
+        // Slint renders each tick in a 64px box clamped to [0, plot_w - 64]
+        // (matching max rendered label text width at 11px font). Enforcing
+        // BOTH raw `pos` spacing (min 0.084 nominal) AND clamped pixel-box
+        // separation prevents bottom-left / bottom-right label collisions
+        // without dropping valid spaced month-boundary ticks.
+        const LABEL_W_PX: f32 = 64.0;
+        const LABEL_GAP_PX: f32 = 4.0;
+        let plot_w_px = if state.plot_width_px.is_finite() && state.plot_width_px >= LABEL_W_PX {
+            state.plot_width_px
+        } else {
+            1000.0
+        };
+        let label_left_px = |pos: f32| -> f32 {
+            let max_left = (plot_w_px - LABEL_W_PX).max(0.0);
+            (pos * plot_w_px - LABEL_W_PX * 0.5).clamp(0.0, max_left)
+        };
+        let intervals_clear = |a_left: f32, b_left: f32| -> bool {
+            (a_left - b_left).abs() >= LABEL_W_PX + LABEL_GAP_PX
+        };
+        let min_spacing_pos = ((LABEL_W_PX + LABEL_GAP_PX) / plot_w_px).max(0.084);
         let visible_frac = visible as f32 / plot_slots as f32;
         let max_possible_ticks = ((visible_frac / min_spacing_pos).floor() as usize)
-            .clamp(1, 8)
+            .clamp(
+                1,
+                ((plot_w_px / (LABEL_W_PX + LABEL_GAP_PX)).floor() as usize).clamp(1, 12),
+            )
             .min(visible);
         // Multi-month windows tick on MONTH boundaries: the first bar of
         // every calendar month present in the window is a candidate, thinned
-        // by a uniform stride (first + last always kept) so spacing stays
-        // even after deduplication and the axis always reaches the latest
-        // loaded month. Single-month windows keep the sampled ticks below.
+        // by a uniform stride (first + last always kept when clear of overlap).
         let month_starts: Vec<usize> = {
             let mut starts: Vec<usize> = Vec::new();
             let mut prev_key: Option<&str> = None;
@@ -6078,12 +6553,11 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 v.dedup();
                 v
             };
-            let mut last_pos = -1.0f32;
+            let mut kept_lefts: Vec<f32> = Vec::new();
             for (ord, &idx) in picked.iter().enumerate() {
                 let pos = state.x_of(window_first + idx);
-                let is_edge = ord == 0 || ord + 1 == picked.len();
-                if !is_edge && last_pos >= 0.0 && (pos - last_pos) < min_spacing_pos {
-                    continue; // Skip rather than compress to collide
+                if !(-0.02..=1.02).contains(&pos) {
+                    continue;
                 }
                 let time_label = format_axis_time_precomputed(
                     &window[idx].time,
@@ -6094,23 +6568,47 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                 if time_label == last_time_label {
                     continue; // Same stamp twice in a row explains nothing
                 }
+                let left = label_left_px(pos);
+                let is_last = ord + 1 == picked.len();
+                if let Some(&prev_left) = kept_lefts.last() {
+                    if !intervals_clear(prev_left, left) {
+                        if is_last && kept_lefts.len() >= 2 {
+                            // Prefer the latest edge label over a crowded interior neighbor.
+                            let prev_prev_left = kept_lefts[kept_lefts.len() - 2];
+                            if intervals_clear(prev_prev_left, left) {
+                                kept_lefts.pop();
+                                time_ticks.pop();
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                }
                 time_ticks.push(AxisTick {
                     pos,
                     label: time_label.clone(),
                     hidden: false,
                 });
                 last_time_label = time_label;
-                last_pos = pos;
+                kept_lefts.push(left);
             }
         } else {
-            let mut last_pos = -1.0f32;
+            let mut kept_lefts: Vec<f32> = Vec::new();
             for k in 0..max_possible_ticks {
                 let idx = ((k as f64 + 0.5) * visible as f64 / max_possible_ticks as f64).floor()
                     as usize;
                 let idx = idx.min(visible - 1);
                 let pos = state.x_of(window_first + idx);
-                if last_pos >= 0.0 && (pos - last_pos) < min_spacing_pos {
-                    continue; // Skip rather than compress to collide
+                if !(-0.02..=1.02).contains(&pos) {
+                    continue;
+                }
+                let left = label_left_px(pos);
+                if let Some(&prev_left) = kept_lefts.last() {
+                    if !intervals_clear(prev_left, left) {
+                        continue; // Never allow clamped labels to collide
+                    }
                 }
                 let time_label = format_axis_time_precomputed(
                     &window[idx].time,
@@ -6127,7 +6625,7 @@ fn project_inner(state: &MarketState, viewport_only: bool) -> MarketView {
                     hidden: false,
                 });
                 last_time_label = time_label;
-                last_pos = pos;
+                kept_lefts.push(left);
             }
         }
     }
@@ -7582,9 +8080,29 @@ pub fn apply_snapshot_json(state: &mut MarketState, value: &serde_json::Value) {
     // section in that case is what left a stale ray/series drawn on the chart
     // after a reload whose payload had no overlay keys.
     let full_snapshot = value.get("bars").is_some();
-    // Diff contract: when the backend says plot output did not change, a full
-    // snapshot must keep the existing overlay arrays instead of clearing them.
-    let plots_unchanged = snap_bool(value, "plots_unchanged").unwrap_or(false);
+    // Diff contract: when the backend says plot output did not change, keep
+    // the existing overlay arrays instead of clearing them — unless Rust has
+    // no plots yet (e.g. cleared during A -> B -> A stock switch) while the
+    // L1-cached payload actually carries plots to populate.
+    let raw_plots_unchanged = snap_bool(value, "plots_unchanged").unwrap_or(false);
+    let payload_has_plots = [
+        "strategy_markers",
+        "strategy_rays",
+        "strategy_lines",
+        "strategy_text",
+    ]
+    .iter()
+    .any(|k| {
+        value
+            .get(*k)
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+    });
+    let state_missing_plots = state.strategy_markers.is_empty()
+        && state.strategy_rays.is_empty()
+        && state.strategy_lines.is_empty()
+        && state.strategy_text.is_empty();
+    let plots_unchanged = raw_plots_unchanged && !(state_missing_plots && payload_has_plots);
     if let Some(rows) = value.get("symbols").and_then(|v| v.as_array()) {
         state.symbols = rows
             .iter()

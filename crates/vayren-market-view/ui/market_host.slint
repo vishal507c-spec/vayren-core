@@ -308,6 +308,8 @@ export component MarketHostWindow inherits Window {
     callback toggle-indicator-visible(string);
     callback settings-popup(bool, string);
     callback settings-edit(string, float);
+    callback settings-edit-text(string, string);
+    callback settings-step(string, int);
     callback settings-save();
     callback settings-reset();
     callback remove-indicator(string);
@@ -470,6 +472,8 @@ export component MarketHostWindow inherits Window {
         toggle-indicator-visible(s) => { root.toggle-indicator-visible(s); }
         settings-popup(open, name) => { root.settings-popup(open, name); }
         settings-edit(key, value) => { root.settings-edit(key, value); }
+        settings-edit-text(key, text) => { root.settings-edit-text(key, text); }
+        settings-step(key, dir) => { root.settings-step(key, dir); }
         settings-save() => { root.settings-save(); }
         settings-reset() => { root.settings-reset(); }
         remove-indicator(s) => { root.remove-indicator(s); }

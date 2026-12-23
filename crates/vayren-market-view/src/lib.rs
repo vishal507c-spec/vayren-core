@@ -348,6 +348,7 @@ fn apply_state(ui: &MarketHostWindow, state: &MarketState) {
                 key: r.key.into(),
                 label: r.label.into(),
                 value: r.value as f32,
+                value_text: market::format_setting_value(r.value, r.decimals).into(),
                 min: r.min as f32,
                 max: r.max as f32,
                 step: r.step as f32,
@@ -1057,6 +1058,28 @@ fn wire_view(ui: &MarketHostWindow, state: Rc<RefCell<MarketState>>) {
                 &strong,
                 "",
                 MarketAction::SettingsEdit(key.to_string(), value as f64),
+            );
+        });
+    }
+    {
+        let strong = state.clone();
+        ui.on_settings_edit_text(move |key: SharedString, text: SharedString| {
+            strong.borrow_mut().interact(
+                "",
+                MarketAction::SettingsEditText(key.to_string(), text.to_string()),
+            );
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_settings_step(move |key: SharedString, direction: i32| {
+            let Some(ui) = weak.upgrade() else { return };
+            report(
+                &ui,
+                &strong,
+                "",
+                MarketAction::SettingsStep(key.to_string(), direction),
             );
         });
     }

@@ -329,11 +329,27 @@ def _reindex_events_for_chart(
                     # Skip rays whose visual segment ended before the chart window even begins.
                     if ext > 0 and s_mapped + ext - 1 < 0:
                         continue
+                    new_ext = (ext + s_mapped) if ext > 0 else ev.extend_bars
                     s_mapped = 0
-                if offset == 0 and raw_start == s_mapped and ev.bar_index == s_mapped:
+                else:
+                    new_ext = ev.extend_bars
+                if (
+                    offset == 0
+                    and raw_start == s_mapped
+                    and ev.bar_index == s_mapped
+                    and new_ext == ev.extend_bars
+                ):
                     out.append(ev)
                     continue
-                out.append(replace(ev, bar_index=s_mapped, start_bar=s_mapped, end_bar=e_mapped))
+                out.append(
+                    replace(
+                        ev,
+                        bar_index=s_mapped,
+                        start_bar=s_mapped,
+                        end_bar=e_mapped,
+                        extend_bars=new_ext,
+                    )
+                )
                 continue
             s_mapped = _map_idx(raw_start, ev.timestamp)
             e_mapped = _map_idx(ev.end_bar) if ev.end_bar is not None else None
@@ -1328,6 +1344,317 @@ class MarketStrategyService:
                 },
             }
 
+    def slice_overlay_for_bars(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        page_bars: Sequence[Bar],
+        strategy_dir: str | None = None,
+        load_full_bars_fn: Any | None = None,
+    ) -> dict[str, Any]:
+        """Compile strategy overlays for an older historical page without re-evaluating.
+
+        Reuses full-history ``eval_events`` already cached in L1 (or computes
+        once via ``load_full_bars_fn`` on a cold L1 miss) and maps events onto
+        ``page_bars`` by exact bar timestamp. Every emitted marker/ray/text
+        includes ``time`` (and lines include ``start_time``/``end_time``) so
+        the native side aligns and deduplicates across page boundaries even if
+        a bad bar is filtered.
+        """
+        if not page_bars:
+            return {}
+        with self._lock:
+            clean_sym = str(symbol or "").strip().upper()
+            clean_tf = str(timeframe or "").strip().lower()
+            strategy_ids = [
+                sid
+                for sid in self._active_ids
+                if sid not in _BUILTIN_IDS and self._visible.get(sid, True)
+            ]
+            if not clean_sym or not clean_tf or not strategy_ids:
+                return {}
+            params_sig = hashlib.sha256(
+                json.dumps(
+                    {
+                        "ids": [sid for sid in self._active_ids if sid not in _BUILTIN_IDS],
+                        "visible": {
+                            sid: bool(self._visible.get(sid, True))
+                            for sid in self._active_ids
+                            if sid not in _BUILTIN_IDS
+                        },
+                        "overrides": {
+                            sid: self._param_overrides.get(sid, {})
+                            for sid in self._active_ids
+                            if sid not in _BUILTIN_IDS
+                        },
+                    },
+                    sort_keys=True,
+                    default=str,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()[:16]
+            all_active_sids = tuple(sid for sid in self._active_ids if sid not in _BUILTIN_IDS)
+            expected_prefix = (*all_active_sids, clean_sym, clean_tf, params_sig)
+            cached_eval = next(
+                (
+                    entry
+                    for entry in reversed(self._overlay_lru.values())
+                    if len(entry.eval_key) >= len(expected_prefix)
+                    and entry.eval_key[: len(expected_prefix)] == expected_prefix
+                    and entry.eval_bars_ref
+                ),
+                None,
+            )
+            if (
+                cached_eval is None
+                and self._overlay_cache is not None
+                and len(self._overlay_cache.eval_key) >= len(expected_prefix)
+                and self._overlay_cache.eval_key[: len(expected_prefix)] == expected_prefix
+                and self._overlay_cache.eval_bars_ref
+            ):
+                cached_eval = self._overlay_cache
+            if cached_eval is None and callable(load_full_bars_fn):
+                raw_full: Any = load_full_bars_fn()
+                full_bars = tuple(raw_full) if raw_full else ()
+                if full_bars:
+                    self._build_overlay_locked(
+                        symbol=clean_sym,
+                        timeframe=str(timeframe or "").strip(),
+                        bars=full_bars,
+                        backtest_bars=None,
+                        strategy_dir=strategy_dir,
+                    )
+                    cached_eval = next(
+                        (
+                            entry
+                            for entry in reversed(self._overlay_lru.values())
+                            if len(entry.eval_key) >= len(expected_prefix)
+                            and entry.eval_key[: len(expected_prefix)] == expected_prefix
+                            and entry.eval_bars_ref
+                        ),
+                        None,
+                    )
+            if cached_eval is None:
+                return {}
+            eval_events = cached_eval.eval_events
+            eval_bars = cached_eval.eval_bars_ref
+            if not eval_events or not eval_bars:
+                return {
+                    "strategy_markers": [],
+                    "strategy_rays": [],
+                    "strategy_lines": [],
+                    "strategy_text": [],
+                }
+            page_len = len(page_bars)
+            page_ts_to_idx: dict[str, int] = {
+                str(b.timestamp): idx for idx, b in enumerate(page_bars)
+            }
+            page_first_ts = str(page_bars[0].timestamp)
+            page_last_ts = str(page_bars[-1].timestamp)
+            eval_len = len(eval_bars)
+            eval_first_idx: int | None = None
+            eval_last_idx: int | None = None
+            for idx, eb in enumerate(eval_bars):
+                ts = str(eb.timestamp)
+                if eval_first_idx is None and ts >= page_first_ts:
+                    eval_first_idx = idx
+                if ts <= page_last_ts:
+                    eval_last_idx = idx
+                elif eval_first_idx is not None:
+                    break
+
+            def _eval_ts(idx: int | None) -> str | None:
+                if idx is None or idx < 0 or idx >= eval_len:
+                    return None
+                return str(eval_bars[idx].timestamp)
+
+            def _map_eval_idx(idx: int | None, ts: str | None = None) -> int | None:
+                if ts is not None:
+                    mapped = page_ts_to_idx.get(ts)
+                    if mapped is not None:
+                        return mapped
+                et = _eval_ts(idx)
+                if et is not None:
+                    return page_ts_to_idx.get(et)
+                return None
+
+            page_events: list[PlotEvent] = []
+            event_time_by_id: dict[str, str] = {}
+            line_times_by_id: dict[str, tuple[str, str]] = {}
+            for ev in eval_events:
+                kind = ev.event_kind.upper()
+                if kind in ("MARKER", "TEXT", "SIGNAL"):
+                    mapped = _map_eval_idx(ev.bar_index, ev.timestamp)
+                    if mapped is None or mapped < 0 or mapped >= page_len:
+                        continue
+                    new_start = _map_eval_idx(ev.start_bar) if ev.start_bar is not None else None
+                    new_end = _map_eval_idx(ev.end_bar) if ev.end_bar is not None else None
+                    if new_start is not None and (new_start < 0 or new_start >= page_len):
+                        new_start = mapped
+                    if new_end is not None and (new_end < 0 or new_end >= page_len):
+                        new_end = mapped
+                    page_events.append(
+                        replace(ev, bar_index=mapped, start_bar=new_start, end_bar=new_end)
+                    )
+                    event_time_by_id[ev.event_id] = str(page_bars[mapped].timestamp)
+                elif kind == "RAY":
+                    raw_start = ev.start_bar if ev.start_bar is not None else ev.bar_index
+                    if raw_start is None:
+                        continue
+                    s_mapped = _map_eval_idx(raw_start, ev.timestamp)
+                    if s_mapped is None:
+                        # Handle rays starting before page_bars[0] that extend into page_bars.
+                        if (
+                            eval_first_idx is not None
+                            and raw_start < eval_first_idx
+                            and (eval_last_idx is None or raw_start <= eval_last_idx)
+                        ):
+                            ext = int(ev.extend_bars) if ev.extend_bars is not None else 0
+                            if ev.end_bar is not None and ev.end_bar < eval_first_idx:
+                                continue
+                            if ext > 0 and raw_start + ext - 1 < eval_first_idx:
+                                continue
+                            new_ext = (
+                                (ext - (eval_first_idx - raw_start)) if ext > 0 else ev.extend_bars
+                            )
+                            s_mapped = 0
+                            e_mapped = _map_eval_idx(ev.end_bar) if ev.end_bar is not None else None
+                            page_events.append(
+                                replace(
+                                    ev,
+                                    bar_index=s_mapped,
+                                    start_bar=s_mapped,
+                                    end_bar=e_mapped,
+                                    extend_bars=new_ext,
+                                )
+                            )
+                            event_time_by_id[ev.event_id] = str(page_bars[0].timestamp)
+                        continue
+                    if s_mapped < 0 or s_mapped >= page_len:
+                        continue
+                    e_mapped = _map_eval_idx(ev.end_bar) if ev.end_bar is not None else None
+                    page_events.append(
+                        replace(ev, bar_index=s_mapped, start_bar=s_mapped, end_bar=e_mapped)
+                    )
+                    event_time_by_id[ev.event_id] = str(page_bars[s_mapped].timestamp)
+                else:
+                    raw_start = ev.start_bar if ev.start_bar is not None else ev.bar_index
+                    raw_end = ev.end_bar if ev.end_bar is not None else raw_start
+                    if raw_start is None or raw_end is None:
+                        continue
+                    if eval_first_idx is None or eval_last_idx is None:
+                        continue
+                    if raw_end < eval_first_idx or raw_start > eval_last_idx:
+                        continue
+                    s_mapped = _map_eval_idx(raw_start, ev.timestamp)
+                    e_mapped = _map_eval_idx(raw_end)
+                    sp = ev.start_price if ev.start_price is not None else ev.price
+                    ep = ev.end_price if ev.end_price is not None else ev.price2
+                    if s_mapped is None:
+                        if raw_start < eval_first_idx:
+                            if (
+                                sp is not None
+                                and ep is not None
+                                and raw_end > raw_start
+                                and kind == "LINE"
+                                and sp != ep
+                            ):
+                                frac = (eval_first_idx - raw_start) / (raw_end - raw_start)
+                                sp = sp + (ep - sp) * frac
+                            s_mapped = 0
+                        else:
+                            continue
+                    if e_mapped is None:
+                        if raw_end > eval_last_idx:
+                            if (
+                                sp is not None
+                                and ep is not None
+                                and raw_end > raw_start
+                                and kind == "LINE"
+                                and sp != ep
+                            ):
+                                frac = (eval_last_idx - raw_start) / (raw_end - raw_start)
+                                ep = sp + (ep - sp) * frac
+                            e_mapped = page_len - 1
+                        else:
+                            continue
+                    if e_mapped < s_mapped:
+                        continue
+                    page_events.append(
+                        replace(
+                            ev,
+                            bar_index=s_mapped,
+                            start_bar=s_mapped,
+                            end_bar=e_mapped,
+                            price=sp,
+                            start_price=sp,
+                            end_price=ep,
+                            price2=ep,
+                        )
+                    )
+                    line_times_by_id[ev.event_id] = (
+                        str(page_bars[s_mapped].timestamp),
+                        str(page_bars[e_mapped].timestamp),
+                    )
+
+            compiled = self._compiler.compile(
+                page_events,
+                visible_start=None,
+                visible_end=None,
+                total_bars=page_len,
+            )
+            markers_out = []
+            for row in compiled.strategy_markers:
+                item = dict(row)
+                bar_i = item.get("bar")
+                ts = event_time_by_id.get(str(item.get("event_id") or ""))
+                if not ts and isinstance(bar_i, int) and 0 <= bar_i < page_len:
+                    ts = str(page_bars[bar_i].timestamp)
+                if ts:
+                    item["time"] = ts
+                markers_out.append(item)
+            rays_out = []
+            for row in compiled.strategy_rays:
+                item = dict(row)
+                bar_i = item.get("start")
+                ts = event_time_by_id.get(str(item.get("event_id") or ""))
+                if not ts and isinstance(bar_i, int) and 0 <= bar_i < page_len:
+                    ts = str(page_bars[bar_i].timestamp)
+                if ts:
+                    item["time"] = ts
+                rays_out.append(item)
+            lines_out = []
+            for row in compiled.strategy_lines:
+                item = dict(row)
+                pair = line_times_by_id.get(str(item.get("event_id") or ""))
+                if pair is not None:
+                    item["start_time"], item["end_time"] = pair
+                else:
+                    sb = item.get("start_bar")
+                    eb = item.get("end_bar")
+                    if isinstance(sb, int) and 0 <= sb < page_len:
+                        item["start_time"] = str(page_bars[sb].timestamp)
+                    if isinstance(eb, int) and 0 <= eb < page_len:
+                        item["end_time"] = str(page_bars[eb].timestamp)
+                lines_out.append(item)
+            text_out = []
+            for row in compiled.strategy_text:
+                item = dict(row)
+                bar_i = item.get("bar")
+                ts = event_time_by_id.get(str(item.get("event_id") or ""))
+                if not ts and isinstance(bar_i, int) and 0 <= bar_i < page_len:
+                    ts = str(page_bars[bar_i].timestamp)
+                if ts:
+                    item["time"] = ts
+                text_out.append(item)
+            return {
+                "strategy_markers": markers_out,
+                "strategy_rays": rays_out,
+                "strategy_lines": lines_out,
+                "strategy_text": text_out,
+            }
+
     def build_overlay(
         self,
         *,
@@ -1848,7 +2175,7 @@ class MarketStrategyService:
                 payload=payload,
                 eval_key=eval_key,
                 eval_events=raw_eval_events,
-                eval_bars_ref=eval_bars if isinstance(eval_bars, tuple) else (),
+                eval_bars_ref=eval_bars if isinstance(eval_bars, tuple) else tuple(eval_bars),
             )
         )
         return payload
