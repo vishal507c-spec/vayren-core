@@ -695,6 +695,7 @@ pub fn apply_market(ui: &AppWindow, state: &market::MarketState) {
                 key: r.key.into(),
                 label: r.label.into(),
                 value: r.value as f32,
+                value_text: market::format_setting_value(r.value, r.decimals).into(),
                 min: r.min as f32,
                 max: r.max as f32,
                 step: r.step as f32,
@@ -2196,8 +2197,10 @@ pub fn wire_market_with_settings(
     let price_axis_geometry: Rc<RefCell<Option<ChartGeometry>>> = Rc::new(RefCell::new(None));
     {
         let geometry = plot_geometry.clone();
+        let strong = state.clone();
         ui.on_market_plot_geometry(move |x: f32, y: f32, w: f32, h: f32| {
             *geometry.borrow_mut() = Some((x, y, w, h));
+            strong.borrow_mut().set_plot_width(w);
         });
     }
     {
@@ -2950,6 +2953,7 @@ pub fn wire_market_with_settings(
                 &format!("symbol:select:{name}"),
                 market::MarketAction::SelectSymbol(name.to_string()),
             );
+            strong.borrow_mut().ack_dispatched_nav();
             persist(&strong.borrow());
             apply_market_selection(&ui, &strong.borrow());
             fetch(Some(name.to_string()), Some(timeframe));
@@ -2972,6 +2976,7 @@ pub fn wire_market_with_settings(
                 .borrow_mut()
                 .interact("symbol:prev", market::MarketAction::SelectPrevSymbol)
             {
+                strong.borrow_mut().ack_dispatched_nav();
                 persist(&strong.borrow());
                 apply_market_selection(&ui, &strong.borrow());
                 let name = strong.borrow().selected_symbol.clone();
@@ -2991,6 +2996,7 @@ pub fn wire_market_with_settings(
                 .borrow_mut()
                 .interact("symbol:next", market::MarketAction::SelectNextSymbol)
             {
+                strong.borrow_mut().ack_dispatched_nav();
                 persist(&strong.borrow());
                 apply_market_selection(&ui, &strong.borrow());
                 let name = strong.borrow().selected_symbol.clone();
@@ -3010,6 +3016,7 @@ pub fn wire_market_with_settings(
                 &format!("timeframe:select:{timeframe}"),
                 market::MarketAction::SelectTimeframe(timeframe.to_string()),
             );
+            strong.borrow_mut().ack_dispatched_nav();
             apply_market_selection(&ui, &strong.borrow());
             if let Some(valid) = ui_settings::UiSettings::validate_chart_timeframe(&timeframe) {
                 let mut settings = writer.settings();
@@ -3094,6 +3101,31 @@ pub fn wire_market_with_settings(
             strong.borrow_mut().interact(
                 "",
                 market::MarketAction::SettingsEdit(key.to_string(), value as f64),
+            );
+            refresh(&ui, &strong);
+        });
+    }
+    {
+        // Manual decimal typing: update the Rust f64 buffer without rewriting
+        // LineEdit.text on every keystroke so partial input ("0.", "2.55") stays smooth.
+        let strong = state.clone();
+        ui.on_market_settings_edit_text(
+            move |key: slint::SharedString, text: slint::SharedString| {
+                strong.borrow_mut().interact(
+                    "",
+                    market::MarketAction::SettingsEditText(key.to_string(), text.to_string()),
+                );
+            },
+        );
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_market_settings_step(move |key: slint::SharedString, direction: i32| {
+            let Some(ui) = weak.upgrade() else { return };
+            strong.borrow_mut().interact(
+                "",
+                market::MarketAction::SettingsStep(key.to_string(), direction),
             );
             refresh(&ui, &strong);
         });

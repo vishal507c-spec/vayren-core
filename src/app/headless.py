@@ -488,7 +488,7 @@ def _viewport_update(
         )
         import hashlib
 
-        identity = f"{bar_count}|{first_ts}|{last_ts}|{revision}"
+        identity = revision or f"{bar_count}|{first_ts}|{last_ts}"
         expected_data_sig = hashlib.sha256(
             f"{symbol.upper()}|{timeframe.lower()}|{identity}".encode()
         ).hexdigest()[:12]
@@ -557,6 +557,9 @@ def _viewport_update(
                 logger.warning(
                     "Full backtest bars unavailable for %s %s: %s", symbol, timeframe, exc
                 )
+    # Compile overlays across the full loaded bar window so rapid zoom-out or
+    # pan never temporarily hides markers outside an earlier sub-window;
+    # Rust's project_viewport() filters rendered glyphs to the screen window.
     overlay = _merge_strategy_overlay(
         {},
         symbol=symbol,
@@ -564,7 +567,7 @@ def _viewport_update(
         bars=bars,
         backtest_bars=backtest_bars,
         strategy_dir=strategy_dir,
-        command=command,
+        command={**command, "visible_start": None, "visible_end": None},
         strategy_service=strategy_service,
         bar_count=bar_count,
         first_timestamp=first_ts,
@@ -579,6 +582,9 @@ def _viewport_update(
         overlay.pop("strategy_performance", None)
     overlay["status"] = "ready" if bar_count else "empty"
     overlay["bars_revision"] = revision
+    overlay["bar_count"] = bar_count
+    overlay["first_timestamp"] = first_ts
+    overlay["last_timestamp"] = last_ts
     overlay["symbol"] = symbol
     overlay["timeframe"] = timeframe
     overlay["generation"] = int(command.get("generation") or 0)
@@ -613,7 +619,13 @@ def _viewport_update(
     return overlay
 
 
-def _load_older_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]:
+def _load_older_bars(
+    repository: Any,
+    command: dict[str, Any],
+    *,
+    strategy_service: Any | None = None,
+    strategy_dir: str | None = None,
+) -> dict[str, Any]:
     """Read-only keyset pagination for older historical candles."""
     symbol = str(command.get("symbol") or "").strip().upper()
     timeframe = str(command.get("timeframe") or "").strip()
@@ -665,7 +677,7 @@ def _load_older_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]
             "recoverable_error": True,
             "error": str(exc),
         }
-    return {
+    payload: dict[str, Any] = {
         "symbol": symbol,
         "timeframe": timeframe,
         "before": before or "",
@@ -679,6 +691,28 @@ def _load_older_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]
         "recoverable_error": False,
         "error": "",
     }
+    if page.bars and strategy_service is not None:
+        slice_fn: Any = getattr(strategy_service, "slice_overlay_for_bars", None)
+        active_fn: Any = getattr(strategy_service, "active_strategy_ids", None)
+        if callable(slice_fn) and callable(active_fn) and active_fn():
+            try:
+                page_overlays = slice_fn(
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    page_bars=tuple(page.bars),
+                    strategy_dir=strategy_dir,
+                    load_full_bars_fn=lambda: repository.get_bars(symbol, timeframe, None),
+                )
+                if isinstance(page_overlays, dict) and page_overlays:
+                    payload.update(page_overlays)
+            except Exception as exc:  # noqa: BLE001 - candle pagination stays resilient
+                logger.warning(
+                    "Historical overlay slice unavailable for %s %s: %s",
+                    symbol,
+                    timeframe,
+                    exc,
+                )
+    return payload
 
 
 def _market_snapshot(
@@ -887,6 +921,10 @@ def _market_snapshot(
         strategy_dir=strategy_dir,
         command={**command, "restore": None} if isinstance(restore_payload, dict) else command,
         strategy_service=strategy_service,
+        bar_count=len(bars),
+        first_timestamp=str(bars[0].timestamp) if bars else "",
+        last_timestamp=str(bars[-1].timestamp) if bars else "",
+        bars_revision=snap["bars_revision"],
     )
     if has_strat and strategy_service is not None and repository is not None:
         preload_fn: Any = getattr(strategy_service, "schedule_preload", None)
@@ -4683,7 +4721,12 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                         _emit(
                             {
                                 "type": "older_bars",
-                                "data": _load_older_bars(repository, c),
+                                "data": _load_older_bars(
+                                    repository,
+                                    c,
+                                    strategy_service=market_strategy_service,
+                                    strategy_dir=str(strategy_dir),
+                                ),
                             },
                             r,
                         )

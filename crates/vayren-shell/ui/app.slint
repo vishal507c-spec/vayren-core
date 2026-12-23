@@ -256,6 +256,8 @@ export component AppWindow inherits Window {
     callback market-toggle-indicator-visible(string);
     callback market-settings-popup(bool, string);
     callback market-settings-edit(string, float);
+    callback market-settings-edit-text(string, string);
+    callback market-settings-step(string, int);
     callback market-settings-save();
     callback market-settings-reset();
     callback market-remove-indicator(string);
@@ -1167,6 +1169,8 @@ export component AppWindow inherits Window {
                     toggle-indicator-visible(s) => { root.market-toggle-indicator-visible(s); }
                     settings-popup(o, s) => { root.market-settings-popup(o, s); }
                     settings-edit(k, v) => { root.market-settings-edit(k, v); }
+                    settings-edit-text(k, t) => { root.market-settings-edit-text(k, t); }
+                    settings-step(k, d) => { root.market-settings-step(k, d); }
                     settings-save() => { root.market-settings-save(); }
                     settings-reset() => { root.market-settings-reset(); }
                     remove-indicator(s) => { root.market-remove-indicator(s); }

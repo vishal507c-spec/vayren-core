@@ -2782,6 +2782,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut latest_download: Option<(u64, bool, Option<serde_json::Value>)> = None;
                 let mut latest_market_viewport: Option<(MarketFetchMeta, Option<serde_json::Value>)> =
                     None;
+                let mut saw_viewport_reply = false;
                 let mut older_bars_replies: Vec<(MarketFetchMeta, Option<serde_json::Value>)> =
                     Vec::new();
                 // Set by the last full snapshot. A viewport reply carrying a
@@ -2991,6 +2992,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         FetchResult::MarketViewport(meta, data) => {
+                            saw_viewport_reply = true;
                             let current_generation = viewport_generation.load(Ordering::SeqCst);
                             market::chart_trace(format!(
                                 "response type=viewport id={} gen={} current_gen={current_generation} \
@@ -3378,7 +3380,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     &symbol,
                                     &timeframe,
                                 );
-                                if matches {
+                                // Never let a tail-indexed ViewportUpdate overwrite overlays
+                                // after LoadOlderBars prepended older bars ahead of the tail.
+                                let vp_bar_count = data
+                                    .get("bar_count")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|v| v as usize);
+                                let vp_first_ts = data
+                                    .get("first_timestamp")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let basis_mismatch = {
+                                    let st = market_state.borrow();
+                                    if !vp_first_ts.is_empty() {
+                                        st.bars.first().is_some_and(|b| b.time != vp_first_ts)
+                                    } else {
+                                        vp_bar_count.is_some_and(|n| n > 0 && st.bars.len() > n + 1)
+                                    }
+                                };
+                                if matches && !basis_mismatch {
                                     let t0 = std::time::Instant::now();
                                     market::apply_snapshot_json(
                                         &mut market_state.borrow_mut(),
@@ -3402,12 +3422,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     applied = true;
                                 }
                             }
+                        } else {
+                            // Clear indefinite "Calculating backtest…" when the active
+                            // calculation fails or the backend returns an error.
+                            let (cur_sym, cur_tf) = {
+                                let st = market_state.borrow();
+                                (st.selected_symbol.clone(), st.timeframe.clone())
+                            };
+                            let sym_ok = meta
+                                .symbol
+                                .as_deref()
+                                .map_or(true, |s| s.is_empty() || s.eq_ignore_ascii_case(&cur_sym));
+                            let tf_ok = meta
+                                .timeframe
+                                .as_deref()
+                                .map_or(true, |t| t.is_empty() || t.eq_ignore_ascii_case(&cur_tf));
+                            if sym_ok && tf_ok {
+                                let mut st = market_state.borrow_mut();
+                                st.strategy_status.visible = true;
+                                st.strategy_status.runtime_status = "STRATEGY_ERROR".to_string();
+                                st.strategy_status.last_error =
+                                    "Backtest calculation failed".to_string();
+                                st.strategy_status.message =
+                                    "Backtest calculation failed".to_string();
+                                shell::apply_market_viewport(&ui, &st);
+                            }
                         }
                     }
                     let _ = applied;
                     // Release the gate after the newest viewport answer is
                     // handled (applied or deliberately rejected); a pending
                     // window then starts immediately.
+                    viewport_done();
+                } else if saw_viewport_reply {
+                    // Stale/superseded or mismatched viewport replies MUST still
+                    // release the single-flight gate; otherwise a newer stock's
+                    // queued ViewportUpdate stays trapped in `viewport_pending`
+                    // forever while the UI shows "Calculating backtest…".
+                    market::chart_trace("releasing viewport gate after superseded/rejected reply");
                     viewport_done();
                 }
                 for (meta, data) in older_bars_replies {
@@ -3473,7 +3525,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         })
                         .unwrap_or_default();
                     let prev_len = market_state.borrow().bars.len();
-                    let ok = market_state.borrow_mut().prepend_older_bars(
+                    let shift_opt = market_state.borrow_mut().prepend_older_bars_with_shift(
                         sym,
                         tf,
                         older,
@@ -3481,7 +3533,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         start_verified,
                         start_time,
                     );
-                    if ok {
+                    if let Some(shift) = shift_opt {
+                        if shift > 0 {
+                            market_state
+                                .borrow_mut()
+                                .merge_older_overlays(sym, tf, shift, &payload);
+                        }
                         let (new_len, should_chain, first, count) = {
                             let st = market_state.borrow();
                             shell::apply_market_viewport(&ui, &st);

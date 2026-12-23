@@ -19,7 +19,7 @@
 // widget's centered messages. Tokens only.
 
 import { VayrenPalette, VayrenDesign } from "palette.slint";
-import { LineEdit, ListView, ScrollView, ComboBox, SpinBox } from "std-widgets.slint";
+import { LineEdit, ListView, ScrollView, ComboBox } from "std-widgets.slint";
 
 // VCell cell tone convention (0 text, 1 pos, 2 warn, 3 neg) -> palette brush.
 // Kept in a global so every region colors identically (top-level fns illegal).
@@ -106,6 +106,7 @@ export struct MarketSettingsRow {
     key: string,
     label: string,
     value: float,
+    value-text: string,
     min: float,
     max: float,
     step: float,
@@ -1842,10 +1843,13 @@ component PopupItem inherits Rectangle {
 
 // â”€â”€ Indicator settings panel (the âš™ action) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-// One labeled numeric parameter row.
+// One labeled numeric parameter row (precision-aware decimal input + steppers).
+// Replaces Slint's integer-only SpinBox which silently truncated 0.35/0.45 to 0.
 component SettingsField inherits Rectangle {
     in property <MarketSettingsRow> field;
     callback edited(float);
+    callback edited-text(string);
+    callback stepped(int);
 
     height: 34px;
     HorizontalLayout {
@@ -1860,13 +1864,55 @@ component SettingsField inherits Rectangle {
             overflow: elide;
         }
         Rectangle { horizontal-stretch: 1; background: transparent; }
-        SpinBox {
-            width: 110px;
+        HorizontalLayout {
+            width: 118px;
             height: 26px;
-            value: root.field.value;
-            minimum: root.field.min;
-            maximum: root.field.max;
-            edited(v) => { root.edited(v); }
+            spacing: 2px;
+            Rectangle {
+                width: 22px;
+                height: 26px;
+                border-radius: VayrenDesign.radius-sm;
+                border-width: 1px;
+                border-color: VayrenPalette.hairline;
+                background: dec-ta.has-hover ? VayrenPalette.surface : VayrenPalette.bg1;
+                Text {
+                    text: "−";
+                    color: VayrenPalette.text;
+                    font-size: VayrenDesign.fs-small;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                dec-ta := TouchArea {
+                    clicked => { root.stepped(-1); }
+                }
+            }
+            LineEdit {
+                horizontal-stretch: 1;
+                height: 26px;
+                text: root.field.value-text;
+                horizontal-alignment: right;
+                font-size: VayrenDesign.fs-small;
+                input-type: root.field.decimals > 0 ? InputType.decimal : InputType.number;
+                edited(t) => { root.edited-text(t); }
+            }
+            Rectangle {
+                width: 22px;
+                height: 26px;
+                border-radius: VayrenDesign.radius-sm;
+                border-width: 1px;
+                border-color: VayrenPalette.hairline;
+                background: inc-ta.has-hover ? VayrenPalette.surface : VayrenPalette.bg1;
+                Text {
+                    text: "+";
+                    color: VayrenPalette.text;
+                    font-size: VayrenDesign.fs-small;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                inc-ta := TouchArea {
+                    clicked => { root.stepped(1); }
+                }
+            }
         }
     }
 }
@@ -1874,14 +1920,17 @@ component SettingsField inherits Rectangle {
 component IndicatorSettingsPopup inherits Rectangle {
     in property <string> name;
     in property <[MarketSettingsRow]> rows;
-    // Edits round-trip through the Rust state model (Slint rows are values):
-    // each SpinBox change reports to the owner, SAVE commits, RESET restores.
+    // Edits round-trip through the Rust f64 state model: typing updates the
+    // uncommitted buffer, -/+ steps by exact spec precision, SAVE commits,
+    // CANCEL discards, RESET restores strategy defaults.
     callback edit-param(string, float);
+    callback edit-param-text(string, string);
+    callback step-param(string, int);
     callback save();
     callback reset();
     callback close();
 
-    width: 280px;
+    width: 344px;
     height: 40px + root.rows.length * 34px + 8px;
     border-radius: VayrenDesign.radius-sm;
     border-width: 1px;
@@ -1904,6 +1953,8 @@ component IndicatorSettingsPopup inherits Rectangle {
                 for f in root.rows: SettingsField {
                     field: f;
                     edited(v) => { root.edit-param(f.key, v); }
+                    edited-text(t) => { root.edit-param-text(f.key, t); }
+                    stepped(d) => { root.step-param(f.key, d); }
                 }
             }
         }
@@ -3733,6 +3784,8 @@ export component MarketScreen inherits Rectangle {
     // close). The panel's edits/save/reset are the three callbacks below.
     callback settings-popup(bool, string);
     callback settings-edit(string, float);
+    callback settings-edit-text(string, string);
+    callback settings-step(string, int);
     callback settings-save();
     callback settings-reset();
     callback remove-indicator(string);
@@ -5445,6 +5498,8 @@ export component MarketScreen inherits Rectangle {
                     name: root.settings-name;
                     rows: root.settings-rows;
                     edit-param(key, value) => { root.settings-edit(key, value); }
+                    edit-param-text(key, text) => { root.settings-edit-text(key, text); }
+                    step-param(key, dir) => { root.settings-step(key, dir); }
                     save => { root.settings-save(); }
                     reset => { root.settings-reset(); }
                     close => { root.settings-popup(false, ""); }
@@ -5697,8 +5752,8 @@ export component MarketScreen inherits Rectangle {
                             background: VayrenPalette.hairline;
                         }
                         for t in root.time-ticks: Text {
-                            x: Math.max(0px, Math.min(t.pos * (parent.width - root.price-strip) - 40px, parent.width - root.price-strip - 80px));
-                            width: 80px;
+                            x: Math.max(0px, Math.min(t.pos * (parent.width - root.price-strip) - 32px, parent.width - root.price-strip - 64px));
+                            width: 64px;
                             height: parent.height;
                             text: t.label;
                             color: VayrenPalette.muted;
