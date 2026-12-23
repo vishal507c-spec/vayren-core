@@ -74,7 +74,15 @@ def test_no_embedded_credentials_or_selenium_auth_in_app() -> None:
         (_Manager("fyers", True, "DEGRADED", auth_valid=False), "authentication failed"),
     ],
 )
-def test_no_download_without_a_connected_broker(manager: _Manager, message: str) -> None:
+def test_no_download_without_a_connected_broker(
+    manager: _Manager, message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from broker.common import remote_history
+
+    monkeypatch.setattr(remote_history, "_SYNCED_SESSION", None)
+    monkeypatch.setattr(remote_history, "_SYNCED_AT", 0.0)
+    monkeypatch.setattr(remote_history, "_REMOTE_STATUS_CACHE", None)
+    monkeypatch.setattr(download_broker_adapter, "remote_broker_status", lambda **_kw: ("", ""))
     with pytest.raises(RuntimeError, match=message):
         download_broker_adapter.build_selected_broker_shim(manager, "/tmp")
 

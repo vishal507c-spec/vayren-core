@@ -175,6 +175,7 @@ class Validated15mBatch:
     duplicates: int
     excluded: int
     calendar_uncertain_days: tuple[str, ...]
+    deferred: tuple[QuarantinedCandle, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -293,6 +294,7 @@ def validate_and_partition_15m_candles(
     raw_rows: Sequence[Any],
     *,
     now_ist: datetime | None = None,
+    fetch_started_at: datetime | None = None,
     security_category: str | None = None,
     provider: str = "FYERS",
 ) -> Validated15mBatch:
@@ -300,11 +302,15 @@ def validate_and_partition_15m_candles(
 
     Never clamps, repairs, or fills gaps. Invalid / unclosed / off-calendar /
     clock-drifted / unverified-special-session candles are returned in ``quarantined``.
+    Candles that close between ``fetch_started_at`` and ``now_ist`` lack finality
+    proof and are returned in ``deferred`` instead of accepted or quarantined.
     """
     now_naive = _to_naive_ist_dt(now_ist)
+    captured_naive = _to_naive_ist_dt(fetch_started_at) if fetch_started_at is not None else None
     step = timedelta(seconds=BASE_STORE_SECONDS)
     by_stamp: dict[str, Validated15mRow] = {}
     quarantined: list[QuarantinedCandle] = []
+    deferred: list[QuarantinedCandle] = []
     uncertain_days: set[str] = set()
     duplicates = 0
     excluded = 0
@@ -359,6 +365,11 @@ def validate_and_partition_15m_candles(
                 QuarantinedCandle(symbol, stamp, "outside_session_or_holiday", raw_dict)
             )
             continue
+        if captured_naive is not None and captured_naive < valid_dt + step:
+            deferred.append(
+                QuarantinedCandle(symbol, stamp, "pre_close_capture_unconfirmed", raw_dict)
+            )
+            continue
         if stamp in by_stamp:
             duplicates += 1
             continue
@@ -378,6 +389,7 @@ def validate_and_partition_15m_candles(
         duplicates=duplicates,
         excluded=excluded,
         calendar_uncertain_days=tuple(sorted(uncertain_days)),
+        deferred=tuple(deferred),
     )
 
 
@@ -447,6 +459,7 @@ class EC2CandleBufferService:
         lookback_warn_days: int = DEFAULT_LOOKBACK_WARN_DAYS,
         security_category: str | None = None,
         retry_delay_s: float = 0.25,
+        clock_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._dir = Path(buffer_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -462,6 +475,7 @@ class EC2CandleBufferService:
         self._history_fn = history_fn
         self._broker_status_fn = broker_status_fn
         self._disk_usage_fn = disk_usage_fn
+        self._clock_fn = clock_fn
         self._soft_limit = max(1024, int(soft_limit_bytes))
         self._hard_limit = max(self._soft_limit, int(hard_limit_bytes))
         self._min_free_disk = max(0, int(min_free_disk_bytes))
@@ -483,6 +497,14 @@ class EC2CandleBufferService:
         self._quarantine_samples: list[dict[str, Any]] = []
         self._unacked_hint: int | None = None
         self._ensure_db()
+
+    def _now_naive_ist(self, pinned_now: datetime | None = None) -> datetime:
+        """Return naive IST wall time from pinned override, injected clock, or system clock."""
+        if pinned_now is not None:
+            return _to_naive_ist_dt(pinned_now)
+        if self._clock_fn is not None:
+            return _to_naive_ist_dt(self._clock_fn())
+        return _to_naive_ist_dt(None)
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         if readonly:
@@ -1571,23 +1593,30 @@ class EC2CandleBufferService:
         *,
         max_retries: int,
         retry_delay_s: float,
-    ) -> tuple[list[Any], int, str]:
-        """Bounded retry wrapper for transient broker failures or empty answers."""
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> tuple[list[Any], int, str, datetime, datetime]:
+        """Bounded retry wrapper returning the winning attempt's start/finish IST clocks."""
         assert self._history_fn is not None
         last_err = ""
         attempts = 0
         budget = max(1, int(max_retries))
+        read_now = now_fn if now_fn is not None else self._now_naive_ist
+        attempt_started = _to_naive_ist_dt(read_now())
+        attempt_finished = attempt_started
         for attempt in range(1, budget + 1):
             attempts = attempt
+            attempt_started = _to_naive_ist_dt(read_now())
             try:
                 raw = list(self._history_fn(symbol, BASE_STORE_INTERVAL, req_start, req_end))
+                attempt_finished = _to_naive_ist_dt(read_now())
                 if raw:
-                    return raw, attempts, ""
+                    return raw, attempts, "", attempt_started, attempt_finished
                 last_err = (
                     f"Empty response for {symbol} "
                     f"({req_start:%Y-%m-%d %H:%M}..{req_end:%Y-%m-%d %H:%M})"
                 )
             except Exception as exc:  # noqa: BLE001
+                attempt_finished = _to_naive_ist_dt(read_now())
                 last_err = str(exc)
                 lowered = last_err.lower()
                 if any(
@@ -1610,10 +1639,10 @@ class EC2CandleBufferService:
                         "budget shed",
                     )
                 ):
-                    return [], attempts, last_err
+                    return [], attempts, last_err, attempt_started, attempt_finished
             if attempt < budget and retry_delay_s > 0.0:
                 time.sleep(retry_delay_s * attempt)
-        return [], attempts, last_err
+        return [], attempts, last_err, attempt_started, attempt_finished
 
     def collect_once(
         self,
@@ -1643,7 +1672,12 @@ class EC2CandleBufferService:
         retry_delay_s: float | None = None,
         verify_ws: bool = False,
     ) -> dict[str, Any]:
-        now_naive = _to_naive_ist_dt(now_ist)
+        pinned_now = _to_naive_ist_dt(now_ist) if now_ist is not None else None
+
+        def _current_now() -> datetime:
+            return self._now_naive_ist(pinned_now)
+
+        now_naive = _current_now()
         delay_s = self._retry_delay_s if retry_delay_s is None else max(0.0, float(retry_delay_s))
         sub = self.get_subscription()
         guard = self._enforce_storage_guard(now_ist=now_naive, live_symbols=sub.symbols)
@@ -1685,9 +1719,9 @@ class EC2CandleBufferService:
         scan_from_day = now_naive.date() - timedelta(days=max(0, int(lookback_days)))
         fyers_floor_day = now_naive.date() - timedelta(days=FYERS_15M_MAX_LOOKBACK_DAYS - 1)
         scan_to_day = now_naive.date()
-        collected_at = now_naive.isoformat()
         pending_gaps: dict[str, Any] = {}
         inserted_total = 0
+        deferred_total = 0
         delta_events_added = False
         had_fetch_error = False
         total_retry_attempts = 0
@@ -1696,6 +1730,8 @@ class EC2CandleBufferService:
         invalid_422_dirty = False
 
         for sym in sub.symbols:
+            sym_now = _current_now()
+            sym_scan_to_day = max(scan_to_day, sym_now.date())
             con_ro = self._connect(readonly=True)
             try:
                 stored_sources = {
@@ -1714,7 +1750,7 @@ class EC2CandleBufferService:
             unrecoverable_slots: list[str] = []
             uncertain_days: list[str] = []
             cur_day = scan_from_day
-            while cur_day <= scan_to_day:
+            while cur_day <= sym_scan_to_day:
                 sp_status, _ = special_session_status(cur_day)
                 if sp_status == "UNVERIFIED":
                     uncertain_days.append(cur_day.isoformat())
@@ -1723,7 +1759,7 @@ class EC2CandleBufferService:
                 if is_nse_trading_day(cur_day):
                     slots, _is_sp = expected_closed_15m_slots_for_day(
                         cur_day,
-                        now_ist=now_naive,
+                        now_ist=sym_now,
                         security_category=self._security_category,
                     )
                     for slot in slots:
@@ -1749,7 +1785,7 @@ class EC2CandleBufferService:
             sym_422 = invalid_422_map.get(sym)
             if recoverable_slots and isinstance(sym_422, dict):
                 next_retry_str = str(sym_422.get("next_retry_at") or "")
-                if next_retry_str and next_retry_str > now_naive.isoformat():
+                if next_retry_str and next_retry_str > sym_now.isoformat():
                     pending_gaps[sym] = {
                         "missing_count": len(missing_slots),
                         "recoverable_count": len(recoverable_slots),
@@ -1772,12 +1808,13 @@ class EC2CandleBufferService:
             conflict_marks_pending: list[tuple[str, str]] = []
             fetched_any_valid = False
             for req_start, req_end in fetch_ranges:
-                raw, attempts, fetch_err = self._fetch_range_bounded(
+                raw, attempts, fetch_err, fetch_started, fetch_finished = self._fetch_range_bounded(
                     sym,
                     req_start,
                     req_end,
                     max_retries=max_retries,
                     retry_delay_s=delay_s,
+                    now_fn=_current_now,
                 )
                 total_retry_attempts += attempts
                 if fetch_err and not raw:
@@ -1790,8 +1827,10 @@ class EC2CandleBufferService:
                             "count": prev_count + 1,
                             "backoff_s": backoff_s,
                             "error": sym_err[:240],
-                            "last_seen_at": now_naive.isoformat(),
-                            "next_retry_at": (now_naive + timedelta(seconds=backoff_s)).isoformat(),
+                            "last_seen_at": fetch_finished.isoformat(),
+                            "next_retry_at": (
+                                fetch_finished + timedelta(seconds=backoff_s)
+                            ).isoformat(),
                         }
                         invalid_422_dirty = True
                         break
@@ -1802,14 +1841,18 @@ class EC2CandleBufferService:
                 batch = validate_and_partition_15m_candles(
                     sym,
                     raw,
-                    now_ist=now_naive,
+                    now_ist=fetch_finished,
+                    fetch_started_at=fetch_started,
                     security_category=self._security_category,
                     provider="FYERS",
                 )
                 if batch.quarantined:
                     quarantined_this_cycle.extend(batch.quarantined)
+                if batch.deferred:
+                    deferred_total += len(batch.deferred)
                 if batch.valid_rows:
-                    guard_now = self._storage_guard_light(now_ist=now_naive)
+                    collected_at = fetch_finished.isoformat()
+                    guard_now = self._storage_guard_light(now_ist=fetch_finished)
                     if guard_now["storage_blocked"]:
                         self._last_error = guard_now["alert_message"]
                         break
@@ -2010,11 +2053,12 @@ class EC2CandleBufferService:
                 )
             self._quarantine_samples = self._quarantine_samples[-MAX_QUARANTINE_SAMPLES:]
 
-        guard_after = self._enforce_storage_guard(now_ist=now_naive, live_symbols=sub.symbols)
+        cycle_end_now = _current_now()
+        guard_after = self._enforce_storage_guard(now_ist=cycle_end_now, live_symbols=sub.symbols)
         if not had_fetch_error and not guard_after["storage_blocked"]:
             self._last_error = ""
         if not guard_after["storage_blocked"] and not had_fetch_error:
-            self._last_successful_collect_at = now_naive.isoformat()
+            self._last_successful_collect_at = cycle_end_now.isoformat()
 
         state = "HEALTHY"
         if guard_after["storage_blocked"]:
@@ -2030,6 +2074,7 @@ class EC2CandleBufferService:
             "complete": is_complete,
             "state": state,
             "inserted_this_cycle": inserted_total,
+            "deferred_this_cycle": deferred_total,
             "retry_attempts": total_retry_attempts,
             "subscription_version": sub.version,
             "subscribed_symbols": list(sub.symbols),
@@ -2054,7 +2099,7 @@ class EC2CandleBufferService:
             **guard_after,
         }
         alerts, sync_lag_s, last_ack_at = self._evaluate_durable_alerts(
-            now_ist=now_naive,
+            now_ist=cycle_end_now,
             guard=guard_after,
             broker_ok=True,
             broker_msg=broker_msg,

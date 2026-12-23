@@ -406,6 +406,7 @@ class FyersSessionAdapter:
             str, float
         ] = {}  # Max cumulative filled qty emitted across OnOrders/OnTrades/REST
         self._order_trade_cum: dict[str, float] = {}  # Cumulative tradedQty across unique OnTrades
+        self._order_total_qty: dict[str, float] = {}  # Ordered quantity per broker_order_id
         #: Known client order ids restored from checkpoint/journal for hash-tag lookup.
         self._known_client_ids: set[str] = set()
         #: Confirmed terminal broker statuses keyed by broker_order_id and client_order_id.
@@ -1008,6 +1009,13 @@ class FyersSessionAdapter:
         except (TypeError, ValueError):
             cum_filled = 0.0
 
+        try:
+            ord_qty = float(order.get("qty") or order.get("quantity") or 0.0)
+        except (TypeError, ValueError):
+            ord_qty = 0.0
+        if ord_qty > 0 and order_id:
+            self._order_total_qty[order_id] = ord_qty
+
         prev_cum = self._order_cum_filled.get(order_id, 0.0)
         if cum_filled > prev_cum:
             delta_qty = cum_filled - prev_cum
@@ -1021,12 +1029,24 @@ class FyersSessionAdapter:
                     price = 0.0
                 side_val = order.get("side") or order.get("tran_side")
                 side = "BUY" if side_val in (1, "BUY") else "SELL"
-                partial = state not in _TERMINAL_STATUS_NAMES
+                known_total = self._order_total_qty.get(order_id, 0.0)
+                partial = (
+                    (cum_filled + 1e-9 < known_total)
+                    if known_total > 0
+                    else (state not in _TERMINAL_STATUS_NAMES)
+                )
+                trade_no = str(order.get("tradeNumber") or order.get("id_fill") or "").strip()
+                fill_id = (
+                    f"trade:{order_id}-{trade_no}"
+                    if trade_no
+                    else f"order:{order_id}:cum_{cum_filled:g}"
+                )
                 events.append(
                     {
                         "type": "fill",
                         "client_order_id": tag,
                         "broker_order_id": order_id,
+                        "fill_id": fill_id,
                         "fill": SimpleNamespace(
                             client_order_id=tag,
                             broker_order_id=order_id,
@@ -1041,6 +1061,7 @@ class FyersSessionAdapter:
                                 order.get("orderDateTime") or order.get("time_oms") or ""
                             ),
                             partial=partial,
+                            fill_id=fill_id,
                         ),
                     }
                 )
@@ -1122,11 +1143,25 @@ class FyersSessionAdapter:
 
         side_val = trade.get("side") or trade.get("tran_side")
         side = "BUY" if side_val in (1, "BUY") else "SELL"
+        try:
+            ord_qty = float(trade.get("qty") or trade.get("orderQty") or 0.0)
+        except (TypeError, ValueError):
+            ord_qty = 0.0
+        if ord_qty > 0 and order_id:
+            self._order_total_qty[order_id] = ord_qty
+        known_total = self._order_total_qty.get(order_id, 0.0)
+        partial = (new_trade_cum + 1e-9 < known_total) if known_total > 0 else True
+        fill_id = (
+            f"trade:{order_id}-{trade_id}"
+            if trade_id
+            else f"trade:{order_id}:cum_{new_trade_cum:g}"
+        )
 
         return {
             "type": "fill",
             "client_order_id": tag,
             "broker_order_id": order_id,
+            "fill_id": fill_id,
             "fill": SimpleNamespace(
                 client_order_id=tag,
                 broker_order_id=order_id,
@@ -1136,8 +1171,8 @@ class FyersSessionAdapter:
                 fill_price=price,
                 commission=0.0,
                 timestamp=str(trade.get("orderDateTime") or trade.get("fill_time") or ""),
-                # Conservative: LiveSession tracks remaining quantity via order state.
-                partial=True,
+                partial=partial,
+                fill_id=fill_id,
             ),
         }
 
@@ -1555,10 +1590,24 @@ class FyersSessionAdapter:
         """
         return self._order_snapshot()
 
+    @staticmethod
+    def _normalized_order_type(raw_type: object) -> str:
+        text = str(raw_type if raw_type is not None else "").strip().upper()
+        return {
+            "1": "LIMIT",
+            "2": "MARKET",
+            "3": "STOP_MARKET",
+            "4": "STOP_LIMIT",
+        }.get(text, text)
+
     def _normalized_order(self, row: dict[str, Any]) -> dict[str, Any]:
         """One venue order row in the broker-neutral shape."""
         venue_status = row.get("status")
         order_tag = str(row.get("orderTag") or row.get("ordertag") or "")
+        qty = _safe_amount(row.get("qty"))
+        filled_qty = _safe_amount(row.get("filledQty"))
+        raw_rem = row.get("remainingQuantity")
+        rem_qty = _safe_amount(raw_rem) if raw_rem is not None else max(0.0, qty - filled_qty)
         return {
             "client_order_id": _client_order_id(order_tag, self._tag_candidates()),
             "order_tag": order_tag,
@@ -1567,9 +1616,12 @@ class FyersSessionAdapter:
             "venue_status": venue_status,
             "symbol": str(row.get("symbol", "")),
             "side": row.get("side", 1),
+            "order_type": self._normalized_order_type(row.get("type")),
+            "trigger_price": _safe_amount(row.get("stopPrice")),
+            "limit_price": _safe_amount(row.get("limitPrice")),
             "quantity": row.get("qty", 0),
-            "filled_qty": _safe_amount(row.get("filledQty")),
-            "remaining_qty": row.get("remainingQuantity", 0),
+            "filled_qty": filled_qty,
+            "remaining_qty": rem_qty,
             "traded_price": _safe_amount(row.get("tradedPrice")),
             "product": str(row.get("productType") or row.get("product") or "").upper(),
             "order_date_time": str(row.get("orderDateTime", "")),
@@ -2347,17 +2399,19 @@ class FyersSessionAdapter:
                 )
             payload["qty"] = int(float(quantity))
 
+        is_protective = self._order_intent.get(str(broker_order_id)) == "protective"
         if price is not None:
             if price <= 0:
                 raise BrokerError("modify price must be positive", code=ErrorCode.INVALID_REQUEST)
+            if is_protective:
+                raise BrokerError(
+                    "refusing to convert protective stop order to LIMIT via price modify",
+                    code=ErrorCode.INVALID_REQUEST,
+                )
             payload["limitPrice"] = float(price)
             payload["type"] = 1  # Limit
 
-        call_class = (
-            CallClass.RISK_REDUCING
-            if self._order_intent.get(str(broker_order_id)) == "protective"
-            else CallClass.ENTRY
-        )
+        call_class = CallClass.RISK_REDUCING if is_protective else CallClass.ENTRY
         try:
             resp = self._put("orders/sync", payload, call_class=call_class)
         except Exception as exc:
@@ -2401,8 +2455,21 @@ class FyersSessionAdapter:
             self._invalidate_account_snapshot()
             return tuple(ws_events)
 
-        # When order WS is connected, updates arrive via WebSocket push — no REST polling.
-        if self._enable_order_ws and self._order_ws_state == STATE_CONNECTED:
+        # When order WS is connected and healthy, updates arrive via push — no REST polling.
+        # If WS claims CONNECTED yet has delivered zero updates past the stale window while
+        # messages were previously flowing, fall through to rate-limited REST polling so a
+        # silently frozen socket can never hide fills, cancels, or SL rejections.
+        ws_age = self.order_stream_age_s
+        ws_silently_stale = (
+            self._order_ws_messages_received > 0
+            and ws_age is not None
+            and ws_age > ORDER_WS_STALE_SECONDS
+        )
+        if (
+            self._enable_order_ws
+            and self._order_ws_state == STATE_CONNECTED
+            and not ws_silently_stale
+        ):
             return ()
 
         # 2. Polling fallback if order WS not connected or disabled
@@ -2799,6 +2866,12 @@ class FyersSessionAdapter:
         except (TypeError, ValueError):
             filled = 0.0
 
+        try:
+            ord_qty = float(order.get("qty") or order.get("quantity") or 0.0)
+        except (TypeError, ValueError):
+            ord_qty = 0.0
+        if ord_qty > 0 and order.get("broker_order_id"):
+            self._order_total_qty[str(order["broker_order_id"])] = ord_qty
         if filled > prev_filled:
             self._order_cum_filled[order["broker_order_id"]] = filled
             try:
@@ -2806,12 +2879,19 @@ class FyersSessionAdapter:
             except (TypeError, ValueError):
                 price = 0.0
             side = "BUY" if order.get("side") == 1 else "SELL"
-            partial = order.get("status") not in _TERMINAL_STATUS_NAMES
+            known_total = self._order_total_qty.get(str(order["broker_order_id"]), 0.0)
+            partial = (
+                (filled + 1e-9 < known_total)
+                if known_total > 0
+                else (order.get("status") not in _TERMINAL_STATUS_NAMES)
+            )
+            fill_id = f"order:{order['broker_order_id']}:cum_{filled:g}"
             events.append(
                 {
                     "type": "fill",
                     "client_order_id": tag,
                     "broker_order_id": order["broker_order_id"],
+                    "fill_id": fill_id,
                     "fill": SimpleNamespace(
                         client_order_id=tag,
                         broker_order_id=order["broker_order_id"],
@@ -2822,6 +2902,7 @@ class FyersSessionAdapter:
                         commission=0.0,
                         timestamp=order.get("order_date_time", ""),
                         partial=partial,
+                        fill_id=fill_id,
                     ),
                 }
             )

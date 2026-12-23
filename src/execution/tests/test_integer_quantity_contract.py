@@ -290,13 +290,14 @@ def _setup_session(
     return session
 
 
-def test_live_session_forwards_exact_integer_quantities_to_venue() -> None:
+def test_live_session_forwards_exact_integer_quantities_to_venue(monkeypatch: Any) -> None:
     """Verifies:
 
     Budget ₹0.61 / ₹0.32 risk per share -> exactly 1 share to venue.
     Budget ₹0.61 / ₹0.20 risk per share -> exactly 3 shares to venue.
     Budget ₹0.61 / ₹1.08 risk per share -> 0 shares -> RISK_DENIED, 0 to venue.
     """
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-11-06")
     venue = _CaptureVenue(funds=100.92)  # 100.92 * 4 * 0.0015 = ~0.60552 max risk
     provider = _MockProvider()
     symbol = "NSE:TEST-EQ"
@@ -325,8 +326,9 @@ def test_live_session_forwards_exact_integer_quantities_to_venue() -> None:
     assert float(venue.placed[0].quantity) == int(venue.placed[0].quantity)
 
 
-def test_live_session_multiple_shares_forwarded_to_venue() -> None:
+def test_live_session_multiple_shares_forwarded_to_venue(monkeypatch: Any) -> None:
     # Scenario 2: ₹0.20 risk per share -> floor(0.60552 / 0.20) = 3 shares
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-11-06")
     venue = _CaptureVenue(funds=100.92)
     provider = _MockProvider()
     symbol = "NSE:TEST-EQ"
@@ -353,8 +355,9 @@ def test_live_session_multiple_shares_forwarded_to_venue() -> None:
     assert venue.placed[0].quantity == 3.0, f"Expected 3.0, got {venue.placed[0].quantity}"
 
 
-def test_live_session_sub_unit_risk_denied_never_dispatched() -> None:
+def test_live_session_sub_unit_risk_denied_never_dispatched(monkeypatch: Any) -> None:
     # Scenario 3: ₹1.08 risk per share -> floor(0.60552 / 1.08) = 0 shares -> blocked
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-11-06")
     venue = _CaptureVenue(funds=100.92)
     provider = _MockProvider()
     symbol = "NSE:TEST-EQ"

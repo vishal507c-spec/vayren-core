@@ -326,8 +326,9 @@ def test_driver_restore_window_cleans_corrupted_checkpoint() -> None:
     ]
 
 
-def test_session_recovery_seeds_seen_timestamps_and_skips_duplicates() -> None:
+def test_session_recovery_seeds_seen_timestamps_and_skips_duplicates(monkeypatch: Any) -> None:
     """LiveSession.recover seeds seen timestamps from restored window and skips duplicates."""
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-11-05")
     _register_fake_broker()
     session = LiveSession(
         SessionConfig(
@@ -593,8 +594,9 @@ def test_obrengine_c1c4_genuine_double_break_still_invalidates() -> None:
     assert ctx_logic.engine.ccInvalidated is True
 
 
-def test_all_22_stocks_isolated_recovery() -> None:
+def test_all_22_stocks_isolated_recovery(monkeypatch: Any) -> None:
     """All 22 configured stocks recover independently without cross-contamination."""
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: "2026-11-05")
     _register_fake_broker()
     for sym in ALL_22_SYMBOLS:
         session = LiveSession(

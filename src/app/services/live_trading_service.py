@@ -4345,10 +4345,12 @@ class LiveTradingService:
                         md_faces[symbol],
                         self._config.timeframe,
                         session_start="09:15",
+                        session_end="15:30",
                         history_face=trading_face,
                         holidays=market_holidays,
                         special_sessions=market_special_sessions,
                         excluded_dates=market_excluded_dates,
+                        session_date_fn=lambda: datetime.now(_VENUE_TZ).strftime("%Y-%m-%d"),
                     )
                 else:
                     provider = SqliteTailProvider(self._data_dir, self._config.timeframe)
@@ -4391,6 +4393,7 @@ class LiveTradingService:
                         session_start="09:15",
                         session_end="15:30",
                         market_holidays=market_holidays,
+                        market_special_sessions=market_special_sessions,
                         shared_account_symbols=tuple(
                             s for s in self._config.symbols if s != symbol
                         ),

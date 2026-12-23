@@ -18,11 +18,13 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import sqlite3
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,7 @@ from data.candle_store import (
     detect_symbol_ambiguity,
     inspect_range_coverage,
     inspect_store_interval,
+    is_valid_15m_ohlcv_row,
     latest_candle,
     store_path,
 )
@@ -66,6 +69,182 @@ DEFAULT_CHECKED_RANGE_DAYS = 14
 DEFAULT_LOCAL_STALL_MINUTES = 180
 DEFAULT_LOOKBACK_WARN_DAYS = 30
 DEFAULT_REJECT_WARN_THRESHOLD = 5
+MAX_QUARANTINE_DIAGNOSTIC_SAMPLES = 20
+_BAR_CLOSE_DELTA = timedelta(minutes=15)
+
+
+@dataclass(frozen=True)
+class _ParsedQuarantineEntry:
+    """One deduplicated quarantine event with its earliest observed timestamp."""
+
+    event_key: str
+    symbol: str
+    raw_stamp: str
+    reason: str
+    first_recorded_dt: datetime | None
+    first_recorded_iso: str
+    unparseable: bool = False
+    raw_count: int = 1
+
+
+@dataclass(frozen=True)
+class _QuarantineSummary:
+    """Partitioned quarantine counts and event metadata for one snapshot."""
+
+    recent_unresolved: int
+    recovered: int
+    historical: int
+    duplicates_collapsed: int
+    recent_unresolved_keys: tuple[str, ...]
+    recent_unresolved_event_times: tuple[tuple[str, str], ...]
+    first_event_at: str
+    last_event_at: str
+    unresolved_samples: tuple[dict[str, str], ...]
+
+
+def _parse_iso_to_naive_ist(raw: str) -> datetime | None:
+    """Parse an ISO timestamp (including UTC ``Z``) into naive IST wall clock."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is not None:
+            return dt.astimezone(VENUE_TZ).replace(tzinfo=None)
+        return dt
+    return None
+
+
+def _canonical_15m_stamp(raw: str) -> str | None:
+    """Normalize a 15m candle timestamp string to ``YYYY-MM-DD HH:MM:SS``."""
+    dt = _parse_iso_to_naive_ist(raw)
+    if dt is None or dt.second != 0 or dt.minute % 15 != 0:
+        return None
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _quarantine_event_digest(parts: tuple[str, ...]) -> str:
+    payload = json.dumps(parts, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _parse_quarantine_file(path: Path) -> tuple[tuple[_ParsedQuarantineEntry, ...], int]:
+    """Read and deduplicate quarantine JSONL lines, keeping earliest ``recorded_at``."""
+    if not path.is_file():
+        return (), 0
+    by_key: dict[str, _ParsedQuarantineEntry] = {}
+    duplicates = 0
+    with contextlib.suppress(OSError):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for ln in lines:
+            stripped = ln.strip()
+            if not stripped:
+                continue
+            sym = ""
+            raw_stamp = ""
+            reason = ""
+            rec_dt: datetime | None = None
+            rec_iso = ""
+            key = ""
+            unparseable = False
+            parsed_ok = False
+            with contextlib.suppress(ValueError):
+                rec = json.loads(stripped)
+                if isinstance(rec, dict):
+                    parsed_ok = True
+                    raw_rec_at = str(rec.get("recorded_at") or "").strip()
+                    rec_dt = _parse_iso_to_naive_ist(raw_rec_at)
+                    rec_iso = rec_dt.isoformat() if rec_dt is not None else ""
+                    sym = str(rec.get("symbol") or "").strip().upper()
+                    raw_stamp = str(rec.get("raw_stamp") or "").strip()
+                    reason = str(rec.get("reason") or "").strip()
+                    if sym or raw_stamp or reason:
+                        payload = json.dumps(rec.get("payload"), sort_keys=True, default=str)
+                        key = _quarantine_event_digest((sym, raw_stamp, reason, payload))
+            if not parsed_ok or not key:
+                unparseable = True
+                key = _quarantine_event_digest(("raw", stripped))
+            prev = by_key.get(key)
+            if prev is not None:
+                duplicates += 1
+                # Anchor identical rejection events to their earliest observed time so
+                # repeated re-logging cannot indefinitely reset the rolling 14d window,
+                # while keeping raw_count so aged-out historical volume stays honest.
+                earliest_dt = prev.first_recorded_dt
+                earliest_iso = prev.first_recorded_iso
+                if rec_dt is not None and (earliest_dt is None or rec_dt < earliest_dt):
+                    earliest_dt = rec_dt
+                    earliest_iso = rec_iso
+                by_key[key] = _ParsedQuarantineEntry(
+                    event_key=key,
+                    symbol=prev.symbol,
+                    raw_stamp=prev.raw_stamp,
+                    reason=prev.reason,
+                    first_recorded_dt=earliest_dt,
+                    first_recorded_iso=earliest_iso,
+                    unparseable=prev.unparseable,
+                    raw_count=prev.raw_count + 1,
+                )
+                continue
+            by_key[key] = _ParsedQuarantineEntry(
+                event_key=key,
+                symbol=sym,
+                raw_stamp=raw_stamp,
+                reason=reason,
+                first_recorded_dt=rec_dt,
+                first_recorded_iso=rec_iso,
+                unparseable=unparseable,
+            )
+    return tuple(by_key.values()), duplicates
+
+
+def _db_file_stat(db_path: Path) -> tuple[int, int, int, int] | None:
+    if not db_path.is_file():
+        return None
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    wal_mtime = 0
+    wal_size = 0
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    if wal_path.is_file():
+        with contextlib.suppress(OSError):
+            wst = wal_path.stat()
+            wal_mtime = wst.st_mtime_ns
+            wal_size = wst.st_size
+    return (st.st_mtime_ns, st.st_size, wal_mtime, wal_size)
+
+
+def _read_verified_15m_candle_dt_ro(data_dir: Path, symbol: str, raw_stamp: str) -> datetime | None:
+    """Strictly read-only check for a valid stored 15m candle at ``(symbol, raw_stamp)``."""
+    canon_stamp = _canonical_15m_stamp(raw_stamp)
+    if not symbol or canon_stamp is None:
+        return None
+    if detect_symbol_ambiguity(data_dir, symbol) is not None:
+        return None
+    db_path = store_path(data_dir, symbol)
+    if not db_path.is_file():
+        return None
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        row = con.execute(
+            "SELECT candle_time, open, high, low, close, volume "
+            "FROM ohlcv WHERE candle_time = ? LIMIT 1",
+            (canon_stamp,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        if con is not None:
+            with contextlib.suppress(Exception):
+                con.close()
+    if row is None:
+        return None
+    return is_valid_15m_ohlcv_row(row[0], row[1], row[2], row[3], row[4], row[5])
 
 
 def candle_health_alerts_path(data_dir: str | Path) -> Path:
@@ -126,53 +305,20 @@ def _count_local_quarantine(path: Path) -> int:
 def _count_quarantine_split(path: Path, now_dt: datetime, within_days: int) -> tuple[int, int]:
     """Split quarantine records into (recent unique, historical) by ``recorded_at``.
 
-    Recent records (inside the checked window) are active evidence and can
-    drive alerts/ERROR. Historical records stay visible as a count but must
-    not pin a currently-healthy system in ERROR forever. Unparseable lines
-    count as recent (never silently dropped). Identical rejection events
-    (same symbol/stamp/reason/payload) are counted once so re-validating the
-    same bad candle every cycle cannot inflate the alert count or keep it
-    active forever.
+    Kept as a lightweight wrapper over ``_parse_quarantine_file``.
     """
-    if not path.is_file():
-        return 0, 0
+    entries, _ = _parse_quarantine_file(path)
     cutoff = now_dt - timedelta(days=max(1, int(within_days)))
-    recent_keys: set[tuple[str, str, str, str]] = set()
-    recent_unkeyed = 0
+    recent = 0
     historical = 0
-    with contextlib.suppress(OSError):
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        for ln in lines:
-            if not ln.strip():
-                continue
-            stamp = ""
-            key: tuple[str, str, str, str] | None = None
-            with contextlib.suppress(ValueError):
-                rec = json.loads(ln)
-                if isinstance(rec, dict):
-                    stamp = str(rec.get("recorded_at") or "")
-                    sym = str(rec.get("symbol") or "")
-                    raw_stamp = str(rec.get("raw_stamp") or "")
-                    reason = str(rec.get("reason") or "")
-                    if sym or raw_stamp or reason:
-                        payload = json.dumps(rec.get("payload"), sort_keys=True, default=str)
-                        key = (sym, raw_stamp, reason, payload)
-            if not stamp:
-                recent_unkeyed += 1
-                continue
-            is_recent = True
-            with contextlib.suppress(ValueError):
-                rec_dt = datetime.fromisoformat(stamp[:19])
-                if rec_dt.tzinfo is not None:
-                    rec_dt = rec_dt.replace(tzinfo=None)
-                is_recent = rec_dt >= cutoff
-            if not is_recent:
-                historical += 1
-            elif key is not None:
-                recent_keys.add(key)
-            else:
-                recent_unkeyed += 1
-    return len(recent_keys) + recent_unkeyed, historical
+    for entry in entries:
+        if entry.unparseable or entry.first_recorded_dt is None:
+            recent += 1
+        elif entry.first_recorded_dt < cutoff:
+            historical += entry.raw_count
+        else:
+            recent += 1
+    return recent, historical
 
 
 class CandleDataHealthService:
@@ -197,6 +343,114 @@ class CandleDataHealthService:
         # Opt-in TTL cache for the poll path (cache_ttl_s>0): repeated UI
         # polls inside the window reuse one build instead of rescanning.
         self._snapshot_cache: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
+        # Parse cache for quarantine JSONL keyed by (path, mtime_ns, size).
+        self._quarantine_parse_cache: (
+            tuple[tuple[str, int, int], tuple[_ParsedQuarantineEntry, ...], int] | None
+        ) = None
+        # Read-only DB recovery lookup cache keyed by (symbol, canonical_stamp)
+        # -> (db_and_wal_stat, verified_candle_dt).
+        self._recovery_cache: dict[
+            tuple[str, str], tuple[tuple[int, int, int, int] | None, datetime | None]
+        ] = {}
+
+    def _analyze_quarantine(self, now_dt: datetime) -> _QuarantineSummary:
+        qpath = collector_quarantine_path(self._dir)
+        if not qpath.is_file():
+            self._quarantine_parse_cache = None
+            return _QuarantineSummary(
+                recent_unresolved=0,
+                recovered=0,
+                historical=0,
+                duplicates_collapsed=0,
+                recent_unresolved_keys=(),
+                recent_unresolved_event_times=(),
+                first_event_at="",
+                last_event_at="",
+                unresolved_samples=(),
+            )
+        try:
+            qst = qpath.stat()
+            file_key = (str(qpath), qst.st_mtime_ns, qst.st_size)
+        except OSError:
+            file_key = ("", -1, -1)
+        if (
+            file_key[0]
+            and self._quarantine_parse_cache is not None
+            and self._quarantine_parse_cache[0] == file_key
+        ):
+            entries = self._quarantine_parse_cache[1]
+            duplicates = self._quarantine_parse_cache[2]
+        else:
+            entries, duplicates = _parse_quarantine_file(qpath)
+            if file_key[0]:
+                self._quarantine_parse_cache = (file_key, entries, duplicates)
+
+        cutoff = now_dt - timedelta(days=max(1, int(self._checked_days)))
+        recovered = 0
+        historical = 0
+        recent_keys: list[str] = []
+        recent_event_times: list[tuple[str, str]] = []
+        event_isos: list[str] = []
+        samples: list[dict[str, str]] = []
+        for entry in entries:
+            if not entry.unparseable and entry.symbol and entry.raw_stamp:
+                canon = _canonical_15m_stamp(entry.raw_stamp)
+                if canon is not None:
+                    cache_k = (entry.symbol, canon)
+                    db_stat = _db_file_stat(store_path(self._dir, entry.symbol))
+                    cached = self._recovery_cache.get(cache_k)
+                    if cached is not None and cached[0] == db_stat:
+                        verified_dt = cached[1]
+                    else:
+                        verified_dt = _read_verified_15m_candle_dt_ro(
+                            self._dir, entry.symbol, canon
+                        )
+                        self._recovery_cache[cache_k] = (db_stat, verified_dt)
+                    if verified_dt is not None and verified_dt + _BAR_CLOSE_DELTA <= now_dt:
+                        recovered += 1
+                        continue
+            is_recent = (
+                entry.unparseable
+                or entry.first_recorded_dt is None
+                or entry.first_recorded_dt >= cutoff
+            )
+            if is_recent:
+                recent_keys.append(entry.event_key)
+                recent_event_times.append((entry.event_key, entry.first_recorded_iso))
+                if entry.first_recorded_iso:
+                    event_isos.append(entry.first_recorded_iso)
+                samples.append(
+                    {
+                        "symbol": entry.symbol,
+                        "raw_stamp": entry.raw_stamp,
+                        "reason": entry.reason or "unparseable",
+                        "recorded_at": entry.first_recorded_iso,
+                        "age_class": "recent",
+                    }
+                )
+            else:
+                historical += entry.raw_count
+                samples.append(
+                    {
+                        "symbol": entry.symbol,
+                        "raw_stamp": entry.raw_stamp,
+                        "reason": entry.reason or "unparseable",
+                        "recorded_at": entry.first_recorded_iso,
+                        "age_class": "historical",
+                    }
+                )
+        samples.sort(key=lambda s: (s["age_class"], s["symbol"], s["raw_stamp"], s["reason"]))
+        return _QuarantineSummary(
+            recent_unresolved=len(recent_keys),
+            recovered=recovered,
+            historical=historical,
+            duplicates_collapsed=duplicates,
+            recent_unresolved_keys=tuple(sorted(recent_keys)),
+            recent_unresolved_event_times=tuple(sorted(recent_event_times)),
+            first_event_at=min(event_isos) if event_isos else "",
+            last_event_at=max(event_isos) if event_isos else "",
+            unresolved_samples=tuple(samples[:MAX_QUARANTINE_DIAGNOSTIC_SAMPLES]),
+        )
 
     def _load_interval_cache(self) -> dict[str, dict[str, Any]]:
         p = _interval_cache_path(self._dir)
@@ -229,16 +483,83 @@ class CandleDataHealthService:
         now_iso: str,
         pc_desired: Mapping[str, Mapping[str, str]],
         ec2_alerts: Sequence[Mapping[str, Any]],
-    ) -> list[dict[str, Any]]:
+        event_meta: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        alerts_path = candle_health_alerts_path(self._dir)
         store = self._load_local_alerts_store()
+        raw_records = store.get("records")
         records: dict[str, dict[str, Any]] = (
-            dict(store.get("records") or {}) if isinstance(store.get("records"), dict) else {}
+            copy.deepcopy(raw_records) if isinstance(raw_records, dict) else {}
         )
+        prev_canonical = json.dumps(
+            raw_records if isinstance(raw_records, dict) else {}, sort_keys=True
+        )
+        meta_map = event_meta or {}
+        new_reject_events = 0
 
         # Update local PC alerts without spamming duplicates.
         for key, item in pc_desired.items():
             existing = records.get(key)
-            if existing and bool(existing.get("active", False)):
+            meta = meta_map.get(key)
+            if meta is not None:
+                curr_keys = set(meta.get("event_keys") or ())
+                event_times: dict[str, str] = dict(meta.get("event_times") or {})
+                curr_cstat = int(meta.get("c_stat_quarantined_count") or 0)
+                first_ev = str(meta.get("first_event_at") or "")
+                last_ev = str(meta.get("last_event_at") or "")
+                if existing and bool(existing.get("active", False)):
+                    existing["severity"] = item["severity"]
+                    existing["evidence"] = item["evidence"]
+                    existing["next_action"] = item["next_action"]
+                    if "seen_event_keys" not in existing:
+                        # Legacy v1 active record upgrade: adopt current keys without
+                        # bumping occurrences or refreshing last_seen_at to poll time.
+                        existing["seen_event_keys"] = sorted(curr_keys)
+                        existing["c_stat_quarantined_count"] = curr_cstat
+                        existing["last_event_at"] = last_ev or str(
+                            existing.get("last_seen_at") or now_iso
+                        )
+                    else:
+                        prev_keys = set(existing.get("seen_event_keys") or ())
+                        prev_cstat = int(existing.get("c_stat_quarantined_count") or 0)
+                        new_keys = curr_keys - prev_keys
+                        cstat_increased = curr_cstat > prev_cstat
+                        new_count = len(new_keys) + (1 if cstat_increased and not new_keys else 0)
+                        if new_count > 0:
+                            new_reject_events += new_count
+                            new_isos = [event_times[k] for k in new_keys if event_times.get(k)]
+                            new_last = max(new_isos) if new_isos else (last_ev or now_iso)
+                            existing["occurrences"] = (
+                                int(existing.get("occurrences") or 1) + new_count
+                            )
+                            existing["last_seen_at"] = new_last
+                            existing["last_event_at"] = last_ev or new_last
+                            existing["seen_event_keys"] = sorted(prev_keys | curr_keys)
+                        existing["c_stat_quarantined_count"] = curr_cstat
+                else:
+                    opened_first = first_ev or last_ev or now_iso
+                    opened_last = last_ev or now_iso
+                    new_reject_events += len(curr_keys) + (
+                        1 if curr_cstat > 0 and not curr_keys else 0
+                    )
+                    records[key] = {
+                        "key": key,
+                        "source": "LOCAL_PC",
+                        "code": item["code"],
+                        "severity": item["severity"],
+                        "symbol": item["symbol"],
+                        "first_seen_at": opened_first,
+                        "last_seen_at": opened_last,
+                        "occurrences": 1,
+                        "evidence": item["evidence"],
+                        "next_action": item["next_action"],
+                        "active": True,
+                        "resolved_at": "",
+                        "seen_event_keys": sorted(curr_keys),
+                        "last_event_at": opened_last,
+                        "c_stat_quarantined_count": curr_cstat,
+                    }
+            elif existing and bool(existing.get("active", False)):
                 existing["severity"] = item["severity"]
                 existing["evidence"] = item["evidence"]
                 existing["next_action"] = item["next_action"]
@@ -268,6 +589,8 @@ class CandleDataHealthService:
             ):
                 existing["active"] = False
                 existing["resolved_at"] = now_iso
+                existing.pop("seen_event_keys", None)
+                existing.pop("c_stat_quarantined_count", None)
 
         active_pc = [r for r in records.values() if bool(r.get("active", False))]
         inactive_pc = sorted(
@@ -275,10 +598,13 @@ class CandleDataHealthService:
             key=lambda r: str(r.get("resolved_at") or ""),
             reverse=True,
         )[:40]
-        store["records"] = {r["key"]: r for r in [*active_pc, *inactive_pc]}
-        store["updated_at"] = now_iso
-        with contextlib.suppress(OSError):
-            atomic_write_json(candle_health_alerts_path(self._dir), store)
+        new_records = {r["key"]: r for r in [*active_pc, *inactive_pc]}
+        new_canonical = json.dumps(new_records, sort_keys=True)
+        if new_canonical != prev_canonical:
+            store["records"] = new_records
+            store["updated_at"] = now_iso
+            with contextlib.suppress(OSError):
+                atomic_write_json(alerts_path, store)
 
         # Combine durable EC2 alerts + local deduplicated alerts cleanly.
         combined: dict[str, dict[str, Any]] = {}
@@ -312,10 +638,11 @@ class CandleDataHealthService:
                 "next_action": str(r.get("next_action") or ""),
             }
 
-        return sorted(
+        sorted_alerts = sorted(
             combined.values(),
             key=lambda a: (0 if a["severity"] == "CRITICAL" else 1, a["first_seen_at"], a["code"]),
         )
+        return sorted_alerts, new_reject_events
 
     def build_health_snapshot(
         self,
@@ -640,18 +967,29 @@ class CandleDataHealthService:
                 "next_action": "Verify official exchange circular in settings; gaps never hidden.",
             }
 
-        q_recent_local, quarantine_historical_cnt = _count_quarantine_split(
-            collector_quarantine_path(self._dir), now_dt, self._checked_days
-        )
-        quarantine_cnt = int(c_stat.get("quarantined_count") or 0) + q_recent_local
+        q_summary = self._analyze_quarantine(now_dt)
+        quarantine_historical_cnt = q_summary.historical
+        c_stat_q = max(0, int(c_stat.get("quarantined_count") or 0))
+        quarantine_cnt = c_stat_q + q_summary.recent_unresolved
+        alert_event_meta: dict[str, dict[str, Any]] = {}
         if quarantine_cnt >= self._reject_warn_threshold:
+            c_stat_cycle_dt = _parse_iso_to_naive_ist(str(c_stat.get("last_cycle_at") or ""))
+            fallback_event_at = c_stat_cycle_dt.isoformat() if c_stat_cycle_dt is not None else ""
+            alert_event_meta["REPEATED_REJECTS:GLOBAL"] = {
+                "event_keys": q_summary.recent_unresolved_keys,
+                "event_times": dict(q_summary.recent_unresolved_event_times),
+                "first_event_at": q_summary.first_event_at or fallback_event_at,
+                "last_event_at": q_summary.last_event_at or fallback_event_at,
+                "c_stat_quarantined_count": c_stat_q,
+            }
             pc_desired_alerts["REPEATED_REJECTS:GLOBAL"] = {
                 "code": "REPEATED_REJECTS",
                 "severity": "WARNING",
                 "symbol": "",
                 "evidence": (
-                    f"{quarantine_cnt} recent rejected/quarantined 15m bars "
-                    f"(+{quarantine_historical_cnt} historical, aged out of checked window)"
+                    f"{quarantine_cnt} active unresolved rejected/quarantined 15m bars "
+                    f"({q_summary.recovered} recovered, "
+                    f"{quarantine_historical_cnt} historical unresolved)"
                 ),
                 "next_action": "Review quarantine JSONL for malformed timestamps or OHLCV bounds.",
             }
@@ -683,8 +1021,11 @@ class CandleDataHealthService:
             self._save_interval_cache(iv_cache)
 
         ec2_alerts = list(ec2.get("alerts") or []) if isinstance(ec2.get("alerts"), list) else []
-        merged_alerts = self._persist_dedup_alerts(
-            now_iso=now_iso, pc_desired=pc_desired_alerts, ec2_alerts=ec2_alerts
+        merged_alerts, new_reject_events = self._persist_dedup_alerts(
+            now_iso=now_iso,
+            pc_desired=pc_desired_alerts,
+            ec2_alerts=ec2_alerts,
+            event_meta=alert_event_meta,
         )
 
         storage_blocked = bool(ec2.get("storage_blocked", False)) or (
@@ -879,6 +1220,20 @@ class CandleDataHealthService:
             "selection_source": sel_source,
             "quarantine_recent_count": quarantine_cnt,
             "quarantine_historical_count": quarantine_historical_cnt,
+            "quarantine_recovered_count": q_summary.recovered,
+            "quarantine_new_count": new_reject_events,
+            "quarantine_active_unresolved_count": quarantine_cnt,
+            "quarantine_last_event_at": q_summary.last_event_at,
+            "quarantine_diagnostics": {
+                "new_rejections": new_reject_events,
+                "recovered_candles": q_summary.recovered,
+                "unresolved_historical": quarantine_historical_cnt,
+                "unresolved_recent": q_summary.recent_unresolved,
+                "active_problems": len(merged_alerts),
+                "duplicate_events_collapsed": q_summary.duplicates_collapsed,
+                "last_rejection_event_at": q_summary.last_event_at,
+                "unresolved_samples": list(q_summary.unresolved_samples),
+            },
             "collector_status": str(ec2.get("state") or ("IDLE" if not targets else overall_state)),
             "ws_status": ws_status,
             "last_tick_at": last_tick_at,

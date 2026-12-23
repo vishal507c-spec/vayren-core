@@ -27,6 +27,7 @@ stale verdict itself stay in Rust.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 
@@ -120,6 +121,110 @@ def is_pre_session_candle(timestamp: object, session_start: str = DEFAULT_SESSIO
         return False
     clock = parsed.hour * 3600 + parsed.minute * 60 + parsed.second
     return clock < _clock_seconds(session_start, field_name="session_start")
+
+
+def is_post_session_candle(timestamp: object, session_end: str = DEFAULT_SESSION_END) -> bool:
+    """True for a candle/tick stamped at or after the venue's session end.
+
+    For regular NSE hours (09:15-15:30), the final 30m bar opens at 15:15
+    (``< 15:30``, allowed), while 15:30/15:45 post-close prints must never open
+    a bucket that flushes into the next trading session.
+    """
+    parsed = venue_datetime(timestamp)
+    if parsed is None:
+        return False
+    clock = parsed.hour * 3600 + parsed.minute * 60 + parsed.second
+    return clock >= _clock_seconds(session_end, field_name="session_end")
+
+
+_REQUIRED_SPECIAL_METADATA_FIELDS: tuple[str, ...] = (
+    "exchange",
+    "segment",
+    "date",
+    "security_category",
+    "circular_ref",
+    "source_url",
+    "verified_at",
+)
+
+
+def _verified_special_window(
+    day_iso: str,
+    special_sessions: Mapping[str, object],
+) -> tuple[str, str] | None:
+    """Validate special-session metadata with stdlib only (no cross-module import)."""
+    raw_specs = special_sessions.get(day_iso)
+    if not isinstance(raw_specs, (list, tuple)):
+        return None
+    for spec in raw_specs:
+        if not isinstance(spec, Mapping):
+            continue
+        start_s = str(spec.get("start") or "").strip()
+        end_s = str(spec.get("end") or "").strip()
+        try:
+            s_sec = _clock_seconds(start_s, field_name="start")
+            e_sec = _clock_seconds(end_s, field_name="end")
+        except ValueError:
+            continue
+        if s_sec >= e_sec:
+            continue
+        cas_raw = str(spec.get("cas_end") or "").strip()
+        if cas_raw:
+            try:
+                c_sec = _clock_seconds(cas_raw, field_name="cas_end")
+            except ValueError:
+                continue
+            if not (s_sec < c_sec <= e_sec):
+                continue
+            end_s = cas_raw
+        pre_s = str(spec.get("pre_open_start") or "").strip()
+        pre_e = str(spec.get("pre_open_end") or "").strip()
+        if pre_s or pre_e:
+            try:
+                ps_sec = _clock_seconds(pre_s, field_name="pre_open_start")
+                pe_sec = _clock_seconds(pre_e, field_name="pre_open_end")
+            except ValueError:
+                continue
+            if not (ps_sec < pe_sec <= s_sec):
+                continue
+        if any(not str(spec.get(k) or "").strip() for k in _REQUIRED_SPECIAL_METADATA_FIELDS):
+            continue
+        if str(spec.get("date") or "").strip() != day_iso:
+            continue
+        src_url = str(spec.get("source_url") or "").strip()
+        if not (src_url.startswith("https://") or src_url.startswith("http://")):
+            continue
+        try:
+            date.fromisoformat(str(spec.get("verified_at") or "").strip())
+        except ValueError:
+            continue
+        return (start_s, end_s)
+    return None
+
+
+def active_session_window(
+    day: date | str,
+    *,
+    session_start: str = DEFAULT_SESSION_START,
+    session_end: str = DEFAULT_SESSION_END,
+    holidays: tuple[str, ...] | frozenset[str] = (),
+    special_sessions: Mapping[str, object] | None = None,
+) -> tuple[str, str] | None:
+    """Resolve ``(start_hhmm, end_hhmm)`` for ``day`` using calendar & special sessions.
+
+    Verified special sessions (e.g. weekend Muhurat/budget sessions) override
+    weekend/holiday closure with their published window. Returns ``None`` when
+    the market is closed (weekend/holiday with no verified special session).
+    """
+    target = day if isinstance(day, date) else date.fromisoformat(str(day)[:10])
+    iso = target.isoformat()
+    if special_sessions:
+        verified_win = _verified_special_window(iso, special_sessions)
+        if verified_win is not None:
+            return verified_win
+    if target.weekday() >= 5 or iso in holidays:
+        return None
+    return (session_start, session_end)
 
 
 @dataclass(frozen=True)

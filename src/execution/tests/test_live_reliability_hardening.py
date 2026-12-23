@@ -592,9 +592,9 @@ def test_broker_feed_rejects_non_finite_or_negative_quotes() -> None:
         is None
     )
 
-    # Negative volume clamped to zero
+    # Negative volume clamped to zero (use Monday trading date; weekend rejection tested separately)
     ev = feed._ingest(
-        {"symbol": "NSE:INFY", "price": 1500.0, "volume": -50, "timestamp": "2026-10-18T10:00:00"}
+        {"symbol": "NSE:INFY", "price": 1500.0, "volume": -50, "timestamp": "2026-10-19T10:00:00"}
     )
     assert ev is None  # first tick opens bucket
     held = feed._buckets.get("NSE:INFY")

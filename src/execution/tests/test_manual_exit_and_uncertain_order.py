@@ -202,8 +202,11 @@ def test_vikran_manual_exit_reconciled_once_across_sync_and_restart(
     placed_before_recon = len(transport.placed)
 
     # Simulate user closing short -3 manually on FYERS (`orderTag="SCT"`), SL cancelled, netQty=0
-    sl_ord = sess.engine.get("sl:NSE:VIKRAN:1:o1")
-    sl_bid = str(sl_ord.broker_order_id or "FYS-2") if sl_ord else "FYS-2"
+    compact_day = ist_session_date().replace("-", "")
+    vik_sl_cid = f"sl:NSE:VIKRAN:{compact_day}:1:o1"
+    sl_ord = sess.engine.get(vik_sl_cid)
+    assert sl_ord is not None
+    sl_bid = str(sl_ord.broker_order_id or "FYS-2")
     transport.net_positions = [
         {"symbol": "NSE:VIKRAN-EQ", "netQty": 0, "productType": "INTRADAY", "fy_id": "XV29244"}
     ]
@@ -229,7 +232,7 @@ def test_vikran_manual_exit_reconciled_once_across_sync_and_restart(
             "filledQty": 0,
             "tradedPrice": 0.0,
             "productType": "INTRADAY",
-            "orderTag": f"1:{to_broker_tag('sl:NSE:VIKRAN:1:o1')}",
+            "orderTag": f"1:{to_broker_tag(vik_sl_cid)}",
             "orderDateTime": f"{ist_session_date()} 11:05:02",
         },
     ]
@@ -597,8 +600,9 @@ def test_dec1_three_symbol_exits_and_sl_cancels_heal_to_zero(
         {"symbol": "NSE:SAGILITY-EQ", "netQty": 0, "productType": "INTRADAY", "fy_id": "XV29244"},
     ]
     sl_orders = []
+    compact_day = today.replace("-", "")
     for idx, sym in enumerate(entries.keys(), start=1):
-        sl_cid = f"sl:{sym}:{idx}:o1"
+        sl_cid = f"sl:{sym}:{compact_day}:{idx}:o1"
         sl_ord = sess.engine.get(sl_cid)
         assert sl_ord is not None
         sl_orders.append(
@@ -698,7 +702,7 @@ def test_dec1_three_symbol_exits_and_sl_cancels_heal_to_zero(
     assert not verdict.blocks_live, verdict.verdict().reasons
     for idx, sym in enumerate(entries.keys(), start=1):
         assert sess.ledger.position(sym).quantity == 0.0
-        sl_ord = sess.engine.get(f"sl:{sym}:{idx}:o1")
+        sl_ord = sess.engine.get(f"sl:{sym}:{compact_day}:{idx}:o1")
         assert sl_ord is not None and sl_ord.state == OrderState.CANCELLED
         assert sl_ord.filled_qty == 0.0
     assert sess.engine.open_orders() == ()
@@ -716,10 +720,11 @@ def test_dcw_flat_sl_never_assumed_cancelled_without_proof(
         monkeypatch, tmp_path, transport, entries, journal_name="dcw_noproof.jsonl"
     )
     today = ist_session_date()
+    dcw_sl_cid = f"sl:NSE:DCW:{today.replace('-', '')}:1:o1"
     transport.net_positions = [
         {"symbol": "NSE:DCW-EQ", "netQty": 0, "productType": "INTRADAY", "fy_id": "XV29244"}
     ]
-    # External exit confirmed, but sl:NSE:DCW:1:o1 row missing/unconfirmed from orderBook
+    # External exit confirmed, but DCW SL row missing/unconfirmed from orderBook
     transport.order_book = [
         {
             "id": "SCT-DCW-ONLY",
@@ -750,11 +755,11 @@ def test_dcw_flat_sl_never_assumed_cancelled_without_proof(
     ]
     verdict = sess.reconcile_truth()
     assert sess.ledger.position("NSE:DCW").quantity == 0.0
-    sl_ord = sess.engine.get("sl:NSE:DCW:1:o1")
+    sl_ord = sess.engine.get(dcw_sl_cid)
     assert sl_ord is not None and sl_ord.state != OrderState.CANCELLED
     assert verdict.blocks_live is True
     joined_reasons = " ".join(verdict.verdict().reasons)
-    assert "sl:NSE:DCW:1:o1" in joined_reasons
+    assert dcw_sl_cid in joined_reasons
     assert "पुष्टि बाकी" in joined_reasons
 
 
@@ -817,7 +822,7 @@ def test_replay_twice_and_shuffled_order_produces_identical_state(
             },
         ]
         for idx, sym in enumerate(entries.keys(), start=1):
-            sl_cid = f"sl:{sym}:{idx}:o1"
+            sl_cid = f"sl:{sym}:{today.replace('-', '')}:{idx}:o1"
             sl_ord = sess.engine.get(sl_cid)
             assert sl_ord is not None
             order_rows.append(
@@ -915,11 +920,12 @@ def test_crash_between_fill_and_checkpoint_save_next_day_recovery(
         fill_qty=3.0,
         fill_price=98.0,
     )
+    day1_sl_cid = f"sl:NSE:VIKRAN:{day1.replace('-', '')}:1:o1"
     sess.journal.record(
         "SL_CANCELLED",
         timestamp=f"{day1}T11:05:01+05:30",
         symbol="NSE:VIKRAN",
-        client_order_id="sl:NSE:VIKRAN:1:o1",
+        client_order_id=day1_sl_cid,
         reason="confirmed before crash",
     )
 
@@ -941,7 +947,7 @@ def test_crash_between_fill_and_checkpoint_save_next_day_recovery(
     reopened.recover(stale_checkpoint)
     assert reopened.ledger.position("NSE:VIKRAN").quantity == 0.0
     assert reopened.ledger.snapshot().day_pnl == 6.0
-    sl_ord = reopened.engine.get("sl:NSE:VIKRAN:1:o1")
+    sl_ord = reopened.engine.get(day1_sl_cid)
     assert sl_ord is not None and sl_ord.state == OrderState.CANCELLED
     verdict_ok = reopened.reconcile_truth(fresh_adapter)
     assert not verdict_ok.blocks_live, verdict_ok.verdict().reasons
@@ -954,7 +960,7 @@ def test_crash_between_fill_and_checkpoint_save_next_day_recovery(
     assert verdict_missing.blocks_live is True
     missing_text = " ".join(verdict_missing.verdict().reasons)
     assert day1 in missing_text
-    assert "sl:NSE:VIKRAN:1:o1" in missing_text or "NSE:VIKRAN" in missing_text
+    assert day1_sl_cid in missing_text or "NSE:VIKRAN" in missing_text
 
 
 def test_sl_partial_fill_one_of_three_then_cancel_and_late_working_ignored(
@@ -963,10 +969,11 @@ def test_sl_partial_fill_one_of_three_then_cancel_and_late_working_ignored(
     """3-share SL fills 1 share, remaining 2 cancel -> 1 once, -2 remaining, late ACK ignored."""
     transport = _FakeFyersVenue()
     sess, adapter, _ = _seed_vikran_short_session(monkeypatch, tmp_path, transport, fill_qty=3.0)
-    sl_ord = sess.engine.get("sl:NSE:VIKRAN:1:o1")
+    today = ist_session_date()
+    sl_cid = f"sl:NSE:VIKRAN:{today.replace('-', '')}:1:o1"
+    sl_ord = sess.engine.get(sl_cid)
     assert sl_ord is not None
     sl_bid = str(sl_ord.broker_order_id or "FYS-2")
-    today = ist_session_date()
 
     # Step 1: 1 share of SL fills then rest cancelled (reported by REST CANCELLED + filledQty=1)
     transport.net_positions = [
@@ -982,7 +989,7 @@ def test_sl_partial_fill_one_of_three_then_cancel_and_late_working_ignored(
             "filledQty": 1,
             "tradedPrice": 104.0,
             "productType": "INTRADAY",
-            "orderTag": f"1:{to_broker_tag('sl:NSE:VIKRAN:1:o1')}",
+            "orderTag": f"1:{to_broker_tag(sl_cid)}",
             "orderDateTime": f"{today} 11:30:00",
         }
     ]
@@ -995,7 +1002,7 @@ def test_sl_partial_fill_one_of_three_then_cancel_and_late_working_ignored(
             "tradedQty": 1,
             "tradePrice": 104.0,
             "productType": "INTRADAY",
-            "orderTag": f"1:{to_broker_tag('sl:NSE:VIKRAN:1:o1')}",
+            "orderTag": f"1:{to_broker_tag(sl_cid)}",
             "fy_id": "XV29244",
             "orderDateTime": f"{today} 11:30:00",
         }
@@ -1004,7 +1011,7 @@ def test_sl_partial_fill_one_of_three_then_cancel_and_late_working_ignored(
     v1 = sess.reconcile_truth()
     v2 = sess.reconcile_truth()  # idempotency check
     assert not v1.blocks_live and not v2.blocks_live
-    updated_sl = sess.engine.get("sl:NSE:VIKRAN:1:o1")
+    updated_sl = sess.engine.get(sl_cid)
     assert updated_sl is not None
     assert updated_sl.state == OrderState.CANCELLED
     assert updated_sl.filled_qty == 1.0
@@ -1021,16 +1028,16 @@ def test_sl_partial_fill_one_of_three_then_cancel_and_late_working_ignored(
                 "status": 6,  # PENDING / WORKING
                 "filledQty": 0,
                 "symbol": "NSE:VIKRAN-EQ",
-                "orderTag": f"1:{to_broker_tag('sl:NSE:VIKRAN:1:o1')}",
+                "orderTag": f"1:{to_broker_tag(sl_cid)}",
             }
         }
     )
     events = adapter.stream_events()
     assert not any(ev.get("type") == "ack" for ev in events)
     sess._dispatch_broker_event(
-        {"type": "ack", "client_order_id": "sl:NSE:VIKRAN:1:o1", "broker_order_id": sl_bid}
+        {"type": "ack", "client_order_id": sl_cid, "broker_order_id": sl_bid}
     )
-    assert sess.engine.get("sl:NSE:VIKRAN:1:o1").state == OrderState.CANCELLED  # type: ignore[union-attr]
+    assert sess.engine.get(sl_cid).state == OrderState.CANCELLED  # type: ignore[union-attr]
 
     # Step 3: Lost response resend -> if already FILLED on FYERS, place_order adopts (POST == 0)
     fresh = FyersSessionAdapter(
@@ -1095,9 +1102,11 @@ def test_fyers_partial_response_midcheck_and_ambiguous_two_strategy_exit(
     sess_m, adapter_m, _ = _seed_vikran_short_session(
         monkeypatch, tmp_path, transport, fill_qty=3.0
     )
-    sl_ord = sess_m.engine.get("sl:NSE:VIKRAN:1:o1")
-    sl_bid = str(sl_ord.broker_order_id or "FYS-2") if sl_ord else "FYS-2"
     today = ist_session_date()
+    mid_sl_cid = f"sl:NSE:VIKRAN:{today.replace('-', '')}:1:o1"
+    sl_ord = sess_m.engine.get(mid_sl_cid)
+    assert sl_ord is not None
+    sl_bid = str(sl_ord.broker_order_id or "FYS-2")
     orig_snapshot = adapter_m.reconciliation_snapshot
     snap_calls = {"n": 0}
 
@@ -1115,7 +1124,7 @@ def test_fyers_partial_response_midcheck_and_ambiguous_two_strategy_exit(
                     "qty": 3,
                     "filledQty": 0,
                     "productType": "INTRADAY",
-                    "orderTag": f"1:{to_broker_tag('sl:NSE:VIKRAN:1:o1')}",
+                    "orderTag": f"1:{to_broker_tag(mid_sl_cid)}",
                 }
             ]
             transport.trade_book = [
@@ -1198,7 +1207,10 @@ def test_fyers_partial_response_midcheck_and_ambiguous_two_strategy_exit(
     assert s2.ledger.position("NSE:VIKRAN").quantity == -3.0
     placed_before = len(t2.placed)
     # External BUY 1 happens on FYERS without identifying strat-a vs strat-b
-    sl_existing = s2.engine.get("sl:NSE:VIKRAN:1:o1") or s2.engine.get("sl:NSE:VIKRAN:2:o1")
+    compact_today = today.replace("-", "")
+    sl_existing = s2.engine.get(f"sl:NSE:VIKRAN:{compact_today}:1:o1") or s2.engine.get(
+        f"sl:NSE:VIKRAN:{compact_today}:2:o1"
+    )
     sl_bid2 = str(sl_existing.broker_order_id or "") if sl_existing else ""
     t2.net_positions = [
         {"symbol": "NSE:VIKRAN-EQ", "netQty": -2, "productType": "INTRADAY", "fy_id": "XV29244"}
@@ -1338,7 +1350,7 @@ def test_large_journal_binary_tail_recovery_and_read_only_mode(
                 "kind": "SL_CANCELLED",
                 "ts": f"{day1}T11:05:01+05:30",
                 "symbol": "NSE:VIKRAN",
-                "client_order_id": "sl:NSE:VIKRAN:1:o1",
+                "client_order_id": f"sl:NSE:VIKRAN:{day1.replace('-', '')}:1:o1",
                 "reason": "confirmed cancel",
             }
         )
@@ -1373,7 +1385,7 @@ def test_large_journal_binary_tail_recovery_and_read_only_mode(
     assert elapsed < 1.0, f"expected fast binary tail recover, took {elapsed:.2f}s"
     assert ro_sess.ledger.position("NSE:VIKRAN").quantity == 0.0
     assert ro_sess.ledger.snapshot().day_pnl == 6.0
-    sl_ord = ro_sess.engine.get("sl:NSE:VIKRAN:1:o1")
+    sl_ord = ro_sess.engine.get(f"sl:NSE:VIKRAN:{day1.replace('-', '')}:1:o1")
     assert sl_ord is not None and sl_ord.state == OrderState.CANCELLED
     # journal_read_only=True must never append IDEMPOTENCY_RESTORED/RECONCILED lines to disk
     assert jpath.stat().st_size == size_before
