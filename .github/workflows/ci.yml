@@ -379,21 +379,26 @@ jobs:
           print(f"SLINT_RESTORED_VIEWS={restored}")
           PY
       - run: |
-          cargo test ${{ needs.plan.outputs.rust_views_args }} --manifest-path Cargo.toml \
-            --config 'profile.dev.package.vayren-live-view.codegen-units=16' \
-            --config 'profile.test.package.vayren-live-view.codegen-units=16' \
-            --config 'profile.dev.package.vayren-market-view.codegen-units=16' \
-            --config 'profile.test.package.vayren-market-view.codegen-units=16' \
-            --config 'profile.dev.package.vayren-portfolio-view.codegen-units=16' \
-            --config 'profile.test.package.vayren-portfolio-view.codegen-units=16' \
-            --config 'profile.dev.package.vayren-research-view.codegen-units=16' \
-            --config 'profile.test.package.vayren-research-view.codegen-units=16' \
-            --config 'profile.dev.package.vayren-strategy-lab-view.codegen-units=16' \
-            --config 'profile.test.package.vayren-strategy-lab-view.codegen-units=16' \
-            --config 'profile.dev.package.vayren-system-view.codegen-units=16' \
-            --config 'profile.test.package.vayren-system-view.codegen-units=16'
+          if [ "${{ needs.plan.outputs.is_full_mode }}" = "true" ]; then
+            VIEW_ARGS="-p vayren-strategy-lab-view -p vayren-portfolio-view -p vayren-system-view"
+          else
+            VIEW_ARGS="${{ needs.plan.outputs.rust_views_args }}"
+          fi
+          cargo test $VIEW_ARGS --manifest-path Cargo.toml \
+            --config 'profile.dev.package.vayren-live-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-live-view.codegen-units=256' \
+            --config 'profile.dev.package.vayren-market-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-market-view.codegen-units=256' \
+            --config 'profile.dev.package.vayren-portfolio-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-portfolio-view.codegen-units=256' \
+            --config 'profile.dev.package.vayren-research-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-research-view.codegen-units=256' \
+            --config 'profile.dev.package.vayren-strategy-lab-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-strategy-lab-view.codegen-units=256' \
+            --config 'profile.dev.package.vayren-system-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-system-view.codegen-units=256'
       - name: Stage Slint codegen for cache save
-        if: steps.rviews-slint.outputs.cache-hit != 'true'
+        if: needs.plan.outputs.is_full_mode != 'true' && steps.rviews-slint.outputs.cache-hit != 'true'
         run: |
           python3 - <<'PY'
           import pathlib, shutil
@@ -437,6 +442,88 @@ jobs:
                   if m and m.group(1).replace("-", "_") in ws:
                       shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
           PY
+
+  rust-views-2:
+    needs: [plan]
+    if: needs.plan.outputs.run_rust_views == 'true' && needs.plan.outputs.is_full_mode == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: img-ver
+        run: echo "ver=${ImageVersion:-$(. /etc/os-release && echo "${ID}-${VERSION_ID}")}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: apt-cache
+        with:
+          path: /tmp/vayren-apt-debs
+          key: apt-slint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.img-ver.outputs.ver }}
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.apt-cache.outputs.cache-hit }}" = "true" ] && ls /tmp/vayren-apt-debs/*.deb >/dev/null 2>&1; then
+            sudo dpkg -i /tmp/vayren-apt-debs/*.deb || (sudo apt-get update && sudo apt-get install -y --no-install-recommends -f pkg-config libfontconfig1-dev lld)
+          else
+            mkdir -p /tmp/vayren-apt-debs/partial
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends -d -o dir::cache::archives=/tmp/vayren-apt-debs pkg-config libfontconfig1-dev lld
+            sudo dpkg -i /tmp/vayren-apt-debs/*.deb || sudo apt-get install -y --no-install-recommends -f pkg-config libfontconfig1-dev lld
+            rm -rf /tmp/vayren-apt-debs/partial /tmp/vayren-apt-debs/lock
+          fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - id: rust-ver
+        run: echo "rustc=$(rustc --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/.crates.toml
+          key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            target/debug/deps
+            target/debug/.fingerprint
+            target/debug/build
+            !target/debug/build/vayren-*
+          key: deps-rviews-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .vayren-slint-cache-views
+          key: slint-rviews-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}-${{ needs.plan.outputs.slint_views_hash }}
+          restore-keys: |
+            slint-rviews-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}-
+      - name: Restore cached Slint codegen
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil
+          src = pathlib.Path(".vayren-slint-cache-views")
+          dst_root = pathlib.Path("target/debug/build")
+          restored = 0
+          if src.is_dir():
+              for f in sorted(src.rglob("*")):
+                  if f.is_file() and f.suffix in (".rs", ".hash"):
+                      rel = f.relative_to(src)
+                      dst = dst_root / rel
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(f, dst)
+                      restored += 1
+          print(f"SLINT_RESTORED_VIEWS={restored}")
+          PY
+      - run: |
+          cargo test -p vayren-market-view -p vayren-research-view -p vayren-live-view --manifest-path Cargo.toml \
+            --config 'profile.dev.package.vayren-live-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-live-view.codegen-units=256' \
+            --config 'profile.dev.package.vayren-market-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-market-view.codegen-units=256' \
+            --config 'profile.dev.package.vayren-research-view.codegen-units=256' \
+            --config 'profile.test.package.vayren-research-view.codegen-units=256'
 
   build-test:
     needs: [plan, build-core]
@@ -807,7 +894,7 @@ jobs:
           CGU_FLAGS=(--config 'profile.dev.package.vayren-shell.codegen-units=256' --config 'profile.test.package.vayren-shell.codegen-units=256')
           MODE="${{ needs.plan.outputs.rust_shell_mode }}"
           if [ "$MODE" = "all" ]; then
-            cargo test -p vayren-shell --all-targets --no-run --manifest-path Cargo.toml --timings --message-format=json-render-diagnostics "${CGU_FLAGS[@]}" > /tmp/vayren-shell-build.jsonl
+            cargo test -p vayren-shell --bins --tests --no-run --manifest-path Cargo.toml --timings --message-format=json-render-diagnostics "${CGU_FLAGS[@]}" > /tmp/vayren-shell-build.jsonl
             TIMING_HTML=$(ls -t target/cargo-timings/cargo-timing-*.html 2>/dev/null | head -n1 || true)
             if [ -n "$TIMING_HTML" ]; then
               python3 tools/parse_timings.py "$TIMING_HTML" | head -n 45 || true
@@ -833,7 +920,6 @@ jobs:
                   bins[(name, kind)] = exe
 
           expected = {
-              ("vayren_shell", "lib"),
               ("vayren-shell", "bin"),
               ("lab_render_matrix", "test"),
               ("lab_ui_harness", "test"),
@@ -845,7 +931,6 @@ jobs:
               sys.exit(1)
 
           tasks = [
-              ("lib", [bins[("vayren_shell", "lib")]]),
               ("bin", [bins[("vayren-shell", "bin")]]),
               ("render", [bins[("lab_render_matrix", "test")]]),
               ("ui_harness", [bins[("lab_ui_harness", "test")]]),
@@ -931,9 +1016,84 @@ jobs:
                       shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
           PY
 
+  test-shard-shell-lib:
+    needs: [plan]
+    if: needs.plan.outputs.run_rust_shell == 'true' && needs.plan.outputs.rust_shell_mode == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: img-ver
+        run: echo "ver=${ImageVersion:-$(. /etc/os-release && echo "${ID}-${VERSION_ID}")}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/vayren-apt-debs
+          key: apt-slint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.img-ver.outputs.ver }}
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          if ls /tmp/vayren-apt-debs/*.deb >/dev/null 2>&1; then
+            sudo dpkg -i /tmp/vayren-apt-debs/*.deb || (sudo apt-get update && sudo apt-get install -y --no-install-recommends -f pkg-config libfontconfig1-dev lld)
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev lld
+          fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - id: rust-ver
+        run: echo "rustc=$(rustc --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/.crates.toml
+          key: cargo-reg-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            target/debug/deps
+            target/debug/.fingerprint
+            target/debug/build
+            !target/debug/build/vayren-*
+          key: deps-rshell-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .vayren-slint-cache-shell
+          key: slint-rshell-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}-${{ needs.plan.outputs.slint_shell_hash }}
+          restore-keys: |
+            slint-rshell-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-ver.outputs.rustc }}-${{ needs.plan.outputs.rust_deps_hash }}-
+      - name: Restore cached Slint codegen
+        run: |
+          python3 - <<'PY'
+          import pathlib, shutil
+          src = pathlib.Path(".vayren-slint-cache-shell")
+          dst_root = pathlib.Path("target/debug/build")
+          restored = 0
+          if src.is_dir():
+              for f in sorted(src.rglob("*")):
+                  if f.is_file() and f.suffix in (".rs", ".hash"):
+                      rel = f.relative_to(src)
+                      dst = dst_root / rel
+                      dst.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copy2(f, dst)
+                      restored += 1
+          print(f"SLINT_RESTORED_SHELL={restored}")
+          PY
+      - name: Run vayren-shell lib unit tests
+        run: |
+          cargo test -p vayren-shell --lib --manifest-path Cargo.toml \
+            --config 'profile.dev.package.vayren-shell.codegen-units=256' \
+            --config 'profile.test.package.vayren-shell.codegen-units=256'
+
   gate:
     name: CI gate
-    needs: [plan, quality, validators, build-core, rust-core, rust-views, build-test, py-shard-app-2, py-shard-core-strategy, py-shard-execution, py-shard-broker-remote, test-shard-stateful, test-shard-pure, test-shard-rust-shell]
+    needs: [plan, quality, validators, build-core, rust-core, rust-views, rust-views-2, build-test, py-shard-app-2, py-shard-core-strategy, py-shard-execution, py-shard-broker-remote, test-shard-stateful, test-shard-pure, test-shard-rust-shell, test-shard-shell-lib]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -952,6 +1112,7 @@ jobs:
       RES_RUST_CORE: ${{ needs.rust-core.result }}
       REQ_RUST_VIEWS: ${{ needs.plan.outputs.run_rust_views }}
       RES_RUST_VIEWS: ${{ needs.rust-views.result }}
+      RES_RUST_VIEWS_2: ${{ needs.rust-views-2.result }}
       REQ_BUILD_TEST: ${{ needs.plan.outputs.run_build_test }}
       RES_BUILD_TEST: ${{ needs.build-test.result }}
       REQ_APP_SHARD_2: ${{ needs.plan.outputs.run_app_shard_2 }}
@@ -967,8 +1128,10 @@ jobs:
       REQ_PURE: ${{ needs.plan.outputs.run_pure_tools }}
       RES_PURE: ${{ needs.test-shard-pure.result }}
       REQ_SHELL_RUN: ${{ needs.plan.outputs.run_rust_shell }}
+      REQ_SHELL_MODE: ${{ needs.plan.outputs.rust_shell_mode }}
       REQ_DESKTOP: ${{ needs.plan.outputs.run_desktop_test }}
       RES_SHELL: ${{ needs.test-shard-rust-shell.result }}
+      RES_SHELL_LIB: ${{ needs.test-shard-shell-lib.result }}
     steps:
       - run: |
           python3 - <<'PY'
@@ -979,12 +1142,15 @@ jobs:
               sys.exit(1)
 
           shell_needed = "true" if (os.environ.get("REQ_SHELL_RUN") == "true" or os.environ.get("REQ_DESKTOP") == "true") else "false"
+          shell_lib_needed = "true" if (os.environ.get("REQ_SHELL_RUN") == "true" and os.environ.get("REQ_SHELL_MODE") == "all") else "false"
+          views_2_needed = "true" if (os.environ.get("REQ_RUST_VIEWS") == "true" and os.environ.get("IS_FULL_MODE") == "true") else "false"
           checks = [
               ("quality", os.environ.get("REQ_QUALITY"), os.environ.get("RES_QUALITY")),
               ("validators", os.environ.get("REQ_VALIDATORS"), os.environ.get("RES_VALIDATORS")),
               ("build-core", os.environ.get("REQ_BUILD_CORE"), os.environ.get("RES_BUILD_CORE")),
               ("rust-core", os.environ.get("REQ_RUST_CORE"), os.environ.get("RES_RUST_CORE")),
               ("rust-views", os.environ.get("REQ_RUST_VIEWS"), os.environ.get("RES_RUST_VIEWS")),
+              ("rust-views-2", views_2_needed, os.environ.get("RES_RUST_VIEWS_2")),
               ("build-test", os.environ.get("REQ_BUILD_TEST"), os.environ.get("RES_BUILD_TEST")),
               ("py-shard-app-2", os.environ.get("REQ_APP_SHARD_2"), os.environ.get("RES_APP_SHARD_2")),
               ("py-shard-core-strategy", os.environ.get("REQ_PY_STRATEGY"), os.environ.get("RES_PY_STRATEGY")),
@@ -993,6 +1159,7 @@ jobs:
               ("test-shard-stateful", os.environ.get("REQ_STATEFUL"), os.environ.get("RES_STATEFUL")),
               ("test-shard-pure", os.environ.get("REQ_PURE"), os.environ.get("RES_PURE")),
               ("test-shard-rust-shell", shell_needed, os.environ.get("RES_SHELL")),
+              ("test-shard-shell-lib", shell_lib_needed, os.environ.get("RES_SHELL_LIB")),
           ]
           bad = []
           for name, req, res in checks:
