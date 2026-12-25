@@ -1318,6 +1318,7 @@ def run_impact_plan(
             pre_snapshot=pre_snapshot,
             overall_ok=overall_ok,
             watcher=watcher,
+            auto_format=auto_format,
         )
     except KeyboardInterrupt:
         total_s = time.perf_counter() - start
@@ -1326,6 +1327,71 @@ def run_impact_plan(
     finally:
         if watcher is not None:
             watcher.stop()
+
+
+def _auto_session_log_path() -> Path:
+    return ROOT / ".context_cache" / "ai_sessions_auto.jsonl"
+
+
+def _record_auto_session_event(
+    *,
+    plan: dict,
+    files: list[str],
+    validation_s: float,
+    status: str,
+    auto_format: bool,
+) -> None:
+    """Append one lightweight real validation-session record (gitignored)."""
+    if os.environ.get("VAYREN_DISABLE_AUTO_SESSION_LOG") == "1":
+        return
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        ).stdout.strip()
+        target = _auto_session_log_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": _now_iso(),
+                        "head": head,
+                        "level": plan.get("level"),
+                        "files_count": len(files),
+                        "validation_s": round(validation_s, 3),
+                        "status": status,
+                        "safety_escalated": bool(plan.get("safety_escalated", False)),
+                        "auto_format": auto_format,
+                    }
+                )
+                + "\n"
+            )
+    except OSError:
+        return
+
+
+def _certification_progress(target: int = 30) -> dict[str, object]:
+    """Summarize genuine recorded AI coding sessions without fabricating entries."""
+    log_path = _auto_session_log_path()
+    recorded = 0
+    if log_path.is_file():
+        try:
+            recorded = sum(
+                1 for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()
+            )
+        except OSError:
+            recorded = 0
+    return {
+        "recorded": recorded,
+        "target": target,
+        "status": "CERTIFIED" if recorded >= target else "PENDING",
+        "log_path": ".context_cache/ai_sessions_auto.jsonl",
+    }
 
 
 def _execute_impact_body(
@@ -1338,6 +1404,7 @@ def _execute_impact_body(
     pre_snapshot: tuple[tuple[str, str, int, int], ...],
     overall_ok: bool,
     watcher: _MutationWatcherProto | None = None,
+    auto_format: bool = False,
 ) -> int:
     import importlib.util
 
@@ -1607,6 +1674,13 @@ def _execute_impact_body(
         return 1
 
     total_s = time.perf_counter() - start
+    _record_auto_session_event(
+        plan=plan,
+        files=files,
+        validation_s=total_s,
+        status="pass" if overall_ok else "fail",
+        auto_format=auto_format,
+    )
     if overall_ok:
         print(f"[OK] Impact validation PASSED in {total_s:.2f}s total!\n")
         return 0
@@ -3128,6 +3202,7 @@ def _doctor_report(
         "rust_lld": {"available": lld_ok, "path": lld_path},
         "sccache": sccache_info,
         "gate_history": gate_hist,
+        "ai_session_certification": _certification_progress(30),
         "git": {"branch": git_branch, "head": git_head, "dirty_files": len(git_dirty_lines)},
         "repo_graph": graph_info,
         "core_dll_fresh": core_fresh,
