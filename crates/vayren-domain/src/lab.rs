@@ -7906,7 +7906,10 @@ mod tests {
         apply_date_bounds(&mut st, &bounds);
         let v = project(&st);
         let by_lbl = |lbl: &str| v.date_presets.iter().find(|p| p.label == lbl).unwrap();
-        assert!(by_lbl("5Y").enabled, "5Y must be enabled on 2016–2026 union");
+        assert!(
+            by_lbl("5Y").enabled,
+            "5Y must be enabled on 2016–2026 union"
+        );
         assert!(
             by_lbl("10Y").enabled,
             "10Y must be enabled on 2016–2026 union"
@@ -7945,7 +7948,10 @@ mod tests {
             .iter()
             .find(|p| p.label == "Common")
             .unwrap();
-        assert!(!common_u.enabled, "redundant Common disabled on uniform start");
+        assert!(
+            !common_u.enabled,
+            "redundant Common disabled on uniform start"
+        );
         assert_eq!(v2.date_bounds_hint, "Available: 2 Jan 2020 — 24 Dec 2026");
 
         // User on custom sub-range inside new union keeps it unchanged;

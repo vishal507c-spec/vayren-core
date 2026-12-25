@@ -2164,7 +2164,7 @@ class BrokerManager:
         except Exception:
             pass
 
-    def _save_passive_cooldowns(self) -> None:
+    def _save_passive_cooldowns(self, payload: dict[str, dict[str, Any]] | None = None) -> None:
         try:
             import json
             import os
@@ -2173,14 +2173,21 @@ class BrokerManager:
             path = self._passive_cooldown_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             now = time.time()
-            with self._lock:
-                payload = {
-                    bid: {
-                        "until": float(row.get("until", 0.0) or 0.0),
-                        "kind": str(row.get("kind", "AUTH") or "AUTH"),
-                        "reason": redact(str(row.get("reason", "") or ""))[:500],
+            if payload is None:
+                with self._lock:
+                    data = {
+                        bid: {
+                            "until": float(row.get("until", 0.0) or 0.0),
+                            "kind": str(row.get("kind", "AUTH") or "AUTH"),
+                            "reason": redact(str(row.get("reason", "") or ""))[:500],
+                        }
+                        for bid, row in self._passive_cooldown.items()
+                        if float(row.get("until", 0.0) or 0.0) > now
                     }
-                    for bid, row in self._passive_cooldown.items()
+            else:
+                data = {
+                    bid: row
+                    for bid, row in payload.items()
                     if float(row.get("until", 0.0) or 0.0) > now
                 }
             fd, tmp_name = tempfile.mkstemp(
@@ -2189,7 +2196,7 @@ class BrokerManager:
             tmp_path = Path(tmp_name)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(json.dumps(payload, indent=2))
+                    handle.write(json.dumps(data, indent=2))
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(tmp_path, path)
@@ -2216,13 +2223,19 @@ class BrokerManager:
         self, broker_id: str, kind: str, reason: str, delay_s: float
     ) -> float:
         bounded = max(5.0, min(float(delay_s), self.PASSIVE_RATE_LIMIT_MAX_COOLDOWN_S))
+        entry = {
+            "until": time.time() + bounded,
+            "kind": str(kind or "AUTH"),
+            "reason": redact(str(reason or ""))[:500],
+        }
         with self._lock:
-            self._passive_cooldown[broker_id] = {
-                "until": time.time() + bounded,
-                "kind": str(kind or "AUTH"),
-                "reason": redact(str(reason or ""))[:500],
-            }
-        self._save_passive_cooldowns()
+            snapshot = {bid: dict(row) for bid, row in self._passive_cooldown.items()}
+            snapshot[broker_id] = entry
+        # Commit atomically to disk BEFORE publishing in-memory state so any
+        # caller observing RATE_LIMITED sees the persisted cooldown file.
+        self._save_passive_cooldowns(snapshot)
+        with self._lock:
+            self._passive_cooldown[broker_id] = entry
         return bounded
 
     def _clear_passive_cooldown(self, broker_id: str) -> None:

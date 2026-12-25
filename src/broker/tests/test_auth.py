@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent.parent.parent
 if str(ROOT / "src") not in sys.path:
@@ -285,7 +286,7 @@ def _fake_fyers_spec(
     )
 
 
-def _make_manager(tmp_path: Path, store: _MemCredStore, spec: object) -> object:
+def _make_manager(tmp_path: Path, store: _MemCredStore, spec: object) -> Any:
     from app.services.broker_manager import BrokerManager
 
     mgr = BrokerManager(
@@ -398,8 +399,9 @@ def test_fyers_spec_blocks_selenium_fallback_on_http_429(monkeypatch: object) ->
     monkeypatch.setattr(fyers_spec_mod, "FyersSeleniumAuthEngine", _ForbidSelenium)  # type: ignore[attr-defined]
 
     spec = fyers_spec_mod.fyers_management_spec()
-    assert spec.auto_authenticate is not None
-    ok, msg = spec.auto_authenticate(
+    auto_fn: Any = spec.auto_authenticate
+    assert auto_fn is not None
+    ok, msg = auto_fn(
         {
             "app_id": "APP-100",
             "secret": "SEC",

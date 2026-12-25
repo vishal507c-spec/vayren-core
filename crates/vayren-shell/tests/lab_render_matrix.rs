@@ -353,9 +353,14 @@ fn lab_selector_and_calendar_visuals() {
                 .as_slice()
                 .iter()
                 .zip(dp.as_slice())
-                .filter(|(a, b)| a.r.abs_diff(b.r) > 2 || a.g.abs_diff(b.g) > 2 || a.b.abs_diff(b.b) > 2)
+                .filter(|(a, b)| {
+                    a.r.abs_diff(b.r) > 2 || a.g.abs_diff(b.g) > 2 || a.b.abs_diff(b.b) > 2
+                })
                 .count();
-            assert!(diff > 10_000, "date picker popup did not open (diff={diff})");
+            assert!(
+                diff > 10_000,
+                "date picker popup did not open (diff={diff})"
+            );
         }
         save_png(&dir, &format!("datepicker_{w}x{h}"), &dp);
         eprintln!("DATEPICKER {w}x{h} saved");

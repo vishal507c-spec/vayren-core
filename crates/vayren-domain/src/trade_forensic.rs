@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::market::{
-    self, MarketBar, MarketState, MarketStatus, MarkerGlyph, PlotSegment, RayLevel, StrategyLine,
+    self, MarkerGlyph, MarketBar, MarketState, MarketStatus, PlotSegment, RayLevel, StrategyLine,
     StrategyMarker, StrategyRay, StrategyText,
 };
 
@@ -1077,39 +1077,39 @@ pub fn project_forensic_view_with_overlays(
         })
         .collect();
 
-    let (plot_segments, markers, ray_levels) = if !shifted_overlays.is_empty() && !sliced.bars.is_empty()
-    {
-        // Reuse the exact authoritative MARKET projection engine (1:1 parity).
-        let mut mini = MarketState::default();
-        mini.selected_symbol = input.symbol.clone();
-        mini.timeframe = input.timeframe.clone();
-        mini.bars = sliced
-            .bars
-            .iter()
-            .map(|b| MarketBar {
-                time: normalize_ts_key(&b.ts),
-                open: b.open,
-                high: b.high,
-                low: b.low,
-                close: b.close,
-                volume: b.volume.max(0.0),
-            })
-            .collect();
-        mini.first = 0.0;
-        mini.count = mini.bars.len().max(1);
-        mini.width_cap = mini.bars.len().max(1);
-        mini.price_axis_h = 360.0;
-        mini.price_manual = Some((p_min, p_max));
-        mini.status = MarketStatus::Ready;
-        mini.strategy_markers = shifted_overlays.strategy_markers;
-        mini.strategy_rays = shifted_overlays.strategy_rays;
-        mini.strategy_lines = shifted_overlays.strategy_lines;
-        mini.strategy_text = shifted_overlays.strategy_text;
-        let mv = market::project(&mini);
-        (mv.plot_segments, mv.markers, mv.ray_levels)
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
+    let (plot_segments, markers, ray_levels) =
+        if !shifted_overlays.is_empty() && !sliced.bars.is_empty() {
+            // Reuse the exact authoritative MARKET projection engine (1:1 parity).
+            let mut mini = MarketState::default();
+            mini.selected_symbol = input.symbol.clone();
+            mini.timeframe = input.timeframe.clone();
+            mini.bars = sliced
+                .bars
+                .iter()
+                .map(|b| MarketBar {
+                    time: normalize_ts_key(&b.ts),
+                    open: b.open,
+                    high: b.high,
+                    low: b.low,
+                    close: b.close,
+                    volume: b.volume.max(0.0),
+                })
+                .collect();
+            mini.first = 0.0;
+            mini.count = mini.bars.len().max(1);
+            mini.width_cap = mini.bars.len().max(1);
+            mini.price_axis_h = 360.0;
+            mini.price_manual = Some((p_min, p_max));
+            mini.status = MarketStatus::Ready;
+            mini.strategy_markers = shifted_overlays.strategy_markers;
+            mini.strategy_rays = shifted_overlays.strategy_rays;
+            mini.strategy_lines = shifted_overlays.strategy_lines;
+            mini.strategy_text = shifted_overlays.strategy_text;
+            let mv = market::project(&mini);
+            (mv.plot_segments, mv.markers, mv.ray_levels)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
 
     view.has_bars = !candles.is_empty();
     view.loading = false;
@@ -1417,7 +1417,10 @@ mod tests {
         assert!(view.plot_segments.iter().any(|s| s.color == 10));
         assert!(view.plot_segments.iter().any(|s| s.color == 11));
         assert_eq!(view.markers.len(), 2);
-        assert!(view.markers.iter().any(|m| m.kind == 9 && m.label_verb == "SELL"));
+        assert!(view
+            .markers
+            .iter()
+            .any(|m| m.kind == 9 && m.label_verb == "SELL"));
         assert!(view.markers.iter().any(|m| m.kind == 10 && m.color == 16));
         assert!(view.ray_levels.is_empty());
     }

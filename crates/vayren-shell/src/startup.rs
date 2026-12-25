@@ -474,8 +474,8 @@ mod tests {
 
     #[test]
     fn startup_log_appends_pid_and_message() {
-        let path = std::env::temp_dir()
-            .join(format!("vayren_startup_test_{}.log", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("vayren_startup_test_{}.log", std::process::id()));
         let _ = std::fs::remove_file(&path);
         write_startup_log_to(&path, "launch ok").unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
