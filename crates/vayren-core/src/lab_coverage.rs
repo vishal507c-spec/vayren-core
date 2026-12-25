@@ -47,6 +47,11 @@ pub struct CoverageInput {
     /// How many symbols the probe actually read (`sampled` is derived from
     /// this being less than `symbols_total`, never guessed).
     pub symbols_probed: u32,
+    /// Selected symbols that could not be resolved to a store instrument
+    /// at all (identity failure — never "no data").
+    pub resolution_errors: u32,
+    /// Probed symbols whose store read failed (never "no data").
+    pub read_errors: u32,
 }
 
 /// The presentation-ready facts. `pct` is an integer percentage because the UI
@@ -60,21 +65,45 @@ pub struct CoverageFacts {
     pub expected: u64,
     pub gaps: u32,
     /// Selected symbols with NO data at all inside the window — the real
-    /// "these stocks cannot be tested" count.
+    /// "these stocks cannot be tested" count. CONFIRMED missing only:
+    /// sampled-unchecked symbols are never counted here.
     pub short_history: u32,
     pub sampled: bool,
     /// False when the caller measured nothing; the strip must stay hidden.
     pub measured: bool,
     /// How many symbols the probe actually read.
     pub symbols_probed: u32,
+    /// Total symbols in the selection this measurement describes.
+    pub symbols_total: u32,
+    /// Checked symbols holding data inside the window.
+    pub with_data: u32,
+    /// Checked symbols confirmed to hold NO data inside the window.
+    pub missing_confirmed: u32,
+    /// Selected symbols the probe has not checked yet (sampled remainder
+    /// plus nothing else) — pending, never "missing".
+    pub unchecked: u32,
+    /// Selected symbols that failed identity resolution.
+    pub unresolved: u32,
+    /// Checked symbols whose store read failed.
+    pub read_errors: u32,
 }
 
 impl CoverageFacts {
-    /// How many symbols the probe reported on, for an honest caption. The
-    /// caller is the one that knows whether this was the whole selection or a
-    /// bounded slice, so the number comes from the measurement.
+    /// Probed symbols WITH data inside the window. (This used to return
+    /// the probed count itself, so a 24-symbol sample of 523 read as
+    /// "24 OF 24 PROBED" — a completeness claim nobody measured.)
     pub fn symbols_covered_of(&self) -> u32 {
-        self.symbols_probed
+        self.with_data
+    }
+
+    /// Verification progress 0–100: checked share of the whole selection.
+    /// This is the strip's bar semantics — "how much of the universe has
+    /// been verified" — distinct from the anchor symbol's bar density.
+    pub fn checked_pct(&self) -> u8 {
+        if self.symbols_total == 0 {
+            return 0;
+        }
+        (self.symbols_probed.saturating_mul(100) / self.symbols_total).min(100) as u8
     }
 }
 
@@ -90,14 +119,35 @@ pub fn coverage_facts(input: &CoverageInput) -> CoverageFacts {
     } else {
         0
     };
+    // Truthful categories (mutually exclusive, reconciling to the total):
+    // unresolved (identity) + checked (with_data / missing / read_errors)
+    // + unchecked (mapped but not yet probed) == symbols_total.
+    // `symbols_covering` counts ONLY probed symbols with data, so missing
+    // can never be derived as total - covering (that classified every
+    // unchecked sampled symbol as "no data").
+    let probed = input.symbols_probed.min(input.symbols_total);
+    let with_data = input.symbols_covering.min(probed);
+    let read_errors = input.read_errors.min(probed - with_data);
+    let missing_confirmed = probed - with_data - read_errors;
+    let unresolved = input.resolution_errors.min(input.symbols_total);
+    let unchecked = input
+        .symbols_total
+        .saturating_sub(unresolved)
+        .saturating_sub(probed);
     CoverageFacts {
         pct,
         present: input.bars_present,
         expected: input.bars_expected,
         gaps: input.gaps,
-        short_history: input.symbols_total.saturating_sub(input.symbols_covering),
+        short_history: missing_confirmed,
         sampled: input.sampled,
         symbols_probed: input.symbols_probed,
+        symbols_total: input.symbols_total,
+        with_data,
+        missing_confirmed,
+        unchecked,
+        unresolved,
+        read_errors,
         measured,
     }
 }
@@ -156,6 +206,8 @@ mod tests {
             gaps: 1,
             sampled: false,
             symbols_probed: 3,
+            resolution_errors: 0,
+            read_errors: 0,
         }
     }
 
@@ -187,12 +239,18 @@ mod tests {
 
     #[test]
     fn short_history_is_the_symbols_that_do_not_reach_the_window() {
+        // Fully checked selection: 7 of 10 probed hold data, 3 confirmed
+        // missing — and nothing is left unchecked.
         let facts = coverage_facts(&CoverageInput {
             symbols_total: 10,
             symbols_covering: 7,
+            symbols_probed: 10,
+            sampled: false,
             ..full()
         });
         assert_eq!(facts.short_history, 3);
+        assert_eq!(facts.missing_confirmed, 3);
+        assert_eq!(facts.unchecked, 0);
     }
 
     #[test]
@@ -203,6 +261,67 @@ mod tests {
             ..full()
         });
         assert_eq!(facts.short_history, 0);
+    }
+
+    #[test]
+    fn sampled_probe_never_classifies_unchecked_as_missing() {
+        // 523 selected, 24 probed, all 24 hold data: the other 499 are
+        // UNCHECKED, not missing (the screenshot defect).
+        let facts = coverage_facts(&CoverageInput {
+            symbols_total: 523,
+            symbols_covering: 24,
+            symbols_probed: 24,
+            sampled: true,
+            bars_present: 4828,
+            bars_expected: 4828,
+            ..full()
+        });
+        assert_eq!(facts.with_data, 24);
+        assert_eq!(facts.missing_confirmed, 0);
+        assert_eq!(facts.short_history, 0);
+        assert_eq!(facts.unchecked, 499);
+        assert_eq!(facts.checked_pct(), 4);
+    }
+
+    #[test]
+    fn partial_sample_counts_missing_only_among_checked() {
+        let facts = coverage_facts(&CoverageInput {
+            symbols_total: 523,
+            symbols_covering: 20,
+            symbols_probed: 24,
+            sampled: true,
+            ..full()
+        });
+        assert_eq!(facts.with_data, 20);
+        assert_eq!(facts.missing_confirmed, 4);
+        assert_eq!(facts.unchecked, 499);
+        assert_eq!(
+            facts.with_data + facts.missing_confirmed + facts.unchecked + facts.unresolved,
+            523
+        );
+    }
+
+    #[test]
+    fn full_verification_reconciles_to_the_total() {
+        let facts = coverage_facts(&CoverageInput {
+            symbols_total: 523,
+            symbols_covering: 500,
+            symbols_probed: 520,
+            sampled: false,
+            resolution_errors: 2,
+            read_errors: 1,
+            ..full()
+        });
+        assert_eq!(facts.with_data, 500);
+        assert_eq!(facts.missing_confirmed, 19);
+        assert_eq!(facts.read_errors, 1);
+        assert_eq!(facts.unresolved, 2);
+        assert_eq!(facts.unchecked, 1);
+        assert_eq!(
+            facts.with_data + facts.missing_confirmed + facts.read_errors + facts.unresolved + facts.unchecked,
+            523
+        );
+        assert_eq!(facts.checked_pct(), 99);
     }
 
     #[test]

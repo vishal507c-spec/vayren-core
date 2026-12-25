@@ -2403,6 +2403,45 @@ def _build_lab_library_rows(strategy_dir: str) -> list[dict]:
     return rows
 
 
+def _lab_with_strategy_stocks(rows: list[dict], data_dir: str | Path | None) -> list[dict]:
+    """Attach each strategy's associated stock list to its library row.
+
+    Authority order (first non-empty wins, never invented):
+    1. the registry definition's own configured symbols ("registered");
+    2. the strategy's SAVED list in the LIVE store, read-only
+       ("live-snapshot") — imported into the backtest draft by the UI,
+       never written back, never synchronized;
+    3. empty ("none") — the UI must say so, never fall back to all stocks.
+    """
+    service = None
+    if data_dir:
+        try:
+            from app.services.lab_universe_service import LabUniverseService
+
+            service = LabUniverseService(data_dir)
+        except Exception:  # noqa: BLE001
+            service = None
+    out: list[dict] = []
+    for row in rows:
+        enriched = dict(row)
+        configured = [str(s) for s in (row.get("configured_symbols") or []) if str(s).strip()]
+        if configured:
+            enriched["stocks"] = configured
+            enriched["stock_source"] = "registered"
+        elif service is not None:
+            try:
+                saved = [str(s) for s in service.saved_symbols(str(row.get("name") or ""))]
+            except Exception:  # noqa: BLE001
+                saved = []
+            enriched["stocks"] = saved
+            enriched["stock_source"] = "live-snapshot" if saved else "none"
+        else:
+            enriched["stocks"] = []
+            enriched["stock_source"] = "none"
+        out.append(enriched)
+    return out
+
+
 _LAB_DEFAULT_CAPITAL = 10000.0
 _BACKEND_VERSION = "1.18.0"
 _STRATEGY_NAMES_LAST_WARN = 0.0
@@ -3404,7 +3443,7 @@ def _lab_snapshot(
     except Exception as exc:  # noqa: BLE001
         return {"strategies": [], "error": str(exc)}
     snapshot = _lab_workspace(strategy_dir, command or {}, rows, repository, data_dir=data_dir)
-    snapshot["strategies"] = rows
+    snapshot["strategies"] = _lab_with_strategy_stocks(rows, data_dir)
     shared = snapshot.get("shared_universe") or {}
     # Compatibility name for the Rust projection. It carries the same shared
     # object for every strategy, never a strategy-local copy.
@@ -3439,7 +3478,7 @@ def _lab_run(
     except Exception as exc:  # noqa: BLE001
         return {"strategies": [], "error": str(exc)}
     workspace = _lab_workspace(strategy_dir, command, rows, repository, data_dir=data_dir)
-    workspace["strategies"] = rows
+    workspace["strategies"] = _lab_with_strategy_stocks(rows, data_dir)
     strategy_name = str(command.get("strategy") or workspace.get("selected_name") or "").strip()
     if not strategy_name:
         workspace["run"] = "failed"

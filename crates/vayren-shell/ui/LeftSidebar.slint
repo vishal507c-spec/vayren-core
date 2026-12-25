@@ -1,0 +1,238 @@
+// Strategy Lab left sidebar (docked, collapsible via Ctrl+B / command bar).
+// Research objects on top, scrollable strategy parameters below
+// (internal ScrollView). Experiment setup lives ONLY in the CommandBar.
+// The page itself never scrolls; only these regions do.
+
+import { LabPalette } from "palette.slint";
+import { ScrollView } from "std-widgets.slint";
+import { LabHeader, LabLibraryRow, LabParam } from "lab_types.slint";
+import { LabCtlInput, LabCtlSearch, LabSegmented } from "lab_controls.slint";
+
+export component LeftSidebar inherits Rectangle {
+    in property <LabHeader> lab;
+    in property <[LabLibraryRow]> library;
+    in property <[LabParam]> params;
+    in property <int> filter-active: 0;
+
+    callback library-picked(int);
+    callback row-menu(int);
+    callback new-requested();
+    callback search-changed(string);
+    callback filter-picked(int);
+    callback param-committed(string, string);
+
+    width: 260px;
+    background: LabPalette.lab-panel;
+    clip: true;
+    accessible-label: "lab-sidebar";
+    accessible-role: groupbox;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 8px;
+
+        // -- research objects ------------------------------------------------
+        HorizontalLayout {
+            height: 20px;
+            spacing: 8px;
+            alignment: center;
+            Text {
+                text: "RESEARCH OBJECTS";
+                font-size: 10px;
+                letter-spacing: 1.2px;
+                font-weight: 600;
+                color: LabPalette.dim;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Rectangle {
+                height: 18px;
+                width: cnttx.width + 14px;
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: LabPalette.line;
+                background: transparent;
+                cnttx := Text {
+                    text: root.lab.strategy-count-line;
+                    font-size: 9.5px;
+                    color: LabPalette.lab-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if root.lab.editing-hint != "": Text {
+            text: root.lab.editing-hint;
+            height: 13px;
+            font-size: 9.5px;
+            color: LabPalette.lab-faint;
+            overflow: elide;
+        }
+        LabCtlSearch {
+            ctl-h: 32px;
+            ph: "Search strategies…";
+            val: "";
+            changed(t) => { root.search-changed(t); }
+        }
+        LabSegmented {
+            cell-h: 26px;
+            items: ["All", "Favorites", "Recent"];
+            selected-idx: root.filter-active;
+            picked(i) => { root.filter-picked(i); }
+        }
+
+        // Object rows: full 46px bands (the geometry the select test pins).
+        ScrollView {
+            height: Math.min(118px, Math.max(46px, root.library.length * 52px));
+            viewport-width: self.width - 14px;
+            viewport-height: Math.max(self.height, root.library.length * 52px);
+            vertical-scrollbar-policy: as-needed;
+            VerticalLayout {
+                spacing: 6px;
+                padding-right: 4px;
+                for librow in root.library: Rectangle {
+                    height: 46px;
+                    border-radius: 8px;
+                    background: librow.selected ? LabPalette.lab-elevated : LabPalette.lab-elevated;
+                    border-width: 1px;
+                    border-color: librow.selected ? LabPalette.teal-35 : LabPalette.line;
+                    libsta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.library-picked(librow.real-index); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 6px;
+                        spacing: 8px;
+                        alignment: center;
+                        if librow.favorite: Text {
+                            text: "★";
+                            font-size: 11px;
+                            color: LabPalette.lab-amber;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: librow.name;
+                                font-size: 12px;
+                                font-weight: 650;
+                                color: LabPalette.lab-text;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: librow.description;
+                                font-size: 9.5px;
+                                color: LabPalette.lab-muted;
+                                overflow: elide;
+                            }
+                        }
+                        Text {
+                            text: librow.state-label != "" ? librow.state-label : (librow.selected ? "ACTIVE" : "DRAFT");
+                            font-size: 9px;
+                            letter-spacing: 0.6px;
+                            color: librow.selected ? LabPalette.lab-profit : LabPalette.lab-amber;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            width: 24px;
+                            height: 24px;
+                            menusta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.row-menu(librow.real-index); }
+                            }
+                            Text {
+                                text: "···";
+                                font-size: 13px;
+                                color: LabPalette.lab-muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 32px;
+            border-radius: 8px;
+            background: transparent;
+            border-width: 1px;
+            border-color: newsta.has-hover ? LabPalette.teal-40 : LabPalette.white-16;
+            newsta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.new-requested(); }
+            }
+            Text {
+                text: "+ New strategy";
+                color: newsta.has-hover ? LabPalette.lab-text : LabPalette.lab-muted;
+                font-size: 11.5px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle { height: 1px; background: LabPalette.line; }
+
+        // -- strategy parameters (internal scroll) ---------------------------
+        Text {
+            text: "STRATEGY PARAMETERS";
+            height: 14px;
+            font-size: 10px;
+            letter-spacing: 1.2px;
+            font-weight: 600;
+            color: LabPalette.dim;
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            viewport-width: self.width - 14px;
+            viewport-height: Math.max(self.height, root.params.length * 66px);
+            vertical-scrollbar-policy: as-needed;
+            VerticalLayout {
+                spacing: 10px;
+                padding-right: 4px;
+                for p in root.params: VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: p.label;
+                            font-size: 11px;
+                            color: LabPalette.lab-muted;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        if p.minimum != "" || p.maximum != "": Text {
+                            text: p.minimum + " – " + p.maximum;
+                            font-family: "monospace";
+                            font-size: 9.5px;
+                            color: LabPalette.lab-faint;
+                            vertical-alignment: center;
+                        }
+                    }
+                    LabCtlInput {
+                        val: p.value;
+                        committed(t) => { root.param-committed(p.key, t); }
+                    }
+                }
+                if root.params.length == 0: Text {
+                    text: "No parameters for this strategy";
+                    font-size: 11px;
+                    color: LabPalette.dim;
+                    height: 20px;
+                }
+            }
+        }
+    }
+
+    Rectangle { x: parent.width - 1px; y: 0; width: 1px; height: 100%; background: LabPalette.line; }
+}

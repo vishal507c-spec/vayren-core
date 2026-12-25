@@ -3683,6 +3683,11 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         sym_button_line: view.sym_button_line.into(),
         sym_count_line: view.sym_count_line.into(),
         sym_selected_line: view.sym_selected_line.into(),
+        sym_apply_label: view.sym_apply_label.into(),
+        sym_source_mode: view.sym_source_mode,
+        sym_source_strategy: view.sym_source_strategy.into(),
+        sym_source_configured_count: view.sym_source_configured_count,
+        sym_strategy_search: view.sym_strategy_search.into(),
         universe_chips: std::rc::Rc::new(slint::VecModel::from(
             view.universe_chips
                 .iter()
@@ -3736,6 +3741,17 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         result_pnl: view.result_pnl.into(),
         result_return: view.result_return.into(),
         result_pnl_tone: view.result_pnl_tone,
+        ending_capital: view.ending_capital.into(),
+        run_capital_label: view.run_capital_label.into(),
+        max_drawdown: view.max_drawdown.into(),
+        max_drawdown_tone: view.max_drawdown_tone,
+        equity_y_max: view.equity_y_max_label.into(),
+        equity_y_min: view.equity_y_min_label.into(),
+        drawdown_y_max: view.drawdown_y_max_label.into(),
+        drawdown_y_min: view.drawdown_y_min_label.into(),
+        code_dirty: view.code_dirty,
+        editor_status: view.editor_status,
+        editor_status_label: view.editor_status_label.into(),
         result_exec_line: view.result_exec_line.into(),
         stale_exec_line: view.stale_exec_line.into(),
         stale_cur_line: view.stale_cur_line.into(),
@@ -3808,6 +3824,7 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
                     label: p.label.into(),
                     start_days: p.start_days,
                     end_days: p.end_days,
+                    enabled: p.enabled,
                 })
                 .collect::<Vec<_>>(),
         ))
@@ -3836,6 +3853,26 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
                     state_label: r.state_label.into(),
                     favorite: r.favorite,
                     selected: r.selected,
+                    stock_count: r.stock_count,
+                    stock_source: r.stock_source.into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    ui.set_lab_sym_strategy_options(
+        Rc::new(slint::VecModel::from(
+            view.sym_strategy_options
+                .into_iter()
+                .map(|r| LabLibraryRow {
+                    real_index: r.real_index,
+                    name: r.name.into(),
+                    description: r.description.into(),
+                    state_label: r.state_label.into(),
+                    favorite: r.favorite,
+                    selected: r.selected,
+                    stock_count: r.stock_count,
+                    stock_source: r.stock_source.into(),
                 })
                 .collect::<Vec<_>>(),
         ))
@@ -3855,31 +3892,55 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         ))
         .into(),
     );
-    // view coordinates scaled to the fixed 1000x300 chart box (presentation
-    // transform only — the engine data itself is untouched).
+    // Domain points are ALREADY normalized 0..1 and every Slint chart
+    // plots them normalized. (This used to scale x1000/y300 for a fixed
+    // chart box no consumer uses — series rendered ~1e6px off-plot,
+    // i.e. the empty-chart defect.) Downsampling stays presentation-only
+    // and always keeps the global min/max-Y indices (extrema survive).
     let to_points = |series: &Vec<(f32, f32)>| -> Vec<LabPoint> {
-        let max_points = 300;
-        if series.len() <= max_points {
-            series
-                .iter()
-                .map(|(x, y)| LabPoint {
-                    x: x * 1000.0,
-                    y: y * 300.0,
-                })
-                .collect()
-        } else {
-            let step = (series.len() - 1) as f32 / (max_points - 1) as f32;
-            (0..max_points)
-                .map(|i| {
-                    let idx = ((i as f32 * step).round() as usize).min(series.len() - 1);
-                    let (x, y) = series[idx];
-                    LabPoint {
-                        x: x * 1000.0,
-                        y: y * 300.0,
-                    }
-                })
-                .collect()
+        let finite: Vec<(f32, f32)> = series
+            .iter()
+            .copied()
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        let max_points = 300usize;
+        if finite.len() <= max_points {
+            return finite
+                .into_iter()
+                .map(|(x, y)| LabPoint { x, y })
+                .collect();
         }
+        let n = finite.len();
+        let step = (n - 1) as f32 / (max_points - 1) as f32;
+        let mut idx: Vec<usize> = (0..max_points)
+            .map(|i| ((i as f32 * step).round() as usize).min(n - 1))
+            .collect();
+        for pick in [
+            finite
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i),
+            finite
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !idx.contains(&pick) {
+                idx.push(pick);
+            }
+        }
+        idx.sort_unstable();
+        idx.into_iter()
+            .map(|i| LabPoint {
+                x: finite[i].0,
+                y: finite[i].1,
+            })
+            .collect()
     };
     ui.set_lab_equity(Rc::new(slint::VecModel::from(to_points(&view.equity))).into());
     ui.set_lab_drawdown(Rc::new(slint::VecModel::from(to_points(&view.drawdown))).into());
@@ -4012,6 +4073,15 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         .into(),
     );
     ui.set_lab_sym_visible_on(Rc::new(slint::VecModel::from(view.sym_visible_on)).into());
+    ui.set_lab_sym_visible_exchange(
+        Rc::new(slint::VecModel::from(
+            view.sym_visible_exchange
+                .iter()
+                .map(|s| slint::SharedString::from(s.as_str()))
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
     ui.set_lab_universe_chips(
         Rc::new(slint::VecModel::from(
             view.universe_chips
@@ -4195,12 +4265,17 @@ impl LabCoverageRequest {
         if timeframe.is_empty() {
             return None;
         }
+        // Full verification of the whole selection (backend worker, seq-
+        // guarded against stale replies): a bounded 24-symbol sample
+        // forever misreported the remaining stocks as unverified-yet-
+        // "missing". The probe walks store metadata per symbol off the
+        // UI thread; the strip shows checked/total progress meanwhile.
         Some(Self {
             symbols,
             timeframe,
             start,
             end,
-            full: false,
+            full: true,
         })
     }
 }
@@ -4667,10 +4742,34 @@ pub fn wire_lab(
     {
         let strong = state.clone();
         let handle = ui.as_weak();
+        let strong_src = strong.clone();
+        let handle_src = handle.clone();
         ui.on_lab_sym_toggle(move |symbol| {
             {
                 let mut guard = strong.borrow_mut();
                 guard.interaction_symtoggle(symbol.as_str());
+            }
+            if let Some(ui) = handle.upgrade() {
+                apply_lab(&ui, &strong.borrow());
+            }
+        });
+        ui.on_lab_sym_source_picked(move |name| {
+            {
+                let mut guard = strong_src.borrow_mut();
+                guard.interaction_symsource_strategy(name.as_str());
+            }
+            if let Some(ui) = handle_src.upgrade() {
+                apply_lab(&ui, &strong_src.borrow());
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let handle = ui.as_weak();
+        ui.on_lab_sym_strategy_search(move |text| {
+            {
+                let mut guard = strong.borrow_mut();
+                guard.interaction_sym_strategy_search(text.as_str());
             }
             if let Some(ui) = handle.upgrade() {
                 apply_lab(&ui, &strong.borrow());
@@ -4694,6 +4793,9 @@ pub fn wire_lab(
         let strong = state.clone();
         let weak = ui.as_weak();
         let fetch = fetch_coverage.clone();
+        let fetch_manual = fetch_coverage.clone();
+        let strong_m = strong.clone();
+        let weak_m = weak.clone();
         ui.on_lab_dates_committed(move |start, end| {
             let request = {
                 let mut guard = strong.borrow_mut();
@@ -4705,6 +4807,23 @@ pub fn wire_lab(
             }
             if let Some(request) = request {
                 fetch(request);
+            }
+        });
+        ui.on_lab_dates_manual_picked(move |from, to| {
+            let (request, applied) = {
+                let mut guard = strong_m.borrow_mut();
+                let before = (guard.cfg_dates_start.clone(), guard.cfg_dates_end.clone());
+                guard.interaction_dates_manual(from.as_str(), to.as_str());
+                let applied = (guard.cfg_dates_start.clone(), guard.cfg_dates_end.clone()) != before;
+                (LabCoverageRequest::gather(&guard), applied)
+            };
+            if let Some(ui) = weak_m.upgrade() {
+                apply_lab(&ui, &strong_m.borrow());
+            }
+            if applied {
+                if let Some(request) = request {
+                    fetch_manual(request);
+                }
             }
         });
     }
@@ -4753,6 +4872,8 @@ pub fn demo_lab_state() -> LabState {
             modified: "11 Sep 26".into(),
             favorite: true,
             last_backtest: "—".into(),
+            stocks: Vec::new(),
+            stock_source: "none".into(),
         }],
         selected: Some(0),
         config: lab::LabConfig {
@@ -4788,6 +4909,10 @@ pub fn visual_fixture(kind: &str) -> LabState {
                 label: label.into(),
                 value: if label == "NET P&L" {
                     "+₹ 99,99,999".into()
+                } else if label == "MAX DRAWDOWN" {
+                    // Same canonical value the Overview/Analytics read-backs
+                    // derive from max_drawdown_pct below (-99.99%).
+                    "-99.99%".into()
                 } else {
                     "99.99".into()
                 },
@@ -4805,6 +4930,11 @@ pub fn visual_fixture(kind: &str) -> LabState {
                     kpi("SHARPE", lab::Tone::Neutral, false),
                     kpi("AVG TRADE", lab::Tone::Positive, false),
                 ],
+                // Numeric twins of the fixture's NET P&L / MAX DD KPIs so the
+                // canonical ending-capital and drawdown read-backs have the
+                // same values the KPI strip paints.
+                net_pnl: Some(9_999_999.0),
+                max_drawdown_pct: Some(99.99),
                 ranking: (1..=12)
                     .map(|i| lab::RankRow {
                         rank: i.to_string(),
@@ -4882,6 +5012,9 @@ pub fn visual_fixture(kind: &str) -> LabState {
                         (t, 0.15 + 0.12 * (t * 21.0).sin().abs())
                     })
                     .collect(),
+                equity_y: Some((100_000.0, 11_000_000.0)),
+                drawdown_y: Some((-99.99, 0.0)),
+                equity_raw: Vec::new(),
                 risk_notes: vec![
                     "DEMO · max drawdown -9.99% over the tested window".into(),
                     "DEMO · worst trade -0.99R · expectancy -99.99".into(),

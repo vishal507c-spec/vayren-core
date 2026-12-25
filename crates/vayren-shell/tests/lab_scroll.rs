@@ -1,9 +1,15 @@
-//! Strategy Lab page-scroll verification (software renderer, off-screen).
+//! Strategy Lab zero-page-scroll verification (software renderer, off-screen).
 //!
-//! The whole workspace must scroll: wheel events over the page drive the
-//! ScrollView to its bottom (Modify + footer fully visible), and scrolling
-//! back up restores the original frame. Pixels, not scrollbars, are the
-//! proof.
+//! The docked workstation has NO outer page ScrollView: wheel events over
+//! neutral chrome (the workspace tab strip) must leave the frame untouched,
+//! while an internal surface (here the split-code TextEdit, driven through
+//! the same PointerScrolled dispatch a native ScrollView consumes) scrolls
+//! its own content and saturates at the document end. Pixels are the proof.
+//!
+//! Note: the virtual tables' custom TouchArea `scroll-event` handlers are
+//! not reachable through this headless dispatch (the window model only
+//! forwards wheel events to scrollable widgets); their band geometry is
+//! pinned separately by `lab_rank_scroll_fast` and the domain window tests.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -79,7 +85,7 @@ fn wheel(win: &Rc<MinimalSoftwareWindow>, at: LogicalPosition, delta_y: f32) {
 }
 
 #[test]
-fn lab_workspace_scrolls_to_footer_and_back() {
+fn lab_has_no_page_scroll_and_internal_editor_scrolls() {
     let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(MiniPlatform {
         window: win.clone(),
@@ -88,21 +94,43 @@ fn lab_workspace_scrolls_to_footer_and_back() {
 
     let ui = vayren_shell::AppWindow::new().unwrap();
     shell::apply(&ui, &shell::demo_snapshot());
-    shell::apply_lab(&ui, &shell::demo_lab_state());
+    // A long strategy source so the docked code editor actually scrolls.
+    let mut state = shell::visual_fixture("complete");
+    state.code = (0..200).map(|i| format!("value_{i} = {i}\n")).collect();
+    shell::apply_lab(&ui, &state);
     shell::select(&ui, ShellScreen::Lab);
 
     let (w, h) = (1280u32, 720u32);
+    // Warm-up frame: the first draw reports viewport heights and the Rust
+    // bands settle to them; capture only steady-state frames.
+    let _ = render(&ui, &win, w, h);
     let top = render(&ui, &win, w, h);
     save_ppm("top", &top);
 
-    // Cursor over the page's left padding (positions are window-absolute:
-    // shell nav rail is 104px wide, then 26px of page padding follows).
-    // Nothing interactive ever sits under this strip, so the wheel always
-    // reaches the page ScrollView.
-    let at = LogicalPosition::new(117.0, 300.0);
+    // Docked palette: the command bar surface is lab-panel.
+    let panel = [15u8, 21, 29];
+    let p = pixel(&top, 5, 55);
+    assert!(
+        p[0].abs_diff(panel[0]) <= 3 && p[1].abs_diff(panel[1]) <= 3 && p[2].abs_diff(panel[2]) <= 3,
+        "command bar pixel {p:?} is not the docked panel surface"
+    );
 
-    // Discover which wheel sign scrolls the page down (platform delta
-    // conventions differ); the opposite sign must then scroll it back.
+    // 1) Zero page scroll: wheel over the workspace tab strip (neutral
+    //    chrome, no internal scroller beneath it) moves nothing at all.
+    //    With the old page ScrollView this scrolled the whole document.
+    let neutral = LogicalPosition::new(780.0, 174.0);
+    wheel(&win, neutral, -240.0);
+    wheel(&win, neutral, 240.0);
+    let after_neutral = render(&ui, &win, w, h);
+    let neutral_diff = differing_pixels(&top, &after_neutral);
+    assert!(
+        neutral_diff < 200,
+        "wheel over neutral chrome scrolled the page: {neutral_diff} px differ"
+    );
+
+    // 2) Internal scroll: wheel over the split-code editor scrolls the
+    //    editor's own document, not the page.
+    let at = LogicalPosition::new(1100.0, 350.0);
     wheel(&win, at, -240.0);
     let probe = render(&ui, &win, w, h);
     let down = if differing_pixels(&top, &probe) > 0 {
@@ -111,7 +139,6 @@ fn lab_workspace_scrolls_to_footer_and_back() {
         240.0
     };
 
-    // Scroll down far past the end of the document.
     for _ in 0..40 {
         wheel(&win, at, down);
     }
@@ -119,39 +146,18 @@ fn lab_workspace_scrolls_to_footer_and_back() {
     save_ppm("bottom", &bottom);
     let moved = differing_pixels(&top, &bottom);
     assert!(
-        moved * 20 > (w * h) as usize,
-        "content barely moved: {moved} differing pixels"
+        moved > 4000,
+        "editor content barely moved: {moved} differing pixels (neutral floor {neutral_diff})"
     );
 
-    // Past the document end the view saturates — more wheel does nothing.
+    // Past the document end the editor saturates - more wheel does nothing.
     for _ in 0..10 {
         wheel(&win, at, down);
     }
     let saturated = render(&ui, &win, w, h);
     assert!(
         differing_pixels(&bottom, &saturated) < 200,
-        "bottom is not a scroll limit"
-    );
-
-    // At the bottom the page's final 24px spacer must sit fully visible at
-    // the content-area bottom (the shell's own 24px status bar is fixed
-    // chrome below it): a uniform lab-bg band, i.e. footer is on screen.
-    let lab_bg = [6u8, 9, 12];
-    let mut offbg = 0usize;
-    for y in (h - 24 - 14)..(h - 24 - 4) {
-        for x in (300..900).step_by(5) {
-            let p = pixel(&bottom, x, y);
-            if p[0].abs_diff(lab_bg[0]) > 3
-                || p[1].abs_diff(lab_bg[1]) > 3
-                || p[2].abs_diff(lab_bg[2]) > 3
-            {
-                offbg += 1;
-            }
-        }
-    }
-    assert!(
-        offbg < 10,
-        "bottom spacer band not visible at window bottom"
+        "editor bottom is not a scroll limit"
     );
 
     // Back to the top: the original frame must return.
@@ -163,6 +169,6 @@ fn lab_workspace_scrolls_to_footer_and_back() {
     let residue = differing_pixels(&top, &back);
     assert!(
         residue * 200 < (w * h) as usize,
-        "upward scroll did not restore the top: {residue} px differ"
+        "upward editor scroll did not restore the top: {residue} px differ"
     );
 }

@@ -78,12 +78,11 @@ fn save_ppm_as(name: &str, buffer: &SharedPixelBuffer<Rgb8Pixel>) {
 
 /// Contiguous runs of CONTROL-FILL pixels down one column.
 ///
-/// The threshold is chosen to separate the control surface (`field-bg`, the
-/// 36px input well) from the card behind it (`panel`) — the two differ by
-/// ~15 in channel sum, so a scan keyed on the control fill measures the
-/// control's own geometry rather than the whole section.
+/// The threshold separates the control surface (`field-bg`, sum ~90) from
+/// the docked panel behind it (sum ~65), so a scan keyed on the control
+/// fill measures the control's own geometry rather than the whole bar.
 fn runs(buffer: &SharedPixelBuffer<Rgb8Pixel>, x: u32, y0: u32, y1: u32) -> Vec<(u32, u32)> {
-    const CONTROL_FILL: u32 = 58;
+    const CONTROL_FILL: u32 = 80;
     let w = buffer.size().width as usize;
     let slice = buffer.as_slice();
     let on = |y: u32| -> bool {
@@ -142,13 +141,15 @@ fn configured_state(coverage: bool) -> lab::LabState {
             sampled: false,
             symbols_probed: 3,
             anchor: "AAA".into(),
+            resolution_errors: 0,
+            read_errors: 0,
         });
     }
     state
 }
 
 #[test]
-fn every_config_column_shares_the_same_three_row_baselines() {
+fn every_command_bar_control_shares_one_baseline() {
     let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     install(&win);
     let ui = vayren_shell::AppWindow::new().unwrap();
@@ -156,56 +157,33 @@ fn every_config_column_shares_the_same_three_row_baselines() {
     shell::apply_lab(&ui, &configured_state(false));
     shell::select(&ui, ShellScreen::Lab);
 
-    let (w, h) = (1280u32, 2400u32);
+    let (w, h) = (1280u32, 900u32);
     let frame = render(&ui, &win, w, h);
     save_ppm(&frame);
 
-    // Four sample columns, one inside each field. The control row is the ~36px
-    // band. Its y offset moves whenever a section above changes height, so the
-    // assertion is about ALIGNMENT, never about a fixed pixel. The DATE RANGE
-    // column is scanned inside its FROM half — its exact centre holds the arrow
-    // between the two date fields, which is a gap by design.
-    let columns = [205u32, 477, 700, 1147];
-    let control_bands: Vec<Vec<(u32, u32)>> = columns
-        .iter()
-        .map(|x| {
-            runs(&frame, *x, 0, 2400)
-                .into_iter()
-                .filter(|(a, b)| b - a >= 34 && b - a <= 38)
-                .collect()
-        })
-        .collect();
-    for (x, bands) in columns.iter().zip(control_bands.iter()) {
-        assert!(
-            !bands.is_empty(),
-            "no ~36px control band in column x={x}: {:?}",
-            runs(&frame, *x, 0, 2400)
-        );
+    // Docked layout: the experiment controls (universe, timeframe, date
+    // range, capital) live in the fixed 44px command bar under the 50px
+    // shell header. Scan many columns inside that bar's band and collect
+    // the control-fill band starts; independent paddings cannot land the
+    // universe / timeframe / date buttons on one shared scanline, so a
+    // start shared across >=4 distinct x positions IS the baseline proof.
+    let mut starts: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+        Default::default();
+    for x in (240..1240u32).step_by(8) {
+        for (a, b) in runs(&frame, x, 40, 160) {
+            if b - a >= 28 && b - a <= 40 {
+                starts.entry(a).or_default().insert(x);
+            }
+        }
     }
-    // Every column must agree on at least one shared control band. Four columns
-    // with independent paddings cannot land three 36px controls on the same
-    // scanline, so their agreement IS the baseline proof.
-    let common = control_bands
+    let shared: Vec<(u32, usize)> = starts
         .iter()
-        .map(|bands| {
-            bands
-                .iter()
-                .map(|(a, _)| *a)
-                .collect::<std::collections::BTreeSet<u32>>()
-        })
-        .reduce(|acc, set| acc.intersection(&set).copied().collect())
-        .expect("four band sets");
+        .map(|(y, xs)| (*y, xs.len()))
+        .filter(|(_, n)| *n >= 4)
+        .collect();
     assert!(
-        !common.is_empty(),
-        "config columns share no control baseline (columns {columns:?} bands {control_bands:?})"
-    );
-    // And it is the section-02 card, not some other 36px well on the page: the
-    // shared band must be unique, so the four columns line up once and only
-    // once.
-    assert_eq!(
-        common.len(),
-        1,
-        "controls align on more than one band: {common:?}"
+        !shared.is_empty(),
+        "no command-bar control baseline shared by >=4 columns: starts {starts:?}"
     );
 }
 

@@ -205,14 +205,30 @@ export global LabPalette {
     // These are ONLY for lab.slint; no other surface may use lab-* tokens.
     // Colour-role names carry the lab- prefix so a role stays defined once
     // repo-wide (validate_authority duplicate-token gate).
+    // ── Workstation redesign palette (exact roles) ──
+    // Base canvas #090d12, panel surface #0f151d, elevated surface #151d28,
+    // border #1e293b, profit/run #00e676, loss/drawdown #ff5252, active tab
+    // #00C7B7. Role tokens keep the hex values in this one authority file.
+    out property <color> lab-base:     #090d12;
+    out property <color> lab-panel:    #0f151d;
+    out property <color> lab-elevated: #151d28;
+    out property <color> lab-border:   #1e293b;
+    out property <color> lab-profit:   #00e676;
+    out property <color> lab-loss:     #ff5252;
+    out property <color> lab-active-tab:#00C7B7;
+    out property <color> lab-profit-tint:#00e6761a;
+    out property <color> lab-loss-tint: #ff52521a;
+    out property <color> lab-active-tint:#00C7B71a;
+    out property <color> lab-border-soft:#1e293b99;
+    out property <color> lab-run-ink:   #04140b;
     // Surfaces.
-    out property <color> lab-bg:   #06090c;
-    out property <color> panel:    #0a0f14;
-    out property <color> panel2:   #0c1219;
-    out property <color> inset:    #080d12;
+    out property <color> lab-bg:   #090d12;
+    out property <color> panel:    #0f151d;
+    out property <color> panel2:   #151d28;
+    out property <color> inset:    #0c1219;
     // Borders.
-    out property <color> line:     rgba(255,255,255, 0.08);
-    out property <color> line2:    rgba(255,255,255, 0.045);
+    out property <color> line:     #1e293b;
+    out property <color> line2:    rgba(30,41,59, 0.55);
     // Text.
     out property <color> lab-text: #eef3f5;
     out property <color> soft:     #c2ccd1;
@@ -225,13 +241,13 @@ export global LabPalette {
     out property <color> dim:      #75818b;
     out property <color> lab-faint:#75818b;
     // Accent.
-    out property <color> lab-teal: #2dd4bf;
-    out property <color> teal-dim: rgba(45,212,191, 0.12);
+    out property <color> lab-teal: #00C7B7;
+    out property <color> teal-dim: rgba(0,199,183, 0.12);
     // Semantics.
-    out property <color> lab-red:  #f87171;
-    out property <color> red-dim:  rgba(248,113,113, 0.08);
-    out property <color> green:    #34d399;
-    out property <color> green-dim:rgba(52,211,153, 0.12);
+    out property <color> lab-red:  #ff5252;
+    out property <color> red-dim:  rgba(255,82,82, 0.08);
+    out property <color> green:    #00e676;
+    out property <color> green-dim:rgba(0,230,118, 0.12);
     out property <color> lab-amber:#e5b45c;
     out property <color> amber-dim:rgba(229,180,92, 0.05);
     // Typography.
@@ -260,30 +276,30 @@ export global LabPalette {
     out property <length> bp-wide: 1100px;
     out property <length> bp-narrow: 720px;
     // Extra reference surfaces.
-    out property <color> code-bg:      #070c11;
-    out property <color> chip-bg:      #080c0f;
-    out property <color> panel3:       #0b1218;
-    out property <color> field-bg:     #0d141b;
-    out property <color> dialog-bg:    #0e151c;
-    out property <color> run-done-bg:  #0f2e26;
-    out property <color> hover2:       #141c23;
-    out property <color> selected2:    #16202a;
-    out property <color> btn-idle-bg:  #242c33;
+    out property <color> code-bg:      #090d12;
+    out property <color> chip-bg:      #06100a;
+    out property <color> panel3:       #151d28;
+    out property <color> field-bg:     #151d28;
+    out property <color> dialog-bg:    #0f151d;
+    out property <color> run-done-bg:  #0a2a1b;
+    out property <color> hover2:       #151d28;
+    out property <color> selected2:    #1b2534;
+    out property <color> btn-idle-bg:  #151d28;
     out property <color> run-error-bg: #331416;
     // RUN primary button interaction states (§15): hover lifts, press dips.
-    out property <color> run-hover:    #f4f8fa;
-    out property <color> run-press:    #cfd9de;
-    out property <color> run-done-hover: #14402f;
-    out property <color> run-done-press: #0a2019;
-    out property <color> green-bright: #5eeab0;
-    out property <color> soft2:        #dfe6ea;
-    out property <color> run-ink:      #e8eef1;
-    out property <color> red-soft:     #fca5a5;
+    out property <color> run-hover:    #33ee97;
+    out property <color> run-press:    #00b85e;
+    out property <color> run-done-hover: #0f3b26;
+    out property <color> run-done-press: #072418;
+    out property <color> green-bright: #00e676;
+    out property <color> soft2:        #d7e2ea;
+    out property <color> run-ink:      #00e676;
+    out property <color> red-soft:     #ff8a8a;
     // §02 CONFIGURE: segmented-control + data-completeness roles. The mock's
     // blue becomes the lab teal (palette authority) and the progress track is
     // a surface, not an input field — hence its own role.
-    out property <color> seg-on-bg:    #dfe6ea;
-    out property <color> track-bg:     #0d141b;
+    out property <color> seg-on-bg:    #00C7B7;
+    out property <color> track-bg:     #0c1219;
     // Alpha tints (reference rgba values, CSS #RRGGBBAA order — Slint
     // parses 8-digit hex like CSS; pixel-verified: wrong order painted
     // white-06 as opaque cyan).
@@ -294,16 +310,16 @@ export global LabPalette {
     out property <color> white-06:  #ffffff0f;
     out property <color> white-16:  #ffffff29;
     out property <color> white-20:  #ffffff33;
-    out property <color> teal-06:   #2dd4bf0f;
-    out property <color> teal-25:   #2dd4bf40;
-    out property <color> teal-35:   #2dd4bf59;
-    out property <color> teal-40:   #2dd4bf66;
-    out property <color> red-06:    #f871710f;
-    out property <color> red-08:    #f8717114;
-    out property <color> red-12:    #f871711f;
-    out property <color> red-35:    #f8717159;
-    out property <color> green-30:  #34d3994d;
-    out property <color> green-35:  #34d39959;
+    out property <color> teal-06:   #00C7B70f;
+    out property <color> teal-25:   #00C7B740;
+    out property <color> teal-35:   #00C7B759;
+    out property <color> teal-40:   #00C7B766;
+    out property <color> red-06:    #ff52520f;
+    out property <color> red-08:    #ff525214;
+    out property <color> red-12:    #ff52521f;
+    out property <color> red-35:    #ff525259;
+    out property <color> green-30:  #00e6764d;
+    out property <color> green-35:  #00e67659;
     out property <color> amber-05:  #e5b45c0d;
     out property <color> amber-06:  #e5b45c0f;
     out property <color> amber-08:  #e5b45c14;

@@ -200,6 +200,11 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         sym_button_line: view.sym_button_line.into(),
         sym_count_line: view.sym_count_line.into(),
         sym_selected_line: view.sym_selected_line.into(),
+        sym_apply_label: view.sym_apply_label.into(),
+        sym_source_mode: view.sym_source_mode,
+        sym_source_strategy: view.sym_source_strategy.into(),
+        sym_source_configured_count: view.sym_source_configured_count,
+        sym_strategy_search: view.sym_strategy_search.into(),
         universe_chips: Rc::new(slint::VecModel::from(
             view.universe_chips
                 .iter()
@@ -225,6 +230,17 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         result_pnl: view.result_pnl.into(),
         result_return: view.result_return.into(),
         result_pnl_tone: view.result_pnl_tone,
+        ending_capital: view.ending_capital.into(),
+        run_capital_label: view.run_capital_label.into(),
+        max_drawdown: view.max_drawdown.into(),
+        max_drawdown_tone: view.max_drawdown_tone,
+        equity_y_max: view.equity_y_max_label.into(),
+        equity_y_min: view.equity_y_min_label.into(),
+        drawdown_y_max: view.drawdown_y_max_label.into(),
+        drawdown_y_min: view.drawdown_y_min_label.into(),
+        code_dirty: view.code_dirty,
+        editor_status: view.editor_status,
+        editor_status_label: view.editor_status_label.into(),
         result_exec_line: view.result_exec_line.into(),
         stale_exec_line: view.stale_exec_line.into(),
         stale_cur_line: view.stale_cur_line.into(),
@@ -332,6 +348,7 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
                     label: p.label.into(),
                     start_days: p.start_days,
                     end_days: p.end_days,
+                    enabled: p.enabled,
                 })
                 .collect::<Vec<_>>(),
         ))
@@ -366,6 +383,26 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
                     state_label: r.state_label.into(),
                     favorite: r.favorite,
                     selected: r.selected,
+                    stock_count: r.stock_count,
+                    stock_source: r.stock_source.into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    ui.set_sym_strategy_options(
+        Rc::new(slint::VecModel::from(
+            view.sym_strategy_options
+                .into_iter()
+                .map(|r| LabLibraryRow {
+                    real_index: r.real_index,
+                    name: r.name.into(),
+                    description: r.description.into(),
+                    state_label: r.state_label.into(),
+                    favorite: r.favorite,
+                    selected: r.selected,
+                    stock_count: r.stock_count,
+                    stock_source: r.stock_source.into(),
                 })
                 .collect::<Vec<_>>(),
         ))
@@ -431,14 +468,13 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         ))
         .into(),
     );
+    // Domain points are already normalized 0..1 and Slint plots them
+    // normalized (the old x1000/y300 scaling rendered series off-plot).
     let to_points = |series: &[(f32, f32)]| -> Vec<LabPoint> {
         series
             .iter()
             .filter(|(x, y)| x.is_finite() && y.is_finite())
-            .map(|(x, y)| LabPoint {
-                x: x * 1000.0,
-                y: y * 300.0,
-            })
+            .map(|(x, y)| LabPoint { x: *x, y: *y })
             .filter(|p| p.x.is_finite() && p.y.is_finite())
             .collect()
     };
@@ -617,6 +653,15 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         .into(),
     );
     ui.set_sym_visible_on(Rc::new(slint::VecModel::from(view.sym_visible_on)).into());
+    ui.set_sym_visible_exchange(
+        Rc::new(slint::VecModel::from(
+            view.sym_visible_exchange
+                .iter()
+                .map(|s| slint::SharedString::from(s.as_str()))
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
     ui.set_filter_active(lab::filter_kind(state.filter));
 }
 
@@ -788,10 +833,47 @@ fn wire_view(ui: &LabHostWindow, state: Rc<RefCell<LabState>>) {
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        ui.on_sym_remove(move |symbol| {
+            {
+                let mut guard = strong.borrow_mut();
+                guard.interaction_symremove(symbol.as_str());
+            }
+            if let Some(ui) = weak.upgrade() {
+                apply_state(&ui, &strong.borrow());
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        let strong_src = strong.clone();
+        let weak_src = weak.clone();
         ui.on_sym_toggle(move |symbol| {
             {
                 let mut guard = strong.borrow_mut();
                 guard.interaction_symtoggle(symbol.as_str());
+            }
+            if let Some(ui) = weak.upgrade() {
+                apply_state(&ui, &strong.borrow());
+            }
+        });
+        ui.on_sym_source_picked(move |name| {
+            {
+                let mut guard = strong_src.borrow_mut();
+                guard.interaction_symsource_strategy(name.as_str());
+            }
+            if let Some(ui) = weak_src.upgrade() {
+                apply_state(&ui, &strong_src.borrow());
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_sym_strategy_search(move |text| {
+            {
+                let mut guard = strong.borrow_mut();
+                guard.interaction_sym_strategy_search(text.as_str());
             }
             if let Some(ui) = weak.upgrade() {
                 apply_state(&ui, &strong.borrow());
@@ -814,6 +896,8 @@ fn wire_view(ui: &LabHostWindow, state: Rc<RefCell<LabState>>) {
     {
         let strong = state.clone();
         let weak = ui.as_weak();
+        let strong_m = strong.clone();
+        let weak_m = weak.clone();
         ui.on_dates_committed(move |start, end| {
             {
                 let mut guard = strong.borrow_mut();
@@ -821,6 +905,15 @@ fn wire_view(ui: &LabHostWindow, state: Rc<RefCell<LabState>>) {
             }
             if let Some(ui) = weak.upgrade() {
                 apply_state(&ui, &strong.borrow());
+            }
+        });
+        ui.on_dates_manual_picked(move |from, to| {
+            {
+                let mut guard = strong_m.borrow_mut();
+                guard.interaction_dates_manual(from.as_str(), to.as_str());
+            }
+            if let Some(ui) = weak_m.upgrade() {
+                apply_state(&ui, &strong_m.borrow());
             }
         });
     }

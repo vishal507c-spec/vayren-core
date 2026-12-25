@@ -52,6 +52,12 @@ fn record(output: &Path, inputs: &[PathBuf]) {
 }
 
 fn main() {
+    // Dev-profile builds carry Slint element debug info so integration
+    // tests can query the real element tree (ElementHandle). Release
+    // builds are untouched.
+    if std::env::var("PROFILE").as_deref() == Ok("debug") {
+        std::env::set_var("SLINT_EMIT_DEBUG_INFO", "1");
+    }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let build_script = manifest.join("build.rs");

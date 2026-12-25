@@ -1,0 +1,305 @@
+//! Strategy Lab 4x4 render matrix (software renderer): 1280x720, 1536x864,
+//! 1920x1080, 1097x617 x Overview/Stocks/Trades/Analytics. Saves one PNG
+//! per case plus metrics.json under CARGO_TARGET_TMPDIR/lab-matrix.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::Duration;
+
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, SoftwareRenderer};
+use slint::platform::{Platform, PlatformError, WindowAdapter};
+use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
+use vayren_shell::{shell, ShellScreen};
+
+struct MiniPlatform {
+    window: Rc<MinimalSoftwareWindow>,
+}
+
+impl Platform for MiniPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.window.clone())
+    }
+    fn duration_since_start(&self) -> Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+}
+
+fn render(
+    ui: &vayren_shell::AppWindow,
+    win: &Rc<MinimalSoftwareWindow>,
+    width: u32,
+    height: u32,
+) -> SharedPixelBuffer<Rgb8Pixel> {
+    win.set_size(PhysicalSize::new(width, height));
+    ui.window().request_redraw();
+    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
+    let slice = buffer.make_mut_slice();
+    win.draw_if_needed(|renderer: &SoftwareRenderer| {
+        renderer.render(slice, width as usize);
+    });
+    buffer
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Minimal valid PNG encoder (stored zlib blocks, no compression) so the
+/// matrix evidence is a real PNG without adding an image dependency.
+fn save_png(dir: &std::path::Path, name: &str, buffer: &SharedPixelBuffer<Rgb8Pixel>) {
+    let size = buffer.size();
+    let (w, h) = (size.width as usize, size.height as usize);
+    // Scanlines: filter byte 0 + RGB triplets.
+    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    for y in 0..h {
+        raw.push(0u8);
+        for x in 0..w {
+            let p = &buffer.as_slice()[y * w + x];
+            raw.extend_from_slice(&[p.r, p.g, p.b]);
+        }
+    }
+    // zlib stream: 0x78 0x01 header, stored blocks, Adler-32 (big-endian).
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let mut off = 0usize;
+    loop {
+        let take = (raw.len() - off).min(65_535);
+        let last = off + take >= raw.len();
+        zlib.push(if last { 0x01 } else { 0x00 });
+        let len = take as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw[off..off + take]);
+        off += take;
+        if last {
+            break;
+        }
+    }
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in &raw {
+        a = (a + byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(size.width).to_be_bytes());
+    ihdr.extend_from_slice(&(size.height).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB, deflate, no interlace
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10], "PNG signature");
+    std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
+}
+
+fn px(buffer: &SharedPixelBuffer<Rgb8Pixel>, x: u32, y: u32) -> [u8; 3] {
+    let p = &buffer.as_slice()[y as usize * buffer.size().width as usize + x as usize];
+    [p.r, p.g, p.b]
+}
+
+fn elevated_count(buffer: &SharedPixelBuffer<Rgb8Pixel>, x0: u32, x1: u32, y0: u32, y1: u32) -> usize {
+    let mut n = 0;
+    for y in y0..y1 {
+        for x in (x0..x1).step_by(3) {
+            let p = px(buffer, x, y);
+            if p[0].abs_diff(21) <= 4 && p[1].abs_diff(29) <= 4 && p[2].abs_diff(40) <= 4 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn run_green_count(buffer: &SharedPixelBuffer<Rgb8Pixel>, _w: u32) -> usize {
+    // The RUN button sits at the right end of the command-bar row, but its
+    // exact x depends on which optional cells are present (capital label,
+    // hints, split toggle states). Scan the whole command-bar row band and
+    // require a solid green fill block rather than a fixed x window.
+    let mut n = 0;
+    for y in 54..92 {
+        for x in 0..buffer.size().width {
+            let p = px(buffer, x, y);
+            if p[1] > 170 && p[0] < 110 && p[2] < 170 {
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        // Diagnostics for a miss: dump the most common colours in the band so
+        // the failure names what was actually painted instead of just "0px".
+        let mut seen: std::collections::HashMap<[u8; 3], usize> = Default::default();
+        for y in 54..92 {
+            for x in 0..buffer.size().width {
+                *seen.entry(px(buffer, x, y)).or_default() += 1;
+            }
+        }
+        let mut top: Vec<_> = seen.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        top.truncate(5);
+        eprintln!("RUN-band colours: {top:?}");
+    }
+    n
+}
+
+fn distinct_colors(buffer: &SharedPixelBuffer<Rgb8Pixel>) -> usize {
+    let mut set = HashSet::new();
+    for p in buffer.as_slice().iter().step_by(37) {
+        set.insert((p.r, p.g, p.b));
+    }
+    set.len()
+}
+
+fn configured() -> vayren_shell::lab::LabState {
+    let mut state = shell::visual_fixture("complete");
+    state.cfg_capital = "10000".into();
+    state.timeframes = vec!["15m".into(), "30m".into(), "45m".into(), "1h".into(), "1D".into()];
+    state.timeframe_index = 1;
+    state.universe_symbols = vec!["RELIANCE".into(), "TCS".into()];
+    state.universe_selected = vec!["RELIANCE".into(), "TCS".into()];
+    state.cfg_dates_start = "2019-09-19".into();
+    state.cfg_dates_end = "2026-08-18".into();
+    state
+}
+
+#[test]
+fn lab_render_matrix_16_cases() {
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(MiniPlatform { window: win.clone() }))
+        .expect("software platform installs once per test binary");
+    let ui = vayren_shell::AppWindow::new().unwrap();
+    shell::apply(&ui, &shell::demo_snapshot());
+    shell::apply_lab(&ui, &configured());
+    shell::select(&ui, ShellScreen::Lab);
+
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("lab-matrix");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let sizes: [(u32, u32); 4] = [(1280, 720), (1536, 864), (1920, 1080), (1097, 617)];
+    let views = ["overview", "stocks", "trades", "analytics"];
+    let mut rows: Vec<String> = Vec::new();
+
+    for (w, h) in sizes {
+        for (view_idx, view) in views.iter().enumerate() {
+            ui.set_lab_ws_tab(view_idx as i32);
+            let _ = render(&ui, &win, w, h);
+            let frame = render(&ui, &win, w, h);
+            let name = format!("{view}_{w}x{h}");
+            save_png(&dir, &name, &frame);
+
+            let colors = distinct_colors(&frame);
+            // Split Code is open by default: the compact tier (<1220) and the
+            // split<=1280 rule both hide the sidebar. Detect it from the
+            // deterministic left-edge surface (sidebar panel #0f151d when
+            // shown, workspace base #090d12 when hidden).
+            let sidebar_expected = w >= 1220 && w > 1280;
+            let edge = px(&frame, 6, 320);
+            let sidebar_found = edge[0].abs_diff(15) <= 4
+                && edge[1].abs_diff(21) <= 4
+                && edge[2].abs_diff(29) <= 4;
+            let elevated = elevated_count(&frame, 8, 150, 300, 380);
+            let green = run_green_count(&frame, w);
+            assert_eq!(frame.size().width, w, "{name}: width");
+            assert_eq!(frame.size().height, h, "{name}: height");
+            assert!(colors > 40, "{name}: frame looks blank ({colors} colors)");
+            assert_eq!(sidebar_found, sidebar_expected, "{name}: computed sidebar rule (elevated={elevated})");
+            assert!(green > 100, "{name}: RUN button green not found ({green}px)");
+
+            rows.push(format!(
+                "{{\"view\":\"{view}\",\"width\":{w},\"height\":{h},\"scale\":\"software-1.0\",\"colors\":{colors},\"sidebar_visible\":{sidebar_found},\"run_green_px\":{green},\"png\":\"{name}.png\"}}"
+            ));
+            eprintln!("MATRIX {name} colors={colors} sidebar={sidebar_found} green={green}");
+        }
+    }
+    std::fs::write(dir.join("metrics.json"), format!("[\n{}\n]", rows.join(",\n"))).unwrap();
+    eprintln!("MATRIX evidence dir: {}", dir.display());
+}
+
+#[test]
+fn lab_selector_and_calendar_visuals() {
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let _ = slint::platform::set_platform(Box::new(MiniPlatform { window: win.clone() }));
+    let ui = vayren_shell::AppWindow::new().unwrap();
+    shell::apply(&ui, &shell::demo_snapshot());
+    let mut state = configured();
+    state.sym_open = true;
+    state.universe_symbols = vec!["RELIANCE".into(), "TCS".into(), "INFY".into(), "SBIN".into()];
+    state.universe_selected = vec!["RELIANCE".into(), "TCS".into(), "INFY".into(), "SBIN".into()];
+    state.sym_draft = state.universe_selected.clone();
+    if let Some(first) = state.strategies.first_mut() {
+        first.stocks = vec!["RELIANCE".into(), "TCS".into()];
+        first.stock_source = "registered".into();
+    }
+    shell::apply_lab(&ui, &state);
+    shell::select(&ui, ShellScreen::Lab);
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("lab-matrix");
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = render(&ui, &win, 1536, 864);
+    let frame = render(&ui, &win, 1536, 864);
+    save_png(&dir, "selector_1536x864", &frame);
+    eprintln!("SELECTOR shot saved");
+
+    // Strategy Stocks mode: reopened with a loaded source strategy → table
+    // is scoped to that strategy's 2 stocks, source label + Apply 2 Stocks.
+    let src_name = state.strategies[0].name.clone();
+    state.sym_open = false;
+    shell::apply_lab(&ui, &state);
+    state.sym_open = true;
+    state.sym_source_name = Some(src_name);
+    state.sym_draft = state.strategies[0].stocks.clone();
+    shell::apply_lab(&ui, &state);
+    let _ = render(&ui, &win, 1536, 864);
+    let frame = render(&ui, &win, 1536, 864);
+    save_png(&dir, "selector_strategy_1536x864", &frame);
+    eprintln!("SELECTOR strategy shot saved");
+}
+
+#[test]
+fn lab_responsive_breakpoints_both_directions() {
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let _ = slint::platform::set_platform(Box::new(MiniPlatform { window: win.clone() }));
+    let ui = vayren_shell::AppWindow::new().unwrap();
+    shell::apply(&ui, &shell::demo_snapshot());
+    shell::apply_lab(&ui, &configured());
+    shell::select(&ui, ShellScreen::Lab);
+    ui.set_lab_ws_tab(0);
+
+    let widths = [1219u32, 1220, 1279, 1280, 1281, 1600, 1601];
+    let expected = [false, false, false, false, true, true, true];
+    for pass in 0..2 {
+        let iter: Vec<(u32, bool)> = if pass == 0 {
+            widths.iter().zip(expected.iter()).map(|(w, e)| (*w, *e)).collect()
+        } else {
+            widths.iter().zip(expected.iter()).rev().map(|(w, e)| (*w, *e)).collect()
+        };
+        for (w, want_visible) in iter {
+            let _ = render(&ui, &win, w, 720);
+            let frame = render(&ui, &win, w, 720);
+            let edge = px(&frame, 6, 320);
+            let found = edge[0].abs_diff(15) <= 4
+                && edge[1].abs_diff(21) <= 4
+                && edge[2].abs_diff(29) <= 4;
+            assert_eq!(found, want_visible, "width {w} pass {pass}: sidebar={found} want {want_visible}");
+        }
+    }
+}

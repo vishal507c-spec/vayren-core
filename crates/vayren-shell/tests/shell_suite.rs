@@ -17,6 +17,10 @@ mod obr_threshold_decimal_settings;
 #[path = "lab_config_render.rs"]
 mod lab_config_render;
 
+#[path = "lab_perf.rs"]
+mod lab_perf;
+
+
 #[path = "lab_rank_scroll_fast.rs"]
 mod lab_rank_scroll_fast;
 

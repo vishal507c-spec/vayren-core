@@ -131,6 +131,8 @@ export component AppWindow inherits Window {
     callback lab-sym-close();
     callback lab-sym-search-changed(string);
     callback lab-sym-toggle(string);
+    callback lab-sym-source-picked(string);
+    callback lab-sym-strategy-search(string);
     callback lab-sym-all-visible();
     callback lab-sym-clear();
     callback lab-sym-apply();
@@ -139,6 +141,7 @@ export component AppWindow inherits Window {
     callback lab-range-preset-picked(int);
     callback lab-capital-committed(string);
     callback lab-dates-committed(string, string);
+    callback lab-dates-manual-picked(string, string);
     callback lab-rank-search-changed(string);
     callback lab-rankby-picked(string);
     callback lab-rank-order-toggled();
@@ -612,6 +615,7 @@ export component AppWindow inherits Window {
     // Strategy Lab â€” projected LabState (Rust owns it; these are render data).
     in-out property <LabHeader> lab;
     in-out property <[LabLibraryRow]> lab-library;
+    in-out property <[LabLibraryRow]> lab-sym-strategy-options;
     in-out property <[LabKpi]> lab-kpis;
     in-out property <[LabRankRow]> lab-ranking;
     // Ranking virtual-window geometry (Rust-derived, never recomputed in UI).
@@ -640,7 +644,13 @@ export component AppWindow inherits Window {
     in-out property <[LabPoint]> lab-drawdown-sell;
     in-out property <[string]> lab-sym-visible;
     in-out property <[bool]> lab-sym-visible-on;
+    in-out property <[string]> lab-sym-visible-exchange;
     in-out property <int> lab-filter-active: 0;
+    // Workspace tab pin (-1 = follow Rust lens): 0 Overview, 1 Stocks,
+    // 2 Trades, 3 Analytics. UI clicks write it; hosts/tests may read/pin it.
+    in-out property <int> lab-ws-tab: -1;
+    // Computed sidebar rule from the lab screen (compact/split collapse).
+    in-out property <bool> lab-sidebar-shown: true;
     in-out property <[LabPreset]> lab-date-presets;
     // Â§02 config row: the real ladder's first cells and the real range
     // preset labels (presentation caps, not data caps).
@@ -1289,6 +1299,7 @@ export component AppWindow inherits Window {
                     head-roomy: root.width >= 1210px;
                     lab: root.lab;
                     library: root.lab-library;
+                    sym-strategy-options: root.lab-sym-strategy-options;
                     kpis: root.lab-kpis;
                     ranking: root.lab-ranking;
             lab-rank-window: root.lab-rank-window;
@@ -1317,10 +1328,13 @@ export component AppWindow inherits Window {
                     drawdown-sell: root.lab-drawdown-sell;
                     sym-visible: root.lab-sym-visible;
                     sym-visible-on: root.lab-sym-visible-on;
+                    sym-visible-exchange: root.lab-sym-visible-exchange;
                     date-presets: root.lab-date-presets;
                     tf-short: root.lab-tf-short;
                     range-preset-labels: root.lab-range-preset-labels;
                     filter-active: root.lab-filter-active;
+                    ws-tab: root.lab-ws-tab;
+                    sidebar-shown: root.lab-sidebar-shown;
                     library-picked(idx) => { root.lab-library-picked(idx); }
                     filter-picked(idx) => { root.lab-filter-picked(idx); }
                     search-changed(text) => { root.lab-search-changed(text); }
@@ -1351,6 +1365,8 @@ export component AppWindow inherits Window {
                     sym-close() => { root.lab-sym-close(); }
                     sym-search-changed(text) => { root.lab-sym-search-changed(text); }
                     sym-toggle(symbol) => { root.lab-sym-toggle(symbol); }
+                    sym-source-picked(name) => { root.lab-sym-source-picked(name); }
+                    sym-strategy-search(text) => { root.lab-sym-strategy-search(text); }
                     sym-all-visible() => { root.lab-sym-all-visible(); }
                     sym-clear() => { root.lab-sym-clear(); }
                     sym-apply() => { root.lab-sym-apply(); }
@@ -1359,6 +1375,7 @@ export component AppWindow inherits Window {
                     range-preset-picked(idx) => { root.lab-range-preset-picked(idx); }
                     capital-committed(text) => { root.lab-capital-committed(text); }
                     dates-committed(start, end) => { root.lab-dates-committed(start, end); }
+                    dates-manual-picked(from, to) => { root.lab-dates-manual-picked(from, to); }
                     rank-search-changed(text) => { root.lab-rank-search-changed(text); }
                     rankby-picked(text) => { root.lab-rankby-picked(text); }
                     rank-order-toggled() => { root.lab-rank-order-toggled(); }

@@ -1377,12 +1377,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     // CANCEL: the backend polls this flag between symbols, so the stop is
     // graceful and a partial run is reported as cancelled, never as complete.
+    // Sent on a worker thread: this closure runs on the UI thread (inside a
+    // Slint callback), and a synchronous lock_send here waits behind the
+    // running backtest's backend lock — the window stops pumping messages
+    // and Windows reports VAYREN Not Responding for up to the 20s deadline.
     let fetch_lab_cancel: Rc<dyn Fn()> = Rc::new({
         let backend = Arc::clone(&backend);
         move || {
-            if let Err(err) = SharedBackend::lock_send(&backend, BackendCommand::CancelBacktest) {
-                eprintln!("Cancel request failed: {err}");
-            }
+            let backend = Arc::clone(&backend);
+            std::thread::spawn(move || {
+                if let Err(err) = SharedBackend::lock_send(&backend, BackendCommand::CancelBacktest)
+                {
+                    eprintln!("Cancel request failed: {err}");
+                }
+            });
         }
     });
     let fetch_lab_save: Rc<dyn Fn(String, String)> = Rc::new({

@@ -1,0 +1,55 @@
+// Strategy Lab workspace tabs: Overview / Stocks / Trades / Analytics.
+// Selection is owned by StrategyLabScreen (which maps each tab onto the
+// existing lens + legacy-tab callbacks); this strip only paints state.
+
+import { LabPalette } from "palette.slint";
+
+export component WorkspaceTabs inherits Rectangle {
+    // 0 Overview, 1 Stocks, 2 Trades, 3 Analytics.
+    in property <int> active-tab: 0;
+    in property <int> lens: 0;
+    in property <int> tab: 0;
+    callback picked(int);
+
+    height: 36px;
+    background: LabPalette.lab-panel;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 4px;
+        alignment: start;
+
+        for wlabel[widx] in ["Overview", "Stocks", "Trades", "Analytics"]: Rectangle {
+            width: wtx.width + 26px;
+            height: 100%;
+            background: root.active-tab == widx ? LabPalette.lab-active-tint : wta.has-hover ? LabPalette.white-04 : transparent;
+            wta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.picked(widx); }
+            }
+            wtx := Text {
+                text: wlabel;
+                accessible-label: wlabel;
+                accessible-role: text;
+                x: 13px;
+                font-size: 12px;
+                font-weight: root.active-tab == widx ? 650 : 400;
+                color: root.active-tab == widx ? LabPalette.lab-active-tab
+                    : wta.has-hover ? LabPalette.soft : LabPalette.dim;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.active-tab == widx: Rectangle {
+                x: 0; y: parent.height - 2px; width: 100%; height: 2px;
+                background: LabPalette.lab-active-tab;
+            }
+        }
+
+        Rectangle { horizontal-stretch: 1; background: transparent; }
+    }
+
+    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
+}

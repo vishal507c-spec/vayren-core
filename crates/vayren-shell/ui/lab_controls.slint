@@ -1,0 +1,795 @@
+// Strategy Lab shared controls (presentation-only, palette-qualified).
+
+import { LabPalette } from "palette.slint";
+import { LabPreset } from "lab_types.slint";
+
+export component LabEyebrow inherits Rectangle {
+    in property <string> eyebrow-text;
+    height: 20px;
+    width: 100%;
+    ebtx := Text {
+        text: eyebrow-text;
+        font-size: 10px;
+        letter-spacing: 1.6px;
+        color: LabPalette.dim;
+        font-weight: 600;
+        x: 0;
+        y: (parent.height - self.height) / 2;
+    }
+    Rectangle {
+        x: ebtx.width + 10px;
+        y: parent.height / 2;
+        height: 1px;
+        width: parent.width - ebtx.width - 20px;
+        background: LabPalette.line2;
+    }
+}
+
+export component LabFieldLabel inherits Rectangle {
+    in property <string> lbl;
+    in property <string> hint: "";
+    // A hint that OPENS something (the date-range "CUSTOM" door) rather than
+    // being a caption — the affordance has to be real, not painted.
+    in property <bool> hint-accent: false;
+    callback hint-clicked();
+    height: 19px;
+    Text {
+        text: root.lbl;
+        x: 0;
+        width: parent.width;
+        horizontal-alignment: left;
+        font-size: 10.5px;
+        letter-spacing: 1px;
+        color: LabPalette.lab-muted;
+        vertical-alignment: center;
+    }
+    if root.hint != "": Rectangle {
+        x: 0; y: 0;
+        width: parent.width; height: parent.height;
+        Text {
+            text: root.hint;
+            font-size: 10px;
+            letter-spacing: 1px;
+            color: root.hint-accent ? LabPalette.lab-teal : LabPalette.dim;
+            // The hint is right-aligned against the FULL label width, so it
+            // can never land on top of the label text.
+            x: 0;
+            width: parent.width;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        hta := TouchArea {
+            enabled: root.hint-accent;
+            mouse-cursor: pointer;
+            clicked => { root.hint-clicked(); }
+        }
+    }
+}
+
+export component LabFieldDivider inherits Rectangle {
+    width: 1px;
+    background: LabPalette.line2;
+}
+
+// Segmented control: equal cells, one selected, click reports the cell index.
+// Equal widths are the point — a cell wider than its own label is the layout
+// bug this component exists to make impossible.
+export component LabSegmented inherits Rectangle {
+    in property <[string]> items;
+    in property <int> selected-idx: -1;
+    // When false the selected cell still WORKS (it still receives the pick)
+    // but stops painting the filled block + inverted label; used by the
+    // timeframe ladder, which reads better as a plain row.
+    in property <bool> show-selection: true;
+    in property <length> cell-h: LabPalette.cfg-sub-h;
+    // The ladder keeps going past the visible cells; the overflow is one
+    // explicit cell, never a silently truncated list.
+    in property <bool> more-cell: false;
+    callback picked(int);
+    callback more-picked();
+    height: root.cell-h;
+    border-radius: 8px;
+    background: LabPalette.field-bg;
+    border-width: 1px;
+    border-color: LabPalette.line;
+    clip: true;
+    HorizontalLayout {
+        spacing: 0;
+        for seglbl[segidx] in root.items: Rectangle {
+            horizontal-stretch: 1;
+            height: root.cell-h;
+            background: root.show-selection && segidx == root.selected-idx ? LabPalette.seg-on-bg
+                : sgta.has-hover ? LabPalette.white-04 : transparent;
+            sgta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.picked(segidx); }
+            }
+            Text {
+                text: seglbl;
+                font-size: 10.5px;
+                letter-spacing: 0.4px;
+                font-weight: root.show-selection && segidx == root.selected-idx ? 650 : 400;
+                color: root.show-selection && segidx == root.selected-idx ? LabPalette.chip-bg
+                    : segidx == root.selected-idx ? LabPalette.lab-text : LabPalette.dim;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                x: 3px;
+                width: parent.width - 6px;
+                overflow: elide;
+            }
+            Rectangle {
+                visible: segidx != root.items.length - 1;
+                x: parent.width - 1px; y: 0; width: 1px; height: parent.height;
+                background: LabPalette.line2;
+            }
+        }
+        if root.more-cell: Rectangle {
+            horizontal-stretch: 1;
+            height: root.cell-h;
+            background: sgta2.has-hover ? LabPalette.white-04 : transparent;
+            sgta2 := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.more-picked(); }
+            }
+            Text {
+                // "MORE", and NOT "MORE ▼". The cell is ~41px wide at this column
+                // weight: a chevron beside the word needs ~40px, which either
+                // clipped the word to "M..." or — with the chevron in a
+                // sub-layout — handed this cell a wider max-width than its four
+                // timeframe siblings, so `horizontal-stretch: 1` gave it the
+                // slack and broke the equal-width invariant this component
+                // exists to protect. The word alone fits, reads, and stays even.
+                text: "MORE";
+                font-size: 10px;
+                letter-spacing: 0.2px;
+                color: LabPalette.dim;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                x: 2px;
+                width: parent.width - 4px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component LabCtlButton inherits Rectangle {
+    in property <string> ctl-label;
+    in property <length> ctl-h: LabPalette.field-h;
+    // Real focus (the surface this control opened is up) — not a painted
+    // affordance that lies about where the keyboard is.
+    in property <bool> ctl-focus: false;
+    callback clicked();
+    height: root.ctl-h;
+    border-radius: 8px;
+    background: LabPalette.field-bg;
+    border-width: 1px;
+    border-color: root.ctl-focus ? LabPalette.teal-40
+        : cbta.has-hover ? LabPalette.white-16 : LabPalette.line;
+    cbta := TouchArea {
+        mouse-cursor: pointer;
+        // Immediate action on press (brief §6): no release-wait latency.
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                root.clicked();
+            }
+        }
+    }
+    // Label and chevron positioned ABSOLUTELY, not by a HorizontalLayout.
+//
+// Inside a bare `Rectangle` in Slint 1.17 a HorizontalLayout here sized itself
+// to its content instead of the button's width, so `horizontal-stretch: 1` on
+// the label had no slack to hand out and the chevron was packed flush against
+// the label's last glyph. Every ▾ control in the lab therefore read as one
+// longer word with the affordance buried mid-text ("30m▾"), and no amount of
+// `alignment` changed it — `start`, `center` and a stretch factor all produced
+// the same packed block. Stating the geometry is what actually pins the
+// chevron to the right padding edge, which is where a dropdown caret belongs.
+Text {
+    text: root.ctl-label;
+    accessible-label: root.ctl-label;
+    accessible-role: text;
+    font-size: 12px;
+    color: LabPalette.lab-text;
+    x: 11px;
+    width: parent.width - 11px - 15px - 11px;
+    horizontal-alignment: left;
+    vertical-alignment: center;
+    overflow: elide;
+}
+if root.ctl-focus: Text {
+    text: "▌";
+    color: LabPalette.lab-teal;
+    font-size: 11px;
+    x: parent.width - 11px - 9px;
+    width: 9px;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+if !root.ctl-focus: Text {
+    // "▼" (U+25BC), not "▾" (U+25BE). A glyph probe across this UI's resolved
+    // font showed ↓ → ∨ ✓ ● ˅ ▼ all painting and ▾ painting NOTHING — U+25BE
+    // is the one codepoint here with no glyph in the stack, so it silently
+    // vanished and took the dropdown affordance with it.
+    text: "▼";
+    color: LabPalette.dim;
+    font-size: 10px;
+    x: parent.width - 11px - 9px;
+    width: 9px;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+}
+
+// Dark text field — same control family as LabCtlButton (height, radius,
+// border, focus). TextInput mirror follows the proven broker_connection
+// pattern (local mirror + commit on accepted).
+export component LabCtlInput inherits Rectangle {
+    in property <string> val;
+    in property <string> pre-fix: "";
+    in property <string> post-fix: "";
+    in property <string> ph: "";
+    callback committed(string);
+    height: LabPalette.field-h;
+    border-radius: 8px;
+    background: LabPalette.field-bg;
+    border-width: 1px;
+    border-color: ctl-ti.has-focus ? LabPalette.teal-40 : LabPalette.line;
+    property <string> cur: root.val;
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        // NOT `alignment: center`, same reason as LabCtlButton: it centres
+        // [₹, digits] as a block, so the amount floated in the middle of its
+        // well instead of starting at the same 11px left edge as the field's
+        // own placeholder overlay assumes (and as every other control in the
+        // card does). Amounts are read and corrected by position, so they
+        // start at the left.
+        alignment: start;
+        spacing: 0;
+        Text { visible: root.pre-fix != ""; text: root.pre-fix; color: LabPalette.dim; font-family: "monospace"; font-size: 11px; vertical-alignment: center; }
+        ctl-ti := TextInput {
+            horizontal-stretch: 1;
+            min-width: 0;
+            text: root.cur;
+            font-family: "monospace";
+            font-size: 11.5px;
+            color: LabPalette.lab-text;
+            single-line: true;
+            vertical-alignment: center;
+            edited => { root.cur = self.text; }
+            accepted => { root.committed(self.text); }
+        }
+        Text { visible: root.post-fix != ""; text: root.post-fix; color: LabPalette.dim; font-size: 11px; vertical-alignment: center; }
+    }
+    if root.cur == "": Text {
+        // Placeholder overlay (non-interactive; pointer passes through).
+        x: root.pre-fix != "" ? 22px : 11px;
+        width: parent.width - (root.pre-fix != "" ? 33px : 22px);
+        height: 100%;
+        text: root.ph;
+        color: LabPalette.lab-faint;
+        font-size: 11.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Dark live-search field — mirrors text on every edit (filter-as-you-type).
+export component LabCtlSearch inherits Rectangle {
+    in property <string> val;
+    in property <string> ph: "";
+    in property <length> ctl-h: LabPalette.field-h;
+    callback changed(string);
+    height: root.ctl-h;
+    border-radius: 8px;
+    background: LabPalette.field-bg;
+    border-width: 1px;
+    border-color: s-ti.has-focus ? LabPalette.teal-40 : LabPalette.line;
+    property <string> cur: root.val;
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+        s-ti := TextInput {
+            horizontal-stretch: 1;
+            min-width: 0;
+            text: root.cur;
+            font-size: 11.5px;
+            color: LabPalette.lab-text;
+            single-line: true;
+            vertical-alignment: center;
+            edited => { root.cur = self.text; root.changed(self.text); }
+        }
+    }
+    if root.cur == "": Text {
+        x: 11px;
+        width: parent.width - 22px;
+        height: 100%;
+        text: root.ph;
+        color: LabPalette.lab-faint;
+        font-size: 11.5px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Ranking-table drag state. Kept in the UI (not the data layer) because it is
+// pure gesture bookkeeping: where the press started and what the scroll offset
+// was at that moment. `press-y` (not `y`) — `y` is Rectangle's own property.
+export component RankScrollState inherits Rectangle {
+    in-out property <bool> pressed;
+    in-out property <float> offset;
+    in-out property <length> press-y;
+}
+
+export component LabTh inherits Rectangle {
+    in property <string> th;
+    in property <length> tw: 0px;
+    in property <int> stretch: 0;
+    in property <bool> ta-left: false;
+    height: 30px;
+    // preferred-width (not width): a bound `width` would pin the cell and
+    // defeat `horizontal-stretch`, collapsing every metric column to 0px.
+    preferred-width: root.tw;
+    horizontal-stretch: root.stretch;
+Text {
+            text: root.th;
+            accessible-label: root.th;
+            accessible-role: text;
+            font-size: 10px;
+            letter-spacing: 0.6px;
+        color: LabPalette.dim;
+        font-weight: 600;
+        horizontal-alignment: root.ta-left ? left : right;
+        vertical-alignment: center;
+        x: 10px;
+        width: parent.width - 20px;
+    }
+}
+
+export component LabTd inherits Rectangle {
+    in property <string> td;
+    in property <length> tw: 0px;
+    in property <int> stretch: 0;
+    in property <bool> ta-left: false;
+    in property <bool> bold: false;
+    in property <bool> no-mono: false;
+    in property <color> tc: LabPalette.soft;
+    height: 40px;
+    // preferred-width (not width): see LabTh — a bound width collapses the
+    // stretched metric columns.
+    preferred-width: root.tw;
+    horizontal-stretch: root.stretch;
+    Text {
+        text: root.td;
+        accessible-label: root.td;
+        accessible-role: text;
+        font-family: root.no-mono ? "Inter" : "monospace";
+        font-size: 11.5px;
+        font-weight: root.bold ? 650 : 400;
+        color: root.tc;
+        horizontal-alignment: root.ta-left ? left : right;
+        vertical-alignment: center;
+        x: 10px;
+        width: parent.width - 20px;
+    }
+}
+
+export component LabEqStat inherits Rectangle {
+    in property <string> es-label;
+    in property <string> es-value;
+    in property <int> es-tone: 0;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        alignment: center;
+        spacing: 6px;
+        Text { text: root.es-label; font-size: 10px; letter-spacing: 0.6px; color: LabPalette.dim; }
+        Text {
+            text: root.es-value;
+            accessible-label: root.es-value;
+            accessible-role: text;
+            font-family: "monospace";
+            font-size: 12.5px;
+            color: root.es-tone == 2 ? LabPalette.green : root.es-tone == 3 ? LabPalette.lab-red : LabPalette.lab-text;
+            overflow: elide;
+        }
+    }
+}
+
+export component LabMetaCell inherits Rectangle {
+    in property <string> mc-label;
+    in property <string> mc-value;
+    horizontal-stretch: 1;
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        alignment: center;
+        spacing: 5px;
+        Text { text: root.mc-label; font-size: 9.5px; font-weight: 600; letter-spacing: 1px; color: LabPalette.dim; }
+        Text { text: root.mc-value; font-size: 13px; font-weight: 600; color: LabPalette.lab-text; overflow: elide; }
+    }
+}
+
+struct LabCivil {
+    y: int,
+    m: int,
+    d: int,
+}
+
+// ── Compact date-range picker ──────────────────────────────────────────
+// START → END two-step mental model with live hover preview, presets and
+// one-click correction (end-before-start auto-swaps). Pure presentation:
+// the calendar is integer civil-date arithmetic; data stays ISO and is
+// committed through the existing dates-committed(start, end) contract.
+export component LabDateRangePicker inherits Rectangle {
+    in property <int> start-days;   // committed selection (-1 = unset)
+    in property <int> end-days;
+    in property <int> today-days;
+    in property <[LabPreset]> presets;
+    callback committed(string, string);
+    callback manual-committed(string, string);
+    callback cancelled();
+
+    width: 296px;
+    height: 392px;
+    border-radius: 12px;
+    background: LabPalette.dialog-bg;
+    border-width: 1px;
+    border-color: LabPalette.white-16;
+    // Swallow background clicks so the scrim below does not close the picker.
+    TouchArea { }
+
+    // ---- epoch<->civil (days since 1970-01-01, proleptic Gregorian) ----
+    pure function dfc(y: int, m: int, d: int) -> int {
+        let my = m <= 2 ? y - 1 : y;
+        let era = Math.floor((my >= 0 ? my : my - 399) / 400);
+        let yoe = my - era * 400;
+        let mp = m + (m > 2 ? -3 : 9);
+        let doy = Math.floor((153 * mp + 2) / 5) + d - 1;
+        let doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
+        return era * 146097 + doe - 719468;
+    }
+    pure function cfd(z: int) -> LabCivil {
+        let zz = z + 719468;
+        let era = Math.floor((zz >= 0 ? zz : zz - 146096) / 146097);
+        let doe = zz - era * 146097;
+        let yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+        let mp = Math.floor((5 * doy + 2) / 153);
+        let d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+        let m = mp + (mp < 10 ? 3 : -9);
+        return { y: y + (m <= 2 ? 1 : 0), m: m, d: d };
+    }
+    pure function iso(z: int) -> string {
+        let c = root.cfd(z);
+        return c.y + "-" + (c.m < 10 ? "0" : "") + c.m + "-" + (c.d < 10 ? "0" : "") + c.d;
+    }
+    pure function human(z: int) -> string {
+        let c = root.cfd(z);
+        let mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][c.m - 1];
+        return c.d + " " + mo + " " + c.y;
+    }
+    pure function dmy(z: int) -> string {
+        let c = root.cfd(z);
+        return (c.d < 10 ? "0" : "") + c.d + "/" + (c.m < 10 ? "0" : "") + c.m + "/" + c.y;
+    }
+    // Manual DD/MM/YYYY text is validated in the Rust domain
+    // (interaction_dates_manual): Slint strings have no split/parse API,
+    // and the domain owns calendar validity either way.
+    pure function months-of(z: int) -> int {
+        let c = root.cfd(z);
+        return c.y * 12 + c.m - 1;
+    }
+
+    // ---- selection state (-2 = untouched → follow committed props) ----
+    property <int> st-start: -2;
+    property <int> st-end: -2;
+    property <int> a-start: root.st-start == -2 ? root.start-days : root.st-start;
+    property <int> a-end: root.st-end == -2 ? root.end-days : root.st-end;
+    property <int> hover-days: -1;
+    // Manual DD/MM/YYYY entry mirrors (synced from calendar picks).
+    property <string> from-text: "";
+    property <string> to-text: "";
+    property <string> manual-error: "";
+    changed a-start => { if (root.a-start >= 0) { root.from-text = root.dmy(root.a-start); } }
+    changed a-end => { if (root.a-end >= 0) { root.to-text = root.dmy(root.a-end); } }
+    // live preview end: committed/hovered while the START is already set
+    property <int> eff-end: root.a-end >= 0 ? root.a-end
+        : root.a-start >= 0 && root.hover-days >= root.a-start ? root.hover-days : -1;
+    property <bool> picking-end: root.a-start >= 0 && root.a-end < 0;
+
+    function pick(z: int) {
+        if (root.a-start < 0 || root.a-end >= 0) {
+            // fresh START (also restarts the range after a complete pair)
+            root.st-start = z;
+            root.st-end = -1;
+        } else if (z < root.a-start) {
+            // never destroy the selection — correct it by swapping
+            root.st-end = root.st-start;
+            root.st-start = z;
+        } else {
+            root.st-end = z;
+        }
+        root.vshift = 0;
+    }
+    function apply-preset(p: LabPreset) {
+        if (p.enabled) {
+            root.st-start = p.start-days;
+            root.st-end = p.end-days;
+            root.vshift = 0;
+        }
+    }
+
+    // ---- viewed month: anchor (start → today) + manual navigation ----
+    property <int> anchor-days: root.a-start >= 0 ? root.a-start : root.today-days;
+    property <int> vshift;
+    property <int> vtotal: root.months-of(root.anchor-days) + root.vshift;
+    property <int> vy: Math.floor(root.vtotal / 12);
+    property <int> vm: root.vtotal - root.vy * 12 + 1;
+    property <int> m-first: root.dfc(root.vy, root.vm, 1);
+    property <int> m-last: root.dfc(root.vy, root.vm, root.vm == 2
+        ? (Math.mod(root.vy, 4) == 0 && (Math.mod(root.vy, 100) != 0 || Math.mod(root.vy, 400) == 0) ? 29 : 28)
+        : (root.vm == 4 || root.vm == 6 || root.vm == 9 || root.vm == 11) ? 30 : 31);
+    property <int> m-offset: Math.mod(root.m-first + 3, 7); // Monday-first grid
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 6px;
+
+        // month navigation — "where am I"
+        Rectangle {
+            height: 28px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                Rectangle {
+                    width: 26px; height: 26px; border-radius: 7px;
+                    background: pyta.has-hover ? LabPalette.hover2 : transparent;
+                    pyta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.vshift -= 12; }
+                    }
+                    Text { text: "«"; color: LabPalette.soft; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    width: 26px; height: 26px; border-radius: 7px;
+                    background: pvta.has-hover ? LabPalette.hover2 : transparent;
+                    pvta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.vshift -= 1; }
+                    }
+                    Text { text: "‹"; color: LabPalette.soft; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    Text {
+                        text: ["January", "February", "March", "April", "May", "June", "July",
+                               "August", "September", "October", "November", "December"][root.vm - 1] + " " + root.vy;
+                        font-size: 12px; font-weight: 650; color: LabPalette.lab-text;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    width: 26px; height: 26px; border-radius: 7px;
+                    background: nxta.has-hover ? LabPalette.hover2 : transparent;
+                    nxta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.vshift += 1; }
+                    }
+                    Text { text: "›"; color: LabPalette.soft; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    width: 26px; height: 26px; border-radius: 7px;
+                    background: nyta.has-hover ? LabPalette.hover2 : transparent;
+                    nyta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.vshift += 12; }
+                    }
+                    Text { text: "»"; color: LabPalette.soft; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+        }
+        // weekday header
+        HorizontalLayout {
+            spacing: 0;
+            for wd in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]: Rectangle {
+                horizontal-stretch: 1;
+                height: 16px;
+                Text { text: wd; font-size: 10px; letter-spacing: 0.3px; color: LabPalette.lab-faint; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        // day grid — 6 weeks × 7 days
+        for widx in [0, 1, 2, 3, 4, 5]: HorizontalLayout {
+            spacing: 0;
+            for didx in [0, 1, 2, 3, 4, 5, 6]: cell := Rectangle {
+                horizontal-stretch: 1;
+                height: 27px;
+                property <int> cd: root.m-first + (widx * 7 + didx) - root.m-offset;
+                property <bool> valid: self.cd >= root.m-first && self.cd <= root.m-last;
+                property <bool> is-start: self.valid && root.a-start == self.cd;
+                property <bool> is-end: self.valid && root.eff-end == self.cd && self.cd != root.a-start;
+                property <bool> in-range: self.valid && root.a-start >= 0 && root.eff-end >= 0
+                    && self.cd > root.a-start && self.cd < root.eff-end;
+                property <bool> is-today: self.valid && self.cd == root.today-days;
+                background: self.in-range ? LabPalette.teal-06
+                    : self.valid && cta.has-hover ? LabPalette.white-04 : transparent;
+                cta := TouchArea {
+                    enabled: cell.valid;
+                    mouse-cursor: pointer;
+                    clicked => { root.pick(cell.cd); }
+                    changed has-hover => {
+                        if self.has-hover {
+                            root.hover-days = cell.cd;
+                        } else if root.hover-days == cell.cd {
+                            root.hover-days = -1;
+                        }
+                    }
+                }
+                Rectangle {
+                    visible: cell.in-range;
+                    x: 0; y: 4px; width: parent.width; height: cell.height - 8px;
+                    background: LabPalette.teal-06;
+                }
+                Rectangle {
+                    visible: cell.valid;
+                    width: 23px; height: 23px;
+                    border-radius: 12px;
+                    x: (cell.width - self.width) / 2;
+                    y: (cell.height - self.height) / 2;
+                    background: cell.is-start || cell.is-end ? LabPalette.lab-teal : transparent;
+                    border-width: cell.is-today && !cell.is-start && !cell.is-end ? 1px : 0px;
+                    border-color: LabPalette.teal-dim;
+                    Text {
+                        text: cell.cd - root.m-first + 1;
+                        font-family: "monospace";
+                        font-size: 10.5px;
+                        color: cell.is-start || cell.is-end ? LabPalette.chip-bg : LabPalette.soft;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        // presets — one-click research periods
+        HorizontalLayout {
+            spacing: 5px;
+            height: 22px;
+            for p in root.presets: Rectangle {
+                height: 22px;
+                width: pptx.width + 12px;
+                border-radius: 99px;
+                background: p.start-days == root.a-start && p.end-days == root.a-end ? LabPalette.teal-06 : transparent;
+                border-width: 1px;
+                border-color: !p.enabled ? LabPalette.line2 : prta.has-hover ? LabPalette.teal-40 : LabPalette.line2;
+                opacity: p.enabled ? 1 : 0.45;
+                prta := TouchArea {
+                    enabled: p.enabled;
+                    mouse-cursor: p.enabled ? pointer : default;
+                    clicked => { root.apply-preset(p); }
+                }
+                pptx := Text {
+                    text: p.label;
+                    accessible-label: p.label;
+                    accessible-role: text;
+                    font-size: 10px; color: LabPalette.lab-muted;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+        }
+        // manual entry — DD/MM/YYYY direct typing (validated on Apply)
+        VerticalLayout {
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text { text: "FROM DATE"; font-size: 8.5px; letter-spacing: 1px; color: LabPalette.dim; }
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 7px;
+                        background: LabPalette.field-bg;
+                        border-width: 1px;
+                        border-color: from-ti.has-focus ? LabPalette.lab-teal : LabPalette.line;
+                        from-ti := TextInput {
+                            x: 10px; y: 0px;
+                            width: parent.width - 20px; height: parent.height;
+                            text: root.from-text;
+                            font-family: "monospace";
+                            font-size: 11.5px;
+                            color: LabPalette.lab-text;
+                            single-line: true;
+                            vertical-alignment: center;
+                            edited => { root.from-text = self.text; root.manual-error = ""; }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text { text: "TO DATE"; font-size: 8.5px; letter-spacing: 1px; color: LabPalette.dim; }
+                    Rectangle {
+                        height: 28px;
+                        border-radius: 7px;
+                        background: LabPalette.field-bg;
+                        border-width: 1px;
+                        border-color: to-ti.has-focus ? LabPalette.lab-teal : LabPalette.line;
+                        to-ti := TextInput {
+                            x: 10px; y: 0px;
+                            width: parent.width - 20px; height: parent.height;
+                            text: root.to-text;
+                            font-family: "monospace";
+                            font-size: 11.5px;
+                            color: LabPalette.lab-text;
+                            single-line: true;
+                            vertical-alignment: center;
+                            edited => { root.to-text = self.text; root.manual-error = ""; }
+                        }
+                    }
+                }
+            }
+            Text {
+                visible: root.manual-error != "";
+                text: root.manual-error;
+                accessible-label: root.manual-error;
+                accessible-role: text;
+                font-size: 10px;
+                color: LabPalette.lab-loss;
+            }
+        }
+        // footer — what will be tested + actions
+        Rectangle {
+            height: 34px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                Text {
+                    text: root.a-start < 0 ? "Pick a start date"
+                        : root.a-end < 0 ? root.human(root.a-start) + " — pick end"
+                        : root.human(root.a-start) + " — " + root.human(root.a-end);
+                    font-size: 10px;
+                    color: root.a-end < 0 ? LabPalette.dim : LabPalette.lab-muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 62px; height: 26px; border-radius: 7px;
+                    background: LabPalette.panel3;
+                    border-width: 1px;
+                    border-color: cnsta.has-hover ? LabPalette.white-16 : LabPalette.line;
+                    cnsta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.cancelled(); }
+                    }
+                    Text { text: "Cancel"; color: LabPalette.lab-muted; font-size: 10.5px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    width: 56px; height: 26px; border-radius: 7px;
+                    background: root.a-start >= 0 && root.a-end >= 0 ? LabPalette.run-ink : LabPalette.btn-idle-bg;
+                    Text {
+                        text: "Apply";
+                        color: root.a-start >= 0 && root.a-end >= 0 ? LabPalette.chip-bg : LabPalette.lab-faint;
+                        font-size: 10.5px; font-weight: 700;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    TouchArea {
+                        enabled: root.a-start >= 0 && root.a-end >= 0;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if (root.from-text != "" || root.to-text != "") {
+                                root.manual-committed(root.from-text, root.to-text);
+                            } else {
+                                root.committed(root.iso(root.a-start), root.iso(root.a-end));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

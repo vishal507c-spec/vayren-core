@@ -1,0 +1,78 @@
+// Strategy Lab status bar (fixed 24px docked row).
+// Engine state on the left, analyzed/stock counts beside it, shortcut
+// hints on the right. Display only - no actions live here.
+
+import { LabPalette } from "palette.slint";
+import { LabHeader } from "lab_types.slint";
+
+export component StatusBar inherits Rectangle {
+    in property <LabHeader> lab;
+
+    height: 24px;
+    background: LabPalette.lab-panel;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        alignment: center;
+
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            border-radius: 4px;
+            background: root.lab.state-tone == 2 ? LabPalette.lab-profit
+                : root.lab.state-tone == 3 ? LabPalette.lab-loss
+                : root.lab.state-tone == 4 ? LabPalette.lab-amber
+                : LabPalette.lab-active-tab;
+        }
+        Text {
+            text: root.lab.state-label == "" ? "Ready" : root.lab.state-label;
+            font-family: "monospace";
+            font-size: 10.5px;
+            color: LabPalette.soft;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.lab.prog-active ? root.lab.prog-headline + "  ·  " + (Math.round(root.lab.prog-pct * 10) / 10) + "%"
+                : root.lab.ranking-count != "" ? root.lab.ranking-count
+                : root.lab.summary-line;
+            font-family: "monospace";
+            font-size: 10.5px;
+            color: LabPalette.dim;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.lab.editor-status != 0: Text {
+            // Mirrors the editor presenter's single derived label (never a
+            // second, independently computed status sentence).
+            text: root.lab.editor-status-label;
+            accessible-label: root.lab.editor-status-label;
+            accessible-role: text;
+            font-size: 10.5px;
+            font-weight: 600;
+            color: root.lab.editor-status == 3 ? LabPalette.lab-loss
+                : root.lab.editor-status == 2 ? LabPalette.lab-active-tab
+                : LabPalette.lab-amber;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.lab.progress-label != "": Text {
+            text: root.lab.progress-label;
+            font-family: "monospace";
+            font-size: 10.5px;
+            color: LabPalette.dim;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: "Ctrl+Enter Run · Ctrl+S Save · Ctrl+B Sidebar · Ctrl+\\ Split Code";
+            font-size: 10px;
+            color: LabPalette.lab-faint;
+            vertical-alignment: center;
+        }
+    }
+}

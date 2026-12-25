@@ -175,6 +175,8 @@ fn loaded_state(n: usize) -> LabState {
         modified: "2026-09-28".into(),
         favorite: false,
         last_backtest: "—".into(),
+        stocks: vec![],
+        stock_source: "none".into(),
     }];
     st.selected = Some(0);
     st.rankby_labels = vec![

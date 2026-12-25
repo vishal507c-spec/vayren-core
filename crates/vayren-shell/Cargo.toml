@@ -13,6 +13,18 @@ autotests = false
 name = "shell_suite"
 path = "tests/shell_suite.rs"
 
+# The Slint platform is process-global: runtime UI scenarios (element-tree
+# queries, hit targets, responsive matrix) live in their own sequential
+# binary so they never race the parallel render suites.
+[[test]]
+name = "lab_ui_harness"
+path = "tests/lab_ui_harness.rs"
+
+# Software-renderer 4x4 visual matrix (separate process: its own platform).
+[[test]]
+name = "lab_render_matrix"
+path = "tests/lab_render_matrix.rs"
+
 # Packaged-client mode: the shipped EXE/APK defaults to the remote gateway
 # (no CLI flag) while developer builds keep the local backend default. Build
 # the release client with `--features packaged-remote`. See

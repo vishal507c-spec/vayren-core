@@ -10,6 +10,8 @@
 
 > On task finish prepend ONE concise verified line here; prune superseded entries to the archive.
 
+**Latest update (lab-docked-workstation-20261224):** Strategy Lab Slint surface rebuilt as a zero-page-scroll docked workstation (CommandBar/KpiStrip/WorkspaceTabs/LeftSidebar/SplitCodePane/StatusBar + lab_types/lab_controls splits; lab.slint re-exports structs, all 51 Rust callbacks preserved, Ctrl+Enter/S/B/\ shortcuts, palette roles in palette.slint only). Lab pixel tests adapted to dock geometry; shell_suite 84/84 + lib 114 pass local-only (benchmark impact gate pending at write time if still running).
+
 **Latest update (candle-health-ui-removed-20261222):** Removed the SYSTEM Candle Data Health & Backups UI by request (compact card + modal drawer, Slint structs/properties/callbacks in `broker_connection.slint`/`app.slint`, `CandleDataHealthState` + row view-models and 2 parse tests in `vayren-domain/broker_connection.rs`, `apply_candle_data_health` in `shell.rs`, fetch/handlers in `main.rs`, bridge commands/responses in `python_bridge.rs`) while keeping the Python health/backup services, headless IPC and alert stores intact; `impact --run --fail-fast` PASS (597.42s), cargo fmt/check clean, no push.
 
 **Latest update (hypervelocity-final-max-speed-20261220):** Pruned deps+Slint+apt caches (`CARGO_INCREMENTAL=0`, `cgu=16`, view `build.rs` hash). Cold `50649071020` 13/13; warm full `50650273896` ~192s vs 492s (shell 448s->179s, 0s save); `50652141505` 4-layer HIT `SLINT_RESTORED_SHELL=6`.

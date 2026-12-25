@@ -80,6 +80,8 @@ fn rank_scroll_fast_path_lands_exact_window_without_churn() {
             modified: "2026-10-08".into(),
             favorite: false,
             last_backtest: "—".into(),
+            stocks: Vec::new(),
+            stock_source: "none".into(),
         }];
         guard.selected = Some(0);
         guard.engine_wired = true;

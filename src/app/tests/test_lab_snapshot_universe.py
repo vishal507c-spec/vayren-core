@@ -175,3 +175,30 @@ def test_shared_store_file_is_versioned_and_not_per_strategy(dirs, lab):
     assert data["version"] == 1
     assert data["selected"] == ["NSE:RELIANCE"]
     assert "universes" not in data
+
+
+def test_strategy_stock_source_reads_registered_then_read_only_live_snapshot(dirs):
+    from strategy.universe_store import StrategyUniverseStore
+
+    live_path = Path(dirs[0]) / "live" / "strategy_universes.json"
+    store = StrategyUniverseStore(live_path)
+    store.save("Alpha", ["NSE:RELIANCE", "NSE:TCS"])
+    before = live_path.read_bytes()
+
+    snap = _snap(dirs, "Alpha")
+    rows = {row["name"]: row for row in snap["strategies"]}
+    # File-backed strategy without registry symbols: saved LIVE list is a
+    # read-only snapshot source, never written or synchronized.
+    assert rows["Alpha"]["stock_source"] == "live-snapshot"
+    assert rows["Alpha"]["stocks"] == ["NSE:RELIANCE", "NSE:TCS"]
+    assert live_path.read_bytes() == before
+    # Strategy with no saved list stays explicitly empty (never all stocks).
+    assert rows["Beta"]["stock_source"] == "none"
+    assert rows["Beta"]["stocks"] == []
+    # Registered configured symbols take priority and are labeled registered.
+    enriched = headless._lab_with_strategy_stocks(
+        [{"name": "Alpha", "configured_symbols": ["INFY"]}], dirs[0]
+    )
+    assert enriched[0]["stock_source"] == "registered"
+    assert enriched[0]["stocks"] == ["INFY"]
+    assert live_path.read_bytes() == before

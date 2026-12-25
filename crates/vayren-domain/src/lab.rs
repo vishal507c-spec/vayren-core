@@ -275,6 +275,12 @@ pub struct LabStrategy {
     pub favorite: bool,
     /// Compact scope of the last completed backtest, e.g. "RELIANCE · 15m".
     pub last_backtest: String,
+    /// Associated stock list for backtest selection (registered
+    /// configured symbols, else a read-only snapshot of the saved
+    /// per-strategy list). Empty = none configured — never invented.
+    pub stocks: Vec<String>,
+    /// Where `stocks` came from: "registered" | "live-snapshot" | "none".
+    pub stock_source: String,
 }
 
 /// Backtest configuration as displayed in the terminal toolbar.
@@ -394,6 +400,9 @@ pub struct CachedStrategyState {
     pub fingerprint: String,
     pub params: Vec<ParamItem>,
     pub code: String,
+    /// Starting capital frozen when these results landed — restored
+    /// results keep their OWN run's capital, never the current draft's.
+    pub run_capital: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -466,12 +475,30 @@ pub struct CompareView {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LabResults {
     pub kpis: Vec<Kpi>,
+    /// Signed net P&L exactly as the engine reported it (charges already
+    /// applied exactly once by the engine). Numeric twin of the NET P&L KPI
+    /// so ending capital is computed from a number, never parsed back out
+    /// of a formatted label. `None` = engine did not report it.
+    pub net_pnl: Option<f64>,
+    /// Max drawdown magnitude in percent (e.g. 76.10 means −76.10%), the
+    /// numeric twin behind the MAX DRAWDOWN KPI. `None` = unreported.
+    pub max_drawdown_pct: Option<f64>,
     pub ranking: Vec<RankRow>,
     pub trades: Vec<TradeRow>,
     /// Chart points already in view coordinates (x: 0..1, y: 0..1) — the
     /// projection maps them; the model never invents curves.
     pub equity: Vec<(f32, f32)>,
     pub drawdown: Vec<(f32, f32)>,
+    /// Raw equity value range (min, max) in ₹ before normalization — the
+    /// chart's Y-axis tick labels. `None` = unreported (labels stay hidden).
+    pub equity_y: Option<(f64, f64)>,
+    /// Raw drawdown range (min, max) in signed percent before normalization.
+    pub drawdown_y: Option<(f64, f64)>,
+    /// Raw account-equity values in trade order (first = starting
+    /// capital) for the chart's Equity / Cumulative P&L / Return % modes.
+    /// Empty = legacy results without a raw series (normalized points
+    /// are used as-is).
+    pub equity_raw: Vec<f64>,
     pub risk_notes: Vec<String>,
 }
 
@@ -582,6 +609,21 @@ pub struct LabState {
     /// legacy's `_dirty` flag; snapshots adopt the echo, never local edits).
     pub code: String,
     pub synced_code: String,
+    /// Starting capital recorded when the displayed run landed
+    /// (`apply_result`), so ending capital for an old result can never be
+    /// recomputed from the mutable draft capital. `None` until a run lands
+    /// with a parseable capital.
+    pub run_capital: Option<f64>,
+    /// Monotonic editor-buffer revision, bumped on every accepted edit and
+    /// reset. Async compile outcomes carry the revision they were issued
+    /// for; a late outcome for an older revision is stale and dropped.
+    pub code_rev: u64,
+    /// Compile operation state for the editor status presenter. Pending is
+    /// only visible while `compile_pending_rev == code_rev`.
+    pub compile_pending: bool,
+    pub compile_pending_rev: u64,
+    pub compile_error: String,
+    pub compile_error_rev: u64,
     /// Backend-owned parameter specs + current values.
     pub params: Vec<ParamItem>,
     /// Per-strategy socket cache (see `CachedStrategyState`).
@@ -595,6 +637,9 @@ pub struct LabState {
     pub timeframe_index: i32,
     pub cfg_dates_start: String,
     pub cfg_dates_end: String,
+    /// Last manual-entry rejection ("Enter real dates as DD/MM/YYYY" /
+    /// end-before-start), shown inline until the next valid date commit.
+    pub dates_manual_error: String,
     pub cfg_capital: String,
     pub config_error: String,
     /// Active entry of the §02 date-range preset row (-1 = a custom range
@@ -689,6 +734,13 @@ pub struct LabState {
     pub sym_open: bool,
     pub sym_search: String,
     pub sym_draft: Vec<String>,
+    /// Strategy whose associated stocks were last imported into the
+    /// draft (None = manual/custom selection). Independent of the
+    /// backtested strategy (`selected`) by design.
+    pub sym_source_name: Option<String>,
+    /// Search text for the selector's strategy dropdown (all registered
+    /// strategies, independent of the sidebar filter/search).
+    pub sym_strategy_search: String,
     /// Reference-layout echoes (view-local until the backend supplies them).
     pub lens: i32,
     pub equity_select: i32,
@@ -739,6 +791,7 @@ impl LabState {
                 fingerprint: self.results_fingerprint.clone().unwrap_or_default(),
                 params: self.params.clone(),
                 code,
+                run_capital: self.run_capital,
             },
         );
     }
@@ -772,6 +825,7 @@ impl LabState {
                     self.results = cached.results;
                     self.results_buy = cached.results_buy;
                     self.results_sell = cached.results_sell;
+                    self.run_capital = cached.run_capital;
                     self.results_fingerprint = if cached.fingerprint.is_empty() {
                         None
                     } else {
@@ -877,7 +931,10 @@ impl LabState {
     /// Editor typing is view-local (legacy only recompiles on open/save, never
     /// per keystroke); Save/Compile carry the buffer to the backend.
     pub fn interaction_codeedit(&mut self, text: &str) {
-        self.code = text.to_string();
+        if self.code != text {
+            self.code = text.to_string();
+            self.code_rev += 1;
+        }
     }
 
     pub fn interaction_save(&mut self) {
@@ -916,7 +973,34 @@ impl LabState {
     }
 
     pub fn interaction_compile(&mut self) {
+        self.compile_pending = true;
+        self.compile_pending_rev = self.code_rev;
+        self.compile_error.clear();
+        self.compile_error_rev = 0;
         self.queue_action(format!("compile:{}", self.code));
+    }
+
+    /// Resolve the in-flight compile for revision `rev`. Stale outcomes
+    /// (the buffer moved on, or a different strategy's compile landed) are
+    /// dropped so they can never overwrite newer edits or mark a newer
+    /// buffer clean/error. A successful compile deliberately does NOT mark
+    /// the buffer saved — only a persisted-revision echo does that.
+    pub fn apply_compile_result(&mut self, rev: u64, error: Option<String>) {
+        if !self.compile_pending || rev != self.compile_pending_rev || rev != self.code_rev {
+            return;
+        }
+        self.compile_pending = false;
+        if let Some(message) = error.filter(|m| !m.is_empty()) {
+            self.compile_error = message;
+            self.compile_error_rev = rev;
+        }
+    }
+
+    /// Host entry point when the backend answers the queued compile action
+    /// without carrying a revision: resolves against the pending revision.
+    pub fn resolve_compile(&mut self, error: Option<String>) {
+        let rev = self.compile_pending_rev;
+        self.apply_compile_result(rev, error);
     }
 
     pub fn interaction_param(&mut self, key: &str, value: &str) {
@@ -972,7 +1056,39 @@ impl LabState {
         }
     }
 
+    /// Manual DD/MM/YYYY entry from the date picker's text fields.
+    /// Strict real-calendar validation (leap years, month lengths via
+    /// round-trip); invalid input NEVER touches the committed range and
+    /// surfaces through `dates_error`.
+    pub fn interaction_dates_manual(&mut self, from: &str, to: &str) {
+        let parse = |s: &str| -> Option<i64> {
+            let parts: Vec<&str> = s.split('/').collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let d: i64 = parts[0].trim().parse().ok()?;
+            let m: i64 = parts[1].trim().parse().ok()?;
+            let y: i64 = parts[2].trim().parse().ok()?;
+            if !(1970..=2099).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+                return None;
+            }
+            Some(iso_days_from_civil(y, m, d))
+        };
+        match (parse(from), parse(to)) {
+            (Some(s), Some(e)) if s <= e => {
+                self.interaction_dates(&iso_from_days(s), &iso_from_days(e));
+            }
+            (Some(_), Some(_)) => {
+                self.dates_manual_error = "End date is before start date".to_string();
+            }
+            _ => {
+                self.dates_manual_error = "Enter real dates as DD/MM/YYYY".to_string();
+            }
+        }
+    }
+
     pub fn interaction_dates(&mut self, start: &str, end: &str) {
+        self.dates_manual_error.clear();
         let (start, end) = (start.trim(), end.trim());
         // Same optimistic-echo contract as capital: gather() reads these, so
         // committing them here is what makes Apply actually change the run.
@@ -1041,6 +1157,8 @@ impl LabState {
             gaps: measured.gaps,
             sampled: measured.sampled,
             symbols_probed: measured.symbols_probed,
+            resolution_errors: measured.resolution_errors,
+            read_errors: measured.read_errors,
         }));
         self.coverage_anchor = measured.anchor;
     }
@@ -1364,7 +1482,13 @@ impl LabState {
     /// Reset = discard the editor working copy back to the last backend echo
     /// (legacy `_dirty` revert semantics; no backend round-trip needed).
     pub fn interaction_reset(&mut self) {
-        self.code = self.synced_code.clone();
+        if self.code != self.synced_code {
+            self.code = self.synced_code.clone();
+            self.code_rev += 1;
+        }
+        self.compile_pending = false;
+        self.compile_error.clear();
+        self.compile_error_rev = 0;
     }
 
     /// Symbol selector: open seeds the draft from the applied echo (or saved universe);
@@ -1373,27 +1497,75 @@ impl LabState {
     pub fn interaction_symopen(&mut self) {
         self.sym_draft = self.universe_selected.clone();
         self.sym_search.clear();
+        self.sym_source_name = None;
+        self.sym_strategy_search.clear();
         self.sym_open = true;
     }
 
     pub fn interaction_symclose(&mut self) {
         self.sym_open = false;
         self.sym_search.clear();
+        self.sym_source_name = None;
+        self.sym_strategy_search.clear();
         self.sym_draft = self.universe_selected.clone();
+    }
+
+    pub fn interaction_sym_strategy_search(&mut self, text: &str) {
+        self.sym_strategy_search = text.to_string();
     }
 
     pub fn interaction_symsearch(&mut self, text: &str) {
         self.sym_search = text.to_string();
     }
 
+    /// One-click strategy-stock import: replace the draft with EXACTLY
+    /// the named strategy's associated stocks (deduplicated by canonical
+    /// token, order preserved). Never touches the backtested strategy
+    /// (`selected`), any LIVE configuration, or any store — the draft is
+    /// research-local until Apply persists it through the existing
+    /// shared-selection contract. Unknown/empty lists land empty with
+    /// the strategy recorded, so the UI can say "No stocks configured".
+    pub fn interaction_symsource_strategy(&mut self, strategy: &str) {
+        let wanted = strategy.trim();
+        if wanted.is_empty() {
+            // Back to the full universe view (draft untouched).
+            self.sym_source_name = None;
+            self.sym_strategy_search.clear();
+            return;
+        }
+        let found = self
+            .strategies
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(wanted))
+            .cloned();
+        let Some(strategy) = found else {
+            return;
+        };
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut draft: Vec<String> = Vec::new();
+        for symbol in &strategy.stocks {
+            let text = symbol.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if seen.insert(normalize_symbol_token(text)) {
+                draft.push(text.to_string());
+            }
+        }
+        self.sym_draft = draft;
+        self.sym_search.clear();
+        self.sym_strategy_search.clear();
+        self.sym_source_name = Some(strategy.name.clone());
+    }
+
     pub fn interaction_symtoggle(&mut self, symbol: &str) {
         let ns = normalize_symbol_token(symbol);
-        if !self.universe_symbols.is_empty()
-            && !self
-                .universe_symbols
-                .iter()
-                .any(|s| normalize_symbol_token(s) == ns)
-        {
+        let scope = self.sym_scope();
+        if !scope.is_empty() && !scope.iter().any(|s| normalize_symbol_token(s) == ns) {
+            return;
+        }
+        if scope.is_empty() && self.sym_source_name.is_some() {
+            // Zero-stock strategy: nothing to toggle, never invent a row.
             return;
         }
         if let Some(pos) = self
@@ -1425,7 +1597,22 @@ impl LabState {
     }
 
     pub fn interaction_symapply(&mut self) {
-        let selected: Vec<String> = if self.universe_symbols.is_empty() {
+        let selected: Vec<String> = if self.sym_source_name.is_some() {
+            // Imported list is the exact draft: never silently drop symbols
+            // here. The backend resolves/refuses each instrument explicitly.
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            self.sym_draft
+                .iter()
+                .filter_map(|s| {
+                    let text = s.trim();
+                    if text.is_empty() || !seen.insert(normalize_symbol_token(text)) {
+                        None
+                    } else {
+                        Some(text.to_string())
+                    }
+                })
+                .collect()
+        } else if self.universe_symbols.is_empty() {
             self.sym_draft.clone()
         } else {
             self.sym_draft
@@ -1575,17 +1762,66 @@ impl LabState {
         }
     }
 
-    /// Visible universe rows under the current search (legacy popup rule:
+    /// Current selectable rows: the imported strategy's deduplicated stock
+    /// list while a strategy source is loaded, else the shared universe.
+    fn sym_scope(&self) -> Vec<String> {
+        if let Some(name) = &self.sym_source_name {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut out: Vec<String> = Vec::new();
+            if let Some(strategy) = self
+                .strategies
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(name))
+            {
+                for symbol in &strategy.stocks {
+                    let text = symbol.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if seen.insert(normalize_symbol_token(text)) {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+            return out;
+        }
+        self.universe_symbols.clone()
+    }
+
+    /// Visible scope rows under the current search (legacy popup rule:
     /// case-insensitive substring; filtering never loses draft state).
     pub fn sym_visible(&self) -> Vec<String> {
         // Allocation-free per symbol (tickers are ASCII by contract): the old
         // pass lowercased every one of the 500+ universe symbols per keystroke.
-        let needle = self.sym_search.trim();
-        self.universe_symbols
-            .iter()
-            .filter(|s| needle.is_empty() || contains_ignore_ascii_case(s, needle))
-            .cloned()
+        // Pasted multi-symbol text (commas/spaces/newlines) tokenizes into
+        // several needles; a row matches when ANY token is a substring.
+        let tokens: Vec<&str> = self
+            .sym_search
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        self.sym_scope()
+            .into_iter()
+            .filter(|s| {
+                tokens.is_empty() || tokens.iter().any(|n| contains_ignore_ascii_case(s, n))
+            })
             .collect()
+    }
+
+    /// Search tokens that match no row in the current scope (paste-mistake surfacing).
+    pub fn sym_unresolved_count(&self) -> usize {
+        let tokens: Vec<&str> = self
+            .sym_search
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let scope = self.sym_scope();
+        tokens
+            .iter()
+            .filter(|n| !scope.iter().any(|s| contains_ignore_ascii_case(s, n)))
+            .count()
     }
 
     fn queue_action(&mut self, action: String) {
@@ -1680,6 +1916,11 @@ impl LabState {
     /// Engine bridge entry point: attach completed results for the CURRENT
     /// configuration fingerprint.
     pub fn apply_result(&mut self, results: LabResults) {
+        // Snapshot the starting capital this run was executed with. Later
+        // draft-capital edits must never rewrite an old result's ending
+        // capital, so the number is frozen here, at landing time.
+        self.run_capital = capital_number(&self.cfg_capital)
+            .or_else(|| capital_number(&self.config.capital));
         self.results_fingerprint = Some(self.run_key());
         self.results = Some(results);
         self.run = RunState::Complete;
@@ -1782,6 +2023,10 @@ pub struct LibRow {
     pub state_tone: i32,
     pub favorite: bool,
     pub selected: bool,
+    /// Associated-stock count for the selector's strategy dropdown.
+    pub stock_count: i32,
+    /// "registered" | "live-snapshot" | "none" (see LabStrategy::stocks).
+    pub stock_source: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2033,6 +2278,21 @@ pub struct LabView {
     pub universe_error: String,
     pub sym_visible: Vec<String>,
     pub sym_visible_on: Vec<bool>,
+    /// Exchange prefix per visible row (parallel to sym_visible).
+    pub sym_visible_exchange: Vec<String>,
+    /// Stock-source mode for the selector header: 0 = All Stocks
+    /// (draft == whole universe), 1 = Strategy Stocks (named below),
+    /// 2 = Custom Selection (anything else).
+    pub sym_source_mode: i32,
+    pub sym_source_strategy: String,
+    /// Number of stocks configured for the loaded source strategy
+    /// (0 = truly no stocks configured; drives the explicit empty message).
+    pub sym_source_configured_count: i32,
+    /// ALL registered strategies for the selector's searchable dropdown.
+    pub sym_strategy_options: Vec<LibRow>,
+    pub sym_strategy_search: String,
+    /// Footer apply button label with the live draft count.
+    pub sym_apply_label: String,
     // Reference-layout projection (see project() derivations).
     pub run_id: String,
     pub run_ts: String,
@@ -2040,6 +2300,28 @@ pub struct LabView {
     pub result_pnl: String,
     pub result_return: String,
     pub result_pnl_tone: i32,
+    /// Canonical ending capital for the displayed run: immutable run
+    /// capital + signed engine net P&L, existing money formatting.
+    /// Empty = inputs genuinely unavailable (UI shows the missing state).
+    pub ending_capital: String,
+    /// The displayed run's starting capital label (frozen at landing).
+    pub run_capital_label: String,
+    /// Canonical max drawdown for the displayed run (same formatter as the
+    /// KPI). Empty = unreported.
+    pub max_drawdown: String,
+    pub max_drawdown_tone: i32,
+    /// Chart Y-axis tick labels (raw ranges before normalization).
+    /// Empty = no series to label; the UI hides the tick.
+    pub equity_y_max_label: String,
+    pub equity_y_min_label: String,
+    pub drawdown_y_max_label: String,
+    pub drawdown_y_min_label: String,
+    /// Editor-buffer dirtiness ONLY (universe dirtiness excluded).
+    pub code_dirty: bool,
+    /// Derived editor status presenter: 0 clean, 1 dirty, 2 compiling,
+    /// 3 error. Exactly one group is ever presented.
+    pub editor_status: i32,
+    pub editor_status_label: String,
     pub result_exec_line: String,
     pub stale_exec_line: String,
     pub stale_cur_line: String,
@@ -2131,6 +2413,10 @@ pub struct LabPresetData {
     pub label: String,
     pub start_days: i32,
     pub end_days: i32,
+    /// False when the preset's span starts before the store's first
+    /// available bar — shown disabled with the coverage reason, never
+    /// silently dropped or redirected to MAX.
+    pub enabled: bool,
 }
 
 /// §02 date-range preset (`1Y 3Y 5Y 10Y MAX`), anchored on the real store
@@ -2162,6 +2448,10 @@ pub struct CoverageMeasurement {
     pub sampled: bool,
     /// The symbol the bar count belongs to.
     pub anchor: String,
+    /// Identity-resolution failures across the whole selection.
+    pub resolution_errors: u32,
+    /// Store read failures among probed symbols.
+    pub read_errors: u32,
 }
 
 /// §02 completeness strip, flattened for the screen. `on == false` means
@@ -2282,19 +2572,42 @@ fn year_start_days(z: i64) -> i64 {
 /// Quick-select presets ending today (brief §8: kept subtle — five entries,
 /// no exhaustive list).
 fn date_presets_for(today: i64) -> Vec<LabPresetData> {
-    let t = today as i32;
-    let p = |label: &str, start: i64| LabPresetData {
-        label: label.to_string(),
-        start_days: start as i32,
-        end_days: t,
+    picker_presets(today, -1, -1)
+}
+
+/// Date-picker presets anchored on the store's real bounds: every span
+/// ends at the last available bar; a preset reaching before the first
+/// available bar stays visible but disabled (never dropped, never
+/// silently clamped onto MAX). Unknown bounds fall back to today-
+/// anchored spans (legacy behaviour) with MAX disabled.
+fn picker_presets(today: i64, first: i64, last: i64) -> Vec<LabPresetData> {
+    let end = if last >= first && last > 0 { last } else { today };
+    let known = first > 0 && last >= first;
+    let mk = |label: &str, months: i64| {
+        let start = sub_months(end, months);
+        LabPresetData {
+            label: label.to_string(),
+            start_days: start.max(if known { first } else { start }) as i32,
+            end_days: end as i32,
+            enabled: !known || start >= first,
+        }
     };
-    vec![
-        p("Last 1M", sub_months(today, 1)),
-        p("Last 3M", sub_months(today, 3)),
-        p("Last 6M", sub_months(today, 6)),
-        p("Last 1Y", sub_months(today, 12)),
-        p("YTD", year_start_days(today)),
-    ]
+    let mut out = vec![
+        mk("1M", 1),
+        mk("3M", 3),
+        mk("6M", 6),
+        mk("1Y", 12),
+        mk("3Y", 36),
+        mk("5Y", 60),
+        mk("10Y", 120),
+    ];
+    out.push(LabPresetData {
+        label: "MAX".to_string(),
+        start_days: if known { first as i32 } else { end as i32 },
+        end_days: end as i32,
+        enabled: known,
+    });
+    out
 }
 
 /// §02 date-range presets, anchored on the REAL store bounds.
@@ -2323,6 +2636,7 @@ pub fn range_presets_for(first_avail: i64, last_avail: i64) -> Vec<LabRangePrese
                 label: (*label).to_string(),
                 start_days: want as i32,
                 end_days: end as i32,
+                enabled: true,
             })
         })
         .collect();
@@ -2330,6 +2644,7 @@ pub fn range_presets_for(first_avail: i64, last_avail: i64) -> Vec<LabRangePrese
         label: "MAX".to_string(),
         start_days: first_avail as i32,
         end_days: end as i32,
+        enabled: true,
     });
     presets
 }
@@ -2862,6 +3177,98 @@ fn placeholder_kpis() -> Vec<KpiView> {
 /// Whole rupees with thousands separators, e.g. 10000.0 → "10,000" (mirrors
 /// the backend's `f"₹{capital:,.0f}"` echo — Rust format strings have no
 /// numeric grouping).
+/// Numeric value of a capital echo ("₹10,00,000", "10000", "25000.50").
+/// Display grouping/currency is presentation; the run snapshot needs the
+/// number itself. Non-finite or unparseable text yields `None`.
+fn capital_number(raw: &str) -> Option<f64> {
+    let digits: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    digits.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// The one max-drawdown formatter (KPI + Overview + Analytics share it):
+/// magnitude percent, 2 decimals, minus sign only when the rounded value
+/// is actually negative — a true 0.00% never renders as "-0.00%".
+fn fmt_max_dd(pct: f64) -> String {
+    let magnitude = pct.abs();
+    if magnitude < 0.005 {
+        "0.00%".to_string()
+    } else {
+        format!("-{magnitude:.2}%")
+    }
+}
+
+/// Signed percent with explicit sign for return-% axis ticks.
+fn fmt_signed_pct(pct: f64) -> String {
+    if pct.abs() < 0.005 {
+        "0.00%".to_string()
+    } else {
+        format!("{pct:+.2}%")
+    }
+}
+
+/// The chart series for the selected equity mode, normalized 0..1 from
+/// the mode's raw values, plus the mode's raw (min, max) for axis labels.
+/// Modes: 0 account Equity (₹), 1 Cumulative P&L (₹, equity − start),
+/// 2 Return % ((equity/start − 1) × 100). Legacy results without a raw
+/// series keep their stored normalized points and account range.
+fn equity_mode_series(
+    results: &LabResults,
+    mode: i32,
+    run_capital: Option<f64>,
+) -> (Vec<(f32, f32)>, Option<(f64, f64)>) {
+    if results.equity_raw.len() < 2 {
+        return (results.equity.clone(), results.equity_y);
+    }
+    let start = results
+        .equity_raw
+        .first()
+        .copied()
+        .filter(|v| v.is_finite())
+        .or(run_capital.filter(|v| v.is_finite()))
+        .unwrap_or(0.0);
+    let values: Vec<f64> = match mode {
+        1 => results.equity_raw.iter().map(|v| v - start).collect(),
+        2 => {
+            if start == 0.0 {
+                return (results.equity.clone(), results.equity_y);
+            }
+            results
+                .equity_raw
+                .iter()
+                .map(|v| (v / start - 1.0) * 100.0)
+                .collect()
+        }
+        _ => results.equity_raw.clone(),
+    };
+    let finite: Vec<f64> = values.into_iter().filter(|v| v.is_finite()).collect();
+    if finite.len() < 2 {
+        return (Vec::new(), None);
+    }
+    let lo = finite.iter().cloned().fold(f64::INFINITY, f64::min);
+    let hi = finite.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let span = (hi - lo).max(1e-9);
+    let n = finite.len() - 1;
+    let pts = finite
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i as f32 / n as f32, ((v - lo) / span) as f32))
+        .collect();
+    (pts, Some((lo, hi)))
+}
+
+/// Signed-percent axis tick (drawdown series values are already signed,
+/// e.g. -76.10). A true zero never renders as "-0.00%".
+fn fmt_dd_signed(pct: f64) -> String {
+    if pct.abs() < 0.005 {
+        "0.00%".to_string()
+    } else {
+        format!("{pct:.2}%")
+    }
+}
+
 fn grouped_whole(value: f64) -> String {
     let whole = value.round();
     let digits = whole.abs().to_string();
@@ -3096,6 +3503,8 @@ pub fn project(state: &LabState) -> LabView {
             state_tone: Tone::Muted.kind(),
             favorite: s.favorite,
             selected: state.selected == Some(idx),
+            stock_count: s.stocks.len() as i32,
+            stock_source: s.stock_source.clone(),
         })
         .collect();
 
@@ -3128,19 +3537,25 @@ pub fn project(state: &LabState) -> LabView {
             Some(row)
         })
         .collect();
-    // legacy scope vocabulary ("3 stocks analyzed"), counted where the universe
-    // CSV is adopted (the frame path must never re-split it).
+    // Scope line counts ACTUAL result rows, never the configured
+    // selection: "523 stocks analyzed" over 53 genuine rows was the
+    // screenshot defect. When rows < selected, both numbers show.
     let universe_count = state.cfg_universe_count;
-    let ranking_count = if show_results && universe_count > 0 {
-        format!(
-            "{} {} analyzed",
-            universe_count,
-            if universe_count == 1 {
-                "stock"
-            } else {
-                "stocks"
-            }
-        )
+    let ranking_count = if show_results && total_rows > 0 {
+        if total_rows == universe_count {
+            format!(
+                "{} {} analyzed",
+                total_rows,
+                if total_rows == 1 { "stock" } else { "stocks" }
+            )
+        } else {
+            format!(
+                "{} result row{} · {} selected",
+                total_rows,
+                if total_rows == 1 { "" } else { "s" },
+                universe_count
+            )
+        }
     } else {
         String::new()
     };
@@ -3232,10 +3647,14 @@ pub fn project(state: &LabState) -> LabView {
         .clone()
         .filter(|detail| !detail.symbol.is_empty());
 
-    let shown_equity: Vec<(f32, f32)> = if show_results {
-        results.equity.clone()
+    // Chart series per selected mode (0 Equity ₹ · 1 Cumulative P&L ₹ ·
+    // 2 Return %): transformed from the RAW account-equity series so the
+    // title, selector and axis always describe the same series. Legacy
+    // results without a raw series keep their normalized points.
+    let (shown_equity, shown_equity_range) = if show_results {
+        equity_mode_series(results, state.equity_select, state.run_capital)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let shown_drawdown: Vec<(f32, f32)> = if show_results {
         results.drawdown.clone()
@@ -3348,7 +3767,8 @@ pub fn project(state: &LabState) -> LabView {
     });
 
     // Symbol selector projection (legacy popup vocabulary verbatim).
-    let sym_total = state.universe_symbols.len();
+    let sym_scope = state.sym_scope();
+    let sym_total = sym_scope.len();
     let sym_applied = state.universe_selected.len();
     let sym_button_line = if sym_applied == 0 {
         "NO UNIVERSE".to_string()
@@ -3374,17 +3794,96 @@ pub fn project(state: &LabState) -> LabView {
         if sym_visible.len() != sym_total {
             line += &format!("  ·  {} shown", sym_visible.len());
         }
+        let unresolved = state.sym_unresolved_count();
+        if unresolved > 0 {
+            line += &format!("  ·  {unresolved} unresolved");
+        }
         line
     };
-    let sym_visible_on: Vec<bool> = sym_visible
+    // Draft membership via one normalized set (was O(visible × draft)
+    // with a fresh normalization allocation per comparison).
+    let draft_set: std::collections::HashSet<String> = state
+        .sym_draft
+        .iter()
+        .map(|d| normalize_symbol_token(d))
+        .collect();
+    let (sym_source_mode, sym_source_strategy, sym_source_configured_count): (i32, String, i32) =
+        if let Some(name) = &state.sym_source_name {
+            (1, name.clone(), sym_scope.len() as i32)
+        } else if !state.universe_symbols.is_empty()
+            && state.sym_draft.len() == state.universe_symbols.len()
+            && state
+                .universe_symbols
+                .iter()
+                .all(|u| draft_set.contains(&normalize_symbol_token(u)))
+        {
+            (0, String::new(), 0)
+        } else {
+            (2, String::new(), 0)
+        };
+    // Strategy dropdown: ALL registered strategies (independent of the
+    // sidebar filter/search), each with its real deduplicated stock count.
+    let sym_strategy_options: Vec<LibRow> = {
+        let needle = state.sym_strategy_search.trim().to_lowercase();
+        let mut rows: Vec<(usize, &LabStrategy)> = state.strategies.iter().enumerate().collect();
+        rows.sort_by_cached_key(|(_, s)| s.name.to_lowercase());
+        rows.into_iter()
+            .filter(|(_, s)| {
+                needle.is_empty()
+                    || s.name.to_lowercase().contains(&needle)
+                    || s.description.to_lowercase().contains(&needle)
+            })
+            .map(|(idx, s)| {
+                let mut seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let count = s
+                    .stocks
+                    .iter()
+                    .filter(|sym| {
+                        let t = sym.trim();
+                        !t.is_empty() && seen.insert(normalize_symbol_token(t))
+                    })
+                    .count() as i32;
+                LibRow {
+                    real_index: idx as i32,
+                    name: s.name.clone(),
+                    description: s.description.clone(),
+                    state_label: String::new(),
+                    state_tone: Tone::Muted.kind(),
+                    favorite: s.favorite,
+                    selected: state.selected == Some(idx),
+                    stock_count: count,
+                    stock_source: s.stock_source.clone(),
+                }
+            })
+            .collect()
+    };
+    let sym_apply_label = {
+        let n = state.sym_draft.len();
+        if n == 0 {
+            "Apply".to_string()
+        } else if n == 1 {
+            "Apply 1 Stock".to_string()
+        } else {
+            format!("Apply {n} Stocks")
+        }
+    };
+    // Exchange per visible row (prefix before ':'), for the selector's
+    // aligned columns. Bare tickers report the canonical NSE default the
+    // store resolver applies.
+    let sym_visible_exchange: Vec<String> = sym_visible
         .iter()
         .map(|s| {
-            let ns = normalize_symbol_token(s);
-            state
-                .sym_draft
-                .iter()
-                .any(|d| normalize_symbol_token(d) == ns)
+            s.split(':')
+                .next()
+                .filter(|p| !p.is_empty() && s.contains(':'))
+                .unwrap_or("NSE")
+                .to_string()
         })
+        .collect();
+    let sym_visible_on: Vec<bool> = sym_visible
+        .iter()
+        .map(|s| draft_set.contains(&normalize_symbol_token(s)))
         .collect();
 
     // Reference-layout derivations — presentation mapping of engine facts
@@ -3395,6 +3894,77 @@ pub fn project(state: &LabState) -> LabView {
             .map(|k| (k.value.clone(), k.tone))
     };
     let (result_pnl, result_pnl_tone) = find_kpi("NET P&L").unwrap_or_default();
+    // Canonical money for the displayed run: the capital frozen when the
+    // run landed plus the engine's signed net (charges already applied
+    // exactly once engine-side). Never the mutable draft capital, never a
+    // re-parse of a formatted label. Missing inputs stay missing.
+    let run_capital_label = match state.run_capital {
+        Some(v) if v.is_finite() => format!("₹{}", inr_body(v.abs())),
+        _ => String::new(),
+    };
+    let ending_capital = if show_results {
+        match (state.run_capital, results.net_pnl) {
+            (Some(capital), Some(net)) if capital.is_finite() && net.is_finite() => {
+                inr_signed(Some(capital + net))
+            }
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let (max_drawdown, max_drawdown_tone) = if show_results {
+        match results.max_drawdown_pct {
+            Some(v) if v.is_finite() => (
+                fmt_max_dd(v),
+                if v.abs() >= 0.005 { 3 } else { 0 },
+            ),
+            _ => (String::new(), 0),
+        }
+    } else {
+        (String::new(), 0)
+    };
+    // Chart-axis tick labels from the TRANSFORMED series range for the
+    // selected mode (₹ for Equity/Cumulative, % for Return). Missing
+    // series/ranges stay empty — never invented.
+    let (equity_y_max_label, equity_y_min_label) = if show_results {
+        match shown_equity_range {
+            Some((lo, hi)) if lo.is_finite() && hi.is_finite() => {
+                if state.equity_select == 2 {
+                    (fmt_signed_pct(hi), fmt_signed_pct(lo))
+                } else {
+                    (inr_signed(Some(hi)), inr_signed(Some(lo)))
+                }
+            }
+            _ => (String::new(), String::new()),
+        }
+    } else {
+        (String::new(), String::new())
+    };
+    let (drawdown_y_max_label, drawdown_y_min_label) = if show_results {
+        match results.drawdown_y {
+            Some((lo, hi)) if lo.is_finite() && hi.is_finite() => {
+                (fmt_dd_signed(hi), fmt_dd_signed(lo))
+            }
+            _ => (String::new(), String::new()),
+        }
+    } else {
+        (String::new(), String::new())
+    };
+    // Single editor-status presenter (see LabView): operation outcomes are
+    // scoped to the buffer revision they were issued for.
+    let code_dirty = state.code != state.synced_code;
+    let (editor_status, editor_status_label) =
+        if state.compile_pending && state.compile_pending_rev == state.code_rev {
+            (2, "Compiling…".to_string())
+        } else if !state.compile_error.is_empty()
+            && state.compile_error_rev == state.code_rev
+        {
+            (3, state.compile_error.clone())
+        } else if code_dirty {
+            (1, "Unsaved changes".to_string())
+        } else {
+            (0, "Saved".to_string())
+        };
     let result_return = find_kpi("RETURN").map_or(String::new(), |k| k.0);
     let studio_ref_pf = find_kpi("PF").map_or(String::new(), |k| k.0);
     let result_exec_line = if has_strategy {
@@ -3476,6 +4046,11 @@ pub fn project(state: &LabState) -> LabView {
             "Use a valid calendar date (YYYY-MM-DD).".to_string(),
         ),
         _ => (String::new(), String::new()),
+    };
+    let dates_error = if state.dates_manual_error.is_empty() {
+        dates_error
+    } else {
+        state.dates_manual_error.clone()
     };
     let dates_human = dates_human.to_string();
 
@@ -3615,54 +4190,56 @@ pub fn project(state: &LabState) -> LabView {
         });
     }
 
-    // Completeness strip: hidden unless the kernel actually measured. The
-    // percentage is an integer (Slint 1.17 cannot format a float), so the
-    // mock's "94.2%" becomes an honest "94%".
-    //
-    // The bar count belongs to the ANCHOR symbol the backend counted, NOT to
-    // the whole selection — saying "22,196 BARS IN 527 STOCKS" would be a
-    // number this code never measured. The note names the anchor, and the
-    // caption states whether the probe was the full selection or a sample.
+    // Completeness strip: hidden unless the kernel actually measured.
+    // The bar shows VERIFICATION progress (checked / total) — never the
+    // anchor symbol's bar density dressed up as universe completeness.
+    // The note always reconciles to the selection: checked with data,
+    // confirmed missing, errors, and still-unchecked pending counts.
+    // The anchor bar count rides along LABELLED with its symbol.
     let coverage = match state.coverage {
         Some(facts) if facts.measured => {
-            let note = match state.coverage_anchor.trim() {
-                "" if facts.sampled => format!(
-                    "{} BARS  ·  {} OF {} PROBED",
-                    grouped_whole(facts.present as f64),
-                    facts.symbols_probed,
-                    facts.symbols_covered_of()
-                ),
-                "" => format!("{} BARS", grouped_whole(facts.present as f64)),
-                anchor => format!(
-                    "{} BARS IN {anchor}{}",
-                    grouped_whole(facts.present as f64),
-                    if facts.sampled {
-                        format!(
-                            "  ·  {} OF {} PROBED",
-                            facts.symbols_probed,
-                            facts.symbols_covered_of()
-                        )
-                    } else {
-                        String::new()
-                    }
-                ),
-            };
+            let mut parts: Vec<String> = vec![format!(
+                "{} / {} checked · {} with data",
+                facts.symbols_probed, facts.symbols_total, facts.with_data
+            )];
+            if facts.missing_confirmed > 0 {
+                parts.push(format!("{} confirmed missing", facts.missing_confirmed));
+            }
+            if facts.unchecked > 0 {
+                parts.push(format!("{} pending", facts.unchecked));
+            }
+            if facts.unresolved > 0 {
+                parts.push(format!("{} unresolved", facts.unresolved));
+            }
+            if facts.read_errors > 0 {
+                parts.push(format!("{} read errors", facts.read_errors));
+            }
+            let anchor = state.coverage_anchor.trim();
+            if !anchor.is_empty() {
+                parts.push(format!(
+                    "{} BARS IN {anchor}",
+                    grouped_whole(facts.present as f64)
+                ));
+            }
+            let note = parts.join(" · ");
             let issue = state.coverage_issue.clone();
             CoverageView {
-                pct: i32::from(facts.pct),
+                pct: i32::from(facts.checked_pct()),
                 note: if issue.is_empty() {
                     note
                 } else {
                     format!("{note}  ·  {issue}")
                 },
-                kind: if !issue.is_empty() {
+                kind: if !issue.is_empty() && facts.with_data == 0 {
                     2
-                } else if facts.pct >= 99 {
+                } else if facts.unchecked == 0
+                    && facts.missing_confirmed == 0
+                    && facts.read_errors == 0
+                    && facts.unresolved == 0
+                {
                     0
-                } else if facts.pct >= 90 {
-                    1
                 } else {
-                    2
+                    1
                 },
                 on: true,
             }
@@ -3800,7 +4377,19 @@ pub fn project(state: &LabState) -> LabView {
         empty_reason,
         summary_line,
         equity_caption: if show_results {
-            state.equity_summary.clone()
+            // A legacy/restored run whose snapshot never carried its
+            // starting capital explains itself here instead of leaving
+            // bare "--" stats with no reason on screen.
+            let note = "starting capital not recorded for this run";
+            if state.run_capital.is_none() && results.net_pnl.is_some() {
+                if state.equity_summary.trim().is_empty() {
+                    note.to_string()
+                } else {
+                    format!("{} · {note}", state.equity_summary)
+                }
+            } else {
+                state.equity_summary.clone()
+            }
         } else {
             String::new()
         },
@@ -3923,6 +4512,13 @@ pub fn project(state: &LabState) -> LabView {
         },
         sym_visible,
         sym_visible_on,
+        sym_visible_exchange,
+        sym_apply_label,
+        sym_source_mode,
+        sym_source_strategy: sym_source_strategy.clone(),
+        sym_source_configured_count,
+        sym_strategy_options,
+        sym_strategy_search: state.sym_strategy_search.clone(),
         run_id: String::new(),
         run_ts: if show_single {
             strategy.map_or(String::new(), |s| s.last_backtest.clone())
@@ -3933,6 +4529,17 @@ pub fn project(state: &LabState) -> LabView {
         result_pnl,
         result_return,
         result_pnl_tone,
+        ending_capital,
+        run_capital_label,
+        max_drawdown,
+        max_drawdown_tone,
+        equity_y_max_label,
+        equity_y_min_label,
+        drawdown_y_max_label,
+        drawdown_y_min_label,
+        code_dirty,
+        editor_status,
+        editor_status_label,
         result_exec_line,
         stale_exec_line,
         stale_cur_line,
@@ -3954,7 +4561,11 @@ pub fn project(state: &LabState) -> LabView {
         today_days: today as i32,
         dates_start_days: start_days.map_or(-1, |v| v as i32),
         dates_end_days: end_days.map_or(-1, |v| v as i32),
-        date_presets: date_presets_for(today),
+        date_presets: picker_presets(
+            today,
+            state.data_bounds_start_days as i64,
+            state.data_bounds_end_days as i64,
+        ),
         tf_short,
         tf_short_idx,
         range_presets,
@@ -4003,6 +4614,8 @@ mod tests {
                 modified: String::new(),
                 favorite: false,
                 last_backtest: String::new(),
+                stocks: Vec::new(),
+                stock_source: "none".into(),
             });
         }
         st.selected = Some(0);
@@ -4461,6 +5074,8 @@ mod tests {
             modified: "11 Sep 26".into(),
             favorite: true,
             last_backtest: "—".into(),
+            stocks: Vec::new(),
+            stock_source: "none".into(),
         }
     }
 
@@ -4472,6 +5087,8 @@ mod tests {
                 tone: Tone::Positive,
                 emphasized: true,
             }],
+            net_pnl: Some(185236.0),
+            max_drawdown_pct: Some(8.30),
             ranking: vec![RankRow {
                 rank: "1".into(),
                 symbol: "RELIANCE".into(),
@@ -4506,6 +5123,9 @@ mod tests {
             }],
             equity: vec![(0.0, 0.5), (1.0, 0.9)],
             drawdown: vec![],
+            equity_y: Some((10_000.0, 12_34_567.0)),
+            drawdown_y: Some((-8.30, 0.0)),
+            equity_raw: Vec::new(),
             risk_notes: vec!["Max DD -8.3% over 1000 rolling days".into()],
         }
     }
@@ -4770,6 +5390,418 @@ mod tests {
         );
     }
 
+    fn money_state(capital: &str, net: Option<f64>, dd: Option<f64>) -> LabState {
+        let mut st = state_with_obr();
+        st.selected = Some(0);
+        st.cfg_capital = capital.into();
+        let mut r = results();
+        r.net_pnl = net;
+        r.max_drawdown_pct = dd;
+        st.apply_result(r);
+        st
+    }
+
+    #[test]
+    fn ending_capital_is_run_capital_plus_signed_net() {
+        // Independently computed expectations (capital + net, charges
+        // already inside the engine's net figure — applied exactly once).
+        let cases: [(f64, &str); 4] = [
+            (-925.76, "₹9,074.24"),
+            (925.76, "₹10,925.76"),
+            (0.0, "₹10,000.00"),
+            (-10_000.0, "₹0.00"),
+        ];
+        for (net, expected) in cases {
+            let st = money_state("10000", Some(net), Some(76.10));
+            let view = project(&st);
+            assert_eq!(view.run_capital_label, "₹10,000.00", "net={net}");
+            assert_eq!(view.ending_capital, expected, "net={net}");
+            assert_eq!(view.max_drawdown, "-76.10%", "net={net}");
+            assert_eq!(view.max_drawdown_tone, 3, "net={net}");
+        }
+    }
+
+    #[test]
+    fn ending_capital_uses_no_fees_twice_and_survives_draft_edits() {
+        // Fees fixture through the real snapshot parser: the engine's
+        // net_profit is already net of charges, so ending capital is
+        // capital + net_profit exactly once — never minus fees again.
+        let mut st = state_with_obr();
+        st.selected = Some(0);
+        st.cfg_capital = "10000".into();
+        let block = serde_json::json!({
+            "metrics": {
+                "net_profit": -925.76, "fees": 74.24, "total_trades": 12,
+                "win_rate": 41.7, "profit_factor": 0.82,
+                "expectancy": -77.15, "max_drawdown_pct": 76.10
+            },
+            "ranking": [], "trades": []
+        });
+        st.apply_result(block_to_results(&block));
+        assert_eq!(project(&st).ending_capital, "₹9,074.24");
+        // Draft capital move AFTER the run must not rewrite the old result.
+        st.interaction_capital("25000");
+        let view = project(&st);
+        assert_eq!(view.ending_capital, "₹9,074.24");
+        assert_eq!(view.run_capital_label, "₹10,000.00");
+    }
+
+    #[test]
+    fn snapshot_params_string_values_and_zero_survive() {
+        // Production producer ships string values (describe_strategy:
+        // str(spec.default)); a numeric-only parse blanked every field.
+        let mut st = state_with_obr();
+        st.selected = Some(0);
+        let snap = serde_json::json!({
+            "params": [
+                {"key": "commission_pct", "label": "Commission %", "value": "0.10",
+                 "minimum": "0", "maximum": "2.5", "decimals": 2},
+                {"key": "line_ext_bars", "label": "Line Extension (Bars)", "value": "3",
+                 "minimum": 0, "maximum": 20, "decimals": 0},
+                {"key": "threshold", "label": "C1 threshold", "value": 0.35,
+                 "minimum": 0.0, "maximum": 5.0, "decimals": 2},
+                {"key": "zero_param", "label": "Zero sample", "value": "0",
+                 "minimum": "0", "maximum": "1", "decimals": 0},
+            ]
+        });
+        apply_snapshot_json(&mut st, &snap);
+        let params = project(&st).params;
+        assert_eq!(params.len(), 4);
+        assert_eq!(params[0].value, "0.10");
+        assert_eq!(params[0].minimum, "0");
+        assert_eq!(params[0].maximum, "2.5");
+        assert_eq!(params[1].value, "3");
+        assert_eq!(params[2].value, "0.35");
+        assert_eq!(params[3].value, "0", "zero is a value, never missing");
+    }
+
+    #[test]
+    fn snapshot_restored_run_freezes_capital_and_signs_rank_pnl() {
+        // Production-format restored run (the screenshot case): snapshot
+        // results landing without apply_result must still freeze the
+        // run's own capital; ranking P&L carries explicit signs.
+        let mut st = state_with_obr();
+        st.selected = Some(0);
+        st.cfg_capital = "25000".into(); // draft moved AFTER the run
+        let curve: Vec<serde_json::Value> = (0..=383)
+            .map(|i| {
+                let equity = 10_000.0 - 1382.34 * (i as f64 / 383.0);
+                serde_json::json!({"equity": equity, "drawdown_pct": -26.76 * (i as f64 / 383.0)})
+            })
+            .collect();
+        let snap = serde_json::json!({
+            "run": "complete",
+            "cfg_edit": {"capital": 10000.0, "timeframe": "30m", "timeframes": ["30m"],
+                         "dates_start": "2025-06-23", "dates_end": "2026-12-23",
+                         "universe_csv": "ABLBL,ACMESOLAR,ACE,ACUTAAS"},
+            "config": {"capital": "₹10,000", "timeframe": "30m", "dates": "2025-06-23 → 2026-12-23",
+                       "universe": "ABLBL, ACMESOLAR, ACE, ACUTAAS"},
+            "results": {
+                "metrics": {"net_profit": -1382.34, "total_trades": 383,
+                            "max_drawdown_pct": 26.76, "win_rate": 47.5,
+                            "profit_factor": 0.91, "expectancy": -3.61, "avg_trade": -3.61},
+                "ranking": [
+                    {"rank": 1, "symbol": "ABLBL", "net_profit": 932.45, "return_pct": 9.32,
+                     "total_trades": 91, "win_rate": 50.0, "profit_factor": 1.2,
+                     "max_drawdown_pct": 10.0, "sharpe_ratio": 0.8, "status": "ranked"},
+                    {"rank": 2, "symbol": "ACMESOLAR", "net_profit": -160.28, "return_pct": -1.60,
+                     "total_trades": 106, "win_rate": 45.0, "profit_factor": 0.9,
+                     "max_drawdown_pct": 12.0, "sharpe_ratio": -0.2, "status": "ranked"},
+                    {"rank": 3, "symbol": "ACE", "net_profit": -391.15, "return_pct": -3.91,
+                     "total_trades": 97, "win_rate": 44.0, "profit_factor": 0.85,
+                     "max_drawdown_pct": 18.0, "sharpe_ratio": -0.4, "status": "ranked"},
+                    {"rank": 4, "symbol": "ACUTAAS", "net_profit": -1763.36, "return_pct": -17.63,
+                     "total_trades": 89, "win_rate": 40.0, "profit_factor": 0.6,
+                     "max_drawdown_pct": 26.76, "sharpe_ratio": -0.9, "status": "ranked"},
+                ],
+                "trades": [],
+                "equity_curve": curve,
+                "risk_notes": [],
+            }
+        });
+        apply_snapshot_json(&mut st, &snap);
+        let view = project(&st);
+        assert_eq!(view.run_capital_label, "₹10,000.00");
+        assert_eq!(view.ending_capital, "₹8,617.66");
+        assert_eq!(view.max_drawdown, "-26.76%");
+        let by_symbol: std::collections::HashMap<&str, &str> = view
+            .ranking
+            .iter()
+            .map(|r| (r.symbol.as_str(), r.pnl.as_str()))
+            .collect();
+        assert_eq!(by_symbol["ABLBL"], "+₹932.45");
+        assert_eq!(by_symbol["ACMESOLAR"], "-₹160.28");
+        assert_eq!(by_symbol["ACE"], "-₹391.15");
+        assert_eq!(by_symbol["ACUTAAS"], "-₹1,763.36");
+        // Chart series spans the plot: first point top, last at bottom.
+        assert_eq!(view.equity.len(), 384);
+        assert!((view.equity[0].1 - 1.0).abs() < 0.001, "first equity y={}", view.equity[0].1);
+        assert!(view.equity[383].1.abs() < 0.001, "last equity y={}", view.equity[383].1);
+        assert_eq!(view.equity_y_max_label, "₹10,000.00");
+        assert_eq!(view.equity_y_min_label, "₹8,617.66");
+    }
+
+    #[test]
+    fn picker_presets_disable_spans_before_coverage() {
+        let first = parse_iso_days("2025-06-23").unwrap();
+        let last = parse_iso_days("2026-12-23").unwrap();
+        let presets = picker_presets(last, first, last);
+        assert_eq!(presets.len(), 8);
+        let enabled: Vec<(&str, bool)> = presets.iter().map(|p| (p.label.as_str(), p.enabled)).collect();
+        assert!(enabled.contains(&("1M", true)));
+        assert!(enabled.contains(&("1Y", true)));
+        assert!(enabled.contains(&("3Y", false)), "3Y starts before coverage");
+        assert!(enabled.contains(&("5Y", false)));
+        assert!(enabled.contains(&("10Y", false)));
+        assert!(enabled.contains(&("MAX", true)));
+        assert_eq!(presets[7].start_days as i64, first);
+        assert_eq!(presets[7].end_days as i64, last);
+    }
+
+    #[test]
+    fn manual_dates_validate_real_calendar_dates() {
+        let mut st = state_with_obr();
+        st.selected = Some(0);
+        st.cfg_dates_start = "2026-01-05".into();
+        st.cfg_dates_end = "2026-01-09".into();
+        // Valid cross-year range commits through the ISO path.
+        st.interaction_dates_manual("23/06/2025", "23/12/2026");
+        assert_eq!(st.cfg_dates_start, "2025-06-23");
+        assert_eq!(st.cfg_dates_end, "2026-12-23");
+        assert!(project(&st).dates_error.is_empty());
+        // Impossible date rejected; committed range untouched.
+        st.interaction_dates_manual("31/02/2026", "23/12/2026");
+        assert_eq!(st.cfg_dates_start, "2025-06-23");
+        assert!(project(&st).dates_error.contains("DD/MM/YYYY"), "{}", project(&st).dates_error);
+        // Leap day: valid in 2024, invalid in 2026.
+        st.interaction_dates_manual("29/02/2024", "01/03/2024");
+        assert_eq!(st.cfg_dates_start, "2024-02-29");
+        st.interaction_dates_manual("29/02/2026", "01/03/2026");
+        assert_eq!(st.cfg_dates_start, "2024-02-29");
+        // Reversed range rejected with its own message.
+        st.interaction_dates_manual("23/12/2026", "23/06/2025");
+        assert_eq!(st.cfg_dates_start, "2024-02-29");
+        assert!(project(&st).dates_error.contains("before start"), "{}", project(&st).dates_error);
+    }
+
+    #[test]
+    fn equity_modes_transform_the_same_raw_series() {
+        let mut st = state_with_obr();
+        st.selected = Some(0);
+        let curve: Vec<serde_json::Value> = (0..=10)
+            .map(|i| {
+                serde_json::json!({
+                    "equity": 10_000.0 - 1382.34 * (i as f64 / 10.0),
+                    "drawdown_pct": 0.0,
+                })
+            })
+            .collect();
+        let snap = serde_json::json!({
+            "run": "complete",
+            "cfg_edit": {"capital": 10000.0, "timeframe": "30m", "timeframes": ["30m"],
+                         "dates_start": "2025-06-23", "dates_end": "2026-12-23",
+                         "universe_csv": "AAA"},
+            "results": {
+                "metrics": {"net_profit": -1382.34, "total_trades": 10, "max_drawdown_pct": 13.82},
+                "ranking": [], "trades": [], "equity_curve": curve, "risk_notes": [],
+            }
+        });
+        apply_snapshot_json(&mut st, &snap);
+        // Equity mode: account values.
+        let v = project(&st);
+        assert_eq!(v.equity_y_max_label, "₹10,000.00");
+        assert_eq!(v.equity_y_min_label, "₹8,617.66");
+        assert!((v.equity[0].1 - 1.0).abs() < 0.001);
+        assert!(v.equity[10].1.abs() < 0.001);
+        // Cumulative mode: signed P&L from the same raw series.
+        st.interaction_equity_view(1);
+        let v = project(&st);
+        assert_eq!(v.equity_y_max_label, "₹0.00");
+        assert_eq!(v.equity_y_min_label, "-₹1,382.34");
+        assert!((v.equity[0].1 - 1.0).abs() < 0.001);
+        assert!(v.equity[10].1.abs() < 0.001);
+        // Return % mode: percent units.
+        st.interaction_equity_view(2);
+        let v = project(&st);
+        assert_eq!(v.equity_y_max_label, "0.00%");
+        assert_eq!(v.equity_y_min_label, "-13.82%");
+    }
+
+    #[test]
+    fn strategy_stock_import_replaces_draft_exactly_and_independently() {
+        let mut st = state_with_obr();
+        st.selected = Some(0);
+        st.universe_symbols = vec![
+            "RELIANCE".into(),
+            "TCS".into(),
+            "INFY".into(),
+            "SBIN".into(),
+        ];
+        st.strategies.push(LabStrategy {
+            name: "SRC21".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            version: String::new(),
+            modified: String::new(),
+            favorite: false,
+            last_backtest: String::new(),
+            stocks: vec!["TCS".into(), "SBIN".into(), "TCS".into()],
+            stock_source: "registered".into(),
+        });
+        st.strategies.push(LabStrategy {
+            name: "ZERO".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            version: String::new(),
+            modified: String::new(),
+            favorite: false,
+            last_backtest: String::new(),
+            stocks: Vec::new(),
+            stock_source: "none".into(),
+        });
+        // Start from "everything selected".
+        st.sym_draft = st.universe_symbols.clone();
+        assert_eq!(project(&st).sym_source_mode, 0, "draft == universe is All mode");
+
+        // One-click import: draft becomes EXACTLY the strategy's stocks
+        // (deduplicated), backtested strategy untouched.
+        st.interaction_symsource_strategy("SRC21");
+        assert_eq!(st.sym_draft, vec!["TCS".to_string(), "SBIN".to_string()]);
+        assert_eq!(st.selected, Some(0), "backtest strategy never changes");
+        let v = project(&st);
+        assert_eq!(v.sym_source_mode, 1);
+        assert_eq!(v.sym_source_strategy, "SRC21");
+        assert_eq!(v.sym_apply_label, "Apply 2 Stocks");
+
+        // Manual toggle stays scoped to the imported list: rows remain
+        // searchable/togglable, never silently collapsing to the old universe.
+        st.interaction_symtoggle("TCS");
+        assert_eq!(st.sym_draft, vec!["SBIN".to_string()]);
+        let v = project(&st);
+        assert_eq!(v.sym_source_mode, 1);
+        assert_eq!(v.sym_visible, vec!["TCS".to_string(), "SBIN".to_string()]);
+        assert_eq!(v.sym_visible_on, vec![false, true]);
+        st.interaction_symsearch("tc");
+        assert_eq!(st.sym_visible(), vec!["TCS".to_string()]);
+        st.interaction_symall();
+        assert_eq!(st.sym_draft, vec!["SBIN".to_string(), "TCS".to_string()]);
+        st.interaction_symsearch("");
+
+        // Imported symbols outside the shared universe stay in the EXACT
+        // submitted list (backend resolves/refuses explicitly, no silent drop).
+        st.universe_symbols = vec!["RELIANCE".into()];
+        st.interaction_symsource_strategy("SRC21");
+        st.interaction_symapply();
+        assert!(!st.sym_open);
+        assert!(st.universe_apply_pending);
+        assert!(st.pending_actions.last().unwrap().contains(r#""symbols":["TCS","SBIN"]"#));
+        st.pending_actions.clear();
+        st.universe_apply_pending = false;
+
+        // Zero-stock strategy: empty draft, explicit mode (never all), and
+        // the configured count says 0 (drives the explicit empty message).
+        st.interaction_symsource_strategy("ZERO");
+        assert!(st.sym_draft.is_empty());
+        let v = project(&st);
+        assert_eq!(v.sym_source_mode, 1);
+        assert_eq!(v.sym_source_strategy, "ZERO");
+        assert_eq!(v.sym_source_configured_count, 0);
+        assert_eq!(v.sym_apply_label, "Apply");
+        assert!(v.sym_visible.is_empty());
+        // No row invents membership on an empty strategy.
+        st.interaction_symtoggle("RELIANCE");
+        assert!(st.sym_draft.is_empty());
+
+        // Clearing source scope returns the table to the shared universe.
+        st.interaction_symsource_strategy("");
+        let v = project(&st);
+        assert_eq!(v.sym_visible, vec!["RELIANCE".to_string()]);
+        assert_ne!(v.sym_source_mode, 1);
+
+        // Unknown strategy: draft untouched.
+        st.sym_draft = vec!["RELIANCE".into()];
+        st.interaction_symsource_strategy("NOPE");
+        assert_eq!(st.sym_draft, vec!["RELIANCE".to_string()]);
+
+        // Strategy dropdown lists ALL registered strategies even when the
+        // sidebar search/filter hides them, with real deduplicated counts.
+        st.set_search("zzzz-no-sidebar-match");
+        assert!(st.visible_strategies().is_empty());
+        st.interaction_sym_strategy_search("src");
+        let v = project(&st);
+        assert_eq!(v.sym_strategy_options.len(), 1);
+        assert_eq!(v.sym_strategy_options[0].name, "SRC21");
+        assert_eq!(v.sym_strategy_options[0].stock_count, 2);
+        st.interaction_sym_strategy_search("");
+        assert_eq!(project(&st).sym_strategy_options.len(), 4);
+    }
+
+    #[test]
+    fn ending_and_drawdown_missing_states_are_honest() {
+        // No numeric net / drawdown reported → empty (UI missing state),
+        // never a fabricated zero. True zero drawdown is "0.00%".
+        let st = money_state("10000", None, None);
+        let view = project(&st);
+        assert_eq!(view.ending_capital, "");
+        assert_eq!(view.max_drawdown, "");
+        let st = money_state("10000", Some(0.0), Some(0.0));
+        let view = project(&st);
+        assert_eq!(view.ending_capital, "₹10,000.00");
+        assert_eq!(view.max_drawdown, "0.00%");
+        assert_eq!(view.max_drawdown_tone, 0);
+    }
+
+    #[test]
+    fn editor_presenter_is_exclusive_and_compile_never_saves() {
+        let mut st = state_with_obr();
+        let view = project(&st);
+        assert_eq!((view.editor_status, view.code_dirty), (0, false));
+        assert_eq!(view.editor_status_label, "Saved");
+
+        // Universe-only dirtiness must not dirty the editor presenter.
+        st.selected = Some(0);
+        st.universe_selected = vec!["RELIANCE".into()];
+        st.saved_universe_symbols = vec!["RELIANCE".into(), "TCS".into()];
+        let view = project(&st);
+        assert!(view.dirty, "combined dirty still tracks the universe");
+        assert!(!view.code_dirty, "editor presenter ignores universe dirtiness");
+        assert_eq!(view.editor_status, 0);
+
+        // Code edit → DIRTY. Compile → OPERATION. Successful compile →
+        // back to DIRTY (compile never marks the buffer saved).
+        st.interaction_codeedit("strategy code v2");
+        assert_eq!(project(&st).editor_status, 1);
+        st.interaction_compile();
+        let view = project(&st);
+        assert_eq!((view.editor_status, view.editor_status_label.as_str()), (2, "Compiling…"));
+        st.resolve_compile(None);
+        let view = project(&st);
+        assert_eq!(view.editor_status, 1);
+        assert!(view.code_dirty);
+
+        // Edit during compile: the stale success must be dropped.
+        st.interaction_compile();
+        let pending_rev = st.compile_pending_rev;
+        st.interaction_codeedit("strategy code v3");
+        st.apply_compile_result(pending_rev, None);
+        assert_eq!(project(&st).editor_status, 1);
+
+        // Error at the current revision → OPERATION error; next edit clears it.
+        st.interaction_compile();
+        st.resolve_compile(Some("syntax error at line 3".into()));
+        let view = project(&st);
+        assert_eq!(view.editor_status, 3);
+        assert_eq!(view.editor_status_label, "syntax error at line 3");
+        assert!(view.code_dirty, "dirty data preserved independently of status");
+        st.interaction_codeedit("strategy code v4");
+        assert_eq!(project(&st).editor_status, 1);
+
+        // Reset restores the synced buffer → CLEAN.
+        st.interaction_reset();
+        let view = project(&st);
+        assert_eq!((view.editor_status, view.code_dirty), (0, false));
+    }
+
     #[test]
     fn lens_and_equity_view_are_view_local_and_bounded() {
         let mut st = state_with_obr();
@@ -4834,7 +5866,7 @@ mod tests {
         assert_eq!(view.kpis[2].value, "52.1%");
         assert_eq!(view.kpis.len(), 8);
         // legacy _fill_row formats.
-        assert_eq!(view.ranking[0].pnl, "₹1,85,236.40");
+        assert_eq!(view.ranking[0].pnl, "+₹1,85,236.40");
         assert_eq!(view.ranking[0].ret, "+18.50%");
         // Criterion arrow follows the echoed box index (Return % → head 3).
         assert!(view.rank_heads[3].ends_with(" ▲"));
@@ -4846,8 +5878,9 @@ mod tests {
         assert_eq!(view.trades[0].bars, "5");
         assert_eq!(view.trades[0].reason, "TARGET");
         assert_eq!(view.trades[0].abs_index, 0);
-        // legacy scope vocabulary from the echoed universe.
-        assert_eq!(view.ranking_count, "2 stocks analyzed");
+        // Scope line counts ACTUAL result rows (this fixture has one row
+        // for two selected symbols) — never the configured count alone.
+        assert_eq!(view.ranking_count, "1 result row · 2 selected");
     }
 
     #[test]
@@ -5130,6 +6163,8 @@ mod tests {
             modified: "2026-09-28".into(),
             favorite: false,
             last_backtest: "—".into(),
+            stocks: Vec::new(),
+            stock_source: "none".into(),
         }
     }
 
@@ -5785,14 +6820,16 @@ mod tests {
         let v = project(&st);
         assert!(v.dates_error.contains("valid calendar date"));
         assert_eq!(v.dates_human, "5 Jan 2026");
-        // Presets: five quick ranges, all ending today, starts before ends.
-        assert_eq!(v.date_presets.len(), 5);
+        // Presets: eight quick ranges ending today (unknown bounds), all
+        // starts at or before ends; MAX stays disabled without bounds.
+        assert_eq!(v.date_presets.len(), 8);
         for p in &v.date_presets {
             assert_eq!(p.end_days, v.today_days);
             assert!(p.start_days <= p.end_days);
         }
-        assert_eq!(v.date_presets[0].label, "Last 1M");
-        assert_eq!(v.date_presets[4].label, "YTD");
+        assert_eq!(v.date_presets[0].label, "1M");
+        assert_eq!(v.date_presets[7].label, "MAX");
+        assert!(!v.date_presets[7].enabled, "MAX needs real bounds");
     }
 
     // ── §02 range presets: real bounds, honest labels, one commit path ──
@@ -5984,10 +7021,12 @@ mod tests {
 
     #[test]
     fn a_measured_probe_reaches_the_strip_with_an_integer_percent() {
+        // Production-shaped sampled probe: 527 selected, 24 probed, all
+        // probed hold data. The other 503 are PENDING — never "no data".
         let mut st = state_with_bounds(LONG_FIRST, LONG_LAST);
         st.apply_coverage(CoverageMeasurement {
             symbols_total: 527,
-            symbols_covering: 524,
+            symbols_covering: 24,
             bars_present: 94_000,
             gaps: 0,
             start_days: LONG_FIRST as i32,
@@ -5996,25 +7035,25 @@ mod tests {
             sampled: true,
             symbols_probed: 24,
             anchor: "AAA".into(),
+            resolution_errors: 0,
+            read_errors: 0,
         });
         let v = project(&st);
         assert!(v.coverage.on);
-        assert!(v.coverage.pct > 0 && v.coverage.pct <= 100);
-        // A bounded probe must SAY it is bounded, in the caption and the note.
+        // Strip bar = verification progress (24/527), not anchor density.
+        assert_eq!(v.coverage.pct, 4);
         assert_eq!(v.cov_caption, "SAMPLED");
-        assert!(v.coverage.note.contains("PROBED"), "{}", v.coverage.note);
-        // The bar count belongs to the ANCHOR, and the note must name it
-        // rather than implying a total for the whole selection.
+        assert!(v.coverage.note.contains("24 / 527 checked"), "{}", v.coverage.note);
+        assert!(v.coverage.note.contains("24 with data"), "{}", v.coverage.note);
+        assert!(v.coverage.note.contains("503 pending"), "{}", v.coverage.note);
         assert!(
             v.coverage.note.contains("IN AAA"),
-            "note must name the measured symbol: {}",
+            "anchor bars stay labelled with their symbol: {}",
             v.coverage.note
         );
-        // Three symbols have no data in the window — a real, counted warning.
+        // Unchecked symbols are NEVER reported as having no data.
         assert!(
-            v.cfg_checks
-                .iter()
-                .any(|c| c.kind == 1 && c.label == "3 symbols have no data in this window"),
+            !v.cfg_checks.iter().any(|c| c.label.contains("have no data")),
             "{:?}",
             v.cfg_checks
         );
@@ -6034,6 +7073,8 @@ mod tests {
             sampled: false,
             symbols_probed: 3,
             anchor: "AAA".into(),
+            resolution_errors: 0,
+            read_errors: 0,
         });
         let v = project(&st);
         assert!(!v.coverage.on, "an unmeasurable window must hide the strip");
@@ -6533,6 +7574,20 @@ fn inr_body(abs_value: f64) -> String {
     format!("{digits}.{frac:02}")
 }
 
+/// Explicit-sign Indian money for signed metrics (ranking P&L):
+/// `+₹932.45` / `-₹160.28` / `₹0.00` — color alone never carries the sign,
+/// and a value that rounds to zero never renders a negative zero.
+fn fmt_signed_inr(value: f64) -> String {
+    let body = inr_body(value.abs());
+    if body == "0.00" {
+        format!("₹{body}")
+    } else if value < 0.0 {
+        format!("-₹{body}")
+    } else {
+        format!("+₹{body}")
+    }
+}
+
 /// legacy `_signed_inr`: sign before ₹, Indian grouping, no plus for positives.
 fn inr_signed(value: Option<f64>) -> String {
     match value {
@@ -6571,9 +7626,9 @@ fn short_ts(value: &serde_json::Value, key: &str) -> String {
     raw.chars().take(16).collect()
 }
 
-fn normalized_series(points: &[(f64, f64)], take_abs: bool) -> Vec<(f32, f32)> {
+fn normalized_series(points: &[(f64, f64)], take_abs: bool) -> (Vec<(f32, f32)>, Option<(f64, f64)>) {
     if points.len() < 2 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let ys: Vec<f64> = points
         .iter()
@@ -6583,11 +7638,12 @@ fn normalized_series(points: &[(f64, f64)], take_abs: bool) -> Vec<(f32, f32)> {
     let max = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let span = (max - min).max(1e-9);
     let n = points.len() - 1;
-    points
+    let mapped = points
         .iter()
         .enumerate()
         .map(|(i, _)| (i as f32 / n as f32, ((ys[i] - min) / span) as f32))
-        .collect()
+        .collect();
+    (mapped, Some((min, max)))
 }
 
 /// Replace backend-owned fields of the canonical state from the bridge JSON
@@ -6632,6 +7688,16 @@ pub fn apply_coverage_json(state: &mut LabState, value: &serde_json::Value) {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32,
         anchor: opt_str(value, "anchor"),
+        resolution_errors: value
+            .get("resolution_errors")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len() as u32)
+            .unwrap_or(0),
+        read_errors: value
+            .get("read_errors")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len() as u32)
+            .unwrap_or(0),
     };
     // A resolution failure and a store read error are different from a real
     // zero-bar result. They travel as their own fields and are surfaced next
@@ -6683,6 +7749,19 @@ pub fn apply_snapshot_json(state: &mut LabState, value: &serde_json::Value) {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 last_backtest: opt_str(row, "last_backtest"),
+                stocks: row
+                    .get("stocks")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                stock_source: {
+                    let s = opt_str(row, "stock_source");
+                    if s.is_empty() { "none".to_string() } else { s }
+                },
             })
             .filter(|s| !s.name.is_empty())
             .collect();
@@ -6820,10 +7899,10 @@ fn parse_kpis(metrics: &serde_json::Value) -> Vec<Kpi> {
     push(
         "MAX DRAWDOWN",
         match opt_f64(metrics, "max_drawdown_pct") {
-            Some(v) => format!("-{v:.2}%"),
+            Some(v) => fmt_max_dd(v),
             None => "--".to_string(),
         },
-        if opt_f64(metrics, "max_drawdown_pct").unwrap_or(0.0) > 0.0 {
+        if opt_f64(metrics, "max_drawdown_pct").map(|v| v.abs()).unwrap_or(0.0) >= 0.005 {
             Tone::Negative
         } else {
             Tone::Muted
@@ -6856,7 +7935,7 @@ fn parse_rank_row(r: &serde_json::Value) -> RankRow {
         symbol: opt_str(r, "symbol"),
         pnl: match net {
             None => "—".to_string(),
-            Some(v) => format!("₹{}", inr_body(v.abs())),
+            Some(v) => fmt_signed_inr(v),
         },
         ret: match ret {
             None => "—".to_string(),
@@ -7028,12 +8107,25 @@ fn block_to_results(block: &serde_json::Value) -> LabResults {
                 .collect()
         })
         .unwrap_or_default();
+    // parse_curve yields (equity, drawdown) pairs; normalized_series reads
+    // the SECOND component as the plotted value, so the equity call must
+    // pass (index, equity) pairs — passing the raw pairs plotted the
+    // drawdown shape as "equity" (and labelled it in ₹).
+    let eq_points: Vec<(f64, f64)> = equity.iter().map(|(e, _)| (0.0, *e)).collect();
+    let (equity_pts, equity_y) = normalized_series(&eq_points, false);
+    let equity_raw: Vec<f64> = equity.iter().map(|(e, _)| *e).filter(|v| v.is_finite()).collect();
+    let (dd_pts, drawdown_y) = normalized_series(&dd_points, true);
     LabResults {
         kpis: parse_kpis(&metrics),
+        net_pnl: opt_f64(&metrics, "net_profit"),
+        max_drawdown_pct: opt_f64(&metrics, "max_drawdown_pct"),
         ranking,
         trades,
-        equity: normalized_series(&equity, false),
-        drawdown: normalized_series(&dd_points, true),
+        equity: equity_pts,
+        drawdown: dd_pts,
+        equity_y,
+        drawdown_y,
+        equity_raw,
         risk_notes,
     }
 }
@@ -7063,6 +8155,26 @@ fn joint_normalized(buy: &[(f64, f64)], sell: &[(f64, f64)]) -> (Vec<(f32, f32)>
             .collect()
     };
     (one(buy), one(sell))
+}
+
+/// The submitted run's starting capital as echoed by a workspace
+/// snapshot: `cfg_edit.capital` (numeric) first, then `config.capital`
+/// (formatted "₹10,000"). `None` when the snapshot carries neither —
+/// callers keep whatever capital they already froze.
+fn snapshot_run_capital(value: &serde_json::Value) -> Option<f64> {
+    if let Some(v) = value
+        .get("cfg_edit")
+        .and_then(|c| c.get("capital"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+    {
+        return Some(v);
+    }
+    value
+        .get("config")
+        .map(|c| capital_number(&opt_str(c, "capital")))
+        .and_then(|v| v)
+        .filter(|v| v.is_finite())
 }
 
 fn parse_capital(value: &serde_json::Value) -> String {
@@ -7099,10 +8211,11 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
                 .strategy_cache
                 .get(&selected_name)
                 .filter(|c| !c.fingerprint.is_empty() && c.fingerprint == current_key)
-                .and_then(|c| c.results.clone());
+                .map(|c| (c.results.clone(), c.run_capital));
             match restored {
-                Some(cached_results) => {
-                    state.results = Some(cached_results);
+                Some((cached_results, cached_capital)) => {
+                    state.results = cached_results;
+                    state.run_capital = cached_capital;
                     state.results_fingerprint = Some(current_key);
                     state.run = RunState::Complete;
                     state.outdated = false;
@@ -7115,9 +8228,19 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
                 }
             }
         } else if results.is_object() {
+            // Freeze THIS run's starting capital from the snapshot's own
+            // config echo (the submitted run's capital), never the draft:
+            // restored/completed runs landing through the snapshot path
+            // previously left run_capital unset, blanking Starting/Ending.
+            if let Some(capital) = snapshot_run_capital(value) {
+                state.run_capital = Some(capital);
+            }
             state.results = Some(block_to_results(results));
             state.results_fingerprint = Some(state.run_key());
-            if matches!(state.run, RunState::Running) {
+            // A results block present in a snapshot IS a completed run's
+            // data (fresh or restored): Ready/Running must not leave
+            // Complete-gated read-backs (ending capital, KPIs) hidden.
+            if matches!(state.run, RunState::Running | RunState::Ready) {
                 state.run = RunState::Complete;
             }
             // New data invalidates the index layer: rebuild it here (once per
@@ -7140,9 +8263,17 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
         state.code_owner = state.selected_strategy().map(|s| s.name.clone());
     }
     if let Some(params) = value.get("params").and_then(|v| v.as_array()) {
+        // The producer ships values as STRINGS (describe_strategy:
+        // `"value": str(spec.default)`, carried echoes `str(float(..))`),
+        // so a number-only formatter silently blanks every parameter.
+        // Strings pass through verbatim (trimmed); numbers keep the
+        // legacy formatting. Zero is a value, never "missing".
         let fmt_num = |v: Option<&serde_json::Value>| -> String {
             match v {
                 Some(v) if v.is_i64() || v.is_u64() => v.to_string(),
+                Some(v) if v.is_string() => {
+                    v.as_str().unwrap_or_default().trim().to_string()
+                }
                 Some(v) => v.as_f64().map_or_else(String::new, |n| format!("{n}")),
                 None => String::new(),
             }
@@ -7274,7 +8405,7 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
                         .collect()
                 })
                 .unwrap_or_default(),
-            equity: normalized_series(&pairs, false),
+            equity: normalized_series(&pairs, false).0,
         })
     });
     // Single-side results for the COMPARE matrix/board/curves.
@@ -7391,6 +8522,17 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
     state.run_label = opt_str(value, "run_label");
     state.equity_summary = opt_str(value, "equity_summary");
     state.drawdown_summary = opt_str(value, "drawdown_summary");
+    // Backend compile answer for the queued `compile:` action, when the
+    // bridge carries one: {"compile": {"ok": true}} or
+    // {"compile": {"error": "message"}}. Resolved against the pending
+    // revision only — a late answer for an edited buffer is dropped.
+    if let Some(outcome) = value.get("compile") {
+        if let Some(message) = outcome.get("error").and_then(|v| v.as_str()) {
+            state.resolve_compile(Some(message.to_string()));
+        } else if outcome.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            state.resolve_compile(None);
+        }
+    }
     if let Some(universe) = value.get("universe") {
         state.universe_symbols = universe
             .get("symbols")

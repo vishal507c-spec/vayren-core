@@ -9,9 +9,9 @@
 //! A software-renderer harness cannot fire `TouchArea.clicked` from synthetic
 //! press/release (verified: even the shell nav rail ignores them), so selection
 //! itself is covered by the headless `invoke_lab_library_picked` test in
-//! shell.rs. This test guards the *geometry*: every research-object row must be
-//! a full ~46px band and the "+ New strategy" button must sit below the rows
-//! with a clear gap — i.e. nothing is clipped or overlapping.
+//! shell.rs. This test guards the *geometry* in the docked left sidebar:
+//! every research-object row must be a full ~46px elevated band separated by
+//! a dark panel gap - i.e. nothing is clipped or overlapping.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -66,14 +66,15 @@ fn save_ppm(name: &str, buffer: &SharedPixelBuffer<Rgb8Pixel>) {
 }
 
 /// Down a single column line, return the (start, end) of every contiguous run
-/// of pixels brighter than the page background (~sum 27). Rows and buttons read
-/// as runs; dark gaps separate them.
+/// of pixels at elevated-row brightness (sum ~90) or above. The sidebar panel
+/// behind the rows sums to ~65, so rows read as runs and the gaps between
+/// them stay dark.
 fn bright_runs(buffer: &SharedPixelBuffer<Rgb8Pixel>, x: u32, y0: u32, y1: u32) -> Vec<(u32, u32)> {
     let w = buffer.size().width as usize;
     let slice = buffer.as_slice();
     let on = |y: u32| -> bool {
         let p = &slice[y as usize * w + x as usize];
-        (p.r as u32 + p.g as u32 + p.b as u32) >= 35
+        (p.r as u32 + p.g as u32 + p.b as u32) >= 70
     };
     let mut runs = Vec::new();
     let mut start: Option<u32> = None;
@@ -118,19 +119,23 @@ fn research_object_rows_are_fully_visible_and_unobstructed() {
         modified: "11 Sep 26".into(),
         favorite: false,
         last_backtest: "—".into(),
+        stocks: Vec::new(),
+        stock_source: "none".into(),
     });
     shell::apply_lab(&ui, &state);
     shell::select(&ui, ShellScreen::Lab);
 
-    let (w, h) = (1280u32, 720u32);
+    let (w, h) = (1536u32, 864u32);
     let frame = render(&ui, &win, w, h);
     save_ppm("top", &frame);
 
-    // The Lab's own chrome moved (its 58px top bar was removed in favour of the
-    // global shell header), so absolute scan positions are no longer stable. The
-    // assertion is about ROW GEOMETRY, not a pixel offset: scan a wide band and
-    // find the first two adjacent FULL-height bands separated by a dark gap.
-    let runs = bright_runs(&frame, 1050, 40, 400);
+    // In the docked layout the objects list lives in the 260px left sidebar
+    // (below the 50px shell header, 44px command bar and 62px KPI strip).
+    // Scan a column inside the rows and find the first two adjacent
+    // FULL-height bands separated by a dark gap. (Scan starts at 260: the
+    // single-row command bar moved the list up 30px from the old two-row
+    // layout, and the first band must not be clipped by the scan edge.)
+    let runs = bright_runs(&frame, 120, 260, 660);
     let pair = runs.windows(2).find(|pair| {
         let (first, second) = (pair[0], pair[1]);
         first.1 - first.0 >= 40

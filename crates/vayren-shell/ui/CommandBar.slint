@@ -1,0 +1,262 @@
+// Strategy Lab command bar — the SOLE experiment setup surface.
+// Main row (44px): sidebar toggle, strategy selector, Long/Short/Compare,
+// universe, timeframe, date range, capital, Split Code, RUN BACKTEST.
+// Quick choices live in popovers: the timeframe menu carries the full
+// ladder (15m/30m/45m/1h + MORE), and the date-range picker carries
+// 1M/3M/6M/1Y/3Y/5Y/10Y/MAX presets plus custom From/To. No second
+// permanent toolbar row duplicates these controls.
+// Presentation only: values arrive from the projected LabHeader; actions
+// leave through callbacks to StrategyLabScreen (the Rust boundary).
+
+import { LabPalette } from "palette.slint";
+import { LabHeader } from "lab_types.slint";
+import { LabCtlButton, LabCtlInput, LabSegmented } from "lab_controls.slint";
+
+export component CommandBar inherits Rectangle {
+    in property <LabHeader> lab;
+    in property <bool> split-open: true;
+    in property <bool> sidebar-open: true;
+    // 0 compact (<1220), 1 standard (1220..1600), 2 wide (>1600).
+    in property <int> tier: 1;
+    in property <[string]> tf-short;
+    in property <bool> tf-more: false;
+    in property <[string]> range-preset-labels;
+    in property <[string]> universe-chips;
+
+    callback sidebar-toggled();
+    callback split-toggled();
+    callback strategy-menu(length, length, length);
+    callback timeframe-menu(length, length, length);
+    callback dates-requested(length, length);
+    callback mode-picked(int);
+    callback sym-open();
+    callback capital-committed(string);
+    callback run-requested();
+    callback run-cancel-requested();
+    callback timeframe-picked(string);
+    callback range-preset-picked(int);
+
+    // One canonical 44px setup row at every tier: timeframe ladder and
+    // range presets live in their popovers (timeframe menu, date picker),
+    // never in a second permanent toolbar.
+    height: 44px;
+    background: LabPalette.lab-panel;
+    clip: true;
+
+    property <bool> run-live: root.lab.run-enabled && !root.lab.prog-active && !root.lab.run-stop;
+    property <bool> compact: root.tier == 0;
+
+    VerticalLayout {
+        spacing: 0;
+
+        Rectangle {
+            height: 44px;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+                alignment: center;
+
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 7px;
+                    background: root.sidebar-open ? LabPalette.lab-elevated : transparent;
+                    border-width: 1px;
+                    border-color: LabPalette.line;
+                    sbta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.sidebar-toggled(); }
+                    }
+                    Text {
+                        text: "|||";
+                        font-size: 10px;
+                        color: LabPalette.soft;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                stratbtn := LabCtlButton {
+                    preferred-width: root.compact ? 124px : 176px;
+                    min-width: 104px;
+                    horizontal-stretch: 1;
+                    ctl-h: 32px;
+                    ctl-label: root.lab.has-strategy && root.lab.name != "" ? root.lab.name : "Select strategy";
+                    clicked => {
+                        root.strategy-menu(self.absolute-position.x,
+                            self.absolute-position.y + self.height + 4px,
+                            Math.max(self.width, 200px));
+                    }
+                }
+
+                LabSegmented {
+                    width: root.compact ? 150px : 204px;
+                    cell-h: 32px;
+                    items: ["Long", "Short", "Compare"];
+                    selected-idx: root.lab.mode;
+                    picked(i) => { root.mode-picked(i); }
+                }
+
+                LabCtlButton {
+                    preferred-width: root.compact ? 124px : 166px;
+                    min-width: 104px;
+                    horizontal-stretch: 1;
+                    ctl-h: 32px;
+                    ctl-focus: root.lab.sym-open;
+                    ctl-label: root.lab.sym-button-line == "" ? root.lab.universe : root.lab.sym-button-line;
+                    clicked => { root.sym-open(); }
+                }
+
+                LabCtlButton {
+                    width: root.compact ? 76px : 88px;
+                    ctl-h: 32px;
+                    ctl-label: root.lab.timeframe-label == "" ? "Timeframe" : root.lab.timeframe-label;
+                    clicked => {
+                        root.timeframe-menu(self.absolute-position.x,
+                            self.absolute-position.y + self.height + 4px,
+                            Math.max(self.width, 140px));
+                    }
+                }
+
+                Rectangle {
+                    preferred-width: root.compact ? 156px : 208px;
+                    min-width: 132px;
+                    horizontal-stretch: 1;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: LabPalette.field-bg;
+                    border-width: 1px;
+                    border-color: root.lab.dates-error != "" ? LabPalette.red-35 : drta.has-hover ? LabPalette.white-16 : LabPalette.line;
+                    drta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.dates-requested(self.absolute-position.x,
+                                self.absolute-position.y + self.height + 4px);
+                        }
+                    }
+                    Text {
+                        text: root.lab.dates-human != "" ? root.lab.dates-human
+                            : root.lab.range-from-human + " - " + root.lab.range-to-human;
+                        accessible-label: root.lab.dates-human != "" ? root.lab.dates-human
+                            : root.lab.range-from-human + " - " + root.lab.range-to-human;
+                        accessible-role: text;
+                        x: 11px;
+                        width: parent.width - 22px;
+                        font-family: "monospace";
+                        font-size: 11px;
+                        color: LabPalette.lab-text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                if !root.compact: Text {
+                    text: "CAPITAL";
+                    font-size: 9.5px;
+                    letter-spacing: 1px;
+                    color: LabPalette.dim;
+                    vertical-alignment: center;
+                }
+                LabCtlInput {
+                    width: root.compact ? 92px : 106px;
+                    val: root.lab.cfg-capital;
+                    ph: "Amount";
+                    committed(t) => { root.capital-committed(t); }
+                }
+
+                Rectangle { horizontal-stretch: 4; background: transparent; }
+
+                if root.lab.run-hint != "" && !root.lab.run-enabled: Text {
+                    text: root.lab.run-hint;
+                    color: LabPalette.lab-amber;
+                    font-size: 10.5px;
+                    max-width: 200px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: root.compact ? 84px : 96px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: root.split-open ? LabPalette.lab-active-tint : transparent;
+                    border-width: 1px;
+                    border-color: root.split-open ? LabPalette.lab-active-tab : LabPalette.line;
+                    scta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.split-toggled(); }
+                    }
+                    Text {
+                        text: "Split code";
+                        accessible-label: "Split code";
+                        accessible-role: text;
+                        font-size: 11px;
+                        font-weight: root.split-open ? 650 : 400;
+                        color: root.split-open ? LabPalette.lab-active-tab : LabPalette.soft;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if root.lab.prog-active: Rectangle {
+                    width: 104px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: cancta.has-hover ? LabPalette.run-error-bg : transparent;
+                    border-width: 1px;
+                    border-color: cancta.has-hover ? LabPalette.red-35 : LabPalette.white-16;
+                    cancta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.run-cancel-requested(); }
+                    }
+                    Text {
+                        text: "Cancel run";
+                        font-size: 11px;
+                        font-weight: 650;
+                        color: cancta.has-hover ? LabPalette.red-soft : LabPalette.soft;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if !root.lab.prog-active: Rectangle {
+                    width: root.compact ? 130px : 148px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: root.lab.config-error != "" ? LabPalette.run-error-bg
+                        : root.lab.run-stop ? LabPalette.btn-idle-bg
+                        : !root.run-live ? LabPalette.btn-idle-bg
+                        : root.lab.show-results && !root.lab.outdated ? rta.pressed ? LabPalette.run-done-press
+                            : rta.has-hover ? LabPalette.run-done-hover : LabPalette.run-done-bg
+                        : rta.pressed ? LabPalette.run-press
+                            : rta.has-hover ? LabPalette.run-hover : LabPalette.run-ink;
+                    border-width: 1px;
+                    border-color: root.lab.show-results && !root.lab.outdated && !root.lab.run-stop ? LabPalette.green-35 : transparent;
+                    rta := TouchArea {
+                        enabled: root.run-live;
+                        mouse-cursor: pointer;
+                        clicked => { root.run-requested(); }
+                    }
+                    Text {
+                        text: root.lab.run-label;
+                        accessible-label: root.lab.run-label;
+                        accessible-role: text;
+                        color: root.lab.config-error != "" ? LabPalette.red-soft
+                            : root.lab.run-stop ? LabPalette.soft2
+                            : root.lab.show-results && !root.lab.outdated ? LabPalette.green-bright : LabPalette.chip-bg;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        opacity: root.run-live ? 1 : 0.6;
+                    }
+                }
+            }
+        }
+
+    }
+
+    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
+}

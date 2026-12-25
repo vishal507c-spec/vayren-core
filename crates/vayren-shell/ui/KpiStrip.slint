@@ -1,0 +1,88 @@
+// Strategy Lab KPI strip: NET P&L first (strongest), right-aligned
+// monospace values. Standard/wide widths use one row of tiles; the compact
+// tier switches to a 2x4 grid so financial values never elide. Tone comes
+// from the Rust projection (2 positive, 3 negative, 4 warning).
+
+import { LabPalette } from "palette.slint";
+import { LabKpi } from "lab_types.slint";
+
+export component KpiStrip inherits Rectangle {
+    in property <[LabKpi]> kpis;
+    in property <bool> two-row: false;
+
+    property <int> cols: root.two-row ? 4 : Math.max(1, Math.min(8, root.kpis.length));
+    property <length> cell-h: root.two-row ? 52px : 62px;
+
+    height: root.two-row ? 104px : 62px;
+    background: LabPalette.lab-panel;
+    clip: true;
+
+    for k[idx] in root.kpis: Rectangle {
+        x: Math.mod(idx, root.cols) * (parent.width / root.cols);
+        y: Math.floor(idx / root.cols) * root.cell-h;
+        width: parent.width / root.cols;
+        height: root.cell-h;
+
+        // Emphasis tint follows the VALUE's tone, never a fixed success
+        // wash: a losing NET P&L must not sit on a green panel.
+        if k.emphasized && k.tone == 2: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: LabPalette.lab-profit-tint;
+        }
+        if k.emphasized && k.tone == 3: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: LabPalette.lab-loss-tint;
+        }
+        if idx > 0 && Math.mod(idx, root.cols) != 0: Rectangle {
+            x: 0; y: 0; width: 1px; height: 100%;
+            background: LabPalette.line2;
+        }
+        if idx >= root.cols: Rectangle {
+            x: 0; y: 0; width: 100%; height: 1px;
+            background: LabPalette.line2;
+        }
+
+        Text {
+            text: k.label;
+            accessible-label: k.label + ": " + k.value;
+            accessible-role: text;
+            x: 12px;
+            y: 8px;
+            width: parent.width - 24px;
+            font-size: 9.5px;
+            letter-spacing: 1.1px;
+            font-weight: 600;
+            color: LabPalette.dim;
+            overflow: elide;
+        }
+        Text {
+            text: k.value;
+            x: 12px;
+            y: root.cell-h == 52px ? 20px : 24px;
+            width: parent.width - 24px;
+            height: 28px;
+            font-family: "monospace";
+            font-size: k.emphasized ? 19px : 14.5px;
+            font-weight: k.emphasized ? 650 : 500;
+            color: k.tone == 2 ? LabPalette.lab-profit
+                : k.tone == 3 ? LabPalette.lab-loss
+                : k.tone == 4 ? LabPalette.lab-amber
+                : LabPalette.lab-text;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if k.emphasized && k.tone == 2: Rectangle {
+            x: 0; y: parent.height - 2px; width: 100%; height: 2px;
+            background: LabPalette.lab-profit;
+        }
+        if k.emphasized && k.tone == 3: Rectangle {
+            x: 0; y: parent.height - 2px; width: 100%; height: 2px;
+            background: LabPalette.lab-loss;
+        }
+    }
+
+    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
+}

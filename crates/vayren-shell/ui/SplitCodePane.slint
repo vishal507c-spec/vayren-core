@@ -1,0 +1,213 @@
+// Strategy Lab split-code pane (right-docked Python editor).
+// Clean header, strategy meta, the code TextEdit (internal scroll only),
+// Reset / Compile / Save changes. (Stock selection lives in the
+// CommandBar selector — never in the code editor.)
+// Save stays disabled unless the buffer is dirty.
+
+import { LabPalette } from "palette.slint";
+import { ScrollView, TextEdit } from "std-widgets.slint";
+import { LabHeader } from "lab_types.slint";
+import { LabMetaCell } from "lab_controls.slint";
+
+export component SplitCodePane inherits Rectangle {
+    in property <LabHeader> lab;
+
+    callback close-requested();
+    callback code-changed(string);
+    callback save-requested();
+    callback reset-requested();
+    callback compile-requested();
+    callback sym-remove(string);
+    callback sym-open();
+
+    width: 384px;
+    background: LabPalette.lab-panel;
+    clip: true;
+    accessible-label: "lab-split-pane";
+    accessible-role: groupbox;
+
+    VerticalLayout {
+        spacing: 0;
+
+        // -- clean editor header ---------------------------------------------
+        Rectangle {
+            height: 44px;
+            background: LabPalette.lab-elevated;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 10px;
+                spacing: 10px;
+                alignment: center;
+
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    // Single editor-status presenter (Rust-derived): 0 clean,
+                    // 1 dirty, 2 compiling, 3 error. This dot + label are the
+                    // ONLY status texts in the pane.
+                    background: root.lab.editor-status == 1 ? LabPalette.lab-amber
+                        : root.lab.editor-status == 2 ? LabPalette.lab-active-tab
+                        : root.lab.editor-status == 3 ? LabPalette.lab-loss
+                        : LabPalette.lab-profit;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    alignment: center;
+                    Text {
+                        text: "Strategy code";
+                        font-size: 12.5px;
+                        font-weight: 650;
+                        color: LabPalette.lab-text;
+                    }
+                    Text {
+                        text: root.lab.editor-status-label;
+                        accessible-label: root.lab.editor-status-label;
+                        accessible-role: text;
+                        font-size: 9.5px;
+                        color: root.lab.editor-status == 1 ? LabPalette.lab-amber
+                            : root.lab.editor-status == 3 ? LabPalette.lab-loss
+                            : root.lab.editor-status == 2 ? LabPalette.lab-active-tab
+                            : LabPalette.lab-faint;
+                        overflow: elide;
+                    }
+                }
+                Rectangle {
+                    width: 68px;
+                    height: 26px;
+                    border-radius: 7px;
+                    background: transparent;
+                    border-width: 1px;
+                    border-color: cmpta.has-hover ? LabPalette.teal-40 : LabPalette.line;
+                    cmpta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.compile-requested(); }
+                    }
+                    Text {
+                        text: "Compile";
+                        accessible-label: "Compile";
+                        accessible-role: text;
+                        font-size: 10.5px;
+                        color: LabPalette.soft;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle {
+                    width: 26px;
+                    height: 26px;
+                    border-radius: 7px;
+                    background: transparent;
+                    border-width: 1px;
+                    border-color: clta.has-hover ? LabPalette.white-20 : LabPalette.line;
+                    clta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.close-requested(); }
+                    }
+                    Text {
+                        text: "×";
+                        font-size: 14px;
+                        color: LabPalette.lab-muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
+        }
+
+        // -- strategy meta -----------------------------------------------------
+        Rectangle {
+            height: 44px;
+            HorizontalLayout {
+                spacing: 0;
+                LabMetaCell { mc-label: "VERSION"; mc-value: root.lab.version == "" ? "—" : root.lab.version; }
+                Rectangle { width: 1px; background: LabPalette.line2; }
+                LabMetaCell { mc-label: "MODE"; mc-value: root.lab.mode == 0 ? "LONG" : root.lab.mode == 1 ? "SHORT" : "COMPARE"; }
+                Rectangle { width: 1px; background: LabPalette.line2; }
+                LabMetaCell { mc-label: "TIMEFRAME"; mc-value: root.lab.timeframe-label == "" ? "—" : root.lab.timeframe-label; }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
+        }
+        Text {
+            text: "Ref PF " + (root.lab.studio-ref-pf == "" ? "—" : root.lab.studio-ref-pf)
+                + "  ·  Source " + (root.lab.studio-source == "" ? "LOCAL" : root.lab.studio-source)
+                + "  ·  " + (root.lab.description == "" ? "working copy" : root.lab.description);
+            height: 18px;
+            font-family: "monospace";
+            font-size: 9.5px;
+            color: LabPalette.lab-faint;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // -- code editor (scrolls internally) ----------------------------------
+        Rectangle {
+            vertical-stretch: 1;
+            background: LabPalette.code-bg;
+            TextEdit {
+                x: 12px;
+                y: 10px;
+                width: parent.width - 24px;
+                height: parent.height - 20px;
+                text: root.lab.code;
+                font-family: "monospace";
+                font-size: 12px;
+                wrap: word-wrap;
+                edited(t) => { root.code-changed(t); }
+            }
+        }
+
+        // -- reset / save footer ------------------------------------------------
+        Rectangle {
+            height: 48px;
+            background: LabPalette.lab-elevated;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                alignment: center;
+
+                Rectangle {
+                    width: 84px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: LabPalette.inset;
+                    border-width: 1px;
+                    border-color: rstta.has-hover ? LabPalette.white-20 : LabPalette.line;
+                    rstta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.reset-requested(); }
+                    }
+                    Text { text: "Reset"; accessible-label: "Reset"; accessible-role: text; color: LabPalette.soft; font-size: 11.5px; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Rectangle {
+                    width: 116px;
+                    height: 32px;
+                    border-radius: 8px;
+                    background: root.lab.code-dirty ? LabPalette.run-ink : LabPalette.btn-idle-bg;
+                    svta := TouchArea {
+                        enabled: root.lab.code-dirty;
+                        mouse-cursor: pointer;
+                        clicked => { root.save-requested(); }
+                    }
+                    Text {
+                        text: "Save changes";
+                        accessible-label: "Save changes";
+                        accessible-role: text;
+                        color: root.lab.code-dirty ? LabPalette.chip-bg : LabPalette.dim;
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            Rectangle { y: 0; height: 1px; width: 100%; background: LabPalette.line; }
+        }
+    }
+
+    Rectangle { x: 0; y: 0; width: 1px; height: 100%; background: LabPalette.line; }
+}
