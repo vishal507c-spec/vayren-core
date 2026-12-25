@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from broker.market_state import SymbolMarketState
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -25,6 +27,12 @@ slm: Any = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(slm)
 SYMBOL = slm.SYMBOL
 TRIGGER = slm.TRIGGER
+
+
+@pytest.fixture(autouse=True)
+def _pin_simulated_session_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep LiveSession's session date aligned with the pinned trading day."""
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: slm.SESSION_DATE)
 
 
 def _today_epoch(hour: int = 10, minute: int = 0) -> float:

@@ -148,9 +148,19 @@ def test_shell_suite_covers_every_integration_test_file() -> None:
     if "autotests = false" not in cargo_toml:
         return
     assert suite_path.is_file(), "shell_suite.rs missing while autotests = false"
-    on_disk = sorted(p.name for p in tests_dir.glob("*.rs") if p.name != "shell_suite.rs")
-    suite_text = suite_path.read_text(encoding="utf-8")
-    registered = sorted(re.findall(r'#\[path\s*=\s*"([^"]+)"\]', suite_text))
-    missing = sorted(set(on_disk) - set(registered))
-    unknown = sorted(set(registered) - set(on_disk))
+    # Recognize all explicit `[[test]]` targets in Cargo.toml plus every module
+    # included via `#[path = "..."]` inside them (separate Slint backends run
+    # in separate binaries because the Slint platform is process-global).
+    entries = set(re.findall(r'path\s*=\s*"tests/([^"]+\.rs)"', cargo_toml))
+    entries.add("shell_suite.rs")
+    covered = set(entries)
+    for entry in entries:
+        entry_path = tests_dir / entry
+        if entry_path.is_file():
+            covered.update(
+                re.findall(r'#\[path\s*=\s*"([^"]+)"\]', entry_path.read_text(encoding="utf-8"))
+            )
+    on_disk = {p.name for p in tests_dir.glob("*.rs")}
+    missing = sorted(on_disk - covered)
+    unknown = sorted(covered - on_disk)
     assert not missing and not unknown, f"shell_suite.rs drift: missing={missing} unknown={unknown}"

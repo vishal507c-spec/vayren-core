@@ -111,7 +111,9 @@ fn lab_has_no_page_scroll_and_internal_editor_scrolls() {
     let panel = [15u8, 21, 29];
     let p = pixel(&top, 5, 55);
     assert!(
-        p[0].abs_diff(panel[0]) <= 3 && p[1].abs_diff(panel[1]) <= 3 && p[2].abs_diff(panel[2]) <= 3,
+        p[0].abs_diff(panel[0]) <= 3
+            && p[1].abs_diff(panel[1]) <= 3
+            && p[2].abs_diff(panel[2]) <= 3,
         "command bar pixel {p:?} is not the docked panel surface"
     );
 

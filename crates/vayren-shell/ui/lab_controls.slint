@@ -198,9 +198,9 @@ Text {
     overflow: elide;
 }
 if root.ctl-focus: Text {
-    text: "▌";
+    text: "▼";
     color: LabPalette.lab-teal;
-    font-size: 11px;
+    font-size: 10px;
     x: parent.width - 11px - 9px;
     width: 9px;
     horizontal-alignment: center;
@@ -229,6 +229,7 @@ export component LabCtlInput inherits Rectangle {
     in property <string> pre-fix: "";
     in property <string> post-fix: "";
     in property <string> ph: "";
+    out property <bool> input-focused: ctl-ti.has-focus;
     callback committed(string);
     height: LabPalette.field-h;
     border-radius: 8px;
@@ -236,6 +237,12 @@ export component LabCtlInput inherits Rectangle {
     border-width: 1px;
     border-color: ctl-ti.has-focus ? LabPalette.teal-40 : LabPalette.line;
     property <string> cur: root.val;
+    changed val => {
+        if (self.cur != root.val) {
+            self.cur = root.val;
+            ctl-ti.text = root.val;
+        }
+    }
     HorizontalLayout {
         padding-left: 11px;
         padding-right: 11px;
@@ -280,6 +287,7 @@ export component LabCtlSearch inherits Rectangle {
     in property <string> val;
     in property <string> ph: "";
     in property <length> ctl-h: LabPalette.field-h;
+    out property <bool> input-focused: s-ti.has-focus;
     callback changed(string);
     height: root.ctl-h;
     border-radius: 8px;
@@ -287,6 +295,12 @@ export component LabCtlSearch inherits Rectangle {
     border-width: 1px;
     border-color: s-ti.has-focus ? LabPalette.teal-40 : LabPalette.line;
     property <string> cur: root.val;
+    changed val => {
+        if (self.cur != root.val) {
+            self.cur = root.val;
+            s-ti.text = root.val;
+        }
+    }
     HorizontalLayout {
         padding-left: 11px;
         padding-right: 11px;
@@ -328,23 +342,33 @@ export component LabTh inherits Rectangle {
     in property <length> tw: 0px;
     in property <int> stretch: 0;
     in property <bool> ta-left: false;
+    in property <bool> sortable: false;
+    in property <bool> sort-active: false;
+    callback clicked();
     height: 30px;
     // preferred-width (not width): a bound `width` would pin the cell and
     // defeat `horizontal-stretch`, collapsing every metric column to 0px.
     preferred-width: root.tw;
     horizontal-stretch: root.stretch;
-Text {
-            text: root.th;
-            accessible-label: root.th;
-            accessible-role: text;
-            font-size: 10px;
-            letter-spacing: 0.6px;
-        color: LabPalette.dim;
+    background: root.sortable && hta.has-hover ? LabPalette.white-04 : transparent;
+    hta := TouchArea {
+        enabled: root.sortable;
+        mouse-cursor: root.sortable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.th;
+        accessible-label: root.th;
+        accessible-role: text;
+        font-size: 10px;
+        letter-spacing: 0.6px;
+        color: root.sort-active ? LabPalette.lab-text : (root.sortable && hta.has-hover) ? LabPalette.soft : LabPalette.dim;
         font-weight: 600;
         horizontal-alignment: root.ta-left ? left : right;
         vertical-alignment: center;
-        x: 10px;
-        width: parent.width - 20px;
+        x: 8px;
+        width: parent.width - 16px;
+        overflow: elide;
     }
 }
 
@@ -371,8 +395,9 @@ export component LabTd inherits Rectangle {
         color: root.tc;
         horizontal-alignment: root.ta-left ? left : right;
         vertical-alignment: center;
-        x: 10px;
-        width: parent.width - 20px;
+        x: 8px;
+        width: parent.width - 16px;
+        overflow: elide;
     }
 }
 

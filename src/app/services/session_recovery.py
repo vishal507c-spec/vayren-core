@@ -340,6 +340,7 @@ def fetch_and_validate_session_candles(
     security_category: str | None = None,
     provider: str = "FYERS",
     buffer_db_path: Path | str | None = None,
+    allow_local_cache: bool = True,
 ) -> tuple[tuple[Bar, ...], HistoricalRecoveryReport]:
     """Fetch and validate completed session candles from the broker Historical API.
 
@@ -435,12 +436,13 @@ def fetch_and_validate_session_candles(
             required_base_stamps.append(_format_stamp(cur))
             cur += timedelta(seconds=BASE_STORE_SECONDS)
 
-    # Fast local 15m cache check: read unambiguous VERIFIED_15M local store,
-    # then check EC2/local candle_buffer.db before hitting broker REST.
+    # Fast local 15m cache check (disabled for authoritative broker-only
+    # OBR C1C4 LIVE recovery so Local PC CandleDB / EC2 candle_buffer.db
+    # never become strategy candle truth).
     local_map: dict[str, tuple[float, float, float, float, int]] = {}
     local_only_count = 0
     buffer_contributed = 0
-    if data_dir is not None and required_base_stamps:
+    if allow_local_cache and data_dir is not None and required_base_stamps:
         try:
             if detect_symbol_ambiguity(data_dir, symbol) is None:
                 db_p = resolve_store_read_path(data_dir, symbol)
@@ -499,7 +501,7 @@ def fetch_and_validate_session_candles(
             Path(data_dir) / "candle_buffer" / "candle_buffer.db" if data_dir is not None else None
         )
     )
-    if buf_db is not None and buf_db.is_file() and required_base_stamps:
+    if allow_local_cache and buf_db is not None and buf_db.is_file() and required_base_stamps:
         missing_for_buf = [st for st in required_base_stamps if st not in local_map]
         if missing_for_buf:
             try:
@@ -717,7 +719,7 @@ def fetch_and_validate_session_candles(
 
     # Persist strictly 15m base bars (never derived 30m/1h) only when safe
     write_note = ""
-    if data_dir is not None and store_rows:
+    if allow_local_cache and data_dir is not None and store_rows:
         try:
             write_candles(data_dir, store_key, store_rows, interval=BASE_STORE_INTERVAL)
         except Exception as exc:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 
@@ -14,6 +15,8 @@ from strategy.obr_c1c4_engine import (
     OBREngine,
     Strategy,
     StrategyConfig,
+    exact_range_pct,
+    meets_range_threshold_pct,
 )
 from strategy.registry import OBR_C1C4_SPECS
 
@@ -65,7 +68,10 @@ def _run_engine(days: list[tuple[datetime, float, float]], cfg: StrategyConfig) 
         (0.350, 0.451, True),
         (0.351, 0.451, True),
         (0.351, 0.449, False),
-        (0.351, 0.450, False),  # IEEE-754: (4.5 / 1000.0) * 100.0 == 0.44999999999999996 < 0.45
+        # Updated from legacy IEEE-754 False: (4.5 / 1000.0) * 100.0 was
+        # 0.44999999999999996 < 0.45 in binary float64. Exact decimal math
+        # requires 0.450000% >= 0.45% -> PASS.
+        (0.351, 0.450, True),
         (0.351, 0.451, True),
     ],
 )
@@ -143,3 +149,145 @@ def test_registry_defaults_and_explicit_zero_preservation() -> None:
     validated = StrategyParameters(base).validated(tuple(reg_specs.values()))
     assert validated["c1ThresholdPct"] == 0.0
     assert validated["c4ThresholdPct"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("c1_pct", "expected"),
+    [
+        ("0.340000", False),
+        ("0.349000", False),
+        ("0.349999", False),
+        ("0.350000", True),
+        ("0.350001", True),
+        ("0.351000", True),
+        ("0.360000", True),
+    ],
+)
+def test_phase3_exact_c1_boundary_matrix_engine_and_helper(c1_pct: str, expected: bool) -> None:
+    # Use prev_close=1_000_000 so 0.349999% -> exact 3499.99 range without rounding.
+    pc = Decimal("1000000")
+    c1_range = (pc * Decimal(c1_pct)) / Decimal(100)
+    c4_range = (pc * Decimal("0.500000")) / Decimal(100)
+    assert meets_range_threshold_pct(pc + c1_range, pc, pc, "0.35") is expected
+    assert exact_range_pct(pc + c1_range, pc, pc) == Decimal(c1_pct)
+    assert meets_range_threshold_pct(float(pc + c1_range), float(pc), float(pc), 0.35) is expected
+
+    # Identical decision inside OBREngine (Backtest / Strategy Lab / LIVE engine)
+    cfg = StrategyConfig(refIndex=3, c1ThresholdPct=0.35, c4ThresholdPct=0.45, useCalendar=False)
+    eng = OBREngine(cfg)
+    seed_day = datetime(2026, 12, 23)
+    day = datetime(2026, 12, 24)
+    pc_f = float(pc)
+    eng.process_bar(_bar(0, seed_day, 15, 15, pc_f, pc_f + 1.0, pc_f - 1.0, pc_f))
+    bars = [
+        _bar(1, day, 9, 15, pc_f, float(pc + c1_range), pc_f, pc_f),
+        _bar(2, day, 9, 45, pc_f, pc_f + 10.0, pc_f - 10.0, pc_f),
+        _bar(3, day, 10, 15, pc_f, pc_f + 20.0, pc_f - 10.0, pc_f),
+        _bar(4, day, 10, 45, pc_f, float(pc + c4_range), pc_f, pc_f),
+    ]
+    for b in bars:
+        eng.process_bar(b)
+    assert eng.metaLabelPass is expected
+
+
+@pytest.mark.parametrize(
+    ("c4_pct", "expected"),
+    [
+        ("0.440000", False),
+        ("0.449000", False),
+        ("0.449999", False),
+        ("0.450000", True),
+        ("0.450001", True),
+        ("0.451000", True),
+        ("0.460000", True),
+    ],
+)
+def test_phase3_exact_c4_boundary_matrix_engine_and_helper(c4_pct: str, expected: bool) -> None:
+    pc = Decimal("1000000")
+    c1_range = (pc * Decimal("0.500000")) / Decimal(100)
+    c4_range = (pc * Decimal(c4_pct)) / Decimal(100)
+    assert meets_range_threshold_pct(pc + c4_range, pc, pc, "0.45") is expected
+    assert exact_range_pct(pc + c4_range, pc, pc) == Decimal(c4_pct)
+    assert meets_range_threshold_pct(float(pc + c4_range), float(pc), float(pc), 0.45) is expected
+
+    cfg = StrategyConfig(refIndex=3, c1ThresholdPct=0.35, c4ThresholdPct=0.45, useCalendar=False)
+    eng = OBREngine(cfg)
+    seed_day = datetime(2026, 12, 23)
+    day = datetime(2026, 12, 24)
+    pc_f = float(pc)
+    eng.process_bar(_bar(0, seed_day, 15, 15, pc_f, pc_f + 1.0, pc_f - 1.0, pc_f))
+    for b in (
+        _bar(1, day, 9, 15, pc_f, float(pc + c1_range), pc_f, pc_f),
+        _bar(2, day, 9, 45, pc_f, pc_f + 10.0, pc_f - 10.0, pc_f),
+        _bar(3, day, 10, 15, pc_f, pc_f + 20.0, pc_f - 10.0, pc_f),
+        _bar(4, day, 10, 45, pc_f, float(pc + c4_range), pc_f, pc_f),
+    ):
+        eng.process_bar(b)
+    assert eng.metaLabelPass is expected
+
+
+def test_phase3_confirmed_examples_ticks_invalid_inputs_and_replay_consistency() -> None:
+    # Confirmed Example 1: float64 gave 0.3499999999999943% (< 0.35%)
+    assert ((100.35 - 100.00) / 100.00) * 100.0 < 0.35
+    assert meets_range_threshold_pct(100.35, 100.00, 100.00, 0.35) is True
+    # Confirmed Example 2: float64 gave 0.44999999999999996% (< 0.45%)
+    assert ((502.25 - 500.00) / 500.00) * 100.0 < 0.45
+    assert meets_range_threshold_pct(502.25, 500.00, 500.00, 0.45) is True
+
+    # Multiple price ranges & NSE 0.05 / 0.01 ticks verified against independent Decimal math
+    cases = [
+        (46.20, 46.20, 46.40, 0.35),
+        (625.35, 623.15, 625.35, 0.35),
+        (706.80, 703.60, 706.80, 0.45),
+        (1000.00, 1000.00, 1003.50, 0.35),
+        (1000.00, 1000.00, 1004.50, 0.45),
+        (200.00, 199.30, 200.00, 0.35),
+        (200.00, 199.10, 200.00, 0.45),
+        (333.33, 333.33, 334.50, 0.35),
+        (50.00, 50.00, 50.17, 0.35),
+        (50.00, 50.00, 50.18, 0.35),
+    ]
+    for pc, lo, hi, thr in cases:
+        indep = (Decimal(str(hi)) - Decimal(str(lo))) * Decimal(100) >= Decimal(str(pc)) * Decimal(
+            str(thr)
+        )
+        assert meets_range_threshold_pct(hi, lo, pc, thr) is indep
+
+    # Invalid / missing / non-finite / negative inputs fail closed
+    assert meets_range_threshold_pct(None, 100.0, 100.0, 0.35) is False
+    assert meets_range_threshold_pct(101.0, None, 100.0, 0.35) is False
+    assert meets_range_threshold_pct(101.0, 100.0, None, 0.35) is False
+    assert meets_range_threshold_pct(101.0, 100.0, 100.0, None) is False
+    assert meets_range_threshold_pct(float("nan"), 100.0, 100.0, 0.35) is False
+    assert meets_range_threshold_pct(float("inf"), 100.0, 100.0, 0.35) is False
+    assert meets_range_threshold_pct(101.0, 100.0, 0.0, 0.35) is False
+    assert meets_range_threshold_pct(101.0, 100.0, -100.0, 0.35) is False
+    assert meets_range_threshold_pct(99.0, 100.0, 100.0, 0.35) is False
+    assert meets_range_threshold_pct(101.0, 100.0, 100.0, -0.1) is False
+    assert meets_range_threshold_pct(True, 100.0, 100.0, 0.35) is False
+
+    # Identical decision across normal run, fresh replay, and Strategy Lab recalculation
+    day = datetime(2026, 12, 24)
+    seed_day = datetime(2026, 12, 23)
+    seq = [
+        _bar(0, seed_day, 15, 15, 100.0, 100.5, 99.5, 100.0),
+        _bar(1, day, 9, 15, 100.0, 100.35, 100.00, 100.20),
+        _bar(2, day, 9, 45, 100.20, 100.50, 99.90, 100.10),
+        _bar(3, day, 10, 15, 100.10, 100.80, 99.80, 100.00),
+        _bar(4, day, 10, 45, 100.00, 100.45, 100.00, 100.10),
+    ]
+    cfg = StrategyConfig(refIndex=3, c1ThresholdPct=0.35, c4ThresholdPct=0.45, useCalendar=False)
+    e1 = OBREngine(cfg)
+    e2 = OBREngine(cfg)
+    e1.run(seq)
+    for b in seq:
+        e2.process_bar(b)
+    assert e1.metaLabelPass is True and e2.metaLabelPass is True
+    assert e1.refHigh == e2.refHigh and e1.refLow == e2.refLow
+
+    # User-configured higher threshold is respected (never overridden by 0.35/0.45)
+    e_hi = OBREngine(
+        StrategyConfig(refIndex=3, c1ThresholdPct=0.351, c4ThresholdPct=0.45, useCalendar=False)
+    )
+    e_hi.run(seq)
+    assert e_hi.metaLabelPass is False

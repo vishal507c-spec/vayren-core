@@ -14,6 +14,12 @@
 //! - config changes are fingerprint-compared to the last run and surfaced as
 //!   a compact OUTDATED notice — stale results never appear as current.
 
+use std::collections::HashMap;
+
+use crate::trade_forensic::{
+    self, ForensicBar, ForensicLruCache, ForensicSliceKey, PriceLevel, StaleRequestGuard,
+    TradeForensicInput, TradeForensicView, DEFAULT_POST_BARS, DEFAULT_PRE_BARS,
+};
 use vayren_core::backtest_validation as validation;
 use vayren_core::lab_coverage::{self, CoverageFacts, CoverageInput};
 use vayren_core::market::timeframe_seconds;
@@ -195,15 +201,33 @@ impl LabMode {
     }
 }
 
-/// Run lifecycle state (mirrors the legacy vocabulary; no-strategy is derived,
-/// never stored alongside a selection).
+/// Authoritative backtest run lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunState {
     #[default]
     Ready,
+    Starting,
     Running,
+    Finalizing,
+    Cancelling,
     Complete,
+    Cancelled,
     Failed,
+}
+
+impl RunState {
+    /// True while a backtest owns the active job slot and may display live progress.
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Starting | Self::Running | Self::Finalizing | Self::Cancelling
+        )
+    }
+
+    /// True once the backend has produced an authoritative terminal outcome.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::Cancelled | Self::Failed)
+    }
 }
 
 /// Library filter chips.
@@ -366,6 +390,8 @@ pub const TRADE_SORT_FIELDS: [(&str, usize); 4] = [
 ];
 /// Sort by symbol is a string column, handled separately from the numeric keys.
 pub const TRADE_SORT_SYMBOL: i32 = 4;
+/// Sort by exit reason is a string column with chronological tie-breaking.
+pub const TRADE_SORT_REASON: i32 = 5;
 /// Blotter filters (`spec §26`): side and result, over the COMPLETE dataset.
 pub const TRADE_SIDE_ALL: i32 = 0;
 pub const TRADE_SIDE_LONG: i32 = 1;
@@ -500,6 +526,37 @@ pub struct LabResults {
     /// are used as-is).
     pub equity_raw: Vec<f64>,
     pub risk_notes: Vec<String>,
+    /// Strategy-agnostic raw trade metadata (full ISO timestamps, qty, optional
+    /// SL/TARGET/REF overlay levels) keyed by `TradeRow::abs_index`. Kept off
+    /// `TradeRow` so 50k-row blotter scrolling stays zero-bloat.
+    pub forensic_meta: HashMap<i32, TradeForensicMeta>,
+}
+
+/// Optional raw execution metadata for one trade (populated from any strategy).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TradeForensicMeta {
+    pub entry_ts: String,
+    pub exit_ts: String,
+    pub entry_px: Option<f64>,
+    pub exit_px: Option<f64>,
+    pub pnl: Option<f64>,
+    pub r_multiple: Option<f64>,
+    pub bars_held: Option<i32>,
+    pub qty: Option<f64>,
+    pub overlay_levels: Vec<PriceLevel>,
+}
+
+/// Async read-only bar-slice request queued by `interaction_trade_pick`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TradeBarsRequest {
+    pub request_id: u64,
+    pub key: ForensicSliceKey,
+    pub symbol: String,
+    pub timeframe: String,
+    pub entry_ts: String,
+    pub exit_ts: String,
+    pub pre_bars: usize,
+    pub post_bars: usize,
 }
 
 /// The single source of Strategy Lab presentation state.
@@ -581,6 +638,14 @@ pub struct LabState {
     pub mode: LabMode,
     pub config: LabConfig,
     pub run: RunState,
+    /// Authoritative sequence id of the currently active (or most recently started) run.
+    pub active_run_id: u64,
+    /// Highest run id that has reached a terminal state (prevents late progress reopening UI).
+    pub terminal_run_id: u64,
+    /// Configuration key (`symbols|timeframe|start|end`) that `coverage` actually measured.
+    pub coverage_fingerprint: String,
+    /// Queued `(code_rev, code)` compile check awaiting backend `ValidateStrategy` dispatch.
+    pub pending_compile_dispatch: Option<(u64, String)>,
     /// Fingerprint of the configuration the current results belong to.
     pub results_fingerprint: Option<String>,
     pub results: Option<LabResults>,
@@ -696,6 +761,14 @@ pub struct LabState {
     pub trade_result_filter: i32,
     /// The ONE selected trade's facts, built on click (`spec §27`).
     pub trade_detail: Option<TradeDetailState>,
+    /// Docked Trade Forensic Chart state: 32-entry LRU bar-slice cache,
+    /// monotonic stale-request guard, active bars & pending async fetch.
+    pub forensic_cache: ForensicLruCache,
+    pub forensic_req_guard: StaleRequestGuard,
+    pub forensic_active_bars: Option<(ForensicSliceKey, Vec<ForensicBar>)>,
+    pub forensic_loading: bool,
+    pub forensic_error: String,
+    pub forensic_pending_req: Option<TradeBarsRequest>,
     /// The real topbar RUN button text, echoed verbatim.
     pub run_label: String,
     pub equity_summary: String,
@@ -977,7 +1050,13 @@ impl LabState {
         self.compile_pending_rev = self.code_rev;
         self.compile_error.clear();
         self.compile_error_rev = 0;
+        self.pending_compile_dispatch = Some((self.code_rev, self.code.clone()));
         self.queue_action(format!("compile:{}", self.code));
+    }
+
+    /// Drain the pending compile dispatch request `(code_rev, code)` for the host worker.
+    pub fn take_compile_request(&mut self) -> Option<(u64, String)> {
+        self.pending_compile_dispatch.take()
     }
 
     /// Resolve the in-flight compile for revision `rev`. Stale outcomes
@@ -1025,8 +1104,12 @@ impl LabState {
             // read config.timeframe — so the pick must land in BOTH now (the
             // queued backend action is future sync, not the run path).
             if let Some(index) = self.timeframes.iter().position(|t| t == timeframe) {
+                let prev_key = self.coverage_key();
                 self.timeframe_index = index as i32;
                 self.edit_config(|c| c.timeframe = timeframe.to_string());
+                if self.coverage_key() != prev_key {
+                    self.clear_coverage();
+                }
                 self.queue_action(format!("settimeframe:{timeframe}"));
             }
         }
@@ -1069,7 +1152,11 @@ impl LabState {
             let d: i64 = parts[0].trim().parse().ok()?;
             let m: i64 = parts[1].trim().parse().ok()?;
             let y: i64 = parts[2].trim().parse().ok()?;
-            if !(1970..=2099).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+            if !(1970..=2099).contains(&y)
+                || !(1..=12).contains(&m)
+                || d < 1
+                || d > days_in_month(y, m)
+            {
                 return None;
             }
             Some(iso_days_from_civil(y, m, d))
@@ -1094,8 +1181,12 @@ impl LabState {
         // committing them here is what makes Apply actually change the run.
         // Order validation stays backend-owned (run_backtest fails closed on
         // start > end); the picker already prevents inverted picks by swap.
+        let prev_key = self.coverage_key();
         self.cfg_dates_start = start.to_string();
         self.cfg_dates_end = end.to_string();
+        if self.coverage_key() != prev_key {
+            self.clear_coverage();
+        }
         self.refresh_staleness();
         self.queue_action(format!("dates:{start}:{end}"));
     }
@@ -1118,22 +1209,89 @@ impl LabState {
         self.interaction_dates(&iso_from_days(start), &iso_from_days(end));
     }
 
-    /// Adopt a `lab_progress` payload from the backend. The numbers on screen
-    /// are exactly the ones that were measured.
-    pub fn apply_progress(&mut self, value: &serde_json::Value) {
-        self.progress = RunProgress::from_json(value);
+    /// Adopt a `lab_progress` payload for `run_id`, enforced against the
+    /// authoritative run lifecycle so delayed or stale events can never reopen
+    /// a completed, cancelled, or failed popup.
+    pub fn apply_progress_for_run(&mut self, run_id: u64, value: &serde_json::Value) -> bool {
+        if !self.run.is_active() {
+            return false;
+        }
+        if run_id != 0 {
+            if self.active_run_id != 0 && run_id != self.active_run_id {
+                return false;
+            }
+            if run_id <= self.terminal_run_id {
+                return false;
+            }
+        }
+        let mut next = RunProgress::from_json(value);
+        if self.run == RunState::Cancelling {
+            // Never allow a late running/done event to erase an active cancel request.
+            next.cancelled = true;
+        } else if next.cancelled || next.stage == "cancelled" {
+            self.run = RunState::Cancelling;
+            next.cancelled = true;
+        } else if next.stage == "aggregate" || next.stage == "done" {
+            // 100% progress alone never proves completion — stay visibly FINALIZING
+            // until the authoritative terminal snapshot arrives.
+            self.run = RunState::Finalizing;
+        } else if self.run == RunState::Starting && next.stage != "failed" {
+            self.run = RunState::Running;
+        }
+        self.progress = next;
+        true
     }
 
-    /// A run has ended (or never started): freeze the panel out of view. The
-    /// final snapshot carries the results, so nothing is lost by hiding it.
+    /// Adopt a `lab_progress` payload for the currently active run.
+    pub fn apply_progress(&mut self, value: &serde_json::Value) {
+        let _ = self.apply_progress_for_run(self.active_run_id, value);
+    }
+
+    /// Retire live progress once a run reaches a terminal outcome (or before a new run).
     pub fn clear_progress(&mut self) {
         self.progress = RunProgress::default();
     }
 
-    /// User asked to stop the in-flight run. The host forwards the queued
-    /// action; the backend polls it between symbols, so the stop is graceful.
-    pub fn interaction_run_cancel(&mut self) {
+    /// User asked to stop the in-flight run. Returns `true` iff the host should
+    /// send `cancel_backtest` to the backend (exact-once per active run).
+    pub fn interaction_run_cancel(&mut self) -> bool {
+        if !self.run.is_active() {
+            self.clear_progress();
+            return false;
+        }
+        if self.run == RunState::Cancelling {
+            return false;
+        }
+        self.run = RunState::Cancelling;
+        self.progress.cancelled = true;
         self.queue_action("cancelrun".to_string());
+        true
+    }
+
+    /// Canonical key binding measured coverage to `(symbols, timeframe, start, end)`.
+    pub fn coverage_key(&self) -> String {
+        let tf = if self.timeframe_index < 0 {
+            ""
+        } else {
+            self.timeframes
+                .get(self.timeframe_index as usize)
+                .map(String::as_str)
+                .unwrap_or("")
+        };
+        coverage_key_for(
+            &self.universe_selected,
+            tf,
+            self.cfg_dates_start.trim(),
+            self.cfg_dates_end.trim(),
+        )
+    }
+
+    /// Clear stale coverage measurement whenever the associated selection, timeframe, or dates change.
+    pub fn clear_coverage(&mut self) {
+        self.coverage = None;
+        self.coverage_anchor.clear();
+        self.coverage_issue.clear();
+        self.coverage_fingerprint.clear();
     }
 
     /// Adopt a measured coverage probe (the `lab_coverage` backend command).
@@ -1145,6 +1303,7 @@ impl LabState {
         let tf_secs = measured.tf_secs;
         if start < 0 || end < 0 || tf_secs <= 0 {
             self.coverage = None;
+            self.coverage_fingerprint.clear();
             return;
         }
         let holidays = std::collections::HashSet::new();
@@ -1161,6 +1320,7 @@ impl LabState {
             read_errors: measured.read_errors,
         }));
         self.coverage_anchor = measured.anchor;
+        self.coverage_fingerprint = self.coverage_key();
     }
 
     pub fn interaction_ranksearch(&mut self, text: &str) {
@@ -1234,8 +1394,205 @@ impl LabState {
         self.selected_trade = index;
         self.trade_filters_active = false;
         self.trade_detail = self.trade_detail_for(index);
+        self.ensure_selected_trade_visible(index);
+        self.prepare_forensic_slice(index);
         self.queue_action(format!("tradesel:{index}"));
         self.queue_action(format!("tradefocus:{index}"));
+    }
+
+    /// Auto-scroll the virtualized blotter when arrow stepping or prev/next
+    /// moves selection outside the current viewport.
+    fn ensure_selected_trade_visible(&mut self, abs_index: i32) {
+        let Some(results) = self.results.as_ref() else {
+            return;
+        };
+        let Some(pos) = self.trade_win.view.iter().position(|&ri| {
+            results.trades.get(ri as usize).map(|r| r.abs_index) == Some(abs_index)
+        }) else {
+            return;
+        };
+        let row_h = self.trade_win.row_h.max(1.0);
+        let top = (pos as f32) * row_h;
+        let bot = top + row_h;
+        let vp = self.trade_win.viewport_h.max(row_h);
+        if top < self.trade_win.scroll_px {
+            self.trade_win.scroll_to(top);
+        } else if bot > self.trade_win.scroll_px + vp {
+            self.trade_win.scroll_to(bot - vp);
+        }
+    }
+
+    fn build_forensic_input(&self, abs_index: i32) -> Option<TradeForensicInput> {
+        if abs_index < 0 {
+            return None;
+        }
+        let results = self.results.as_ref()?;
+        let row = results.trades.iter().find(|r| r.abs_index == abs_index)?;
+        let filtered_total = self.trade_win.view.len();
+        let pos_opt = self.trade_win.view.iter().position(|&ri| {
+            results.trades.get(ri as usize).map(|r| r.abs_index) == Some(abs_index)
+        });
+        let (display_index, prev_abs_index, next_abs_index) = match pos_opt {
+            Some(pos) => (
+                (pos + 1) as i32,
+                if pos > 0 {
+                    results
+                        .trades
+                        .get(self.trade_win.view[pos - 1] as usize)
+                        .map(|r| r.abs_index)
+                        .unwrap_or(-1)
+                } else {
+                    -1
+                },
+                if pos + 1 < filtered_total {
+                    results
+                        .trades
+                        .get(self.trade_win.view[pos + 1] as usize)
+                        .map(|r| r.abs_index)
+                        .unwrap_or(-1)
+                } else {
+                    -1
+                },
+            ),
+            None => (1, -1, -1),
+        };
+        let meta = results.forensic_meta.get(&abs_index);
+        let parse_num = |s: &str| -> Option<f64> {
+            let cleaned: String = s
+                .chars()
+                .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
+                .collect();
+            cleaned.parse::<f64>().ok().filter(|v| v.is_finite())
+        };
+        let entry_ts = meta
+            .map(|m| m.entry_ts.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| row.entry.clone());
+        let exit_ts = meta
+            .map(|m| m.exit_ts.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| row.exit.clone());
+        let entry_px = meta
+            .and_then(|m| m.entry_px)
+            .or_else(|| parse_num(&row.entry_px))
+            .unwrap_or(0.0);
+        let exit_px = meta
+            .and_then(|m| m.exit_px)
+            .or_else(|| parse_num(&row.exit_px))
+            .unwrap_or(entry_px);
+        let pnl = meta
+            .and_then(|m| m.pnl)
+            .or_else(|| row.sort[1].is_finite().then_some(row.sort[1]))
+            .or_else(|| parse_num(&row.pnl));
+        let r_multiple = meta
+            .and_then(|m| m.r_multiple)
+            .or_else(|| row.sort[2].is_finite().then_some(row.sort[2]))
+            .or_else(|| parse_num(&row.r));
+        let bars_held = meta
+            .and_then(|m| m.bars_held)
+            .or_else(|| {
+                row.sort[3]
+                    .is_finite()
+                    .then_some(row.sort[3].round() as i32)
+            })
+            .or_else(|| row.bars.trim().parse::<i32>().ok());
+        let strategy_name = self
+            .selected
+            .and_then(|i| self.strategies.get(i))
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        Some(TradeForensicInput {
+            trade_id: row.no.clone(),
+            abs_index: row.abs_index,
+            display_index,
+            filtered_total: filtered_total.max(1) as i32,
+            prev_abs_index,
+            next_abs_index,
+            symbol: row.symbol.clone(),
+            strategy_name,
+            timeframe: self.config.timeframe.clone(),
+            side: row.side.clone(),
+            entry_ts,
+            entry_px,
+            exit_ts,
+            exit_px,
+            pnl,
+            r_multiple,
+            bars_held,
+            exit_reason: row.reason.clone(),
+            qty: meta.and_then(|m| m.qty),
+            overlay_levels: meta.map(|m| m.overlay_levels.clone()).unwrap_or_default(),
+        })
+    }
+
+    fn prepare_forensic_slice(&mut self, abs_index: i32) {
+        let Some(input) = self.build_forensic_input(abs_index) else {
+            self.forensic_active_bars = None;
+            self.forensic_loading = false;
+            self.forensic_error.clear();
+            self.forensic_pending_req = None;
+            return;
+        };
+        let key = ForensicSliceKey::new(
+            &input.symbol,
+            &input.timeframe,
+            &input.entry_ts,
+            &input.exit_ts,
+        );
+        if let Some(cached) = self.forensic_cache.get(&key) {
+            // Advance request_id so any earlier in-flight fetch cannot overwrite this cache hit.
+            let _ = self.forensic_req_guard.next_id();
+            self.forensic_active_bars = Some((key, cached.to_vec()));
+            self.forensic_loading = false;
+            self.forensic_error.clear();
+            self.forensic_pending_req = None;
+            return;
+        }
+        let req_id = self.forensic_req_guard.next_id();
+        self.forensic_loading = true;
+        self.forensic_error.clear();
+        self.forensic_active_bars = None;
+        self.forensic_pending_req = Some(TradeBarsRequest {
+            request_id: req_id,
+            key,
+            symbol: input.symbol,
+            timeframe: input.timeframe,
+            entry_ts: input.entry_ts,
+            exit_ts: input.exit_ts,
+            pre_bars: DEFAULT_PRE_BARS,
+            post_bars: DEFAULT_POST_BARS,
+        });
+    }
+
+    /// Take the queued async bar-slice request (if the last pick missed LRU).
+    pub fn take_forensic_request(&mut self) -> Option<TradeBarsRequest> {
+        self.forensic_pending_req.take()
+    }
+
+    /// Apply an off-thread bar-slice fetch result if its `request_id` is still current.
+    /// Returns `true` when the active forensic view changed.
+    pub fn apply_trade_bars_response(
+        &mut self,
+        request_id: u64,
+        key: ForensicSliceKey,
+        bars: Vec<ForensicBar>,
+        error: Option<String>,
+    ) -> bool {
+        if !self.forensic_req_guard.is_current(request_id) {
+            return false;
+        }
+        self.forensic_loading = false;
+        if let Some(err) = error.filter(|s| !s.is_empty()) {
+            self.forensic_error = err;
+            self.forensic_active_bars = None;
+            return true;
+        }
+        self.forensic_error.clear();
+        if !bars.is_empty() {
+            self.forensic_cache.insert(key.clone(), bars.clone());
+        }
+        self.forensic_active_bars = Some((key, bars));
+        true
     }
 
     /// Build the detail panel for ONE trade, straight from the record
@@ -1278,10 +1635,15 @@ impl LabState {
         })
     }
 
-    /// Close the trade detail panel.
+    /// Close the trade detail panel and cancel any in-flight forensic fetch.
     pub fn interaction_trade_detail_close(&mut self) {
         self.trade_detail = None;
         self.selected_trade = -1;
+        let _ = self.forensic_req_guard.next_id();
+        self.forensic_loading = false;
+        self.forensic_error.clear();
+        self.forensic_active_bars = None;
+        self.forensic_pending_req = None;
     }
 
     pub fn interaction_tradefilter(&mut self, text: &str) {
@@ -1293,16 +1655,29 @@ impl LabState {
     /// Trade blotter sort (`spec §16`): reorders the complete dataset through
     /// the index layer, preserving the scroll position logically.
     pub fn interaction_tradesort(&mut self, field: i32) {
-        if !(0..=TRADE_SORT_SYMBOL).contains(&field) {
+        if !(0..=TRADE_SORT_REASON).contains(&field) {
             return;
         }
         if self.trade_sort == field {
             self.trade_sort_desc = !self.trade_sort_desc;
         } else {
             self.trade_sort = field;
-            // Time reads best oldest-first; every metric best-first.
-            self.trade_sort_desc = field != 0;
+            // Time, Stock, and Reason read best ascending (oldest-first / A→Z);
+            // numeric metrics (P&L, R, Bars) read best descending (best-first).
+            self.trade_sort_desc = matches!(field, 1..=3);
         }
+        self.rebuild_trade_view();
+    }
+
+    /// Flip the current blotter sort direction (Asc ↔ Desc) without changing column.
+    pub fn interaction_trade_sort_toggle(&mut self) {
+        self.trade_sort_desc = !self.trade_sort_desc;
+        self.rebuild_trade_view();
+    }
+
+    /// Exact stock filter (`""` = All stocks), composing with search/side/result.
+    pub fn interaction_trade_symbol(&mut self, symbol: &str) {
+        self.trade_symbol = symbol.trim().to_string();
         self.rebuild_trade_view();
     }
 
@@ -1354,6 +1729,7 @@ impl LabState {
             None => &[],
         };
         let needle = self.trade_needle.trim().to_lowercase();
+        let sym_filter = self.trade_symbol.trim().to_uppercase();
         let side = self.trade_side_filter;
         let result = self.trade_result_filter;
         let sort = self.trade_sort;
@@ -1361,9 +1737,14 @@ impl LabState {
         // COMPARE keeps its own side filter (view-local, existing contract).
         let compare_side = self.compare_side;
 
+        let search_key = if sym_filter.is_empty() {
+            needle.clone()
+        } else {
+            format!("{needle}\0{sym_filter}")
+        };
         let key = ViewKey {
             rows: rows.len(),
-            search: needle.clone(),
+            search: search_key,
             criterion: sort,
             desc,
             filter_a: side,
@@ -1389,11 +1770,29 @@ impl LabState {
             .iter()
             .copied()
             .filter(|&index| {
-                trade_matches(&rows[index as usize], &needle, side, result, compare_side)
+                trade_matches(
+                    &rows[index as usize],
+                    &needle,
+                    &sym_filter,
+                    side,
+                    result,
+                    compare_side,
+                )
             })
             .collect();
 
         self.trade_win.set_view(view, key);
+        // Keep open forensic panel synchronized with filtered/sorted list:
+        // close cleanly if the active trade was filtered out.
+        if self.selected_trade >= 0 {
+            let still_visible =
+                self.trade_win.view.iter().any(|&ri| {
+                    rows.get(ri as usize).map(|r| r.abs_index) == Some(self.selected_trade)
+                });
+            if !still_visible {
+                self.interaction_trade_detail_close();
+            }
+        }
     }
 
     /// COMPARE side filter is view-local (pure filtering of engine trades,
@@ -1664,6 +2063,7 @@ impl LabState {
         self.universe_selected
             .retain(|s| normalize_symbol_token(s) != ns);
         if self.universe_selected.len() != before_len {
+            let prev_key = self.coverage_key();
             self.cfg_universe_csv = self.universe_selected.join(",");
             self.cfg_universe_count = self.universe_selected.len();
             self.config.universe = if self.universe_selected.is_empty() {
@@ -1672,6 +2072,9 @@ impl LabState {
                 self.universe_selected.join(", ")
             };
             self.sym_draft = self.universe_selected.clone();
+            if self.coverage_key() != prev_key {
+                self.clear_coverage();
+            }
             self.refresh_staleness();
             if self.is_universe_dirty() {
                 self.universe_state = UniverseSaveState::Clean;
@@ -1736,6 +2139,19 @@ impl LabState {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| normalize_to_canonical_nse(s))
                 .collect();
+            let prev_key = self.coverage_key();
+            // Any newly acknowledged data-backed member joins the local list
+            // immediately so All Stocks stays consistent without restart.
+            for sym in &acknowledged {
+                let tok = normalize_symbol_token(sym);
+                if !self
+                    .universe_symbols
+                    .iter()
+                    .any(|u| normalize_symbol_token(u) == tok)
+                {
+                    self.universe_symbols.push(sym.clone());
+                }
+            }
             self.saved_universe_symbols = acknowledged.clone();
             self.universe_selected = acknowledged;
             self.cfg_universe_csv = self.universe_selected.join(",");
@@ -1745,6 +2161,9 @@ impl LabState {
             } else {
                 self.universe_selected.join(", ")
             };
+            if self.coverage_key() != prev_key {
+                self.clear_coverage();
+            }
             self.universe_revision =
                 revision.unwrap_or_else(|| self.universe_revision.saturating_add(1));
             self.saved_universe_status = if self.saved_universe_symbols.is_empty() {
@@ -1919,11 +2338,21 @@ impl LabState {
         // Snapshot the starting capital this run was executed with. Later
         // draft-capital edits must never rewrite an old result's ending
         // capital, so the number is frozen here, at landing time.
-        self.run_capital = capital_number(&self.cfg_capital)
-            .or_else(|| capital_number(&self.config.capital));
+        self.run_capital =
+            capital_number(&self.cfg_capital).or_else(|| capital_number(&self.config.capital));
         self.results_fingerprint = Some(self.run_key());
+        if !self.trade_symbol.is_empty()
+            && !results
+                .trades
+                .iter()
+                .any(|r| r.symbol.eq_ignore_ascii_case(&self.trade_symbol))
+        {
+            self.trade_symbol.clear();
+        }
         self.results = Some(results);
         self.run = RunState::Complete;
+        self.terminal_run_id = self.terminal_run_id.max(self.active_run_id);
+        self.clear_progress();
         self.outdated = false;
         // New data invalidates the index layer (same contract as a snapshot).
         self.rebuild_rank_view();
@@ -1937,7 +2366,7 @@ impl LabState {
         }
         // A run already owns the job slot: a rapid second click must never
         // queue a duplicate backtest.
-        if self.run == RunState::Running {
+        if self.run.is_active() {
             return false;
         }
         // No valid shared snapshot (missing, stale, read-only, Apply in
@@ -1950,9 +2379,34 @@ impl LabState {
         {
             return false;
         }
+        self.clear_progress();
         self.run = RunState::Running;
         self.outdated = false;
         true
+    }
+
+    /// Begin a run with an explicit monotonically assigned identity in `Starting`.
+    pub fn start_run_with_id(&mut self, run_id: u64) -> bool {
+        if !self.start_run() {
+            return false;
+        }
+        self.active_run_id = run_id;
+        self.run = RunState::Starting;
+        true
+    }
+
+    /// Bind the host-allocated sequence id to the currently active run.
+    pub fn bind_active_run_id(&mut self, run_id: u64) {
+        if run_id != 0 && self.run.is_active() {
+            self.active_run_id = run_id;
+        }
+    }
+
+    /// Confirm backend termination after cancellation (never shows false completion).
+    pub fn cancel_run_confirmed(&mut self) {
+        self.run = RunState::Cancelled;
+        self.terminal_run_id = self.terminal_run_id.max(self.active_run_id);
+        self.clear_progress();
     }
 
     /// Put an actionable reason in front of the operator when RUN was refused
@@ -1966,6 +2420,8 @@ impl LabState {
 
     pub fn fail_run(&mut self) {
         self.run = RunState::Failed;
+        self.terminal_run_id = self.terminal_run_id.max(self.active_run_id);
+        self.clear_progress();
     }
 
     /// Library rows after search + filter, paired with their true indices.
@@ -1994,8 +2450,12 @@ impl LabState {
     pub fn state_label(&self) -> (&'static str, Tone) {
         match self.run {
             RunState::Ready => ("● READY", Tone::Muted),
+            RunState::Starting => ("● STARTING…", Tone::Warning),
             RunState::Running => ("● RUNNING…", Tone::Warning),
+            RunState::Finalizing => ("● FINALIZING…", Tone::Warning),
+            RunState::Cancelling => ("● CANCELLING…", Tone::Warning),
             RunState::Complete => ("✓ COMPLETE", Tone::Positive),
+            RunState::Cancelled => ("■ CANCELLED", Tone::Warning),
             RunState::Failed => ("✕ FAILED", Tone::Negative),
         }
     }
@@ -2218,10 +2678,14 @@ pub struct LabView {
     pub trade_side_filter: i32,
     pub trade_result_filter: i32,
     pub trade_sort: i32,
+    pub trade_sort_desc: bool,
     pub trade_sort_labels: Vec<String>,
+    pub trade_symbols: Vec<String>,
     /// The ONE selected trade's facts, built on click (`spec §27`) — flattened
     /// for the panel, empty when nothing is selected.
     pub trade_detail: TradeDetailState,
+    /// Complete projected state for the docked Trade Forensic Chart.
+    pub forensic: TradeForensicView,
     pub trades: Vec<TradeRow>,
     pub equity: Vec<(f32, f32)>,
     pub drawdown: Vec<(f32, f32)>,
@@ -2581,7 +3045,11 @@ fn date_presets_for(today: i64) -> Vec<LabPresetData> {
 /// silently clamped onto MAX). Unknown bounds fall back to today-
 /// anchored spans (legacy behaviour) with MAX disabled.
 fn picker_presets(today: i64, first: i64, last: i64) -> Vec<LabPresetData> {
-    let end = if last >= first && last > 0 { last } else { today };
+    let end = if last >= first && last > 0 {
+        last
+    } else {
+        today
+    };
     let known = first > 0 && last >= first;
     let mk = |label: &str, months: i64| {
         let start = sub_months(end, months);
@@ -2780,7 +3248,17 @@ impl Default for VirtualWindow {
 /// per row, over the COMPLETE dataset (`spec §9`). The needle matches the stock
 /// and the exit reason — the two fields a user actually searches a blotter by.
 /// `compare_side` is the COMPARE segment filter (view-local, existing contract).
-fn trade_matches(row: &TradeRow, needle: &str, side: i32, result: i32, compare_side: i32) -> bool {
+fn trade_matches(
+    row: &TradeRow,
+    needle: &str,
+    selected_symbol: &str,
+    side: i32,
+    result: i32,
+    compare_side: i32,
+) -> bool {
+    if !selected_symbol.is_empty() && !row.symbol.eq_ignore_ascii_case(selected_symbol) {
+        return false;
+    }
     if side == TRADE_SIDE_LONG && !row.side.eq_ignore_ascii_case("LONG") {
         return false;
     }
@@ -2806,21 +3284,32 @@ fn trade_matches(row: &TradeRow, needle: &str, side: i32, result: i32, compare_s
 
 /// Sort trade INDICES by the chosen column. The numeric path builds a
 /// `(key, index)` array so the compare never chases a pointer into the dataset
-/// and the index acts as a deterministic tiebreaker (`spec §6/§10`). The
-/// symbol column is a string sort, so it is separate by nature.
+/// and the index acts as a deterministic tiebreaker (`spec §6/§10`). String
+/// columns (`Stock`, `Reason`) keep in-group trades chronologically ordered
+/// by Entry time ascending in BOTH directions (NaN sinks).
 fn sort_trade_indices(view: Vec<u32>, rows: &[TradeRow], sort: i32, desc: bool) -> Vec<u32> {
-    if sort == TRADE_SORT_SYMBOL {
+    if sort == TRADE_SORT_SYMBOL || sort == TRADE_SORT_REASON {
         let mut sorted = view;
         sorted.sort_by(|a, b| {
-            let order = rows[*a as usize]
-                .symbol
-                .cmp(&rows[*b as usize].symbol)
-                .then(a.cmp(b));
-            if desc {
-                order.reverse()
+            let ra = &rows[*a as usize];
+            let rb = &rows[*b as usize];
+            let primary = if sort == TRADE_SORT_SYMBOL {
+                ra.symbol.cmp(&rb.symbol)
             } else {
-                order
-            }
+                ra.reason.cmp(&rb.reason)
+            };
+            let primary = if desc { primary.reverse() } else { primary };
+            let ta = if ra.sort[0].is_nan() {
+                f64::INFINITY
+            } else {
+                ra.sort[0]
+            };
+            let tb = if rb.sort[0].is_nan() {
+                f64::INFINITY
+            } else {
+                rb.sort[0]
+            };
+            primary.then(ta.total_cmp(&tb)).then(a.cmp(b))
         });
         return sorted;
     }
@@ -2954,12 +3443,18 @@ fn rank_order_fingerprint(rows: &[RankRow], criterion: Option<usize>) -> u64 {
 /// sort reads (numeric keys, or the symbol strings for the symbol column).
 fn trade_order_fingerprint(rows: &[TradeRow], sort: i32) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ rows.len() as u64;
-    if sort == TRADE_SORT_SYMBOL {
+    if sort == TRADE_SORT_SYMBOL || sort == TRADE_SORT_REASON {
         for row in rows {
-            for byte in row.symbol.as_bytes() {
+            let text = if sort == TRADE_SORT_SYMBOL {
+                row.symbol.as_bytes()
+            } else {
+                row.reason.as_bytes()
+            };
+            for byte in text {
                 hash = mix_sort_hash(hash, u64::from(*byte));
             }
             hash = mix_sort_hash(hash, 0xff);
+            hash = mix_sort_hash(hash, row.sort[0].to_bits());
         }
         return hash;
     }
@@ -3458,8 +3953,14 @@ pub fn project(state: &LabState) -> LabView {
 
     let empty_reason = if !has_strategy {
         "Select a strategy from the library".to_string()
-    } else if state.run == RunState::Running {
+    } else if state.run == RunState::Cancelling {
+        "Cancelling backtest…".to_string()
+    } else if state.run == RunState::Finalizing {
+        "Finalizing results…".to_string()
+    } else if state.run.is_active() {
         "Backtest running…".to_string()
+    } else if state.run == RunState::Cancelled {
+        "Backtest cancelled — run again when ready".to_string()
     } else if is_compare && !has_compare {
         "Run BUY and SELL backtests to compare performance.".to_string()
     } else if state.outdated {
@@ -3602,8 +4103,13 @@ pub fn project(state: &LabState) -> LabView {
         .iter()
         .skip(trade_first)
         .take(trade_count)
-        .filter_map(|index| {
+        .enumerate()
+        .filter_map(|(offset, index)| {
             let mut row = results.trades.get(*index as usize)?.clone();
+            // Sequential 1-based SR. matching the active filtered & sorted view;
+            // `results.trades[i].no` retains the immutable trade ID for the
+            // forensic panel header and CSV export.
+            row.no = (trade_first + offset + 1).to_string();
             row.selected = row.abs_index == state.selected_trade && !state.trade_filters_active;
             Some(row)
         })
@@ -3620,14 +4126,19 @@ pub fn project(state: &LabState) -> LabView {
     // and how many of them the window is showing (`spec §30`).
     let trade_summary = if show_results {
         let total = state.trade_win.total;
+        let sym_prefix = if state.trade_symbol.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{} · ", state.trade_symbol.trim())
+        };
         if total == 0 {
             format!(
-                "no trades match the filter · {} recorded",
+                "{sym_prefix}no trades match the filter · {} recorded",
                 results.trades.len()
             )
         } else {
             format!(
-                "{} trade{} · showing {}-{}",
+                "{sym_prefix}{} trade{} · showing {}-{}",
                 total,
                 if total == 1 { "" } else { "s" },
                 trade_first + 1,
@@ -3640,12 +4151,78 @@ pub fn project(state: &LabState) -> LabView {
     let trade_sort_labels: Vec<String> = TRADE_SORT_FIELDS
         .iter()
         .map(|(label, _)| label.to_string())
-        .chain(std::iter::once("Stock".to_string()))
+        .chain(["Stock".to_string(), "Reason".to_string()])
         .collect();
+    let trade_symbols: Vec<String> = if show_results {
+        let mut syms: Vec<String> = results
+            .trades
+            .iter()
+            .map(|r| r.symbol.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        syms.sort();
+        syms.dedup();
+        syms
+    } else {
+        Vec::new()
+    };
+    let mut trade_heads: Vec<String> = [
+        "SR.", "STOCK", "SIDE", "ENTRY", "ENTRY PX", "EXIT", "EXIT PX", "P&L", "R", "BARS",
+        "REASON",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if show_results {
+        let active_head = match state.trade_sort {
+            0 => Some(3),
+            1 => Some(7),
+            2 => Some(8),
+            3 => Some(9),
+            TRADE_SORT_SYMBOL => Some(1),
+            TRADE_SORT_REASON => Some(10),
+            _ => None,
+        };
+        if let Some(idx) = active_head {
+            trade_heads[idx] += if state.trade_sort_desc {
+                " ▼"
+            } else {
+                " ▲"
+            };
+        }
+    }
     let trade_detail = state
         .trade_detail
         .clone()
         .filter(|detail| !detail.symbol.is_empty());
+    let forensic = if state.selected_trade >= 0 {
+        state
+            .build_forensic_input(state.selected_trade)
+            .map(|input| {
+                let key = ForensicSliceKey::new(
+                    &input.symbol,
+                    &input.timeframe,
+                    &input.entry_ts,
+                    &input.exit_ts,
+                );
+                let bars = state
+                    .forensic_active_bars
+                    .as_ref()
+                    .filter(|(k, _)| k == &key)
+                    .map(|(_, b)| b.as_slice())
+                    .or_else(|| state.forensic_cache.peek(&key))
+                    .unwrap_or(&[]);
+                trade_forensic::project_forensic_view(
+                    &input,
+                    bars,
+                    state.forensic_loading,
+                    &state.forensic_error,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        TradeForensicView::default()
+    };
 
     // Chart series per selected mode (0 Equity ₹ · 1 Cumulative P&L ₹ ·
     // 2 Return %): transformed from the RAW account-equity series so the
@@ -3834,8 +4411,7 @@ pub fn project(state: &LabState) -> LabView {
                     || s.description.to_lowercase().contains(&needle)
             })
             .map(|(idx, s)| {
-                let mut seen: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                 let count = s
                     .stocks
                     .iter()
@@ -3914,10 +4490,7 @@ pub fn project(state: &LabState) -> LabView {
     };
     let (max_drawdown, max_drawdown_tone) = if show_results {
         match results.max_drawdown_pct {
-            Some(v) if v.is_finite() => (
-                fmt_max_dd(v),
-                if v.abs() >= 0.005 { 3 } else { 0 },
-            ),
+            Some(v) if v.is_finite() => (fmt_max_dd(v), if v.abs() >= 0.005 { 3 } else { 0 }),
             _ => (String::new(), 0),
         }
     } else {
@@ -3956,9 +4529,7 @@ pub fn project(state: &LabState) -> LabView {
     let (editor_status, editor_status_label) =
         if state.compile_pending && state.compile_pending_rev == state.code_rev {
             (2, "Compiling…".to_string())
-        } else if !state.compile_error.is_empty()
-            && state.compile_error_rev == state.code_rev
-        {
+        } else if !state.compile_error.is_empty() && state.compile_error_rev == state.code_rev {
             (3, state.compile_error.clone())
         } else if code_dirty {
             (1, "Unsaved changes".to_string())
@@ -4264,7 +4835,8 @@ pub fn project(state: &LabState) -> LabView {
     // computes, smooths or guesses: if the backend stopped sending, these
     // simply stop changing, which is what "stuck" must look like.
     let progress = &state.progress;
-    let prog_active = progress.active;
+    let prog_active = state.run.is_active() && progress.active;
+    let prog_cancelled = progress.cancelled || state.run == RunState::Cancelling;
     let prog_headline = format!("{} / {} stocks", progress.done, progress.headline_total);
     let prog_counts = format!(
         "Completed {}   Failed {}   Skipped {}   Remaining {}",
@@ -4279,10 +4851,14 @@ pub fn project(state: &LabState) -> LabView {
         progress.current.clone()
     };
     let prog_stage = match progress.stage.as_str() {
+        "starting" => "Starting",
         "data" => "Loading bars",
         "calculate" => "Strategy calculation",
         "trades" => "Trade generation",
         "aggregate" => "Aggregating results",
+        "done" => "Finalizing results",
+        "cancelling" => "Cancelling",
+        "cancelled" => "Cancelled",
         "failed" => "Stopped",
         other => other,
     }
@@ -4314,7 +4890,13 @@ pub fn project(state: &LabState) -> LabView {
         format!("Failed: {}", progress.failed.join(", "))
     };
     let prog_pct = progress.pct;
-    let prog_watchdog = if progress.cancelled {
+    let prog_watchdog = if state.run == RunState::Cancelling {
+        if progress.cancelled {
+            "CANCELLED".to_string()
+        } else {
+            "CANCELLING".to_string()
+        }
+    } else if progress.cancelled {
         "CANCELLED".to_string()
     } else if progress.long_running {
         format!(
@@ -4341,7 +4923,7 @@ pub fn project(state: &LabState) -> LabView {
         outdated: state.outdated,
         run_enabled: state.engine_wired
             && has_strategy
-            && state.run != RunState::Running
+            && !state.run.is_active()
             && gather_valid(state),
         run_hint: run_block_reason(state),
         config_summary: summary_line.clone(),
@@ -4364,8 +4946,11 @@ pub fn project(state: &LabState) -> LabView {
         trade_side_filter: state.trade_side_filter,
         trade_result_filter: state.trade_result_filter,
         trade_sort: state.trade_sort,
+        trade_sort_desc: state.trade_sort_desc,
         trade_sort_labels,
+        trade_symbols,
         trade_detail: trade_detail.unwrap_or_default(),
+        forensic,
         equity: shown_equity,
         drawdown: shown_drawdown,
         risk_notes: if show_results {
@@ -4399,7 +4984,7 @@ pub fn project(state: &LabState) -> LabView {
             String::new()
         },
         ranking_count,
-        run_stop: state.run == RunState::Running,
+        run_stop: state.run.is_active(),
         verdict_label: if has_strategy {
             state.verdict_label.clone()
         } else {
@@ -4411,7 +4996,7 @@ pub fn project(state: &LabState) -> LabView {
             String::new()
         },
         verdict_tone: state.verdict_tone,
-        progress_label: if state.run == RunState::Running {
+        progress_label: if state.run.is_active() {
             state.progress_label.clone()
         } else {
             String::new()
@@ -4461,13 +5046,7 @@ pub fn project(state: &LabState) -> LabView {
         rank_search: state.rank_search.clone(),
         rank_desc: state.rank_desc,
         rank_heads,
-        trade_heads: [
-            "#", "SYMBOL", "SIDE", "ENTRY", "ENTRY PX", "EXIT", "EXIT PX", "P&L", "R", "BARS",
-            "REASON",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect(),
+        trade_heads,
         detail: detail_state,
         compare: compare_state,
         compare_side: state.compare_side,
@@ -4593,7 +5172,7 @@ pub fn project(state: &LabState) -> LabView {
         prog_throughput,
         prog_failed_line,
         prog_pct,
-        prog_cancelled: progress.cancelled,
+        prog_cancelled,
         prog_long: progress.long_running,
         prog_watchdog,
     }
@@ -5127,6 +5706,7 @@ mod tests {
             drawdown_y: Some((-8.30, 0.0)),
             equity_raw: Vec::new(),
             risk_notes: vec!["Max DD -8.3% over 1000 rolling days".into()],
+            forensic_meta: HashMap::new(),
         }
     }
 
@@ -5535,8 +6115,16 @@ mod tests {
         assert_eq!(by_symbol["ACUTAAS"], "-₹1,763.36");
         // Chart series spans the plot: first point top, last at bottom.
         assert_eq!(view.equity.len(), 384);
-        assert!((view.equity[0].1 - 1.0).abs() < 0.001, "first equity y={}", view.equity[0].1);
-        assert!(view.equity[383].1.abs() < 0.001, "last equity y={}", view.equity[383].1);
+        assert!(
+            (view.equity[0].1 - 1.0).abs() < 0.001,
+            "first equity y={}",
+            view.equity[0].1
+        );
+        assert!(
+            view.equity[383].1.abs() < 0.001,
+            "last equity y={}",
+            view.equity[383].1
+        );
         assert_eq!(view.equity_y_max_label, "₹10,000.00");
         assert_eq!(view.equity_y_min_label, "₹8,617.66");
     }
@@ -5547,10 +6135,16 @@ mod tests {
         let last = parse_iso_days("2026-12-23").unwrap();
         let presets = picker_presets(last, first, last);
         assert_eq!(presets.len(), 8);
-        let enabled: Vec<(&str, bool)> = presets.iter().map(|p| (p.label.as_str(), p.enabled)).collect();
+        let enabled: Vec<(&str, bool)> = presets
+            .iter()
+            .map(|p| (p.label.as_str(), p.enabled))
+            .collect();
         assert!(enabled.contains(&("1M", true)));
         assert!(enabled.contains(&("1Y", true)));
-        assert!(enabled.contains(&("3Y", false)), "3Y starts before coverage");
+        assert!(
+            enabled.contains(&("3Y", false)),
+            "3Y starts before coverage"
+        );
         assert!(enabled.contains(&("5Y", false)));
         assert!(enabled.contains(&("10Y", false)));
         assert!(enabled.contains(&("MAX", true)));
@@ -5572,7 +6166,11 @@ mod tests {
         // Impossible date rejected; committed range untouched.
         st.interaction_dates_manual("31/02/2026", "23/12/2026");
         assert_eq!(st.cfg_dates_start, "2025-06-23");
-        assert!(project(&st).dates_error.contains("DD/MM/YYYY"), "{}", project(&st).dates_error);
+        assert!(
+            project(&st).dates_error.contains("DD/MM/YYYY"),
+            "{}",
+            project(&st).dates_error
+        );
         // Leap day: valid in 2024, invalid in 2026.
         st.interaction_dates_manual("29/02/2024", "01/03/2024");
         assert_eq!(st.cfg_dates_start, "2024-02-29");
@@ -5581,7 +6179,11 @@ mod tests {
         // Reversed range rejected with its own message.
         st.interaction_dates_manual("23/12/2026", "23/06/2025");
         assert_eq!(st.cfg_dates_start, "2024-02-29");
-        assert!(project(&st).dates_error.contains("before start"), "{}", project(&st).dates_error);
+        assert!(
+            project(&st).dates_error.contains("before start"),
+            "{}",
+            project(&st).dates_error
+        );
     }
 
     #[test]
@@ -5661,7 +6263,11 @@ mod tests {
         });
         // Start from "everything selected".
         st.sym_draft = st.universe_symbols.clone();
-        assert_eq!(project(&st).sym_source_mode, 0, "draft == universe is All mode");
+        assert_eq!(
+            project(&st).sym_source_mode,
+            0,
+            "draft == universe is All mode"
+        );
 
         // One-click import: draft becomes EXACTLY the strategy's stocks
         // (deduplicated), backtested strategy untouched.
@@ -5694,7 +6300,11 @@ mod tests {
         st.interaction_symapply();
         assert!(!st.sym_open);
         assert!(st.universe_apply_pending);
-        assert!(st.pending_actions.last().unwrap().contains(r#""symbols":["TCS","SBIN"]"#));
+        assert!(st
+            .pending_actions
+            .last()
+            .unwrap()
+            .contains(r#""symbols":["TCS","SBIN"]"#));
         st.pending_actions.clear();
         st.universe_apply_pending = false;
 
@@ -5737,6 +6347,76 @@ mod tests {
     }
 
     #[test]
+    fn sym_source_strategy_apply_replaces_523_with_22_and_admits_new_local_member() {
+        // Exact repro: All Stocks (523) -> Apply -> Strategy Stocks -> 22 stocks
+        // (including one newly data-backed symbol absent from initial 523) ->
+        // Select Filtered -> sym-apply -> backend ACK commits exact 22.
+        let mut st = LabState::default();
+        st.engine_wired = true;
+        let master_523: Vec<String> = (1..=523).map(|i| format!("NSE:STK{i:03}")).collect();
+        let mut strat_22: Vec<String> = (1..=21).map(|i| format!("NSE:STK{i:03}")).collect();
+        strat_22.push("NSE:VIKRAN".to_string()); // newly downloaded local DB
+        let mut strat = strategy_fixture();
+        strat.name = "OBR C1C4".into();
+        strat.stocks = strat_22.clone();
+        st.strategies = vec![strat];
+        st.selected = Some(0);
+        st.universe_symbols = master_523.clone();
+        st.universe_selected = master_523.clone();
+        st.cfg_universe_csv = master_523.join(",");
+        st.cfg_universe_count = 523;
+        st.universe_revision = 10;
+
+        // 1. Apply 523 from All Stocks.
+        st.interaction_symopen();
+        st.interaction_symall();
+        st.interaction_symapply();
+        st.apply_universe_ack(&master_523, "OBR C1C4", true, "", Some(11));
+        assert_eq!(st.universe_selected.len(), 523);
+        assert_eq!(project(&st).sym_button_line, "523 STOCKS");
+
+        // 2. Re-open -> Strategy Stocks -> Clear -> pick OBR C1C4 (22) -> Select Filtered -> Apply.
+        st.interaction_symopen();
+        st.interaction_symclear();
+        st.interaction_symsource_strategy("OBR C1C4");
+        st.interaction_symall();
+        let before = project(&st);
+        assert_eq!(before.sym_source_mode, 1);
+        assert_eq!(before.sym_apply_label, "Apply 22 Stocks");
+        st.interaction_symapply();
+        assert!(st.universe_apply_pending);
+        let raw_action = st.pending_actions.pop().expect("universe action queued");
+        assert!(raw_action.contains(r#""NSE:VIKRAN""#));
+        assert!(raw_action.contains(r#""expected_revision":11"#));
+
+        // 3. Backend admits VIKRAN.db and ACKs exact 22.
+        st.apply_universe_ack(&strat_22, "OBR C1C4", true, "", Some(12));
+        let after = project(&st);
+        assert!(!st.universe_apply_pending);
+        assert_eq!(st.universe_selected.len(), 22);
+        assert_eq!(st.universe_selected, strat_22);
+        assert_eq!(after.sym_button_line, "22 STOCKS");
+        assert_eq!(st.cfg_universe_count, 22);
+        assert!(st.universe_symbols.iter().any(|s| s == "NSE:VIKRAN"));
+        assert_eq!(st.universe_symbols.len(), 524);
+
+        // 4. Backend refusal never silently drops selection and surfaces exact error.
+        st.interaction_symopen();
+        st.interaction_symapply();
+        st.apply_universe_ack(
+            &[],
+            "OBR C1C4",
+            false,
+            "NSE:BAD is outside the shared Universe.",
+            Some(12),
+        );
+        let err_view = project(&st);
+        assert_eq!(err_view.universe_state, "error");
+        assert!(err_view.universe_error.contains("NSE:BAD"));
+        assert_eq!(st.universe_selected.len(), 22);
+    }
+
+    #[test]
     fn ending_and_drawdown_missing_states_are_honest() {
         // No numeric net / drawdown reported → empty (UI missing state),
         // never a fabricated zero. True zero drawdown is "0.00%".
@@ -5764,7 +6444,10 @@ mod tests {
         st.saved_universe_symbols = vec!["RELIANCE".into(), "TCS".into()];
         let view = project(&st);
         assert!(view.dirty, "combined dirty still tracks the universe");
-        assert!(!view.code_dirty, "editor presenter ignores universe dirtiness");
+        assert!(
+            !view.code_dirty,
+            "editor presenter ignores universe dirtiness"
+        );
         assert_eq!(view.editor_status, 0);
 
         // Code edit → DIRTY. Compile → OPERATION. Successful compile →
@@ -5773,7 +6456,10 @@ mod tests {
         assert_eq!(project(&st).editor_status, 1);
         st.interaction_compile();
         let view = project(&st);
-        assert_eq!((view.editor_status, view.editor_status_label.as_str()), (2, "Compiling…"));
+        assert_eq!(
+            (view.editor_status, view.editor_status_label.as_str()),
+            (2, "Compiling…")
+        );
         st.resolve_compile(None);
         let view = project(&st);
         assert_eq!(view.editor_status, 1);
@@ -5792,7 +6478,10 @@ mod tests {
         let view = project(&st);
         assert_eq!(view.editor_status, 3);
         assert_eq!(view.editor_status_label, "syntax error at line 3");
-        assert!(view.code_dirty, "dirty data preserved independently of status");
+        assert!(
+            view.code_dirty,
+            "dirty data preserved independently of status"
+        );
         st.interaction_codeedit("strategy code v4");
         assert_eq!(project(&st).editor_status, 1);
 
@@ -6031,6 +6720,151 @@ mod tests {
         assert_eq!(view.trades.first().map(|t| t.sort[1]), Some(best));
         // Sorting by a different column then flips the direction on re-pick.
         st.interaction_tradesort(3);
+        assert!(st.trade_sort_desc);
+    }
+
+    #[test]
+    fn trade_blotter_sr_numbering_stock_filter_stock_sort_and_asc_desc() {
+        let make_row =
+            |id: usize, sym: &str, entry_min: f64, pnl: f64, r: f64, reason: &str| TradeRow {
+                no: (1000 + id).to_string(),
+                abs_index: id as i32,
+                symbol: sym.to_string(),
+                side: if id % 2 == 0 { "LONG" } else { "SHORT" }.to_string(),
+                entry: format!("2026-06-14 {:02}:15", 9 + (entry_min as i32 % 5)),
+                entry_px: "100.00".into(),
+                exit: "2026-06-14 15:15".into(),
+                exit_px: "101.00".into(),
+                pnl: format!("{pnl:+.2}"),
+                r: format!("{r:+.2}"),
+                bars: "4".into(),
+                reason: reason.to_string(),
+                pnl_tone: if pnl >= 0.0 {
+                    Tone::Positive
+                } else {
+                    Tone::Negative
+                },
+                selected: false,
+                sort: [entry_min, pnl, r, 4.0],
+            };
+        let mut st = LabState::default();
+        st.engine_wired = true;
+        st.strategies = vec![strategy_fixture()];
+        st.selected = Some(0);
+        st.rankby_labels = vec!["Net P&L".into()];
+        st.results = Some(LabResults {
+            trades: vec![
+                make_row(0, "ZOMATO", 300.0, 50.0, 1.0, "SIGNAL"),
+                make_row(1, "AARTIIND", 200.0, -20.0, -0.5, "SL"),
+                make_row(2, "ADANIENT", 400.0, 80.0, 2.0, "TARGET"),
+                make_row(3, "AARTIIND", 100.0, 10.0, 0.25, "SIGNAL"),
+                make_row(4, "ZOMATO", 150.0, -10.0, -0.2, "SL"),
+            ],
+            ..LabResults::default()
+        });
+        st.run = RunState::Complete;
+        st.rebuild_trade_view();
+
+        let v0 = project(&st);
+        assert_eq!(v0.trade_heads[0], "SR.");
+        assert_eq!(v0.trade_symbols, vec!["AARTIIND", "ADANIENT", "ZOMATO"]);
+        assert_eq!(
+            v0.trade_sort_labels,
+            vec![
+                "Entry time",
+                "Net P&L",
+                "R multiple",
+                "Bars held",
+                "Stock",
+                "Reason"
+            ]
+        );
+        assert_eq!(
+            v0.trades.iter().map(|t| t.no.as_str()).collect::<Vec<_>>(),
+            vec!["1", "2", "3", "4", "5"]
+        );
+
+        // Sort by Stock (Asc A→Z): trades inside each stock stay chronologically ascending.
+        st.interaction_tradesort(TRADE_SORT_SYMBOL);
+        assert!(!st.trade_sort_desc);
+        let vs_asc = project(&st);
+        assert_eq!(vs_asc.trade_heads[1], "STOCK ▲");
+        assert_eq!(
+            vs_asc
+                .trades
+                .iter()
+                .map(|t| (t.no.as_str(), t.symbol.as_str(), t.sort[0] as i32))
+                .collect::<Vec<_>>(),
+            vec![
+                ("1", "AARTIIND", 100),
+                ("2", "AARTIIND", 200),
+                ("3", "ADANIENT", 400),
+                ("4", "ZOMATO", 150),
+                ("5", "ZOMATO", 300),
+            ]
+        );
+        // Original immutable trade_id stays intact in forensic panel header.
+        st.interaction_trade_pick(3); // AARTIIND entry_min=100, original id "1003"
+        let vf = project(&st);
+        assert_eq!(vf.forensic.trade_id, "#1003");
+        assert_eq!(vf.forensic.display_index, 1);
+        assert_eq!(vf.forensic.filtered_total, 5);
+
+        // Toggle Desc (Z→A): stock order reverses, BUT in-stock trades STAY chronological ascending!
+        st.interaction_trade_sort_toggle();
+        assert!(st.trade_sort_desc);
+        let vs_desc = project(&st);
+        assert_eq!(vs_desc.trade_heads[1], "STOCK ▼");
+        assert_eq!(
+            vs_desc
+                .trades
+                .iter()
+                .map(|t| (t.no.as_str(), t.symbol.as_str(), t.sort[0] as i32))
+                .collect::<Vec<_>>(),
+            vec![
+                ("1", "ZOMATO", 150),
+                ("2", "ZOMATO", 300),
+                ("3", "ADANIENT", 400),
+                ("4", "AARTIIND", 100),
+                ("5", "AARTIIND", 200),
+            ]
+        );
+
+        // Stock filter keeps only AARTIIND, renumbers SR. to 1..2, syncs forensic prev/next!
+        st.interaction_trade_symbol("AARTIIND");
+        let v_sym = project(&st);
+        assert_eq!(v_sym.trade_total, 2);
+        assert!(v_sym.trade_summary.starts_with("AARTIIND · 2 trades"));
+        assert_eq!(
+            v_sym
+                .trades
+                .iter()
+                .map(|t| (t.no.as_str(), t.abs_index))
+                .collect::<Vec<_>>(),
+            vec![("1", 3), ("2", 1)]
+        );
+        assert_eq!(v_sym.forensic.display_index, 1);
+        assert_eq!(v_sym.forensic.filtered_total, 2);
+        assert_eq!(v_sym.forensic.next_abs_index, 1);
+        assert_eq!(v_sym.forensic.prev_abs_index, -1);
+
+        // Filtering to another stock closes the panel cleanly because #1003 is no longer visible.
+        st.interaction_trade_symbol("ZOMATO");
+        assert_eq!(st.selected_trade, -1);
+
+        // Asc/Desc toggle works cleanly for Entry time, P&L, and R.
+        st.interaction_trade_symbol("");
+        for (col, key_idx) in [(0, 0), (1, 1), (2, 2)] {
+            st.interaction_tradesort(col);
+            let a = project(&st).trades[0].sort[key_idx];
+            st.interaction_trade_sort_toggle();
+            let b = project(&st).trades[0].sort[key_idx];
+            assert_ne!(a, b, "toggle must reverse leading row for sort col {col}");
+        }
+        // Reset direction check for Stock: picking Stock again flips from previous state.
+        st.interaction_tradesort(TRADE_SORT_SYMBOL);
+        assert!(!st.trade_sort_desc);
+        st.interaction_tradesort(TRADE_SORT_SYMBOL);
         assert!(st.trade_sort_desc);
     }
 
@@ -7043,9 +7877,21 @@ mod tests {
         // Strip bar = verification progress (24/527), not anchor density.
         assert_eq!(v.coverage.pct, 4);
         assert_eq!(v.cov_caption, "SAMPLED");
-        assert!(v.coverage.note.contains("24 / 527 checked"), "{}", v.coverage.note);
-        assert!(v.coverage.note.contains("24 with data"), "{}", v.coverage.note);
-        assert!(v.coverage.note.contains("503 pending"), "{}", v.coverage.note);
+        assert!(
+            v.coverage.note.contains("24 / 527 checked"),
+            "{}",
+            v.coverage.note
+        );
+        assert!(
+            v.coverage.note.contains("24 with data"),
+            "{}",
+            v.coverage.note
+        );
+        assert!(
+            v.coverage.note.contains("503 pending"),
+            "{}",
+            v.coverage.note
+        );
         assert!(
             v.coverage.note.contains("IN AAA"),
             "anchor bars stay labelled with their symbol: {}",
@@ -7053,7 +7899,9 @@ mod tests {
         );
         // Unchecked symbols are NEVER reported as having no data.
         assert!(
-            !v.cfg_checks.iter().any(|c| c.label.contains("have no data")),
+            !v.cfg_checks
+                .iter()
+                .any(|c| c.label.contains("have no data")),
             "{:?}",
             v.cfg_checks
         );
@@ -7307,6 +8155,296 @@ mod tests {
         assert_eq!(clock_label(134.0), "02:14");
         assert_eq!(clock_label(392.0), "06:32");
         assert_eq!(clock_label(3_671.0), "1:01:11");
+    }
+
+    fn ready_run_state(symbols: &[&str]) -> LabState {
+        let mut st = two_strategy_state();
+        st.engine_wired = true;
+        st.selected = Some(0);
+        st.timeframes = vec!["15m".into(), "30m".into()];
+        st.timeframe_index = 1;
+        st.cfg_capital = "10000".into();
+        st.cfg_dates_start = "2026-01-01".into();
+        st.cfg_dates_end = "2026-12-24".into();
+        st.universe_symbols = symbols.iter().map(|s| (*s).to_string()).collect();
+        st.universe_selected = st.universe_symbols.clone();
+        st.saved_universe_symbols = st.universe_symbols.clone();
+        st.cfg_universe_csv = st.universe_selected.join(",");
+        st.cfg_universe_count = st.universe_selected.len();
+        st.universe_adopted = true;
+        st
+    }
+
+    fn sample_complete_snapshot(net: f64, trades: i64) -> serde_json::Value {
+        serde_json::json!({
+            "run": "complete",
+            "config": {"capital": "₹10,000"},
+            "results": {
+                "metrics": {
+                    "net_profit": net,
+                    "total_trades": trades,
+                    "win_rate": 50.0,
+                    "profit_factor": 1.4,
+                    "max_drawdown_pct": 12.0,
+                    "sharpe": 0.9,
+                    "expectancy": 4.0,
+                    "avg_trade": 4.0
+                },
+                "ranking": [],
+                "trades": [],
+                "equity_curve": [],
+                "risk_notes": []
+            }
+        })
+    }
+
+    #[test]
+    fn lifecycle_two_and_523_stock_runs_finalize_then_close_and_reject_late_progress() {
+        // Tests 1, 2, 3, and 9: 100% `done` stays FINALIZING until snapshot;
+        // terminal snapshot closes popup; late/delayed progress is rejected;
+        // duplicate terminal snapshots stay idempotent.
+        for (run_id, total) in [(1_u64, 2_i32), (2_u64, 523_i32)] {
+            let mut st = ready_run_state(&["RELIANCE", "TCS"]);
+            assert!(st.start_run_with_id(run_id));
+            assert_eq!(st.run, RunState::Starting);
+            assert!(st.apply_progress_for_run(
+                run_id,
+                &serde_json::json!({"stage": "calculate", "done": total - 1, "headline_total": total, "pct": 99.0, "completed": total - 1})
+            ));
+            assert_eq!(st.run, RunState::Running);
+            // 100% progress alone does NOT prove completion -> FINALIZING, popup remains open.
+            assert!(st.apply_progress_for_run(
+                run_id,
+                &serde_json::json!({"stage": "done", "done": total, "headline_total": total, "pct": 100.0, "completed": total})
+            ));
+            assert_eq!(st.run, RunState::Finalizing);
+            let fin = project(&st);
+            assert!(fin.prog_active);
+            assert_eq!(fin.prog_stage, "Finalizing results");
+            assert_eq!(fin.state_label, "● FINALIZING…");
+
+            // Authoritative completion closes popup, preserves results, restores Run.
+            let snap = sample_complete_snapshot(2808.05, 630);
+            apply_snapshot_json(&mut st, &snap);
+            assert_eq!(st.run, RunState::Complete);
+            let done = project(&st);
+            assert!(
+                !done.prog_active,
+                "popup must close after terminal completion"
+            );
+            assert!(!done.run_stop, "CommandBar must remove Cancel run");
+            assert!(done.run_enabled, "Run Backtest must be restored");
+            assert_eq!(done.state_label, "✓ COMPLETE");
+            assert_eq!(done.prog_elapsed, "—");
+            assert!(done.progress_label.is_empty());
+
+            // Test 3: delayed `done` progress after completion MUST NOT reopen popup.
+            assert!(!st.apply_progress_for_run(
+                run_id,
+                &serde_json::json!({"stage": "done", "done": total, "headline_total": total, "pct": 100.0, "completed": total})
+            ));
+            assert!(!project(&st).prog_active);
+            assert_eq!(st.run, RunState::Complete);
+
+            // Test 9: duplicate terminal snapshot is safe and idempotent.
+            apply_snapshot_json(&mut st, &snap);
+            assert_eq!(st.run, RunState::Complete);
+            assert!(!project(&st).prog_active);
+        }
+    }
+
+    #[test]
+    fn lifecycle_cancel_paths_exact_once_and_completion_race() {
+        // Test 4 (cancel during data load), Test 5 (during calculate), Test 6 (99% & 100% finalizing)
+        for (stage, pct) in [
+            ("data", 20.0),
+            ("calculate", 50.0),
+            ("calculate", 99.0),
+            ("done", 100.0),
+        ] {
+            let mut st = ready_run_state(&["RELIANCE", "TCS"]);
+            assert!(st.start_run_with_id(1));
+            assert!(st.apply_progress_for_run(
+                1,
+                &serde_json::json!({"stage": stage, "done": 1, "headline_total": 2, "pct": pct})
+            ));
+            assert!(
+                st.interaction_run_cancel(),
+                "first cancel must dispatch once"
+            );
+            assert_eq!(st.run, RunState::Cancelling);
+            assert!(project(&st).prog_cancelled);
+            assert!(project(&st).prog_active);
+            assert!(
+                !st.interaction_run_cancel(),
+                "second cancel click while Cancelling must not resend"
+            );
+            // Late running/done progress must never erase Cancelling intent.
+            assert!(st.apply_progress_for_run(
+                1,
+                &serde_json::json!({"stage": "done", "done": 2, "headline_total": 2, "pct": 100.0})
+            ));
+            assert_eq!(st.run, RunState::Cancelling);
+            assert!(project(&st).prog_cancelled);
+
+            apply_snapshot_json(
+                &mut st,
+                &serde_json::json!({"run": "cancelled", "cfg_edit": {"config_error": "Run cancelled"}}),
+            );
+            assert_eq!(st.run, RunState::Cancelled);
+            let cancelled = project(&st);
+            assert!(!cancelled.prog_active);
+            assert!(!cancelled.run_stop);
+            assert!(cancelled.run_enabled);
+            assert_eq!(cancelled.state_label, "■ CANCELLED");
+            assert!(
+                !st.interaction_run_cancel(),
+                "terminal cancel must never resend"
+            );
+        }
+
+        // Test 7: completion wins race over pending cancel — valid results never lost.
+        let mut st = ready_run_state(&["RELIANCE", "TCS"]);
+        assert!(st.start_run_with_id(5));
+        assert!(st.interaction_run_cancel());
+        assert_eq!(st.run, RunState::Cancelling);
+        apply_snapshot_json(&mut st, &sample_complete_snapshot(1250.0, 40));
+        assert_eq!(st.run, RunState::Complete);
+        assert!(st.results.is_some());
+        assert!(!project(&st).prog_active);
+    }
+
+    #[test]
+    fn lifecycle_failure_retry_tab_switch_and_20_consecutive_runs() {
+        // Test 8: backend failure clears popup, preserves error, enables retry.
+        let mut st = ready_run_state(&["RELIANCE", "TCS"]);
+        assert!(st.start_run_with_id(1));
+        assert!(
+            st.apply_progress_for_run(1, &serde_json::json!({"stage": "calculate", "pct": 50.0}))
+        );
+        apply_snapshot_json(
+            &mut st,
+            &serde_json::json!({"run": "failed", "cfg_edit": {"config_error": "boom"}}),
+        );
+        assert_eq!(st.run, RunState::Failed);
+        assert_eq!(st.config_error, "boom");
+        let failed = project(&st);
+        assert!(!failed.prog_active);
+        assert!(failed.run_enabled);
+
+        // Test 10, 13, 14: 20 consecutive runs with tab switching and stale old-run progress.
+        for run_id in 2_u64..=21 {
+            assert!(st.start_run_with_id(run_id));
+            assert!(st.apply_progress_for_run(
+                run_id,
+                &serde_json::json!({"stage": "data", "done": 1, "headline_total": 2, "pct": 50.0})
+            ));
+            // Switch tabs mid-run.
+            st.interaction_tab(2);
+            st.interaction_lens(1);
+            // Reject stale progress from previous run.
+            assert!(!st.apply_progress_for_run(
+                run_id - 1,
+                &serde_json::json!({"stage": "done", "done": 523, "headline_total": 523, "pct": 100.0})
+            ));
+            assert_eq!(project(&st).prog_headline, "1 / 2 stocks");
+            apply_snapshot_json(&mut st, &sample_complete_snapshot(run_id as f64 * 10.0, 10));
+            st.interaction_tab(0);
+            st.interaction_lens(0);
+            let v = project(&st);
+            assert_eq!(st.run, RunState::Complete);
+            assert!(!v.prog_active, "run {run_id} left popup open");
+            assert!(!v.run_stop, "run {run_id} left Cancel run active");
+            assert!(v.run_enabled, "run {run_id} blocked next run");
+            // Post-completion delayed event rejected.
+            assert!(!st.apply_progress_for_run(
+                run_id,
+                &serde_json::json!({"stage": "done", "done": 2, "headline_total": 2, "pct": 100.0})
+            ));
+            assert!(!project(&st).prog_active);
+        }
+    }
+
+    #[test]
+    fn coverage_key_guards_523_to_2_switch_and_compile_is_independent() {
+        // Test 11: 523-stock coverage invalidated on universe ACK to 2 stocks;
+        // stale 523 reply rejected; timeframe/date changes also invalidate.
+        let syms_523: Vec<String> = (0..523).map(|i| format!("S{i:03}")).collect();
+        let refs_523: Vec<&str> = syms_523.iter().map(String::as_str).collect();
+        let mut st = ready_run_state(&refs_523);
+        let key_523 = st.coverage_key();
+        let cov_523 = serde_json::json!({
+            "symbols_total": 523,
+            "symbols_covering": 523,
+            "symbols_probed": 523,
+            "bars_present": 1000,
+            "start": "2026-01-01",
+            "end": "2026-12-24",
+            "timeframe": "30m",
+            "sampled": false,
+            "anchor": "S000"
+        });
+        assert!(apply_coverage_json_for_key(&mut st, &key_523, &cov_523));
+        assert!(st.coverage.is_some());
+        assert_eq!(st.coverage.unwrap().symbols_total, 523);
+
+        st.apply_universe_ack(
+            &["RELIANCE".to_string(), "TCS".to_string()],
+            "OBR",
+            true,
+            "",
+            Some(2),
+        );
+        assert!(
+            st.coverage.is_none(),
+            "stale 523 coverage must clear on ACK to 2 stocks"
+        );
+        // Late 523 coverage reply must be rejected.
+        assert!(!apply_coverage_json_for_key(&mut st, &key_523, &cov_523));
+        assert!(st.coverage.is_none());
+
+        let key_2 = st.coverage_key();
+        let cov_2 = serde_json::json!({
+            "symbols_total": 2,
+            "symbols_covering": 2,
+            "symbols_probed": 2,
+            "bars_present": 1000,
+            "start": "2026-01-01",
+            "end": "2026-12-24",
+            "timeframe": "30m",
+            "sampled": false,
+            "anchor": "RELIANCE"
+        });
+        assert!(apply_coverage_json_for_key(&mut st, &key_2, &cov_2));
+        assert_eq!(st.coverage.unwrap().symbols_total, 2);
+
+        st.interaction_timeframe("15m");
+        assert!(
+            st.coverage.is_none(),
+            "timeframe change must invalidate coverage"
+        );
+
+        // Test 12: active compile survives backtest completion and clears cleanly on its own result.
+        st.interaction_compile();
+        let (rev, code) = st.take_compile_request().expect("compile dispatch queued");
+        assert_eq!(code, st.code);
+        assert_eq!(project(&st).editor_status, 2);
+        assert!(st.start_run_with_id(10));
+        apply_snapshot_json(&mut st, &sample_complete_snapshot(100.0, 5));
+        assert_eq!(st.run, RunState::Complete);
+        assert_eq!(
+            project(&st).editor_status,
+            2,
+            "legitimate compile must not be cleared by backtest completion"
+        );
+        st.apply_compile_result(rev, None);
+        assert_eq!(project(&st).editor_status, 0);
+        // Compile error case also clears Compiling… cleanly.
+        st.interaction_compile();
+        let (rev2, _) = st.take_compile_request().unwrap();
+        st.apply_compile_result(rev2, Some("SyntaxError line 4".into()));
+        assert_eq!(project(&st).editor_status, 3);
+        assert_eq!(project(&st).editor_status_label, "SyntaxError line 4");
     }
 
     #[test]
@@ -7626,7 +8764,10 @@ fn short_ts(value: &serde_json::Value, key: &str) -> String {
     raw.chars().take(16).collect()
 }
 
-fn normalized_series(points: &[(f64, f64)], take_abs: bool) -> (Vec<(f32, f32)>, Option<(f64, f64)>) {
+fn normalized_series(
+    points: &[(f64, f64)],
+    take_abs: bool,
+) -> (Vec<(f32, f32)>, Option<(f64, f64)>) {
     if points.len() < 2 {
         return (Vec::new(), None);
     }
@@ -7657,6 +8798,41 @@ fn normalized_series(points: &[(f64, f64)], take_abs: bool) -> (Vec<(f32, f32)>,
 /// number on screen has exactly one owner. An empty payload means "not
 /// measurable" and clears the facts — the strip then stays hidden instead of
 /// showing a fabricated `0%`.
+/// Canonical configuration fingerprint binding coverage measurements to the
+/// exact `(symbols, timeframe, start, end)` configuration that was probed.
+pub fn coverage_key_for(symbols: &[String], timeframe: &str, start: &str, end: &str) -> String {
+    let mut normalized: Vec<String> = symbols
+        .iter()
+        .map(|s| normalize_symbol_token(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    format!(
+        "{}|{}|{}|{}",
+        normalized.join(","),
+        timeframe.trim().to_ascii_lowercase(),
+        start.trim(),
+        end.trim()
+    )
+}
+
+/// Apply a coverage reply only when it still matches the current selection,
+/// timeframe, and date range; stale probes from an earlier universe are dropped.
+pub fn apply_coverage_json_for_key(
+    state: &mut LabState,
+    expected_key: &str,
+    value: &serde_json::Value,
+) -> bool {
+    let current = state.coverage_key();
+    if expected_key.is_empty() || expected_key != current {
+        return false;
+    }
+    apply_coverage_json(state, value);
+    state.coverage_fingerprint = current;
+    true
+}
+
 pub fn apply_coverage_json(state: &mut LabState, value: &serde_json::Value) {
     let measured = CoverageMeasurement {
         symbols_total: value
@@ -7760,7 +8936,11 @@ pub fn apply_snapshot_json(state: &mut LabState, value: &serde_json::Value) {
                     .unwrap_or_default(),
                 stock_source: {
                     let s = opt_str(row, "stock_source");
-                    if s.is_empty() { "none".to_string() } else { s }
+                    if s.is_empty() {
+                        "none".to_string()
+                    } else {
+                        s
+                    }
                 },
             })
             .filter(|s| !s.name.is_empty())
@@ -7798,10 +8978,29 @@ pub fn apply_snapshot_json(state: &mut LabState, value: &serde_json::Value) {
         _ => {}
     }
     match value.get("run").and_then(|v| v.as_str()) {
+        Some("starting") => state.run = RunState::Starting,
         Some("running") => state.run = RunState::Running,
-        Some("complete") => state.run = RunState::Complete,
-        Some("failed") => state.run = RunState::Failed,
-        Some("ready") => state.run = RunState::Ready,
+        Some("finalizing") => state.run = RunState::Finalizing,
+        Some("cancelling") => state.run = RunState::Cancelling,
+        Some("complete") => {
+            state.run = RunState::Complete;
+            state.terminal_run_id = state.terminal_run_id.max(state.active_run_id);
+            state.clear_progress();
+        }
+        Some("cancelled") => {
+            state.run = RunState::Cancelled;
+            state.terminal_run_id = state.terminal_run_id.max(state.active_run_id);
+            state.clear_progress();
+        }
+        Some("failed") => {
+            state.run = RunState::Failed;
+            state.terminal_run_id = state.terminal_run_id.max(state.active_run_id);
+            state.clear_progress();
+        }
+        Some("ready") => {
+            state.run = RunState::Ready;
+            state.clear_progress();
+        }
         _ => {}
     }
     if let Some(wired) = value.get("engine_wired").and_then(|v| v.as_bool()) {
@@ -7902,7 +9101,11 @@ fn parse_kpis(metrics: &serde_json::Value) -> Vec<Kpi> {
             Some(v) => fmt_max_dd(v),
             None => "--".to_string(),
         },
-        if opt_f64(metrics, "max_drawdown_pct").map(|v| v.abs()).unwrap_or(0.0) >= 0.005 {
+        if opt_f64(metrics, "max_drawdown_pct")
+            .map(|v| v.abs())
+            .unwrap_or(0.0)
+            >= 0.005
+        {
             Tone::Negative
         } else {
             Tone::Muted
@@ -8086,13 +9289,78 @@ fn block_to_results(block: &serde_json::Value) -> LabResults {
         .and_then(|v| v.as_array())
         .map(|rows| rows.iter().map(parse_rank_row).collect())
         .unwrap_or_default();
-    let trades = block
+    let mut forensic_meta: HashMap<i32, TradeForensicMeta> = HashMap::new();
+    let trades: Vec<TradeRow> = block
         .get("trades")
         .and_then(|v| v.as_array())
         .map(|rows| {
             rows.iter()
                 .enumerate()
-                .map(|(i, t)| parse_trade_row(i, t))
+                .map(|(i, t)| {
+                    let row = parse_trade_row(i, t);
+                    let mut levels: Vec<PriceLevel> = Vec::new();
+                    if let Some(arr) = t.get("overlay_levels").and_then(|v| v.as_array()) {
+                        for lv in arr {
+                            if let Some(px) = opt_f64(lv, "price") {
+                                if px.is_finite() && px > 0.0 {
+                                    let label = opt_str(lv, "label");
+                                    let role = opt_str(lv, "role");
+                                    levels.push(PriceLevel {
+                                        label: if label.is_empty() {
+                                            "LEVEL".into()
+                                        } else {
+                                            label
+                                        },
+                                        price: px,
+                                        role: if role.is_empty() {
+                                            "level".into()
+                                        } else {
+                                            role
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        for (field, label, role) in [
+                            ("stop_loss", "SL", "sl"),
+                            ("stop_price", "SL", "sl"),
+                            ("sl", "SL", "sl"),
+                            ("target", "TARGET", "target"),
+                            ("target_price", "TARGET", "target"),
+                            ("ref_high", "REF HIGH", "ref"),
+                            ("ref_low", "REF LOW", "ref"),
+                        ] {
+                            if let Some(px) = opt_f64(t, field) {
+                                if px.is_finite()
+                                    && px > 0.0
+                                    && !levels.iter().any(|l| l.label == label)
+                                {
+                                    levels.push(PriceLevel {
+                                        label: label.into(),
+                                        price: px,
+                                        role: role.into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    forensic_meta.insert(
+                        row.abs_index,
+                        TradeForensicMeta {
+                            entry_ts: opt_str(t, "entry_time"),
+                            exit_ts: opt_str(t, "exit_time"),
+                            entry_px: opt_f64(t, "entry_px"),
+                            exit_px: opt_f64(t, "exit_px"),
+                            pnl: opt_f64(t, "pnl"),
+                            r_multiple: opt_f64(t, "r_multiple"),
+                            bars_held: opt_i64(t, "bars").map(|v| v as i32),
+                            qty: opt_f64(t, "qty").or_else(|| opt_f64(t, "quantity")),
+                            overlay_levels: levels,
+                        },
+                    );
+                    row
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -8113,7 +9381,11 @@ fn block_to_results(block: &serde_json::Value) -> LabResults {
     // drawdown shape as "equity" (and labelled it in ₹).
     let eq_points: Vec<(f64, f64)> = equity.iter().map(|(e, _)| (0.0, *e)).collect();
     let (equity_pts, equity_y) = normalized_series(&eq_points, false);
-    let equity_raw: Vec<f64> = equity.iter().map(|(e, _)| *e).filter(|v| v.is_finite()).collect();
+    let equity_raw: Vec<f64> = equity
+        .iter()
+        .map(|(e, _)| *e)
+        .filter(|v| v.is_finite())
+        .collect();
     let (dd_pts, drawdown_y) = normalized_series(&dd_points, true);
     LabResults {
         kpis: parse_kpis(&metrics),
@@ -8127,6 +9399,7 @@ fn block_to_results(block: &serde_json::Value) -> LabResults {
         drawdown_y,
         equity_raw,
         risk_notes,
+        forensic_meta,
     }
 }
 
@@ -8238,10 +9511,20 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
             state.results = Some(block_to_results(results));
             state.results_fingerprint = Some(state.run_key());
             // A results block present in a snapshot IS a completed run's
-            // data (fresh or restored): Ready/Running must not leave
-            // Complete-gated read-backs (ending capital, KPIs) hidden.
-            if matches!(state.run, RunState::Running | RunState::Ready) {
+            // data (fresh or restored): Ready/active states (including a race
+            // where Cancel landed after backend completion) must promote to
+            // Complete and retire live progress so valid results are never lost.
+            if matches!(
+                state.run,
+                RunState::Starting
+                    | RunState::Running
+                    | RunState::Finalizing
+                    | RunState::Cancelling
+                    | RunState::Ready
+            ) {
                 state.run = RunState::Complete;
+                state.terminal_run_id = state.terminal_run_id.max(state.active_run_id);
+                state.clear_progress();
             }
             // New data invalidates the index layer: rebuild it here (once per
             // snapshot), never in the frame path.
@@ -8271,9 +9554,7 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
         let fmt_num = |v: Option<&serde_json::Value>| -> String {
             match v {
                 Some(v) if v.is_i64() || v.is_u64() => v.to_string(),
-                Some(v) if v.is_string() => {
-                    v.as_str().unwrap_or_default().trim().to_string()
-                }
+                Some(v) if v.is_string() => v.as_str().unwrap_or_default().trim().to_string(),
                 Some(v) => v.as_f64().map_or_else(String::new, |n| format!("{n}")),
                 None => String::new(),
             }
@@ -8304,24 +9585,26 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
             state.cfg_universe_csv = echoed_csv;
             state.cfg_universe_count = count_symbols(&state.cfg_universe_csv);
         }
-        state.timeframes = cfg
-            .get("timeframes")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|t| t.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let current = opt_str(cfg, "timeframe");
-        // A missing ladder (or a missing entry) disables the control (-1) —
-        // it never auto-selects timeframes[0].
-        state.timeframe_index = state
-            .timeframes
-            .iter()
-            .position(|t| *t == current)
-            .map(|i| i as i32)
-            .unwrap_or(-1);
+        // Partial `cfg_edit` error/cancel payloads carry only `config_error`:
+        // absent `timeframes`/`timeframe` must NOT wipe the user's selected
+        // timeframe and disable Retry (`run_enabled = false`).
+        if let Some(tfs) = cfg.get("timeframes").and_then(|v| v.as_array()) {
+            state.timeframes = tfs
+                .iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect();
+        }
+        if cfg.get("timeframes").is_some() || cfg.get("timeframe").is_some() {
+            let current = opt_str(cfg, "timeframe");
+            // A missing entry inside an echoed ladder disables the control (-1) —
+            // it never auto-selects timeframes[0].
+            state.timeframe_index = state
+                .timeframes
+                .iter()
+                .position(|t| *t == current)
+                .map(|i| i as i32)
+                .unwrap_or(-1);
+        }
         // Socket lock for editable echoes too: empty never overwrites.
         let dates_start = opt_str(cfg, "dates_start");
         if !dates_start.trim().is_empty() {

@@ -318,7 +318,11 @@ mod tests {
         assert_eq!(facts.unresolved, 2);
         assert_eq!(facts.unchecked, 1);
         assert_eq!(
-            facts.with_data + facts.missing_confirmed + facts.read_errors + facts.unresolved + facts.unchecked,
+            facts.with_data
+                + facts.missing_confirmed
+                + facts.read_errors
+                + facts.unresolved
+                + facts.unchecked,
             523
         );
         assert_eq!(facts.checked_pct(), 99);

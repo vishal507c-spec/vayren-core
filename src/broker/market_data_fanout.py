@@ -39,18 +39,55 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-def _normalize_bare_ticker(s: str) -> str:
-    ticker = str(s or "").split(":")[-1].strip().upper()
-    if ticker.endswith("-EQ"):
-        ticker = ticker[:-3]
-    return ticker
+def _parse_strict_identity(s: str) -> tuple[str, str, str] | None:
+    """Return ``(exchange, base, series)`` preserving exchange & non-EQ series.
+
+    Never strips ``-BE``, ``-BZ``, ``-SM``, ``-ST``, ``-INDEX``, etc.
+    An unsuffixed symbol defaults to series ``EQ`` only for plain cash tickers.
+    """
+    text = str(s or "").strip().upper()
+    if not text:
+        return None
+    if ":" in text:
+        exchange, _, ticker = text.partition(":")
+        exchange = exchange.strip()
+        ticker = ticker.strip()
+        if not exchange or not ticker:
+            return None
+    else:
+        exchange = ""
+        ticker = text
+    if ticker.endswith("-EQ") and len(ticker) > 3:
+        return exchange, ticker[:-3], "EQ"
+    if "-" in ticker:
+        base, _, series = ticker.rpartition("-")
+        return exchange, base, series
+    return exchange, ticker, "EQ"
 
 
 def _symbol_matches(subscribed: str, quote_symbol: str) -> bool:
-    """Exact symbol, or the ``-EQ``/bare/exchange-prefixed equivalence."""
-    if subscribed == quote_symbol:
+    """Match exact identity or same-exchange ``BASE`` <-> ``BASE-EQ`` only.
+
+    Never merges ``-EQ`` with ``-BE``/``-BZ``/``-SM``/``-ST`` or ``NSE`` with ``BSE``.
+    """
+    sub = str(subscribed or "").strip().upper()
+    quo = str(quote_symbol or "").strip().upper()
+    if not sub or not quo:
+        return False
+    if sub == quo:
         return True
-    return _normalize_bare_ticker(subscribed) == _normalize_bare_ticker(quote_symbol)
+    parsed_sub = _parse_strict_identity(sub)
+    parsed_quo = _parse_strict_identity(quo)
+    if parsed_sub is None or parsed_quo is None:
+        return False
+    s_ex, s_base, s_ser = parsed_sub
+    q_ex, q_base, q_ser = parsed_quo
+    if s_base != q_base or s_ser != q_ser:
+        return False
+    if s_ex and q_ex:
+        return s_ex == q_ex
+    # Bare (exchange-less) symbol matches NSE cash equity only.
+    return (s_ex in ("", "NSE")) and (q_ex in ("", "NSE"))
 
 
 @dataclass
@@ -618,6 +655,12 @@ class MarketDataFanout:
         fn = getattr(self._upstream, method, None)
         if not callable(fn):
             return
+        if method in ("subscribe", "unsubscribe"):
+            try:
+                fn(*args, owner=f"fanout:{id(self)}")
+                return
+            except TypeError:
+                pass
         fn(*args)
 
 

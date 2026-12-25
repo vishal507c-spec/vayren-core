@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, SoftwareRenderer};
+use slint::platform::software_renderer::{
+    MinimalSoftwareWindow, RepaintBufferType, SoftwareRenderer,
+};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
 use vayren_shell::{shell, ShellScreen};
@@ -109,7 +111,11 @@ fn save_png(dir: &std::path::Path, name: &str, buffer: &SharedPixelBuffer<Rgb8Pi
     png_chunk(&mut png, b"IHDR", &ihdr);
     png_chunk(&mut png, b"IDAT", &zlib);
     png_chunk(&mut png, b"IEND", &[]);
-    assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10], "PNG signature");
+    assert_eq!(
+        &png[..8],
+        &[137, 80, 78, 71, 13, 10, 26, 10],
+        "PNG signature"
+    );
     std::fs::write(dir.join(format!("{name}.png")), png).unwrap();
 }
 
@@ -118,7 +124,13 @@ fn px(buffer: &SharedPixelBuffer<Rgb8Pixel>, x: u32, y: u32) -> [u8; 3] {
     [p.r, p.g, p.b]
 }
 
-fn elevated_count(buffer: &SharedPixelBuffer<Rgb8Pixel>, x0: u32, x1: u32, y0: u32, y1: u32) -> usize {
+fn elevated_count(
+    buffer: &SharedPixelBuffer<Rgb8Pixel>,
+    x0: u32,
+    x1: u32,
+    y0: u32,
+    y1: u32,
+) -> usize {
     let mut n = 0;
     for y in y0..y1 {
         for x in (x0..x1).step_by(3) {
@@ -173,7 +185,13 @@ fn distinct_colors(buffer: &SharedPixelBuffer<Rgb8Pixel>) -> usize {
 fn configured() -> vayren_shell::lab::LabState {
     let mut state = shell::visual_fixture("complete");
     state.cfg_capital = "10000".into();
-    state.timeframes = vec!["15m".into(), "30m".into(), "45m".into(), "1h".into(), "1D".into()];
+    state.timeframes = vec![
+        "15m".into(),
+        "30m".into(),
+        "45m".into(),
+        "1h".into(),
+        "1D".into(),
+    ];
     state.timeframe_index = 1;
     state.universe_symbols = vec!["RELIANCE".into(), "TCS".into()];
     state.universe_selected = vec!["RELIANCE".into(), "TCS".into()];
@@ -185,8 +203,10 @@ fn configured() -> vayren_shell::lab::LabState {
 #[test]
 fn lab_render_matrix_16_cases() {
     let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(MiniPlatform { window: win.clone() }))
-        .expect("software platform installs once per test binary");
+    slint::platform::set_platform(Box::new(MiniPlatform {
+        window: win.clone(),
+    }))
+    .expect("software platform installs once per test binary");
     let ui = vayren_shell::AppWindow::new().unwrap();
     shell::apply(&ui, &shell::demo_snapshot());
     shell::apply_lab(&ui, &configured());
@@ -214,16 +234,21 @@ fn lab_render_matrix_16_cases() {
             // shown, workspace base #090d12 when hidden).
             let sidebar_expected = w >= 1220 && w > 1280;
             let edge = px(&frame, 6, 320);
-            let sidebar_found = edge[0].abs_diff(15) <= 4
-                && edge[1].abs_diff(21) <= 4
-                && edge[2].abs_diff(29) <= 4;
+            let sidebar_found =
+                edge[0].abs_diff(15) <= 4 && edge[1].abs_diff(21) <= 4 && edge[2].abs_diff(29) <= 4;
             let elevated = elevated_count(&frame, 8, 150, 300, 380);
             let green = run_green_count(&frame, w);
             assert_eq!(frame.size().width, w, "{name}: width");
             assert_eq!(frame.size().height, h, "{name}: height");
             assert!(colors > 40, "{name}: frame looks blank ({colors} colors)");
-            assert_eq!(sidebar_found, sidebar_expected, "{name}: computed sidebar rule (elevated={elevated})");
-            assert!(green > 100, "{name}: RUN button green not found ({green}px)");
+            assert_eq!(
+                sidebar_found, sidebar_expected,
+                "{name}: computed sidebar rule (elevated={elevated})"
+            );
+            assert!(
+                green > 100,
+                "{name}: RUN button green not found ({green}px)"
+            );
 
             rows.push(format!(
                 "{{\"view\":\"{view}\",\"width\":{w},\"height\":{h},\"scale\":\"software-1.0\",\"colors\":{colors},\"sidebar_visible\":{sidebar_found},\"run_green_px\":{green},\"png\":\"{name}.png\"}}"
@@ -231,20 +256,36 @@ fn lab_render_matrix_16_cases() {
             eprintln!("MATRIX {name} colors={colors} sidebar={sidebar_found} green={green}");
         }
     }
-    std::fs::write(dir.join("metrics.json"), format!("[\n{}\n]", rows.join(",\n"))).unwrap();
+    std::fs::write(
+        dir.join("metrics.json"),
+        format!("[\n{}\n]", rows.join(",\n")),
+    )
+    .unwrap();
     eprintln!("MATRIX evidence dir: {}", dir.display());
 }
 
 #[test]
 fn lab_selector_and_calendar_visuals() {
     let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    let _ = slint::platform::set_platform(Box::new(MiniPlatform { window: win.clone() }));
+    let _ = slint::platform::set_platform(Box::new(MiniPlatform {
+        window: win.clone(),
+    }));
     let ui = vayren_shell::AppWindow::new().unwrap();
     shell::apply(&ui, &shell::demo_snapshot());
     let mut state = configured();
     state.sym_open = true;
-    state.universe_symbols = vec!["RELIANCE".into(), "TCS".into(), "INFY".into(), "SBIN".into()];
-    state.universe_selected = vec!["RELIANCE".into(), "TCS".into(), "INFY".into(), "SBIN".into()];
+    state.universe_symbols = vec![
+        "RELIANCE".into(),
+        "TCS".into(),
+        "INFY".into(),
+        "SBIN".into(),
+    ];
+    state.universe_selected = vec![
+        "RELIANCE".into(),
+        "TCS".into(),
+        "INFY".into(),
+        "SBIN".into(),
+    ];
     state.sym_draft = state.universe_selected.clone();
     if let Some(first) = state.strategies.first_mut() {
         first.stocks = vec!["RELIANCE".into(), "TCS".into()];
@@ -277,7 +318,9 @@ fn lab_selector_and_calendar_visuals() {
 #[test]
 fn lab_responsive_breakpoints_both_directions() {
     let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    let _ = slint::platform::set_platform(Box::new(MiniPlatform { window: win.clone() }));
+    let _ = slint::platform::set_platform(Box::new(MiniPlatform {
+        window: win.clone(),
+    }));
     let ui = vayren_shell::AppWindow::new().unwrap();
     shell::apply(&ui, &shell::demo_snapshot());
     shell::apply_lab(&ui, &configured());
@@ -288,18 +331,209 @@ fn lab_responsive_breakpoints_both_directions() {
     let expected = [false, false, false, false, true, true, true];
     for pass in 0..2 {
         let iter: Vec<(u32, bool)> = if pass == 0 {
-            widths.iter().zip(expected.iter()).map(|(w, e)| (*w, *e)).collect()
+            widths
+                .iter()
+                .zip(expected.iter())
+                .map(|(w, e)| (*w, *e))
+                .collect()
         } else {
-            widths.iter().zip(expected.iter()).rev().map(|(w, e)| (*w, *e)).collect()
+            widths
+                .iter()
+                .zip(expected.iter())
+                .rev()
+                .map(|(w, e)| (*w, *e))
+                .collect()
         };
         for (w, want_visible) in iter {
             let _ = render(&ui, &win, w, 720);
             let frame = render(&ui, &win, w, 720);
             let edge = px(&frame, 6, 320);
-            let found = edge[0].abs_diff(15) <= 4
-                && edge[1].abs_diff(21) <= 4
-                && edge[2].abs_diff(29) <= 4;
-            assert_eq!(found, want_visible, "width {w} pass {pass}: sidebar={found} want {want_visible}");
+            let found =
+                edge[0].abs_diff(15) <= 4 && edge[1].abs_diff(21) <= 4 && edge[2].abs_diff(29) <= 4;
+            assert_eq!(
+                found, want_visible,
+                "width {w} pass {pass}: sidebar={found} want {want_visible}"
+            );
         }
     }
+}
+
+#[test]
+fn lab_forensic_3dpi_matrix() {
+    use vayren_domain::trade_forensic::{ForensicBar, ForensicSliceKey, PriceLevel};
+    use vayren_shell::lab::{LabResults, TradeForensicMeta, TradeRow};
+
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let _ = slint::platform::set_platform(Box::new(MiniPlatform {
+        window: win.clone(),
+    }));
+    let ui = vayren_shell::AppWindow::new().unwrap();
+    shell::apply(&ui, &shell::demo_snapshot());
+
+    // Build a realistic 100-bar dataset around AEGISLOG #4016 SHORT trade.
+    let mut bars: Vec<ForensicBar> = Vec::with_capacity(90);
+    let mut px_cur = 125.80_f64;
+    let mut day = 12_u32;
+    let mut mins = 9 * 60 + 15;
+    for i in 0..80 {
+        let h = mins / 60;
+        let m = mins % 60;
+        let drift = match i {
+            0..=39 => ((i as f64) * 0.4).sin() * 0.25 + 0.03,
+            40..=44 => -0.05 + ((i as f64) * 1.1).sin() * 0.25,
+            45..=47 => 0.35,
+            _ => -0.04 + ((i as f64) * 0.7).cos() * 0.18,
+        };
+        let open = px_cur;
+        let close = (open + drift).max(124.5);
+        let mut high = open.max(close) + 0.22;
+        let mut low = open.min(close) - 0.18;
+        if i == 41 {
+            low = 126.85; // MFE for SHORT
+        }
+        if i == 46 {
+            high = 129.10; // MAE for SHORT
+        }
+        bars.push(ForensicBar {
+            ts: format!("2026-06-{day:02} {h:02}:{m:02}:00"),
+            open,
+            high,
+            low,
+            close,
+            volume: if i == 40 || i == 47 {
+                38_000_000.0
+            } else {
+                12_000_000.0 + ((i * 7) % 15) as f64 * 1_100_000.0
+            },
+        });
+        px_cur = close;
+        mins += 30;
+        if mins > 15 * 60 + 15 {
+            day += 1;
+            mins = 9 * 60 + 15;
+        }
+    }
+
+    let entry_ts = bars[40].ts.clone();
+    let exit_ts = bars[47].ts.clone();
+    let mut state = configured();
+    state.config.timeframe = "30m".into();
+    let mut trades = Vec::new();
+    let mut forensic_meta = std::collections::HashMap::new();
+    for i in 0..12 {
+        let sym = match i {
+            0 => "ADANIENSOL",
+            1 => "AEGISLOG",
+            2 => "APOLLOHOSP",
+            3 => "ADANIPORTS",
+            _ => "ADANIENT",
+        };
+        let pnl = if i == 1 {
+            -156.47
+        } else {
+            25.87 * ((i % 3) as f64 - 0.5)
+        };
+        let r = if i == 1 { -0.76 } else { pnl / 100.0 };
+        trades.push(TradeRow {
+            no: (4015 + i).to_string(),
+            abs_index: i as i32,
+            symbol: sym.into(),
+            side: if i % 4 == 0 {
+                "LONG".into()
+            } else {
+                "SHORT".into()
+            },
+            entry: entry_ts[..16].to_string(),
+            entry_px: if i == 1 {
+                "127.02".into()
+            } else {
+                "125.42".into()
+            },
+            exit: exit_ts[..16].to_string(),
+            exit_px: if i == 1 {
+                "128.23".into()
+            } else {
+                "124.02".into()
+            },
+            pnl: format!("{pnl:+.2}"),
+            r: format!("{r:+.2}"),
+            bars: "8".into(),
+            reason: if i == 2 { "SL".into() } else { "SIGNAL".into() },
+            pnl_tone: if pnl >= 0.0 {
+                vayren_domain::Tone::Positive
+            } else {
+                vayren_domain::Tone::Negative
+            },
+            selected: i == 1,
+            sort: [1000.0 + i as f64, pnl, r, 8.0],
+        });
+        forensic_meta.insert(
+            i as i32,
+            TradeForensicMeta {
+                entry_ts: entry_ts.clone(),
+                exit_ts: exit_ts.clone(),
+                entry_px: Some(if i == 1 { 127.02 } else { 125.42 }),
+                exit_px: Some(if i == 1 { 128.23 } else { 124.02 }),
+                pnl: Some(pnl),
+                r_multiple: Some(r),
+                bars_held: Some(8),
+                qty: Some(129.3),
+                overlay_levels: if i == 1 {
+                    vec![PriceLevel {
+                        label: "SL".into(),
+                        price: 129.20,
+                        role: "sl".into(),
+                    }]
+                } else {
+                    vec![]
+                },
+            },
+        );
+    }
+    state.apply_result(LabResults {
+        trades,
+        forensic_meta,
+        net_pnl: Some(307.94),
+        max_drawdown_pct: Some(63.14),
+        ..LabResults::default()
+    });
+    // Pre-populate LRU cache & select AEGISLOG #4016.
+    let key = ForensicSliceKey::new("AEGISLOG", "30m", &entry_ts, &exit_ts);
+    state.forensic_cache.insert(key.clone(), bars);
+    let t0 = std::time::Instant::now();
+    state.interaction_trade_pick(1);
+    let pick_us = t0.elapsed().as_micros();
+    assert!(
+        !state.forensic_loading,
+        "LRU cache hit must not trigger async load"
+    );
+    assert!(state.take_forensic_request().is_none());
+
+    let t1 = std::time::Instant::now();
+    shell::apply_lab(&ui, &state);
+    let apply_us = t1.elapsed().as_micros();
+    shell::select(&ui, ShellScreen::Lab);
+    ui.set_lab_ws_tab(2);
+
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("lab-matrix");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (w, h) in [(1280u32, 720u32), (1536u32, 864u32), (1920u32, 1080u32)] {
+        let _ = render(&ui, &win, w, h);
+        let tr = std::time::Instant::now();
+        let frame = render(&ui, &win, w, h);
+        let render_ms = tr.elapsed().as_secs_f64() * 1000.0;
+        let name = format!("forensic_{w}x{h}");
+        save_png(&dir, &name, &frame);
+        let colors = distinct_colors(&frame);
+        assert_eq!(frame.size().width, w);
+        assert_eq!(frame.size().height, h);
+        assert!(
+            colors > 60,
+            "{name}: expected rich forensic chart ({colors} colors)"
+        );
+        eprintln!(
+            "FORENSIC {name} colors={colors} lru_pick_us={pick_us} apply_us={apply_us} render_ms={render_ms:.2}"
+        );
+    }
+    eprintln!("FORENSIC evidence dir: {}", dir.display());
 }

@@ -87,6 +87,7 @@ class ExecutionEngine:
                 quantity=advanced.quantity,
                 order_type=advanced.order_type,
                 limit_price=advanced.limit_price,
+                stop_price=advanced.stop_price,
                 state=advanced.state,
                 filled_qty=advanced.filled_qty,
                 avg_fill_price=advanced.avg_fill_price,
@@ -121,6 +122,7 @@ class ExecutionEngine:
             quantity=stored.quantity,
             order_type=stored.order_type,
             limit_price=stored.limit_price,
+            stop_price=stored.stop_price,
             state=stored.state,
             filled_qty=new_qty,
             avg_fill_price=new_avg,
@@ -154,6 +156,7 @@ class ExecutionEngine:
             quantity=stored.quantity,
             order_type=stored.order_type,
             limit_price=stored.limit_price,
+            stop_price=stored.stop_price,
             state=stored.state,
             filled_qty=new_qty,
             avg_fill_price=new_avg,
@@ -214,6 +217,7 @@ class ExecutionEngine:
                 quantity=updated.quantity,
                 order_type=updated.order_type,
                 limit_price=updated.limit_price,
+                stop_price=updated.stop_price,
                 state=updated.state,
                 filled_qty=merged_qty,
                 avg_fill_price=updated.avg_fill_price,
@@ -244,6 +248,7 @@ class ExecutionEngine:
                     "quantity": order.quantity,
                     "order_type": order.order_type,
                     "limit_price": order.limit_price,
+                    "stop_price": order.stop_price,
                     "state": order.state.value,
                     "filled_qty": order.filled_qty,
                     "avg_fill_price": order.avg_fill_price,
@@ -280,6 +285,9 @@ class ExecutionEngine:
                     order_type=str(item.get("order_type", "MARKET")),
                     limit_price=(
                         None if item.get("limit_price") is None else float(item["limit_price"])
+                    ),
+                    stop_price=(
+                        None if item.get("stop_price") is None else float(item["stop_price"])
                     ),
                     state=state,
                     filled_qty=float(item.get("filled_qty", 0.0)),

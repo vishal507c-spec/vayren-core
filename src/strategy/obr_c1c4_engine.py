@@ -29,8 +29,10 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import cast
 from zoneinfo import ZoneInfo
 
@@ -39,6 +41,75 @@ from strategy.models.signal import Signal, SignalKind
 from strategy.strategies.base import PythonStrategy
 
 IST = ZoneInfo("Asia/Kolkata")
+_PCT_HUNDRED = Decimal(100)
+_PCT_ZERO = Decimal(0)
+
+
+def to_exact_decimal(value: object) -> Decimal | None:
+    """Convert a finite numeric/decimal input to exact ``Decimal``.
+
+    Preserves canonical decimal digits without binary-float subtraction.
+    Rejects ``None``, ``bool``, ``NaN``, ``Inf``, and unparseable values.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Decimal(str(value))
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dec = Decimal(text)
+        except InvalidOperation:
+            return None
+        return dec if dec.is_finite() else None
+    return None
+
+
+def meets_range_threshold_pct(
+    high: object,
+    low: object,
+    prev_close: object,
+    threshold_pct: object,
+) -> bool:
+    """Exact threshold check: ``(high - low) * 100 >= prev_close * threshold_pct``.
+
+    Uses zero-division exact ``Decimal`` cross-multiplication so mathematical
+    boundaries such as ``(100.35 - 100.00) / 100.00 == 0.35%`` and
+    ``(502.25 - 500.00) / 500.00 == 0.45%`` never fail from binary float64 error.
+    Fails closed (``False``) on invalid, missing, non-finite, negative-range,
+    non-positive ``prev_close``, or negative ``threshold_pct`` inputs.
+    """
+    h = to_exact_decimal(high)
+    lo = to_exact_decimal(low)
+    pc = to_exact_decimal(prev_close)
+    thr = to_exact_decimal(threshold_pct)
+    if h is None or lo is None or pc is None or thr is None:
+        return False
+    if pc <= _PCT_ZERO or thr < _PCT_ZERO or h < lo:
+        return False
+    with localcontext() as ctx:
+        ctx.prec = max(50, ctx.prec)
+        return (h - lo) * _PCT_HUNDRED >= pc * thr
+
+
+def exact_range_pct(high: object, low: object, prev_close: object) -> Decimal | None:
+    """Compute exact-decimal ``(high - low) * 100 / prev_close`` for audit/display."""
+    h = to_exact_decimal(high)
+    lo = to_exact_decimal(low)
+    pc = to_exact_decimal(prev_close)
+    if h is None or lo is None or pc is None or pc <= _PCT_ZERO or h < lo:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = max(50, ctx.prec)
+        return ((h - lo) * _PCT_HUNDRED) / pc
 
 
 # ============================================================================
@@ -177,6 +248,10 @@ class OBREngine:
         self.candleCount = 0
         self.lastBarClose: float | None = None
         self.prevDayClose: float | None = None
+        # BUG-05 authoritative broker Daily Close override (LIVE only; None in backtest).
+        self.verifiedPrevDayClose: float | None = None
+        self.verifiedPrevCloseDate: str = ""
+        self.verifiedPrevCloseSessionDate: str = ""
         self.c1High: float | None = None
         self.c1Low: float | None = None
         self.c4High: float | None = None
@@ -449,7 +524,22 @@ class OBREngine:
         self.prev_date_key = date_key
 
         if is_new_day:
-            self.prevDayClose = self.lastBarClose
+            date_iso = (
+                date_key.isoformat()
+                if isinstance(date_key, (date, datetime))
+                else str(date_key)[:10]
+            )
+            if (
+                self.verifiedPrevDayClose is not None
+                and self.verifiedPrevDayClose > 0.0
+                and (
+                    not self.verifiedPrevCloseSessionDate
+                    or self.verifiedPrevCloseSessionDate == date_iso
+                )
+            ):
+                self.prevDayClose = self.verifiedPrevDayClose
+            else:
+                self.prevDayClose = self.lastBarClose
             self.candleCount = 0
             self.c1High = None
             self.c1Low = None
@@ -478,9 +568,12 @@ class OBREngine:
                 and c4_high is not None
                 and c4_low is not None
             ):
-                c1_p = ((c1_high - c1_low) / self.prevDayClose) * 100.0
-                c4_p = ((c4_high - c4_low) / self.prevDayClose) * 100.0
-                self.metaLabelPass = c1_p >= cfg.c1ThresholdPct and c4_p >= cfg.c4ThresholdPct
+                # Shared exact-decimal cross-multiplication (matches LIVE & Backtest).
+                self.metaLabelPass = meets_range_threshold_pct(
+                    c1_high, c1_low, self.prevDayClose, cfg.c1ThresholdPct
+                ) and meets_range_threshold_pct(
+                    c4_high, c4_low, self.prevDayClose, cfg.c4ThresholdPct
+                )
             else:
                 self.metaLabelPass = False
 
@@ -907,6 +1000,20 @@ class OBREngine:
             self.firstBreakDone = False
             self.ccInvalidated = False
 
+    def set_verified_prev_close(
+        self, close: float, prev_trading_date: str, *, session_date: str | None = None
+    ) -> None:
+        """Pin broker-verified Daily Close so intraday rollovers never overwrite it."""
+        import math
+
+        val = float(close)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"verified prev_close must be positive finite, got {close!r}")
+        self.verifiedPrevDayClose = val
+        self.verifiedPrevCloseDate = str(prev_trading_date or "")
+        self.verifiedPrevCloseSessionDate = str(session_date or "")
+        self.prevDayClose = val
+
     def reset_for_new_day(self, current_date=None) -> None:
         """Reset all intraday session state for a new trading day boundary."""
         self.tradeState = STATE_IDLE
@@ -940,6 +1047,19 @@ class OBREngine:
         self.c4Low = None
         self.metaLabelPass = False
         self.candleCount = 0
+        # Drop any expired session's pinned Daily Close on day rollover.
+        cur_iso = (
+            current_date.isoformat()
+            if isinstance(current_date, (date, datetime))
+            else (str(current_date)[:10] if current_date is not None else "")
+        )
+        if self.verifiedPrevCloseSessionDate and (
+            not cur_iso or self.verifiedPrevCloseSessionDate != cur_iso
+        ):
+            self.verifiedPrevDayClose = None
+            self.verifiedPrevCloseDate = ""
+            self.verifiedPrevCloseSessionDate = ""
+            self.prevDayClose = None
         if current_date is not None:
             self.prev_date_key = current_date
 

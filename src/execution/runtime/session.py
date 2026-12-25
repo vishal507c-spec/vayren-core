@@ -74,6 +74,12 @@ from execution.native_execution import (
     native_default_quantity,
 )
 from execution.native_order_state import TERMINAL_STATES
+from execution.order_verification import (
+    OrderAuditTracker,
+    OrderSubmissionEvidence,
+    StrategyIntentEvidence,
+    VerificationState,
+)
 from execution.planner import ExecutionPreferences, OrderPlanner
 from execution.portfolio.ledger import PositionLedger
 from execution.portfolio.reconcile import (
@@ -127,6 +133,33 @@ def ist_session_date() -> str:
 def _compact_session_date(day: str | None = None) -> str:
     """Compact YYYYMMDD token for session-qualified order identities."""
     return str(day or ist_session_date()).replace("-", "")[:8]
+
+
+def _is_obr_c1c4_engine(eng: Any) -> bool:
+    """True for real OBR C1C4 engine instances (v5.3.0 SELL SL-M contract)."""
+    return (
+        eng is not None
+        and hasattr(eng, "ccSellSet")
+        and hasattr(eng, "ccSellLow")
+        and hasattr(eng, "refHigh")
+    )
+
+
+def _is_obr_c1c4_context(context: StrategyContext) -> bool:
+    """True when ``context`` runs the OBR C1C4 strategy engine."""
+    return _is_obr_c1c4_engine(getattr(getattr(context, "logic", None), "engine", None))
+
+
+def _is_obr_entry_signal(
+    context: StrategyContext, signal: StrategySignal, ledger_qty: float
+) -> bool:
+    """True when ``signal`` would open a new OBR C1C4 position."""
+    if not _is_obr_c1c4_context(context):
+        return False
+    raw_side = str(getattr(signal, "side", "") or "").upper()
+    if raw_side == "CLOSE":
+        return False
+    return ledger_qty == 0.0
 
 
 def _engine_date_key_iso(eng: Any) -> str | None:
@@ -651,6 +684,7 @@ class LiveSession:
         checkpoint_saver: Callable[[dict[str, Any]], None] | None = None,
         tick_size_for: Callable[[str], float | None] | None = None,
         tick_metadata_version: Callable[[], int] | None = None,
+        obr_candle_service: Any = None,
     ) -> None:
         if risk_policy is None:
             risk_policy = RiskPolicy()
@@ -687,6 +721,11 @@ class LiveSession:
         # knowledge, in which case no tick-based blocking happens).
         self._tick_size_for = tick_size_for
         self._tick_metadata_version = tick_metadata_version
+        # BUG-03 & BUG-05 authoritative broker historical 1m + Daily prev-close service.
+        self._obr_candle_service = obr_candle_service
+        self._obr_session_candles: dict[str, Any] = {}
+        # BUG-04 four-stage independent order verification & audit tracker.
+        self._order_audit = OrderAuditTracker()
         # Precomputed protection plans (one immutable plan per symbol/day,
         # built when the REF candle is final at 10:45) + lifecycle states +
         # supplementary protective orders for partial-fill deltas.
@@ -1384,6 +1423,35 @@ class LiveSession:
             )
             self._working_memory.note_signal(signal.signal_id, signal.side)
             try:
+                # BUG-02 permanent fix: OBR C1C4 entries are strictly SELL STOP_MARKET
+                # placed by _maybe_place_slm_entry() on the break-candle close. A later
+                # bar-close signal from the engine must NEVER fall back to LIMIT/MARKET.
+                if self._mode == ExecutionMode.LIVE and _is_obr_entry_signal(
+                    context,
+                    signal,
+                    self._ledger.strategy_state_for(signal.symbol)[0],
+                ):
+                    if self._slm_key(signal.symbol) in self._slm_done:
+                        self._journal.record(
+                            "ENTRY_DUPLICATE_SUPPRESSED",
+                            strategy_id=context.strategy_id,
+                            signal_id=signal.signal_id,
+                            symbol=signal.symbol,
+                            reason="SLM entry already placed/consumed for session",
+                        )
+                    else:
+                        self._journal.record(
+                            "ENTRY_OBR_BAR_CLOSE_SUPPRESSED",
+                            strategy_id=context.strategy_id,
+                            signal_id=signal.signal_id,
+                            symbol=signal.symbol,
+                            side=str(getattr(signal, "side", "") or ""),
+                            reason=(
+                                "OBR C1C4 entries are SELL STOP_MARKET only at break-candle "
+                                "close; bar-close fallback suppressed"
+                            ),
+                        )
+                    continue
                 self._handle_signal(context, signal, now_epoch)
             except Exception as exc:
                 self._journal.record(
@@ -1659,6 +1727,28 @@ class LiveSession:
                 return
             if not eng.isIdle():
                 return
+            # Never chase a missed breakdown on a later bar: only the break candle
+            # itself may arm a fresh SELL STOP_MARKET order.
+            last_bar_obj = getattr(eng, "last_bar", None)
+            cc_sell_bar = getattr(eng, "ccSellBar", None)
+            last_bar_idx = getattr(last_bar_obj, "bar_index", None)
+            if (
+                isinstance(last_bar_idx, int)
+                and isinstance(cc_sell_bar, int)
+                and last_bar_idx != cc_sell_bar
+            ):
+                self._journal.record(
+                    "ENTRY_SLM_EXPIRED_NOT_BREAK_BAR",
+                    symbol=event.symbol,
+                    break_bar=cc_sell_bar,
+                    current_bar=last_bar_idx,
+                    reason="break candle already passed; never chase missed breakdown",
+                )
+                self._last_entry_block[event.symbol] = (
+                    "break candle already passed; late SL-M suppressed"
+                )
+                self._slm_done.add(self._slm_key(event.symbol))
+                return
             key = self._slm_key(event.symbol)
             if key in self._slm_done:
                 return
@@ -1674,7 +1764,7 @@ class LiveSession:
             ledger_qty, _, _ = self._ledger.strategy_state_for(event.symbol)
             if ledger_qty != 0:
                 return
-            today = ist_session_date()
+            today = self._active_trading_date or ist_session_date()
             for open_order in self._engine.open_orders():
                 if (
                     open_order.symbol == event.symbol
@@ -2563,6 +2653,86 @@ class LiveSession:
         )
         return True
 
+    def sync_obr_broker_candles(
+        self,
+        symbol: str,
+        *,
+        now_dt: datetime | None = None,
+        history_adapter: Any = None,
+    ) -> Any:
+        """Fetch & verify OBR C1C4 broker Daily + 1m windows as single candle truth."""
+        svc = self._obr_candle_service
+        if svc is None:
+            return None
+        adapter = history_adapter if history_adapter is not None else self._broker
+        today = self._active_trading_date or ist_session_date()
+        # Honor user-configured OBR thresholds and exit window rather than
+        # silently falling back to hardcoded defaults.
+        eval_kwargs: dict[str, Any] = {"now_dt": now_dt}
+        for ctx in self._contexts.values():
+            if not _is_obr_c1c4_context(ctx):
+                continue
+            cfg = getattr(getattr(getattr(ctx, "logic", None), "engine", None), "cfg", None)
+            if cfg is not None:
+                if hasattr(cfg, "c1ThresholdPct"):
+                    eval_kwargs["c1_threshold_pct"] = cfg.c1ThresholdPct
+                if hasattr(cfg, "c4ThresholdPct"):
+                    eval_kwargs["c4_threshold_pct"] = cfg.c4ThresholdPct
+                if hasattr(cfg, "exitHour") and hasattr(cfg, "exitMinute"):
+                    eval_kwargs["exit_hm"] = (int(cfg.exitHour), int(cfg.exitMinute))
+                break
+        snap = svc.evaluate_obr_session(adapter, symbol, today, **eval_kwargs)
+        self._obr_session_candles[symbol] = snap
+        pc = snap.prev_close
+        if pc.is_verified and pc.close is not None:
+            self._journal.record(
+                "PREV_CLOSE_VERIFIED",
+                symbol=symbol,
+                session_date=today,
+                prev_trading_date=pc.prev_trading_date,
+                close=pc.close,
+                status=pc.status.value,
+                cache_hit=pc.cache_hit,
+                source=pc.source,
+            )
+            setter = getattr(self._provider, "set_verified_prev_close", None)
+            if callable(setter):
+                with suppress(Exception):
+                    setter(symbol, float(pc.close))
+            for ctx in self._contexts.values():
+                eng = getattr(getattr(ctx, "logic", None), "engine", None)
+                if eng is not None and callable(getattr(eng, "set_verified_prev_close", None)):
+                    with suppress(Exception):
+                        eng.set_verified_prev_close(
+                            float(pc.close), pc.prev_trading_date, session_date=today
+                        )
+        else:
+            self._last_entry_block[symbol] = (
+                f"verified prev_close unavailable ({pc.status.value}): {pc.reason}"
+            )
+            self._journal.record(
+                "PREV_CLOSE_BLOCKED",
+                symbol=symbol,
+                session_date=today,
+                status=pc.status.value,
+                reason=pc.reason,
+            )
+        if snap.status != "VERIFIED":
+            reason = "; ".join(snap.reasons) or "broker 1m candle validation failed"
+            self._last_entry_block[symbol] = reason
+            self._journal.record(
+                "OBR_BROKER_CANDLE_BLOCKED",
+                symbol=symbol,
+                session_date=today,
+                reasons=list(snap.reasons),
+            )
+        return snap
+
+    @property
+    def order_audit(self) -> OrderAuditTracker:
+        """Read-only accessor for the 4-stage order verification tracker."""
+        return self._order_audit
+
     def _handle_signal(
         self,
         context: StrategyContext,
@@ -2635,6 +2805,39 @@ class LiveSession:
             )
             return
 
+        # Defense-in-depth BUG-02 contract: OBR C1C4 entries are strictly SELL
+        # STOP_MARKET (SL-M) placed via the armed break-candle path. Never allow
+        # BUY entries, LIMIT conversions, or direct MARKET fallbacks.
+        is_obr_entry = is_entry and _is_obr_c1c4_context(context)
+        if is_obr_entry:
+            eng_obj = getattr(getattr(context, "logic", None), "engine", None)
+            entry_mode = str(getattr(getattr(eng_obj, "cfg", None), "entryMode", "SELL")).upper()
+            if entry_mode == "SELL" and effective_side != "SELL":
+                self._journal.record(
+                    "ENTRY_BLOCKED_SELL_ONLY",
+                    symbol=signal.symbol,
+                    side=effective_side,
+                    reason="OBR C1C4 is SELL-only",
+                )
+                return
+            if self._mode == ExecutionMode.LIVE and not force_stop_market:
+                self._journal.record(
+                    "ENTRY_BLOCKED_NON_SLM_PATH",
+                    symbol=signal.symbol,
+                    reason="OBR C1C4 LIVE entry requires armed SELL STOP_MARKET path",
+                )
+                return
+            trigger_check = float(signal.price or 0.0)
+            if not math.isfinite(trigger_check) or trigger_check <= 0.0:
+                self._journal.record(
+                    "ENTRY_BLOCKED_INVALID_SLM_TRIGGER",
+                    symbol=signal.symbol,
+                    trigger=signal.price,
+                    reason="OBR C1C4 SL-M trigger must be positive finite",
+                )
+                return
+            force_stop_market = True
+
         context.intent_seq += 1
         intent_id = make_session_intent_id(
             signal.strategy_id,
@@ -2670,6 +2873,7 @@ class LiveSession:
                 "EXECUTION_HALTED", reason="adaptive posture HALT", intent_id=intent_id
             )
             return
+        enforce_slm = bool(force_stop_market or is_obr_entry)
         intent = ExecutionIntent(
             intent_id=intent_id,
             strategy_id=signal.strategy_id,
@@ -2682,7 +2886,11 @@ class LiveSession:
             target_position_qty=target,
             quantity=quantity,
             urgency="normal",
-            preferred_order_type="LIMIT" if preferences.get("prefer_limit") else "MARKET",
+            preferred_order_type=(
+                "STOP_MARKET"
+                if enforce_slm
+                else ("LIMIT" if preferences.get("prefer_limit") else "MARKET")
+            ),
             reason=signal.reason,
             confidence=signal.confidence,
         )
@@ -2721,14 +2929,14 @@ class LiveSession:
         self._journal.record("RISK_APPROVED", intent_id=intent.intent_id)
         self._emit(RiskApproved(self._request_id, intent.intent_id))
         prefs = ExecutionPreferences(
-            prefer_limit=bool(preferences.get("prefer_limit")),
+            prefer_limit=False if enforce_slm else bool(preferences.get("prefer_limit")),
             size_multiplier=1.0,
         )
-        if force_stop_market:
+        if enforce_slm:
             # Original v5.3.0 execution: pending SELL SL-M at the break-candle
-            # low, placed NOW (break-candle close) — never a market order at
-            # confirmation-bar close. Stop (refHigh) attaches after fill via
-            # the existing protective-stop machinery.
+            # low, placed NOW (break-candle close) — never converted to LIMIT
+            # or MARKET by adaptive confidence or fallback logic. Stop (refHigh)
+            # attaches after fill via the existing protective-stop machinery.
             plan = OrderPlan(
                 intent_id=intent.intent_id,
                 symbol=intent.symbol,
@@ -2736,10 +2944,27 @@ class LiveSession:
                 quantity=intent.quantity,
                 order_type="STOP_MARKET",
                 stop_price=float(signal.price),
+                limit_price=None,
                 price=float(signal.price),
             )
         else:
             plan = self._planner.plan(intent, signal.price, prefs)
+        if is_obr_entry and (
+            plan.order_type != "STOP_MARKET"
+            or plan.side != "SELL"
+            or plan.limit_price is not None
+            or plan.stop_price is None
+            or float(plan.stop_price) <= 0.0
+        ):
+            self._journal.record(
+                "ENTRY_BLOCKED_ORDER_TYPE_CONTRACT",
+                intent_id=intent.intent_id,
+                symbol=plan.symbol,
+                order_type=plan.order_type,
+                side=plan.side,
+                reason="OBR C1C4 entry contract violated; refusing non-SL-M order",
+            )
+            return
         # Risk re-validates the FINAL planned quantity (adaptive shrink applied).
         final_request = RiskRequest(
             intent_id=intent.intent_id + ":final",
@@ -3190,6 +3415,7 @@ class LiveSession:
             session_date=ist_session_date(),
             order_type=plan.order_type,
             limit_price=plan.limit_price,
+            stop_price=plan.stop_price,
         )
         # FINAL Phase-3 gate: re-validate the planned quantity against the
         # sizing verdict's ceiling immediately before the LIVE order path.
@@ -3229,11 +3455,57 @@ class LiveSession:
                 )
                 self._emit(OrderRejected(self._request_id, client_order_id, gate_reason))
                 return
+        prot_plan = self._protection_plan(plan.symbol)
+        expected_sl_val = self._entry_stop_prices.get(intent.intent_id) or self._stop_levels.get(
+            plan.symbol
+        )
+        self._order_audit.record_intent_and_submission(
+            client_order_id=client_order_id,
+            intent_id=intent.intent_id,
+            is_protective_sl=False,
+            intent=StrategyIntentEvidence(
+                strategy_name=intent.strategy_id,
+                strategy_version=intent.strategy_version,
+                symbol=plan.symbol,
+                venue_symbol=plan.symbol,
+                signal_timestamp=intent.timestamp,
+                expected_entry_trigger=plan.stop_price,
+                expected_protective_sl=(
+                    float(expected_sl_val) if expected_sl_val is not None else None
+                ),
+                expected_order_type=plan.order_type,
+                expected_quantity=float(plan.quantity),
+                ref_candle_timestamp=(str(prot_plan.trading_date) if prot_plan is not None else ""),
+                ref_high=(float(prot_plan.ref_high) if prot_plan is not None else None),
+                ref_low=(float(prot_plan.ref_low) if prot_plan is not None else None),
+            ),
+            submission=OrderSubmissionEvidence(
+                client_order_id=client_order_id,
+                broker=self._broker.name if self._broker else "",
+                symbol=plan.symbol,
+                side=plan.side,
+                order_type=plan.order_type,
+                quantity=float(plan.quantity),
+                limit_price=plan.limit_price,
+                trigger_price=plan.stop_price,
+                product_type=self._product or "INTRADAY",
+                submitted_at=datetime.now(UTC).isoformat(),
+            ),
+        )
         self._journal.record(
             "ORDER_PLANNED",
             intent_id=intent.intent_id,
             client_order_id=client_order_id,
+            symbol=plan.symbol,
+            side=plan.side,
+            quantity=float(plan.quantity),
             order_type=plan.order_type,
+            trigger_price=plan.stop_price,
+            limit_price=plan.limit_price,
+            expected_sl=expected_sl_val,
+            ref_high=(float(prot_plan.ref_high) if prot_plan is not None else None),
+            ref_low=(float(prot_plan.ref_low) if prot_plan is not None else None),
+            product=self._product or "INTRADAY",
             broker=self._broker.name if self._broker else "",
             environment=self._mode.value.lower(),
         )
@@ -3332,10 +3604,23 @@ class LiveSession:
                 stop_price=getattr(plan, "stop_price", None),
                 session_date=tracked.session_date,
             )
+        self._order_audit.record_broker_confirmation(
+            client_order_id,
+            broker_order_id=str(broker_id),
+            broker_status="SUBMITTED",
+            confirmation_source="broker_response",
+        )
         self._journal.record(
             "ORDER_SUBMITTED",
             client_order_id=client_order_id,
             broker_order_id=broker_id,
+            symbol=plan.symbol,
+            side=plan.side,
+            quantity=float(plan.quantity),
+            order_type=plan.order_type,
+            trigger_price=plan.stop_price,
+            limit_price=plan.limit_price,
+            verification_state=VerificationState.PENDING_CONFIRMATION.value,
             broker=self._broker.name,
             environment=self._mode.value.lower(),
         )
@@ -3474,6 +3759,14 @@ class LiveSession:
                     # Live has no bar index; the ledger quantity/side/avg drive state.
                     context.state = StrategyState.open(side, entry or 0.0, 0)
         self._working_memory.position_qty = qty
+        self._order_audit.record_execution(
+            fill.client_order_id,
+            trade_id=dedup_fill_id or str(fill.timestamp),
+            execution_price=float(fill.fill_price),
+            fill_qty=float(fill.fill_qty),
+            execution_timestamp=str(fill.timestamp),
+            side=str(fill.side),
+        )
         self._journal.record(
             "FILL",
             client_order_id=fill.client_order_id,
@@ -3852,6 +4145,7 @@ class LiveSession:
             quantity=required_qty,
             session_date=ist_session_date(),
             order_type="STOP_MARKET",
+            stop_price=stop,
         )
         try:
             self._engine.create(order)
@@ -3912,13 +4206,58 @@ class LiveSession:
         # request returned an id, never active broker-confirmed protection.
         # Promotion to PROTECTED happens exclusively on broker ACK or REST
         # orderbook verification of a working protective order.
+        self._order_audit.record_intent_and_submission(
+            client_order_id=client_order_id,
+            intent_id=intent_id,
+            is_protective_sl=True,
+            intent=StrategyIntentEvidence(
+                strategy_name="protective_stop",
+                strategy_version="1",
+                symbol=symbol,
+                venue_symbol=symbol,
+                signal_timestamp=datetime.now(UTC).isoformat(),
+                expected_entry_trigger=None,
+                expected_protective_sl=stop,
+                expected_order_type="STOP_MARKET",
+                expected_quantity=required_qty,
+                ref_candle_timestamp=(
+                    str(plan_ref.trading_date)
+                    if (plan_ref := self._protection_plan(symbol)) is not None
+                    else ""
+                ),
+                ref_high=(float(plan_ref.ref_high) if plan_ref is not None else stop),
+                ref_low=(float(plan_ref.ref_low) if plan_ref is not None else None),
+            ),
+            submission=OrderSubmissionEvidence(
+                client_order_id=client_order_id,
+                broker=self._broker.name if self._broker else "",
+                symbol=symbol,
+                side=side,
+                order_type="STOP_MARKET",
+                quantity=required_qty,
+                limit_price=None,
+                trigger_price=stop,
+                product_type=self._product or "INTRADAY",
+                submitted_at=datetime.now(UTC).isoformat(),
+            ),
+        )
+        self._order_audit.record_broker_confirmation(
+            client_order_id,
+            broker_order_id=str(broker_id),
+            broker_status="SUBMITTED",
+            confirmation_source="broker_response",
+        )
         self._journal.record(
             "SL_SENT",
             symbol=symbol,
             client_order_id=client_order_id,
             broker_order_id=broker_id,
+            side=side,
             quantity=required_qty,
+            order_type="STOP_MARKET",
             stop_price=stop,
+            trigger_price=stop,
+            verification_state=VerificationState.PENDING_CONFIRMATION.value,
             confirmed=False,
         )
         self._persist_checkpoint_now()
@@ -4487,11 +4826,21 @@ class LiveSession:
                         if covered_qty >= position_qty
                         else ProtectionState.PARTIALLY_PROTECTED,
                     )
+                    audit_rec = self._order_audit.get(client_order_id)
                     self._journal.record(
                         "SL_ACKNOWLEDGED",
                         symbol=symbol,
                         client_order_id=client_order_id,
                         broker_order_id=prot.get("broker_order_id"),
+                        expected_stop_price=prot.get("stop_price"),
+                        accepted_trigger_price=event.get("accepted_trigger_price"),
+                        accepted_order_type=event.get("accepted_order_type"),
+                        confirmation_source=str(event.get("confirmation_source") or "ws_on_orders"),
+                        verification_state=(
+                            audit_rec.verification_state.value
+                            if audit_rec is not None
+                            else VerificationState.UNVERIFIED.value
+                        ),
                         covered_qty=covered_qty,
                         position_qty=position_qty,
                     )
@@ -4772,6 +5121,14 @@ class LiveSession:
                 session_date=updated.session_date,
             )
             self._note_sl_event(tracked.client_order_id, "fill", {"fill": normalized_fill})
+        self._order_audit.record_execution(
+            fill.client_order_id,
+            trade_id=dedup_fill_id or str(fill.timestamp),
+            execution_price=float(fill.fill_price),
+            fill_qty=float(fill.fill_qty),
+            execution_timestamp=str(fill.timestamp),
+            side=str(fill.side),
+        )
         self._journal.record(
             "FILL",
             client_order_id=fill.client_order_id,
@@ -4846,10 +5203,43 @@ class LiveSession:
                     updated = self._engine.transition(
                         client_order_id, OrderState.ACKNOWLEDGED, reason="broker ack"
                     )
+                audit_rec = self._order_audit.record_broker_confirmation(
+                    client_order_id,
+                    broker_order_id=str(event.get("broker_order_id", "")),
+                    broker_status=str(event.get("broker_status") or "ACKNOWLEDGED"),
+                    accepted_order_type=event.get("accepted_order_type"),
+                    accepted_trigger_price=event.get("accepted_trigger_price"),
+                    accepted_limit_price=event.get("accepted_limit_price"),
+                    accepted_quantity=event.get("accepted_quantity"),
+                    pending_quantity=event.get("pending_quantity"),
+                    filled_quantity=event.get("filled_quantity"),
+                    broker_timestamp=str(event.get("broker_timestamp") or ""),
+                    confirmation_source=str(event.get("confirmation_source") or "ws_on_orders"),
+                    tick_size=self._tick_size(tracked.symbol),
+                )
+                if (
+                    audit_rec is not None
+                    and audit_rec.verification_state == VerificationState.VERIFIED_MISMATCH
+                ):
+                    self._journal.record(
+                        "ORDER_VERIFICATION_MISMATCH",
+                        client_order_id=client_order_id,
+                        broker_order_id=str(event.get("broker_order_id", "")),
+                        symbol=tracked.symbol,
+                        mismatches=list(audit_rec.mismatches),
+                    )
                 self._journal.record(
                     "ORDER_ACK",
                     client_order_id=client_order_id,
                     broker_order_id=str(event.get("broker_order_id", "")),
+                    accepted_order_type=event.get("accepted_order_type"),
+                    accepted_trigger_price=event.get("accepted_trigger_price"),
+                    confirmation_source=str(event.get("confirmation_source") or "ws_on_orders"),
+                    verification_state=(
+                        audit_rec.verification_state.value
+                        if audit_rec is not None
+                        else VerificationState.UNVERIFIED.value
+                    ),
                     broker=self._broker.name if self._broker else "",
                     environment=self._mode.value.lower(),
                 )
@@ -5058,6 +5448,7 @@ class LiveSession:
                 k: dict(v) for k, v in self._pending_strategy_attributions.items()
             },
             "unresolved_prior_day": {k: dict(v) for k, v in self._unresolved_prior_day.items()},
+            "order_audit": self._order_audit.export_state(),
         }
 
     def _preserved_journal_rows(self, allowed_dates: set[str]) -> list[dict[str, Any]]:
@@ -5739,6 +6130,9 @@ class LiveSession:
                     for k, v in (checkpoint.get("eod_exit_order") or {}).items()
                     if isinstance(v, str)
                 }
+        raw_audit = checkpoint.get("order_audit")
+        if isinstance(raw_audit, dict):
+            self._order_audit.restore_state(raw_audit)
         # Idempotency state rebuilds BEFORE any new submission (FINAL §K):
         # restored orders (incl. UNKNOWN) must reconcile before trading.
         engine_data = checkpoint.get("engine", {})
@@ -6367,6 +6761,7 @@ class LiveSession:
                 k: dict(v) for k, v in self._pending_strategy_attributions.items()
             },
             "unresolved_prior_day": {k: dict(v) for k, v in self._unresolved_prior_day.items()},
+            "order_audit": self._order_audit.export_state(),
             "incomplete_confirmations": dict(self._incomplete_confirmations),
             "safety": self.safety_snapshot().to_dict(),
             "latency": {stage: self._latency.summary(stage) for stage in self._latency.stages()},
@@ -7445,6 +7840,39 @@ class LiveSession:
                         broker_cum = float(
                             row.get("filled_quantity", row.get("filled_qty", 0.0)) or 0.0
                         )
+                        rest_trigger = (
+                            row.get("trigger_price")
+                            if "trigger_price" in row
+                            else row.get("stopPrice")
+                        )
+                        rest_audit = self._order_audit.record_broker_confirmation(
+                            cid,
+                            broker_order_id=str(
+                                row.get("broker_order_id") or tracked.broker_order_id or ""
+                            ),
+                            broker_status=v_status,
+                            accepted_order_type=row.get("order_type") or row.get("type"),
+                            accepted_trigger_price=rest_trigger,
+                            accepted_limit_price=row.get("limit_price", row.get("limitPrice")),
+                            accepted_quantity=row.get("quantity", row.get("qty")),
+                            pending_quantity=row.get("remaining_qty", row.get("remainingQuantity")),
+                            filled_quantity=broker_cum,
+                            rejection_reason=str(row.get("message") or ""),
+                            broker_timestamp=str(row.get("order_date_time") or ""),
+                            confirmation_source="rest_order_book",
+                            tick_size=self._tick_size(sym),
+                        )
+                        if (
+                            rest_audit is not None
+                            and rest_audit.verification_state == VerificationState.VERIFIED_MISMATCH
+                        ):
+                            self._journal.record(
+                                "ORDER_VERIFICATION_MISMATCH",
+                                client_order_id=cid,
+                                broker_order_id=str(row.get("broker_order_id") or ""),
+                                symbol=sym,
+                                mismatches=list(rest_audit.mismatches),
+                            )
                         if v_status in (
                             "FILLED",
                             "TRADED",
@@ -7739,6 +8167,28 @@ class LiveSession:
                     if expected_stop_raw is not None and float(expected_stop_raw) > 0.0
                     else None
                 )
+                audit_state, audit_issues = OrderAuditTracker.verify_protective_sl(
+                    symbol=position.symbol,
+                    position_qty=position.quantity,
+                    expected_stop_price=expected_stop,
+                    broker_orders=scoped_orders_raw,
+                    tick_size=self._tick_size(position.symbol),
+                )
+                if (
+                    audit_state
+                    in (
+                        VerificationState.VERIFIED_MISMATCH,
+                        VerificationState.UNVERIFIED,
+                    )
+                    and audit_issues
+                ):
+                    self._journal.record(
+                        "SL_VERIFICATION_AUDIT",
+                        symbol=position.symbol,
+                        verification_state=audit_state.value,
+                        expected_stop=expected_stop,
+                        issues=list(audit_issues),
+                    )
                 working_row, covered_qty, sl_reason = self._broker_working_sl_check(
                     position.symbol,
                     position.quantity,

@@ -226,3 +226,30 @@ def test_host_save_without_expected_revision_is_refused(data_dir):
     )
     assert result["data"]["state"] == SAVE_REFUSED
     assert "expected_revision" in result["data"]["error"]
+
+
+def test_newly_downloaded_local_db_symbol_is_admitted_while_missing_db_stays_refused(
+    service, data_dir
+):
+    """Repro: Strategy Stocks containing a resolved DB added after migration."""
+    import sqlite3
+
+    # Create a real SQLite candle DB for EQ00101 AFTER initial shared migration.
+    new_db = data_dir / "EQ00101.db"
+    con = sqlite3.connect(str(new_db))
+    con.execute("CREATE TABLE ohlcv (candle_time TEXT PRIMARY KEY)")
+    con.close()
+
+    # EQ00101 is resolved AND has a local SQLite DB -> admitted & saved cleanly.
+    ok = service.save("OBR C1C4", ["RELIANCE", "EQ00101"])
+    assert ok["state"] == SAVE_SAVED
+    assert ok["symbols"] == ["NSE:RELIANCE", "NSE:EQ00101"]
+    snap = service.shared_snapshot()
+    assert "NSE:EQ00101" in snap["symbols"]
+    assert snap["selected"] == ["NSE:RELIANCE", "NSE:EQ00101"]
+
+    # EQ00102 has NO local DB -> MUST remain strictly refused.
+    refused = service.save("OBR C1C4", ["RELIANCE", "EQ00102"])
+    assert refused["state"] == SAVE_REFUSED
+    assert "outside the shared Universe" in refused["error"]
+    assert service.shared_snapshot()["selected"] == ["NSE:RELIANCE", "NSE:EQ00101"]

@@ -20,19 +20,19 @@ pub use crate::ShellScreen;
 use crate::{
     ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CapabilityRowView, CredentialFieldView,
     DlCalDay, DlPlan, DlSourceItem, DlStatus, DlStock, DlSymbolRow, LabBoardCell, LabCheckData,
-    LabDetailMetric, LabHeader, LabKpi, LabLibraryRow, LabMatrixRow, LabParam, LabPoint, LabPreset,
-    LabRankRow, LabTradeMetric, LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility,
-    LiveEligibilityRow, LiveEventRow, LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket,
-    LiveMarketData, LiveOrder, LivePipelineStep, LivePosition, LiveRemoteGateway,
-    LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow, LiveWatchlistRow, LiveWebSocket,
-    MarketAddStockRow, MarketCandle, MarketIndicator, MarketLiveLevel, MarketMarker, MarketPerfRow,
-    MarketPlotSeg, MarketPopupRow, MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage,
-    MarketSettingsRow, MarketTick, MarketTimeframe, MarketTradeContext, MarketWatchRow,
-    PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition,
-    PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup,
-    ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv,
-    ResearchKvGroup, ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow,
-    ResearchTradeRow,
+    LabDetailMetric, LabForensicCandle, LabForensicLevel, LabHeader, LabKpi, LabLibraryRow,
+    LabMatrixRow, LabParam, LabPoint, LabPreset, LabRankRow, LabTradeForensic, LabTradeMetric,
+    LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow, LiveEventRow,
+    LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder,
+    LivePipelineStep, LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat,
+    LiveSymbolRow, LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle,
+    MarketIndicator, MarketLiveLevel, MarketMarker, MarketPerfRow, MarketPlotSeg, MarketPopupRow,
+    MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage, MarketSettingsRow, MarketTick,
+    MarketTimeframe, MarketTradeContext, MarketWatchRow, PortfolioAlloc, PortfolioFill,
+    PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition, PortfolioRisk,
+    ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup, ResearchEvidenceDim,
+    ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv, ResearchKvGroup,
+    ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -3596,6 +3596,93 @@ pub fn apply_lab_trade_scroll(ui: &AppWindow, state: &LabState) {
     push_lab_trade_band(ui, &view);
 }
 
+fn to_slint_forensic(f: &vayren_domain::TradeForensicView) -> LabTradeForensic {
+    LabTradeForensic {
+        open: f.open,
+        loading: f.loading,
+        has_bars: f.has_bars,
+        empty_message: f.empty_message.clone().into(),
+        symbol: f.symbol.clone().into(),
+        trade_id: f.trade_id.clone().into(),
+        side: f.side.clone().into(),
+        is_long: f.is_long,
+        is_win: f.is_win,
+        pnl_text: f.pnl_text.clone().into(),
+        context_line: f.context_line.clone().into(),
+        display_index: f.display_index,
+        filtered_total: f.filtered_total,
+        prev_abs_index: f.prev_abs_index,
+        next_abs_index: f.next_abs_index,
+        has_prev: f.has_prev,
+        has_next: f.has_next,
+        mfe_pill: f.mfe_pill.clone().into(),
+        mae_pill: f.mae_pill.clone().into(),
+        sl_badge: f.sl_badge.clone().into(),
+        has_mfe_mae: f.has_mfe_mae,
+        mfe_bar_idx: f.mfe_bar_idx,
+        mfe_price: f.mfe_price,
+        mfe_tag: f.mfe_tag.clone().into(),
+        mfe_y_offset: f.mfe_y_offset,
+        mae_bar_idx: f.mae_bar_idx,
+        mae_price: f.mae_price,
+        mae_tag: f.mae_tag.clone().into(),
+        mae_y_offset: f.mae_y_offset,
+        entry_bar_idx: f.entry_bar_idx,
+        exit_bar_idx: f.exit_bar_idx,
+        entry_px: f.entry_px,
+        exit_px: f.exit_px,
+        entry_label: f.entry_label.clone().into(),
+        exit_label: f.exit_label.clone().into(),
+        entry_y_offset: f.entry_y_offset,
+        exit_y_offset: f.exit_y_offset,
+        qty: f.qty,
+        has_qty: f.has_qty,
+        risk_per_unit: f.risk_per_unit,
+        has_risk: f.has_risk,
+        price_min: f.price_min,
+        price_max: f.price_max,
+        vol_max: f.vol_max,
+        vol_mid_label: f.vol_mid_label.clone().into(),
+        vol_top_label: f.vol_top_label.clone().into(),
+        candles: Rc::new(slint::VecModel::from(
+            f.candles
+                .iter()
+                .map(|c| LabForensicCandle {
+                    index: c.index,
+                    ts: c.ts.clone().into(),
+                    time_label: c.time_label.clone().into(),
+                    is_date_boundary: c.is_date_boundary,
+                    open: c.open,
+                    high: c.high,
+                    low: c.low,
+                    close: c.close,
+                    volume: c.volume,
+                    o_str: c.o_str.clone().into(),
+                    h_str: c.h_str.clone().into(),
+                    l_str: c.l_str.clone().into(),
+                    c_str: c.c_str.clone().into(),
+                    v_str: c.v_str.clone().into(),
+                    bullish: c.bullish,
+                    in_trade: c.in_trade,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        levels: Rc::new(slint::VecModel::from(
+            f.levels
+                .iter()
+                .map(|lv| LabForensicLevel {
+                    label: lv.label.clone().into(),
+                    price_label: lv.price_label.clone().into(),
+                    price: lv.price,
+                    role: lv.role.clone().into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    }
+}
+
 pub fn apply_lab(ui: &AppWindow, state: &LabState) {
     let view = lab::project(state);
     // Bands first: the helpers borrow `view`, and the header below moves
@@ -3713,8 +3800,16 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         trade_side_filter: view.trade_side_filter,
         trade_result_filter: view.trade_result_filter,
         trade_sort: view.trade_sort,
+        trade_sort_desc: view.trade_sort_desc,
         trade_sort_labels: Rc::new(slint::VecModel::from(
             view.trade_sort_labels
+                .into_iter()
+                .map(slint::SharedString::from)
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        trade_symbols: Rc::new(slint::VecModel::from(
+            view.trade_symbols
                 .into_iter()
                 .map(slint::SharedString::from)
                 .collect::<Vec<_>>(),
@@ -3815,6 +3910,7 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         prog_cancelled: view.prog_cancelled,
         prog_long: view.prog_long,
         prog_watchdog: view.prog_watchdog.into(),
+        forensic: to_slint_forensic(&view.forensic),
     });
     ui.set_lab_date_presets(
         Rc::new(slint::VecModel::from(
@@ -3905,10 +4001,7 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
             .collect();
         let max_points = 300usize;
         if finite.len() <= max_points {
-            return finite
-                .into_iter()
-                .map(|(x, y)| LabPoint { x, y })
-                .collect();
+            return finite.into_iter().map(|(x, y)| LabPoint { x, y }).collect();
         }
         let n = finite.len();
         let step = (n - 1) as f32 / (max_points - 1) as f32;
@@ -3919,12 +4012,20 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
             finite
                 .iter()
                 .enumerate()
-                .min_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+                .min_by(|a, b| {
+                    a.1 .1
+                        .partial_cmp(&b.1 .1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .map(|(i, _)| i),
             finite
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1 .1.partial_cmp(&b.1 .1).unwrap_or(std::cmp::Ordering::Equal))
+                .max_by(|a, b| {
+                    a.1 .1
+                        .partial_cmp(&b.1 .1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .map(|(i, _)| i),
         ]
         .into_iter()
@@ -4337,6 +4438,29 @@ pub fn wire_lab(
     fetch_cancel: Rc<dyn Fn()>,
     fetch_save: Rc<dyn Fn(String, String)>,
 ) {
+    wire_lab_with_forensic(
+        ui,
+        state,
+        fetch_workspace,
+        fetch_run,
+        fetch_coverage,
+        fetch_cancel,
+        fetch_save,
+        Rc::new(|_| {}),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wire_lab_with_forensic(
+    ui: &AppWindow,
+    state: Rc<RefCell<LabState>>,
+    fetch_workspace: Rc<dyn Fn(LabSelectRequest)>,
+    fetch_run: Rc<dyn Fn(LabRunRequest)>,
+    fetch_coverage: Rc<dyn Fn(LabCoverageRequest)>,
+    fetch_cancel: Rc<dyn Fn()>,
+    fetch_save: Rc<dyn Fn(String, String)>,
+    fetch_trade_bars: Rc<dyn Fn(lab::TradeBarsRequest)>,
+) {
     let bind = |ui: &AppWindow, state: &Rc<RefCell<LabState>>, handler: fn(&mut LabState, i32)| {
         let strong = state.clone();
         let handle = ui.as_weak();
@@ -4500,9 +4624,24 @@ pub fn wire_lab(
     ui.on_lab_row_menu(bind(ui, &state, |s, i| {
         s.interaction_simple(&format!("menu:{}", i.max(0)));
     }));
-    ui.on_lab_trade_picked(bind(ui, &state, |s, i| {
-        s.interaction_trade_pick(i);
-    }));
+    {
+        let strong = state.clone();
+        let handle = ui.as_weak();
+        let fetch = fetch_trade_bars.clone();
+        ui.on_lab_trade_picked(move |i: i32| {
+            let req = {
+                let mut guard = strong.borrow_mut();
+                guard.interaction_trade_pick(i);
+                guard.take_forensic_request()
+            };
+            if let Some(ui) = handle.upgrade() {
+                apply_lab(&ui, &strong.borrow());
+            }
+            if let Some(r) = req {
+                fetch(r);
+            }
+        });
+    }
     // Trade blotter surface. The scroll binding is the hot path, so it stays a
     // bare borrow + band-only sync — no allocation, no formatting (`spec §19`).
     {
@@ -4538,6 +4677,32 @@ pub fn wire_lab(
             {
                 let mut guard = strong.borrow_mut();
                 guard.interaction_tradesort(field);
+            }
+            if let Some(ui) = handle.upgrade() {
+                apply_lab(&ui, &strong.borrow());
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let handle = ui.as_weak();
+        ui.on_lab_trade_sort_order_toggled(move || {
+            {
+                let mut guard = strong.borrow_mut();
+                guard.interaction_trade_sort_toggle();
+            }
+            if let Some(ui) = handle.upgrade() {
+                apply_lab(&ui, &strong.borrow());
+            }
+        });
+    }
+    {
+        let strong = state.clone();
+        let handle = ui.as_weak();
+        ui.on_lab_trade_symbol_picked(move |symbol| {
+            {
+                let mut guard = strong.borrow_mut();
+                guard.interaction_trade_symbol(symbol.as_str());
             }
             if let Some(ui) = handle.upgrade() {
                 apply_lab(&ui, &strong.borrow());
@@ -4599,23 +4764,15 @@ pub fn wire_lab(
     ui.on_lab_sym_close(bind0(ui, &state, |s| s.interaction_symclose()));
     ui.on_lab_sym_clear(bind0(ui, &state, |s| s.interaction_symclear()));
     {
-        // The completeness strip measures the SELECTION, so a universe change
-        // invalidates it: re-probe after Apply. (Single bind: the plain
-        // optimistic echo above is folded in here.)
+        // Coverage MUST be re-probed after backend ACK commits the new
+        // selection (never here, where `universe_selected` still holds the old
+        // list — switching 523 -> 2 previously sent a 523-symbol coverage probe).
         let strong = state.clone();
         let handle = ui.as_weak();
-        let fetch = fetch_coverage.clone();
         ui.on_lab_sym_apply(move || {
-            let request = {
-                let mut guard = strong.borrow_mut();
-                guard.interaction_symapply();
-                LabCoverageRequest::gather(&guard)
-            };
+            strong.borrow_mut().interaction_symapply();
             if let Some(ui) = handle.upgrade() {
                 apply_lab(&ui, &strong.borrow());
-            }
-            if let Some(request) = request {
-                fetch(request);
             }
         });
     }
@@ -4633,10 +4790,13 @@ pub fn wire_lab(
         let handle = ui.as_weak();
         let cancel = fetch_cancel.clone();
         ui.on_lab_run_cancel_requested(move || {
-            // Local state first (queues `cancelrun` for the backend poll),
-            // then the fetch-level abort: both layers must hear the stop.
-            strong.borrow_mut().interaction_run_cancel();
-            cancel();
+            // Exact-once cancel gated on authoritative active lifecycle:
+            // clicking Cancel on an already-terminal run never dispatches a
+            // doomed backend cancel and clears any stray progress state.
+            let should_send = strong.borrow_mut().interaction_run_cancel();
+            if should_send {
+                cancel();
+            }
             if let Some(ui) = handle.upgrade() {
                 apply_lab(&ui, &strong.borrow());
             }
@@ -4719,7 +4879,24 @@ pub fn wire_lab(
         LabState::interaction_symsearch,
         150
     );
-    on_lab_text!(on_lab_timeframe_picked, LabState::interaction_timeframe);
+    {
+        let strong = state.clone();
+        let handle = ui.as_weak();
+        let fetch = fetch_coverage.clone();
+        ui.on_lab_timeframe_picked(move |text| {
+            let request = {
+                let mut guard = strong.borrow_mut();
+                guard.interaction_timeframe(text.as_str());
+                LabCoverageRequest::gather(&guard)
+            };
+            if let Some(ui) = handle.upgrade() {
+                apply_lab(&ui, &strong.borrow());
+            }
+            if let Some(request) = request {
+                fetch(request);
+            }
+        });
+    }
     on_lab_text!(on_lab_capital_committed, LabState::interaction_capital);
     on_lab_text_debounced!(
         on_lab_rank_search_changed,
@@ -4814,7 +4991,8 @@ pub fn wire_lab(
                 let mut guard = strong_m.borrow_mut();
                 let before = (guard.cfg_dates_start.clone(), guard.cfg_dates_end.clone());
                 guard.interaction_dates_manual(from.as_str(), to.as_str());
-                let applied = (guard.cfg_dates_start.clone(), guard.cfg_dates_end.clone()) != before;
+                let applied =
+                    (guard.cfg_dates_start.clone(), guard.cfg_dates_end.clone()) != before;
                 (LabCoverageRequest::gather(&guard), applied)
             };
             if let Some(ui) = weak_m.upgrade() {
@@ -5020,6 +5198,7 @@ pub fn visual_fixture(kind: &str) -> LabState {
                     "DEMO · worst trade -0.99R · expectancy -99.99".into(),
                     "DEMO · concentration 9.9% largest position".into(),
                 ],
+                forensic_meta: Default::default(),
             };
             state.engine_wired = true;
             state.apply_result(results);

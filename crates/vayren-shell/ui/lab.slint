@@ -22,8 +22,9 @@ import { KpiStrip } from "KpiStrip.slint";
 import { WorkspaceTabs } from "WorkspaceTabs.slint";
 import { SplitCodePane } from "SplitCodePane.slint";
 import { StatusBar } from "StatusBar.slint";
+import { TradeForensicPanel } from "TradeForensicPanel.slint";
 
-export { LabPoint, RankWindow, LabTradeMetric, LabCheckData, LabHeader, LabPreset, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow } from "lab_types.slint";
+export { LabPoint, RankWindow, LabTradeMetric, LabCheckData, LabForensicCandle, LabForensicLevel, LabTradeForensic, LabHeader, LabPreset, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow } from "lab_types.slint";
 
 export component StrategyLabScreen inherits Rectangle {
     // Native std-widgets inside this screen follow the app's dark system.
@@ -84,21 +85,27 @@ export component StrategyLabScreen inherits Rectangle {
     // -- docked-workstation view state (local only, never sent to Rust) -------
     property <bool> sidebar-open: true;
     property <bool> split-open: true;
+    // Docked Trade Forensic Chart local presentation state.
+    property <bool> forensic-open: root.lab.forensic.open;
+    property <bool> forensic-expanded: false;
+    property <float> forensic-split-pct: 0.45;
+    property <bool> forensic-compact: root.width < 1280px || (root.split-open && root.width < 1600px);
+    property <bool> trade-search-focused: false;
+    property <bool> code-editor-focused: false;
+    changed forensic-open => {
+        if (!root.forensic-open) { root.forensic-expanded = false; }
+        root.refresh-layout();
+    }
     // Responsive tiers (actual logical client width): <1220 compact,
     // 1220..1600 standard, >1600 wide. Split rule: with Split Code open at
-    // width <= 1280 the sidebar collapses temporarily; the user's own
-    // sidebar-open preference is never overwritten and restores as soon as
-    // split closes or the window widens past 1280.
+    // width <= 1280 (or < 1600 while Trades forensic chart is docked) the
+    // sidebar collapses temporarily without overwriting sidebar-open.
     property <int> tier: 1;
-    // Effective sidebar visibility, recomputed from the real client width
-    // (compact tier hides it; split-open at <=1280 collapses it temporarily
-    // without overwriting the user's preference). in-out so the shell/tests
-    // can read the computed rule.
     in-out property <bool> sidebar-shown: true;
     function refresh-layout() {
         root.tier = root.width < 1220px ? 0 : root.width <= 1600px ? 1 : 2;
         root.sidebar-shown = root.sidebar-open && root.tier >= 1
-            && !(root.split-open && root.width <= 1280px);
+            && !(root.split-open && (root.width <= 1280px || (root.ws-active == 2 && root.forensic-open && root.width < 1600px)));
     }
     changed width => { root.refresh-layout(); }
     changed sidebar-open => { root.refresh-layout(); }
@@ -182,6 +189,8 @@ export component StrategyLabScreen inherits Rectangle {
     callback trade-scrolled(float);
     callback trade-search-changed(string);
     callback trade-sort-picked(int);
+    callback trade-sort-order-toggled();
+    callback trade-symbol-picked(string);
     callback trade-side-picked(int);
     callback trade-result-picked(int);
     callback trade-viewport-reported(length);
@@ -262,6 +271,34 @@ export component StrategyLabScreen inherits Rectangle {
                 root.inspector-close();
                 return accept;
             }
+            if (root.ws-active == 2 && !root.trade-search-focused && !root.code-editor-focused && !root.lab.sym-open && root.menu-src < 0 && !root.dates-open) {
+                if (event.text == Key.Escape && root.forensic-open) {
+                    if (root.forensic-expanded) {
+                        root.forensic-expanded = false;
+                    } else {
+                        root.trade-detail-close();
+                    }
+                    lab-keys.focus();
+                    return accept;
+                }
+                if ((event.text == "f" || event.text == "F") && !event.modifiers.control && !event.modifiers.alt && root.forensic-open) {
+                    root.forensic-expanded = !root.forensic-expanded;
+                    return accept;
+                }
+                if (event.text == Key.DownArrow && !event.modifiers.control && !event.modifiers.alt) {
+                    if (root.forensic-open && root.lab.forensic.has-next) {
+                        root.trade-picked(root.lab.forensic.next-abs-index);
+                        return accept;
+                    } else if (!root.forensic-open && root.trades.length > 0) {
+                        root.trade-picked(root.trades[0].abs-index);
+                        return accept;
+                    }
+                }
+                if (event.text == Key.UpArrow && !event.modifiers.control && !event.modifiers.alt && root.forensic-open && root.lab.forensic.has-prev) {
+                    root.trade-picked(root.lab.forensic.prev-abs-index);
+                    return accept;
+                }
+            }
             reject
         }
 
@@ -317,6 +354,22 @@ export component StrategyLabScreen inherits Rectangle {
                             color: chk.kind == 2 ? LabPalette.red-soft : LabPalette.lab-muted;
                             vertical-alignment: center;
                         }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
+            }
+            if root.lab.universe-state == "error" && root.lab.universe-error != "": Rectangle {
+                height: 24px;
+                background: LabPalette.lab-panel;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    Text {
+                        text: "Selection not applied: " + root.lab.universe-error;
+                        font-size: 10.5px;
+                        color: LabPalette.red-soft;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
@@ -1134,20 +1187,28 @@ export component StrategyLabScreen inherits Rectangle {
                                 if root.ws-active == 2: VerticalLayout {
                                     vertical-stretch: 1;
                                     spacing: 10px;
+                                    property <bool> show-split-h: root.forensic-open && !root.forensic-expanded && !root.forensic-compact;
+                                    property <bool> show-split-v: root.forensic-open && !root.forensic-expanded && root.forensic-compact;
+                                    property <bool> show-table: !root.forensic-open || !root.forensic-expanded;
+                                    property <bool> compact-cols: show-split-h;
+                                    property <length> sr-col-w: root.lab-trade-window.total >= 100000 ? 64px : root.lab-trade-window.total >= 10000 ? 56px : root.lab-trade-window.total >= 1000 ? 50px : 44px;
+                                    property <bool> any-trade-filter: root.lab.trade-needle != "" || root.lab.trade-symbol != "" || root.lab.trade-side-filter != 0 || root.lab.trade-result-filter != 0;
 
-                                    HorizontalLayout {
+                                    if show-table: HorizontalLayout {
                                         height: 34px;
-                                        spacing: 9px;
+                                        spacing: 6px;
                                         Text {
                                             text: root.lab.trade-summary;
                                             font-size: 10.5px;
                                             font-family: "monospace";
                                             color: LabPalette.dim;
                                             vertical-alignment: center;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            min-width: 24px;
                                         }
-                                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                                        if root.lab.trade-needle != "": Rectangle {
-                                            width: 104px;
+                                        if any-trade-filter: Rectangle {
+                                            width: 54px;
                                             height: 32px;
                                             border-radius: 8px;
                                             background: transparent;
@@ -1155,43 +1216,77 @@ export component StrategyLabScreen inherits Rectangle {
                                             border-color: clfta.has-hover ? LabPalette.white-16 : LabPalette.line;
                                             clfta := TouchArea {
                                                 mouse-cursor: pointer;
-                                                clicked => { root.trade-filter-changed(""); }
+                                                clicked => {
+                                                    root.trade-filter-changed("");
+                                                    root.trade-symbol-picked("");
+                                                    root.trade-side-picked(0);
+                                                    root.trade-result-picked(0);
+                                                }
                                             }
                                             Text {
-                                                text: "Clear search";
+                                                text: "Clear";
                                                 font-size: 11px;
-                                                color: LabPalette.lab-muted;
+                                                color: clfta.has-hover ? LabPalette.lab-text : LabPalette.lab-muted;
                                                 horizontal-alignment: center;
                                                 vertical-alignment: center;
                                             }
                                         }
-                                        LabCtlSearch {
-                                            width: 170px;
+                                        trade-search-box := LabCtlSearch {
+                                            width: 132px;
                                             ctl-h: 32px;
-                                            ph: "Search stock or reason…";
+                                            ph: "Search stock…";
                                             val: root.lab.trade-needle;
+                                            changed input-focused => { root.trade-search-focused = self.input-focused; }
                                             changed(t) => { root.trade-search-changed(t); }
+                                        }
+                                        stockctl := LabCtlButton {
+                                            ctl-h: 32px;
+                                            width: 134px;
+                                            ctl-focus: root.menu-src == 4;
+                                            ctl-label: root.lab.trade-symbol != "" ? root.lab.trade-symbol : ("All stocks (" + root.lab.trade-symbols.length + ")");
+                                            clicked => { root.open-menu(4, self.absolute-position.x, self.absolute-position.y + self.height + 4px, 168px); }
                                         }
                                         sidectl := LabCtlButton {
                                             ctl-h: 32px;
-                                            width: 110px;
+                                            width: 96px;
                                             ctl-label: root.lab.trade-side-filter == 1 ? "Long only" : root.lab.trade-side-filter == 2 ? "Short only" : "All sides";
                                             clicked => { root.trade-side-picked(root.lab.trade-side-filter == 2 ? 0 : root.lab.trade-side-filter + 1); }
                                         }
                                         resultctl := LabCtlButton {
                                             ctl-h: 32px;
-                                            width: 118px;
+                                            width: 100px;
                                             ctl-label: root.lab.trade-result-filter == 1 ? "Winners" : root.lab.trade-result-filter == 2 ? "Losers" : "All results";
                                             clicked => { root.trade-result-picked(root.lab.trade-result-filter == 2 ? 0 : root.lab.trade-result-filter + 1); }
                                         }
                                         sortctl := LabCtlButton {
                                             ctl-h: 32px;
-                                            width: 150px;
+                                            width: 142px;
+                                            ctl-focus: root.menu-src == 5;
                                             ctl-label: "Sort · " + (root.lab.trade-sort-labels.length > 0 ? root.lab.trade-sort-labels[Math.min(root.lab.trade-sort, root.lab.trade-sort-labels.length - 1)] : "Entry time");
-                                            clicked => { root.trade-sort-picked(root.lab.trade-sort + 1 >= root.lab.trade-sort-labels.length ? 0 : root.lab.trade-sort + 1); }
+                                            clicked => { root.open-menu(5, self.absolute-position.x, self.absolute-position.y + self.height + 4px, 152px); }
+                                        }
+                                        sortdirctl := Rectangle {
+                                            width: 62px;
+                                            height: 32px;
+                                            border-radius: 8px;
+                                            background: sdirta.has-hover ? LabPalette.white-06 : LabPalette.field-bg;
+                                            border-width: 1px;
+                                            border-color: sdirta.has-hover ? LabPalette.white-16 : LabPalette.line;
+                                            sdirta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.trade-sort-order-toggled(); }
+                                            }
+                                            Text {
+                                                text: root.lab.trade-sort-desc ? "↓ Desc" : "↑ Asc";
+                                                font-size: 11px;
+                                                font-family: "monospace";
+                                                color: sdirta.has-hover ? LabPalette.lab-text : LabPalette.soft;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
                                         }
                                         Rectangle {
-                                            width: 108px;
+                                            width: 90px;
                                             height: 32px;
                                             border-radius: 8px;
                                             background: exta.has-hover ? LabPalette.white-04 : transparent;
@@ -1212,9 +1307,140 @@ export component StrategyLabScreen inherits Rectangle {
                                         }
                                     }
 
-                                    Rectangle {
+                                    // ── FULLSCREEN FORENSIC MODE ────────────────────────────────
+                                    if root.forensic-open && root.forensic-expanded: TradeForensicPanel {
+                                        vertical-stretch: 1;
+                                        min-height: 220px;
+                                        data: root.lab.forensic;
+                                        expanded: true;
+                                        prev-clicked() => { if (root.lab.forensic.has-prev) { root.trade-picked(root.lab.forensic.prev-abs-index); } }
+                                        next-clicked() => { if (root.lab.forensic.has-next) { root.trade-picked(root.lab.forensic.next-abs-index); } }
+                                        expand-toggled() => { root.forensic-expanded = false; }
+                                        close-clicked() => { root.forensic-expanded = false; root.trade-detail-close(); }
+                                    }
+
+                                    // ── DOCKED HORIZONTAL SPLIT (wide/standard >= 1280px) ───────
+                                    if show-split-h: split-row := HorizontalLayout {
                                         vertical-stretch: 1;
                                         min-height: 0;
+                                        spacing: 0;
+
+                                        Rectangle {
+                                            horizontal-stretch: Math.round(root.forensic-split-pct * 100);
+                                            min-width: 440px;
+                                            border-radius: 12px;
+                                            background: LabPalette.lab-panel;
+                                            border-width: 1px;
+                                            border-color: LabPalette.line;
+                                            clip: true;
+                                            VerticalLayout {
+                                                spacing: 0;
+                                                Rectangle {
+                                                    accessible-label: "trades-header";
+                                                    accessible-role: groupbox;
+                                                    height: 26px;
+                                                    HorizontalLayout {
+                                                        spacing: 0;
+                                                        padding-right: root.lab-trade-window.scrollable ? 10px : 0px;
+                                                        LabTh { th: root.trade-heads.length > 0 ? root.trade-heads[0] : "SR."; tw: sr-col-w; height: 26px; }
+                                                        LabTh { th: root.trade-heads.length > 1 ? root.trade-heads[1] : "STOCK"; tw: 114px; ta-left: true; sortable: true; sort-active: root.lab.trade-sort == 4; clicked => { root.trade-sort-picked(4); } height: 26px; }
+                                                        LabTh { th: root.trade-heads.length > 2 ? root.trade-heads[2] : "SIDE"; tw: 64px; height: 26px; }
+                                                        LabTh { th: root.trade-heads.length > 3 ? root.trade-heads[3] : "ENTRY"; stretch: 1; sortable: true; sort-active: root.lab.trade-sort == 0; clicked => { root.trade-sort-picked(0); } height: 26px; }
+                                                        LabTh { th: root.trade-heads.length > 7 ? root.trade-heads[7] : "P&L"; stretch: 1; sortable: true; sort-active: root.lab.trade-sort == 1; clicked => { root.trade-sort-picked(1); } height: 26px; }
+                                                        LabTh { th: root.trade-heads.length > 8 ? root.trade-heads[8] : "R"; tw: 50px; sortable: true; sort-active: root.lab.trade-sort == 2; clicked => { root.trade-sort-picked(2); } height: 26px; }
+                                                        LabTh { th: root.trade-heads.length > 10 ? root.trade-heads[10] : "REASON"; tw: 70px; ta-left: true; sortable: true; sort-active: root.lab.trade-sort == 5; clicked => { root.trade-sort-picked(5); } height: 26px; }
+                                                    }
+                                                    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
+                                                }
+                                                Rectangle {
+                                                    clip: true;
+                                                    vertical-stretch: 1;
+                                                    accessible-label: "trades-body";
+                                                    accessible-role: groupbox;
+                                                    init => { root.trade-viewport-reported(self.height); }
+                                                    changed height => { root.trade-viewport-reported(self.height); }
+                                                    TouchArea {
+                                                        width: 100%; height: 100%;
+                                                        scroll-event(ev) => {
+                                                            if (ev.delta-y == 0px) { return reject; }
+                                                            root.trade-scrolled(-((ev.delta-y / 1px) / 120.0) * (root.lab-trade-window.row-h / 1px));
+                                                            return accept;
+                                                        }
+                                                        for trow[tindex] in root.trades: Rectangle {
+                                                            x: 0px;
+                                                            height: root.lab-trade-window.row-h;
+                                                            y: (root.lab-trade-window.first + tindex) * root.lab-trade-window.row-h - root.lab-trade-window.scroll-px;
+                                                            width: parent.width - (root.lab-trade-window.scrollable ? 10px : 0px);
+                                                            background: trow.selected ? LabPalette.forensic-row-bg : hta.has-hover ? LabPalette.white-02 : transparent;
+                                                            hta := TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => { root.trade-picked(trow.abs-index); lab-keys.focus(); }
+                                                            }
+                                                            Rectangle {
+                                                                visible: trow.selected;
+                                                                x: 0; y: 0; width: 3px; height: 100%;
+                                                                background: LabPalette.forensic-cyan;
+                                                            }
+                                                            HorizontalLayout {
+                                                                spacing: 0;
+                                                                LabTd { td: trow.no; tw: sr-col-w; tc: LabPalette.lab-faint; }
+                                                                LabTd { td: trow.symbol; tw: 114px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
+                                                                LabTd { td: trow.side; tw: 64px; tc: trow.side == "LONG" ? LabPalette.lab-profit : LabPalette.lab-loss; }
+                                                                LabTd { td: trow.entry; stretch: 1; }
+                                                                LabTd { td: trow.pnl; stretch: 1; tc: trow.pnl-tone == 2 ? LabPalette.lab-profit : trow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                                LabTd { td: trow.r; tw: 50px; }
+                                                                LabTd { td: trow.reason; tw: 70px; ta-left: true; tc: LabPalette.soft; no-mono: true; }
+                                                            }
+                                                            Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line2; }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Draggable 1px hairline divider (35%..65%).
+                                        Rectangle {
+                                            width: 10px;
+                                            background: transparent;
+                                            Rectangle {
+                                                x: 4.5px; y: 6px; width: 1px; height: parent.height - 12px;
+                                                background: div-ta.has-hover ? LabPalette.forensic-cyan : LabPalette.line;
+                                            }
+                                            div-ta := TouchArea {
+                                                mouse-cursor: col-resize;
+                                                property <bool> drag-on: false;
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                                                        self.drag-on = true;
+                                                    } else if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                                                        self.drag-on = false;
+                                                    }
+                                                }
+                                                moved => {
+                                                    if (self.drag-on && split-row.width > 100px) {
+                                                        let pct = root.forensic-split-pct + ((self.mouse-x - self.pressed-x) / split-row.width);
+                                                        root.forensic-split-pct = Math.max(0.35, Math.min(0.65, pct));
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        TradeForensicPanel {
+                                            horizontal-stretch: Math.round((1.0 - root.forensic-split-pct) * 100);
+                                            min-width: 340px;
+                                            data: root.lab.forensic;
+                                            expanded: false;
+                                            prev-clicked() => { if (root.lab.forensic.has-prev) { root.trade-picked(root.lab.forensic.prev-abs-index); } }
+                                            next-clicked() => { if (root.lab.forensic.has-next) { root.trade-picked(root.lab.forensic.next-abs-index); } }
+                                            expand-toggled() => { root.forensic-expanded = true; }
+                                            close-clicked() => { root.trade-detail-close(); }
+                                        }
+                                    }
+
+                                    // ── FULL-WIDTH TABLE (closed) OR COMPACT TOP TABLE ──────────
+                                    if !root.forensic-open || show-split-v: Rectangle {
+                                        vertical-stretch: show-split-v ? 48 : 1;
+                                        min-height: 120px;
                                         border-radius: 12px;
                                         background: LabPalette.lab-panel;
                                         border-width: 1px;
@@ -1229,17 +1455,18 @@ export component StrategyLabScreen inherits Rectangle {
                                             HorizontalLayout {
                                                 spacing: 0;
                                                 padding-right: root.lab-trade-window.scrollable ? 10px : 0px;
-                                                LabTh { th: root.trade-heads.length > 0 ? root.trade-heads[0] : "#"; tw: root.lab-trade-window.total >= 100000 ? 66px : root.lab-trade-window.total >= 10000 ? 58px : root.lab-trade-window.total >= 1000 ? 52px : 46px; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 1 ? root.trade-heads[1] : "STOCK"; tw: 110px; ta-left: true; height: 26px; }
+                                                property <bool> tight-v: show-split-v && (root.width < 1400px || root.split-open);
+                                                LabTh { th: root.trade-heads.length > 0 ? root.trade-heads[0] : "SR."; tw: sr-col-w; height: 26px; }
+                                                LabTh { th: root.trade-heads.length > 1 ? root.trade-heads[1] : "STOCK"; tw: tight-v ? 114px : 126px; ta-left: true; sortable: true; sort-active: root.lab.trade-sort == 4; clicked => { root.trade-sort-picked(4); } height: 26px; }
                                                 LabTh { th: root.trade-heads.length > 2 ? root.trade-heads[2] : "SIDE"; tw: 64px; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 3 ? root.trade-heads[3] : "ENTRY"; stretch: 1; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 4 ? root.trade-heads[4] : "ENTRY PX"; stretch: 1; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 5 ? root.trade-heads[5] : "EXIT"; stretch: 1; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 6 ? root.trade-heads[6] : "EXIT PX"; stretch: 1; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 7 ? root.trade-heads[7] : "P&L"; stretch: 1; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 8 ? root.trade-heads[8] : "R"; tw: 62px; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 9 ? root.trade-heads[9] : "BARS"; tw: 58px; height: 26px; }
-                                                LabTh { th: root.trade-heads.length > 10 ? root.trade-heads[10] : "REASON"; tw: 104px; ta-left: true; height: 26px; }
+                                                LabTh { th: root.trade-heads.length > 3 ? root.trade-heads[3] : "ENTRY"; stretch: 1; sortable: true; sort-active: root.lab.trade-sort == 0; clicked => { root.trade-sort-picked(0); } height: 26px; }
+                                                if !tight-v: LabTh { th: root.trade-heads.length > 4 ? root.trade-heads[4] : "ENTRY PX"; stretch: 1; height: 26px; }
+                                                if !tight-v: LabTh { th: root.trade-heads.length > 5 ? root.trade-heads[5] : "EXIT"; stretch: 1; height: 26px; }
+                                                if !tight-v: LabTh { th: root.trade-heads.length > 6 ? root.trade-heads[6] : "EXIT PX"; stretch: 1; height: 26px; }
+                                                LabTh { th: root.trade-heads.length > 7 ? root.trade-heads[7] : "P&L"; stretch: 1; sortable: true; sort-active: root.lab.trade-sort == 1; clicked => { root.trade-sort-picked(1); } height: 26px; }
+                                                LabTh { th: root.trade-heads.length > 8 ? root.trade-heads[8] : "R"; tw: tight-v ? 52px : 62px; sortable: true; sort-active: root.lab.trade-sort == 2; clicked => { root.trade-sort-picked(2); } height: 26px; }
+                                                LabTh { th: root.trade-heads.length > 9 ? root.trade-heads[9] : "BARS"; tw: tight-v ? 56px : 60px; sortable: true; sort-active: root.lab.trade-sort == 3; clicked => { root.trade-sort-picked(3); } height: 26px; }
+                                                LabTh { th: root.trade-heads.length > 10 ? root.trade-heads[10] : "REASON"; tw: tight-v ? 76px : 104px; ta-left: true; sortable: true; sort-active: root.lab.trade-sort == 5; clicked => { root.trade-sort-picked(5); } height: 26px; }
                                             }
                                             Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
                                         }
@@ -1271,7 +1498,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                 }
                                             }
                                         trade-press := RankScrollState { pressed: false; offset: 0; press-y: 0px; }
-                                        if root.lab.trade-total == 0 && (root.lab.trade-needle != "" || root.lab.trade-side-filter != 0 || root.lab.trade-result-filter != 0): Text {
+                                        if root.lab.trade-total == 0 && any-trade-filter: Text {
                                             text: root.lab.trade-summary;
                                             font-size: 11px;
                                             color: LabPalette.dim;
@@ -1280,7 +1507,7 @@ export component StrategyLabScreen inherits Rectangle {
                                             x: 14px;
                                             vertical-alignment: center;
                                         }
-                                        if root.lab.trade-total == 0 && root.lab.trade-needle == "" && root.lab.trade-side-filter == 0 && root.lab.trade-result-filter == 0: Text {
+                                        if root.lab.trade-total == 0 && !any-trade-filter: Text {
                                             text: "No trades yet — run the backtest to record individual trades.";
                                             font-size: 11px;
                                             color: LabPalette.dim;
@@ -1294,29 +1521,30 @@ export component StrategyLabScreen inherits Rectangle {
                                             height: root.lab-trade-window.row-h;
                                             y: (root.lab-trade-window.first + tindex) * root.lab-trade-window.row-h - root.lab-trade-window.scroll-px;
                                             width: parent.width - (root.lab-trade-window.scrollable ? 10px : 0px);
-                                            background: trow.selected ? LabPalette.teal-06 : tta.has-hover ? LabPalette.white-02 : transparent;
+                                            background: trow.selected ? LabPalette.forensic-row-bg : tta.has-hover ? LabPalette.white-02 : transparent;
                                             tta := TouchArea {
                                                 mouse-cursor: pointer;
-                                                clicked => { root.trade-picked(trow.abs-index); }
+                                                clicked => { root.trade-picked(trow.abs-index); lab-keys.focus(); }
                                             }
                                             Rectangle {
                                                 visible: trow.selected;
-                                                x: 0; y: 0; width: 2px; height: 100%;
-                                                background: LabPalette.lab-teal;
+                                                x: 0; y: 0; width: 3px; height: 100%;
+                                                background: LabPalette.forensic-cyan;
                                             }
                                             HorizontalLayout {
                                                 spacing: 0;
-                                                LabTd { td: trow.no; tw: root.lab-trade-window.total >= 100000 ? 66px : root.lab-trade-window.total >= 10000 ? 58px : root.lab-trade-window.total >= 1000 ? 52px : 46px; tc: LabPalette.lab-faint; }
-                                                LabTd { td: trow.symbol; tw: 110px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
+                                                property <bool> tight-v: show-split-v && (root.width < 1400px || root.split-open);
+                                                LabTd { td: trow.no; tw: sr-col-w; tc: LabPalette.lab-faint; }
+                                                LabTd { td: trow.symbol; tw: tight-v ? 114px : 126px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
                                                 LabTd { td: trow.side; tw: 64px; tc: trow.side == "LONG" ? LabPalette.lab-profit : LabPalette.lab-loss; }
                                                 LabTd { td: trow.entry; stretch: 1; }
-                                                LabTd { td: trow.entry-px; stretch: 1; }
-                                                LabTd { td: trow.exit; stretch: 1; }
-                                                LabTd { td: trow.exit-px; stretch: 1; }
+                                                if !tight-v: LabTd { td: trow.entry-px; stretch: 1; }
+                                                if !tight-v: LabTd { td: trow.exit; stretch: 1; }
+                                                if !tight-v: LabTd { td: trow.exit-px; stretch: 1; }
                                                 LabTd { td: trow.pnl; stretch: 1; tc: trow.pnl-tone == 2 ? LabPalette.lab-profit : trow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
-                                                LabTd { td: trow.r; tw: 62px; }
-                                                LabTd { td: trow.bars; tw: 58px; }
-                                                LabTd { td: trow.reason; tw: 104px; ta-left: true; tc: LabPalette.soft; no-mono: true; }
+                                                LabTd { td: trow.r; tw: tight-v ? 52px : 62px; }
+                                                LabTd { td: trow.bars; tw: tight-v ? 56px : 60px; }
+                                                LabTd { td: trow.reason; tw: tight-v ? 76px : 104px; ta-left: true; tc: LabPalette.soft; no-mono: true; }
                                             }
                                             Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line2; }
                                         }
@@ -1356,40 +1584,16 @@ export component StrategyLabScreen inherits Rectangle {
                                         }
                                     }
 
-                                    if root.lab.trade-detail-symbol != "": Rectangle {
-                                        border-radius: 12px;
-                                        background: LabPalette.panel3;
-                                        border-width: 1px;
-                                        border-color: LabPalette.teal-25;
-                                        VerticalLayout {
-                                            padding-left: 14px;
-                                            padding-right: 14px;
-                                            padding-top: 10px;
-                                            padding-bottom: 12px;
-                                            spacing: 8px;
-                                            HorizontalLayout {
-                                                spacing: 0;
-                                                height: 26px;
-                                                Text { text: root.lab.trade-detail-symbol; font-size: 16px; font-weight: 600; color: LabPalette.lab-text; vertical-alignment: center; }
-                                                Text { text: "  " + root.lab.trade-detail-side; font-size: 10.5px; font-family: "monospace"; color: LabPalette.lab-muted; vertical-alignment: center; }
-                                                Rectangle { horizontal-stretch: 1; background: transparent; }
-                                                dtx := LabCtlButton {
-                                                    ctl-h: 26px;
-                                                    width: 26px;
-                                                    ctl-label: "×";
-                                                    clicked => { root.trade-detail-close(); }
-                                                }
-                                            }
-                                            HorizontalLayout {
-                                                spacing: 0;
-                                                for dmetric in root.lab.trade-detail-metrics: VerticalLayout {
-                                                    horizontal-stretch: 1;
-                                                    spacing: 4px;
-                                                    Text { text: dmetric.label; font-size: 10px; letter-spacing: 0.6px; color: LabPalette.dim; }
-                                                    Text { text: dmetric.value; font-family: "monospace"; font-size: 12.5px; color: dmetric.tone == 2 ? LabPalette.lab-profit : dmetric.tone == 3 ? LabPalette.lab-loss : LabPalette.lab-text; }
-                                                }
-                                            }
-                                        }
+                                    // ── COMPACT BOTTOM SPLIT (< 1280px or split+lab < 1600px) ──
+                                    if show-split-v: TradeForensicPanel {
+                                        vertical-stretch: 52;
+                                        min-height: 220px;
+                                        data: root.lab.forensic;
+                                        expanded: false;
+                                        prev-clicked() => { if (root.lab.forensic.has-prev) { root.trade-picked(root.lab.forensic.prev-abs-index); } }
+                                        next-clicked() => { if (root.lab.forensic.has-next) { root.trade-picked(root.lab.forensic.next-abs-index); } }
+                                        expand-toggled() => { root.forensic-expanded = true; }
+                                        close-clicked() => { root.trade-detail-close(); }
                                     }
                                 }
 
@@ -1886,7 +2090,9 @@ export component StrategyLabScreen inherits Rectangle {
                                 spacing: 12px;
                                 alignment: center;
                                 Text {
-                                    text: root.lab.prog-cancelled ? "CANCELLED" : "RUNNING";
+                                    text: root.lab.prog-cancelled ? "CANCELLING"
+                                        : (root.lab.prog-stage == "Finalizing results" || root.lab.prog-stage == "Aggregating results") ? "FINALIZING"
+                                        : "RUNNING";
                                     font-size: 11px;
                                     letter-spacing: 2px;
                                     font-weight: 700;
@@ -1976,21 +2182,27 @@ export component StrategyLabScreen inherits Rectangle {
                                     width: 104px;
                                     height: 26px;
                                     border-radius: 7px;
-                                    background: cbnta.has-hover ? LabPalette.run-error-bg : transparent;
+                                    background: !root.lab.prog-cancelled && cbnta.has-hover ? LabPalette.run-error-bg : transparent;
                                     border-width: 1px;
-                                    border-color: cbnta.has-hover ? LabPalette.red-35 : LabPalette.white-16;
+                                    border-color: root.lab.prog-cancelled ? LabPalette.lab-amber
+                                        : cbnta.has-hover ? LabPalette.red-35 : LabPalette.white-16;
                                     cbnta := TouchArea {
-                                        mouse-cursor: pointer;
+                                        enabled: !root.lab.prog-cancelled;
+                                        mouse-cursor: root.lab.prog-cancelled ? default : pointer;
                                         clicked => { root.run-cancel-requested(); }
                                     }
                                     Text {
-                                        text: "CANCEL RUN";
+                                        text: root.lab.prog-cancelled ? "CANCELLING…" : "CANCEL RUN";
+                                        accessible-label: root.lab.prog-cancelled ? "CANCELLING…" : "CANCEL RUN";
+                                        accessible-role: text;
                                         font-size: 10px;
                                         letter-spacing: 1px;
                                         font-weight: 650;
-                                        color: cbnta.has-hover ? LabPalette.red-soft : LabPalette.soft;
+                                        color: root.lab.prog-cancelled ? LabPalette.lab-amber
+                                            : cbnta.has-hover ? LabPalette.red-soft : LabPalette.soft;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
+                                        opacity: root.lab.prog-cancelled ? 0.85 : 1.0;
                                     }
                                 }
                             }
@@ -2008,7 +2220,8 @@ export component StrategyLabScreen inherits Rectangle {
                 if root.split-open: SplitCodePane {
                     width: root.tier == 0 ? 320px : root.tier == 2 ? 440px : 384px;
                     lab: root.lab;
-                    close-requested() => { root.split-open = false; }
+                    changed editor-focused => { root.code-editor-focused = self.editor-focused; }
+                    close-requested() => { root.split-open = false; root.code-editor-focused = false; }
                     code-changed(t) => { root.code-changed(t); }
                     save-requested() => { root.save-requested(); }
                     reset-requested() => { root.reset-requested(); }
@@ -2031,12 +2244,13 @@ export component StrategyLabScreen inherits Rectangle {
             background: LabPalette.scrim;
             sym-dlg := Rectangle {
                 property <int> sym-filter-local: 0;
-                property <int> sym-source-local: 2;
                 property <bool> sym-source-open: false;
                 property <bool> sym-strat-open: false;
-                init => { self.sym-source-local = root.lab.sym-source-mode; }
-                width: Math.min(620px, parent.width - 32px);
-                height: Math.min(560px, parent.height - 48px);
+                property <int> sym-effective-source: root.lab.sym-source-strategy != "" ? 1
+                    : self.sym-strat-open ? 1
+                    : root.lab.sym-source-mode;
+                width: Math.min(680px, parent.width - 32px);
+                height: Math.min(600px, parent.height - 48px);
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 border-radius: LabPalette.section-radius;
@@ -2044,30 +2258,48 @@ export component StrategyLabScreen inherits Rectangle {
                 border-width: 1px;
                 border-color: LabPalette.line;
                 clip: true;
-                TouchArea { }
+                TouchArea {
+                    clicked => {
+                        sym-dlg.sym-source-open = false;
+                    }
+                }
                 VerticalLayout {
                     spacing: 0;
                     Rectangle {
-                        height: 52px;
+                        height: 54px;
                         HorizontalLayout {
-                            padding-left: 16px; padding-right: 16px;
-                            spacing: 10px;
-                            alignment: center;
+                            x: 0; y: 0; width: parent.width; height: parent.height;
+                            padding-left: 16px; padding-right: 14px;
+                            spacing: 12px;
                             VerticalLayout {
-                                spacing: 1px;
+                                spacing: 2px;
                                 alignment: center;
-                                Text { text: "Select Backtest Stocks"; font-size: 14px; font-weight: 650; color: LabPalette.lab-text; }
-                                Text { text: "Choose stocks for this historical experiment."; font-size: 10px; color: LabPalette.lab-muted; }
+                                horizontal-stretch: 1;
+                                Text { text: "Select Backtest Stocks"; font-size: 14px; font-weight: 650; color: LabPalette.lab-text; horizontal-alignment: left; overflow: elide; }
+                                Text { text: "Choose stocks for this historical experiment."; font-size: 10px; color: LabPalette.lab-muted; horizontal-alignment: left; overflow: elide; }
                             }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
-                            Text { text: root.lab.sym-selected-line; font-size: 10.5px; color: LabPalette.lab-muted; vertical-alignment: center; }
+                            Text { text: root.lab.sym-selected-line; font-family: "monospace"; font-size: 10.5px; color: LabPalette.lab-muted; vertical-alignment: center; }
                             Rectangle {
-                                width: 22px; height: 22px;
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.sym-close(); }
+                                width: 28px;
+                                background: transparent;
+                                Rectangle {
+                                    width: 28px; height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 7px;
+                                    background: clxta.has-hover ? LabPalette.selected2 : transparent;
+                                    clxta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sym-close(); }
+                                    }
+                                    Text {
+                                        text: "×";
+                                        accessible-label: "Close stock selector";
+                                        color: clxta.has-hover ? LabPalette.lab-text : LabPalette.lab-muted;
+                                        font-size: 18px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
                                 }
-                                Text { text: "×"; color: LabPalette.lab-muted; font-size: 17px; horizontal-alignment: center; vertical-alignment: center; }
                             }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
@@ -2086,60 +2318,78 @@ export component StrategyLabScreen inherits Rectangle {
                     // backtested strategy (selected) is independent — picking
                     // a source here never changes it.
                     Rectangle {
-                        height: 34px;
+                        height: 36px;
                         HorizontalLayout {
+                            x: 0; y: 0; width: parent.width; height: parent.height;
                             padding-left: 16px; padding-right: 16px;
                             spacing: 10px;
-                            alignment: center;
                             Text { text: "STOCK SOURCE"; font-size: 9.5px; letter-spacing: 1px; color: LabPalette.dim; vertical-alignment: center; }
                             Rectangle {
-                                width: 190px; height: 28px;
-                                border-radius: 7px;
-                                background: LabPalette.field-bg;
-                                border-width: 1px;
-                                border-color: srcbta.has-hover ? LabPalette.white-16 : LabPalette.line;
-                                srcbta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { sym-dlg.sym-source-open = !sym-dlg.sym-source-open; }
+                                width: 196px;
+                                background: transparent;
+                                Rectangle {
+                                    width: parent.width; height: 28px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 7px;
+                                    background: LabPalette.field-bg;
+                                    border-width: 1px;
+                                    border-color: sym-dlg.sym-source-open ? LabPalette.teal-40 : srcbta.has-hover ? LabPalette.white-16 : LabPalette.line;
+                                    srcbta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { sym-dlg.sym-source-open = !sym-dlg.sym-source-open; }
+                                    }
+                                    Text {
+                                        text: sym-dlg.sym-effective-source == 0 ? "All Stocks" : sym-dlg.sym-effective-source == 1 ? "Strategy Stocks" : "Custom Selection";
+                                        accessible-label: sym-dlg.sym-effective-source == 0 ? "All Stocks" : sym-dlg.sym-effective-source == 1 ? "Strategy Stocks" : "Custom Selection";
+                                        accessible-role: text;
+                                        x: 11px;
+                                        width: parent.width - 34px;
+                                        font-size: 11.5px;
+                                        color: LabPalette.lab-text;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: "▼";
+                                        x: parent.width - 20px;
+                                        width: 10px;
+                                        font-size: 9px;
+                                        color: sym-dlg.sym-source-open ? LabPalette.lab-teal : LabPalette.dim;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
                                 }
-                                Text {
-                                    text: root.lab.sym-source-strategy != "" ? "Strategy Stocks" : sym-dlg.sym-source-local == 0 ? "All Stocks" : sym-dlg.sym-source-local == 1 ? "Strategy Stocks" : "Custom Selection";
-                                    accessible-label: root.lab.sym-source-strategy != "" ? "Strategy Stocks" : sym-dlg.sym-source-local == 0 ? "All Stocks" : sym-dlg.sym-source-local == 1 ? "Strategy Stocks" : "Custom Selection";
-                                    accessible-role: text;
-                                    x: 11px;
-                                    font-size: 11.5px;
-                                    color: LabPalette.lab-text;
-                                    vertical-alignment: center;
-                                }
-                                Text { text: "▼"; x: parent.width - 20px; font-size: 9px; color: LabPalette.dim; vertical-alignment: center; }
                             }
                             Text {
-                                visible: root.lab.sym-source-strategy != "" || sym-dlg.sym-source-local == 1;
+                                visible: root.lab.sym-source-strategy != "" || sym-dlg.sym-strat-open;
                                 text: root.lab.sym-source-strategy == "" ? "Pick a strategy to load its stocks" : "Loaded: " + root.lab.sym-source-strategy;
                                 font-size: 10px; color: LabPalette.lab-muted;
-                                vertical-alignment: center; overflow: elide;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
                             }
-                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            if root.lab.sym-source-strategy == "" && !sym-dlg.sym-strat-open: Rectangle { horizontal-stretch: 1; background: transparent; }
                         }
                     }
                     if sym-dlg.sym-source-open: Rectangle {
-                        height: 86px;
+                        height: 88px;
                         VerticalLayout {
-                            padding-left: 16px; padding-right: 16px;
+                            x: 16px; y: 2px; width: 196px; height: 84px;
+                            padding: 4px;
                             spacing: 2px;
                             for sopt[soidx] in ["All Stocks", "Strategy Stocks", "Custom Selection"]: Rectangle {
-                                height: 26px;
+                                height: 24px;
                                 border-radius: 6px;
-                                background: sym-dlg.sym-source-local == soidx ? LabPalette.lab-active-tint : sota.has-hover ? LabPalette.white-04 : transparent;
+                                background: sym-dlg.sym-effective-source == soidx ? LabPalette.lab-active-tint : sota.has-hover ? LabPalette.white-04 : transparent;
                                 sota := TouchArea {
                                     mouse-cursor: pointer;
                                     clicked => {
-                                        sym-dlg.sym-source-local = soidx;
                                         sym-dlg.sym-source-open = false;
                                         if (soidx == 0) {
                                             root.sym-search-changed("");
                                             root.sym-source-picked("");
                                             sym-dlg.sym-strat-open = false;
+                                            sym-dlg.sym-filter-local = 0;
                                         }
                                         if (soidx == 1) { sym-dlg.sym-strat-open = true; }
                                         if (soidx == 2) {
@@ -2153,21 +2403,24 @@ export component StrategyLabScreen inherits Rectangle {
                                     accessible-label: sopt;
                                     accessible-role: text;
                                     x: 10px;
+                                    width: parent.width - 20px;
                                     font-size: 11px;
-                                    color: LabPalette.lab-text;
+                                    color: sym-dlg.sym-effective-source == soidx ? LabPalette.lab-teal : LabPalette.lab-text;
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
                         }
                     }
-                    if sym-dlg.sym-source-local == 1 && sym-dlg.sym-strat-open: Rectangle {
+                    if sym-dlg.sym-strat-open: Rectangle {
                         height: 178px;
                         VerticalLayout {
+                            x: 0; y: 0; width: parent.width; height: parent.height;
                             padding-left: 16px; padding-right: 16px;
                             spacing: 4px;
                             Text { text: "STRATEGY — pick to load its stocks (backtested strategy stays unchanged)"; font-size: 9px; letter-spacing: 0.8px; color: LabPalette.dim; }
                             LabCtlSearch {
-                                width: parent.width;
+                                width: parent.width - 32px;
                                 ctl-h: 28px;
                                 ph: "Search strategies…";
                                 val: root.lab.sym-strategy-search;
@@ -2188,6 +2441,7 @@ export component StrategyLabScreen inherits Rectangle {
                                             clicked => {
                                                 root.sym-source-picked(librow.name);
                                                 sym-dlg.sym-strat-open = false;
+                                                sym-dlg.sym-filter-local = 0;
                                             }
                                         }
                                         HorizontalLayout {
@@ -2203,39 +2457,48 @@ export component StrategyLabScreen inherits Rectangle {
                             }
                         }
                     }
-                    if sym-dlg.sym-source-local == 1 && root.lab.sym-source-strategy != "" && root.lab.sym-source-configured-count == 0: Text {
-                        text: "No stocks configured for this strategy.";
-                        font-size: 10.5px;
-                        color: LabPalette.lab-amber;
-                        x: 16px;
+                    if root.lab.sym-source-strategy != "" && root.lab.sym-source-configured-count == 0: Rectangle {
+                        height: 20px;
+                        Text {
+                            text: "No stocks configured for this strategy.";
+                            font-size: 10.5px;
+                            color: LabPalette.lab-amber;
+                            x: 16px;
+                            vertical-alignment: center;
+                        }
                     }
                     // Filter chips (dialog-local view filter; never touches the draft)
                     Rectangle {
-                        height: 30px;
+                        height: 34px;
                         HorizontalLayout {
+                            x: 0; y: 0; width: parent.width; height: parent.height;
                             padding-left: 16px; padding-right: 16px;
                             spacing: 6px;
-                            alignment: start;
                             for flt[fidx] in ["All", "Selected", "Unselected"]: Rectangle {
                                 width: flttx.width + 22px;
-                                height: 24px;
-                                border-radius: 7px;
-                                background: sym-dlg.sym-filter-local == fidx ? LabPalette.lab-active-tint : transparent;
-                                border-width: 1px;
-                                border-color: sym-dlg.sym-filter-local == fidx ? LabPalette.lab-teal : LabPalette.line;
-                                fltta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { sym-dlg.sym-filter-local = fidx; }
-                                }
-                                flttx := Text {
-                                    text: flt;
-                                    accessible-label: flt;
-                                    accessible-role: text;
-                                    x: 11px;
-                                    font-size: 10.5px;
-                                    font-weight: sym-dlg.sym-filter-local == fidx ? 650 : 400;
-                                    color: sym-dlg.sym-filter-local == fidx ? LabPalette.lab-teal : LabPalette.lab-muted;
-                                    vertical-alignment: center;
+                                background: transparent;
+                                Rectangle {
+                                    width: parent.width;
+                                    height: 24px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 7px;
+                                    background: sym-dlg.sym-filter-local == fidx ? LabPalette.lab-active-tint : fltta.has-hover ? LabPalette.white-04 : transparent;
+                                    border-width: 1px;
+                                    border-color: sym-dlg.sym-filter-local == fidx ? LabPalette.lab-teal : LabPalette.line;
+                                    fltta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { sym-dlg.sym-filter-local = fidx; }
+                                    }
+                                    flttx := Text {
+                                        text: flt;
+                                        accessible-label: flt;
+                                        accessible-role: text;
+                                        font-size: 10.5px;
+                                        font-weight: sym-dlg.sym-filter-local == fidx ? 650 : 400;
+                                        color: sym-dlg.sym-filter-local == fidx ? LabPalette.lab-teal : LabPalette.lab-muted;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                             Rectangle { horizontal-stretch: 1; background: transparent; }
@@ -2246,93 +2509,102 @@ export component StrategyLabScreen inherits Rectangle {
                             }
                         }
                     }
-                    // Column header — same widths as the rows below.
+                    // Column header — aligned pixel-for-pixel with rows inside ScrollView (16px + 14px scrollbar).
                     Rectangle {
-                        height: 22px;
+                        height: 24px;
                         HorizontalLayout {
                             x: 0; y: 0; width: parent.width; height: parent.height;
-                            padding-left: 16px; padding-right: 16px;
-                            spacing: 8px;
-                            Rectangle { width: 24px; background: transparent; }
+                            padding-left: 16px; padding-right: 30px;
+                            spacing: 10px;
+                            Rectangle { width: 16px; background: transparent; }
                             Text { text: "SYMBOL"; font-size: 9.5px; letter-spacing: 0.8px; color: LabPalette.dim; vertical-alignment: center; horizontal-stretch: 1; }
-                            Text { text: "EXCHANGE"; font-size: 9.5px; letter-spacing: 0.8px; color: LabPalette.dim; vertical-alignment: center; width: 58px; }
-                            Text { text: "DATA"; font-size: 9.5px; letter-spacing: 0.8px; color: LabPalette.dim; vertical-alignment: center; width: 74px; }
+                            Text { text: "EXCHANGE"; font-size: 9.5px; letter-spacing: 0.8px; color: LabPalette.dim; vertical-alignment: center; width: 64px; }
+                            Text { text: "DATA"; font-size: 9.5px; letter-spacing: 0.8px; color: LabPalette.dim; vertical-alignment: center; width: 64px; horizontal-alignment: right; }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line2; }
                     }
-                    ScrollView {
+                    Rectangle {
                         vertical-stretch: 1;
-                        viewport-width: self.width - 14px;
-                        viewport-height: Math.max(self.height, root.sym-visible.length * 34px);
-                        VerticalLayout {
-                            spacing: 0;
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            for srow[idx] in root.sym-visible: srowrect := Rectangle {
-                                property <bool> row-shown: sym-dlg.sym-filter-local == 0
-                                    || (sym-dlg.sym-filter-local == 1 && root.sym-visible-on[idx])
-                                    || (sym-dlg.sym-filter-local == 2 && !root.sym-visible-on[idx]);
-                                visible: self.row-shown;
-                                height: self.row-shown ? 34px : 0px;
-                                border-radius: 7px;
-                                background: root.sym-visible-on[idx] ? LabPalette.teal-06 : srsta.has-hover ? LabPalette.selected2 : transparent;
-                                srsta := TouchArea {
-                                    enabled: srowrect.row-shown;
-                                    mouse-cursor: pointer;
-                                    clicked => { root.sym-toggle(srow); }
-                                }
-                                HorizontalLayout {
-                                    // Explicit fill + default (stretch) alignment: a
-                                    // bare layout inside a Rectangle sizes to content
-                                    // and `alignment: center` keeps preferred widths,
-                                    // centering the block — columns must span the row.
-                                    x: 0; y: 0; width: parent.width; height: parent.height;
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    spacing: 8px;
-                                    Rectangle {
-                                        width: 16px; height: 16px;
-                                        border-radius: 4px;
-                                        background: root.sym-visible-on[idx] ? LabPalette.lab-teal : transparent;
-                                        border-width: 1px;
-                                        border-color: root.sym-visible-on[idx] ? LabPalette.lab-teal : LabPalette.dim;
-                                        Text {
-                                            visible: root.sym-visible-on[idx];
-                                            text: "✓";
-                                            color: LabPalette.chip-bg;
-                                            font-size: 11px;
-                                            font-weight: 700;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
+                        clip: true;
+                        ScrollView {
+                            x: 0; y: 0; width: parent.width; height: parent.height;
+                            viewport-width: self.width - 14px;
+                            viewport-height: Math.max(self.height, sym-rows-vl.preferred-height);
+                            sym-rows-vl := VerticalLayout {
+                                spacing: 2px;
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 4px;
+                                padding-bottom: 4px;
+                                for srow[idx] in root.sym-visible: srowrect := Rectangle {
+                                    property <bool> is-on: idx < root.sym-visible-on.length && root.sym-visible-on[idx];
+                                    property <bool> row-shown: sym-dlg.sym-filter-local == 0
+                                        || (sym-dlg.sym-filter-local == 1 && self.is-on)
+                                        || (sym-dlg.sym-filter-local == 2 && !self.is-on);
+                                    visible: self.row-shown;
+                                    height: self.row-shown ? 34px : 0px;
+                                    border-radius: 7px;
+                                    background: self.is-on ? LabPalette.teal-06 : srsta.has-hover ? LabPalette.selected2 : transparent;
+                                    srsta := TouchArea {
+                                        enabled: srowrect.row-shown;
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sym-toggle(srow); }
+                                    }
+                                    HorizontalLayout {
+                                        x: 0; y: 0; width: parent.width; height: parent.height;
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 10px;
+                                        Rectangle {
+                                            width: 16px;
+                                            background: transparent;
+                                            Rectangle {
+                                                width: 16px; height: 16px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 4px;
+                                                background: srowrect.is-on ? LabPalette.lab-teal : transparent;
+                                                border-width: 1px;
+                                                border-color: srowrect.is-on ? LabPalette.lab-teal : LabPalette.dim;
+                                                Text {
+                                                    visible: srowrect.is-on;
+                                                    text: "✓";
+                                                    color: LabPalette.chip-bg;
+                                                    font-size: 11px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
                                         }
-                                    }
-                                    Text {
-                                        text: srow;
-                                        accessible-label: srow;
-                                        accessible-role: text;
-                                        font-family: "monospace";
-                                        font-size: 11.5px;
-                                        color: root.sym-visible-on[idx] ? LabPalette.lab-text : LabPalette.soft;
-                                        horizontal-alignment: left;
-                                        horizontal-stretch: 1;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: idx < root.sym-visible-exchange.length ? root.sym-visible-exchange[idx] : "—";
-                                        font-family: "monospace";
-                                        font-size: 10.5px;
-                                        color: LabPalette.lab-muted;
-                                        vertical-alignment: center;
-                                        width: 58px;
-                                    }
-                                    Text {
-                                        text: "Pending";
-                                        accessible-label: "Pending";
-                                        font-size: 10px;
-                                        color: LabPalette.lab-faint;
-                                        vertical-alignment: center;
-                                        width: 74px;
+                                        Text {
+                                            text: srow;
+                                            accessible-label: srow;
+                                            accessible-role: text;
+                                            font-family: "monospace";
+                                            font-size: 11.5px;
+                                            color: srowrect.is-on ? LabPalette.lab-text : LabPalette.soft;
+                                            horizontal-alignment: left;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: idx < root.sym-visible-exchange.length ? root.sym-visible-exchange[idx] : "—";
+                                            font-family: "monospace";
+                                            font-size: 10.5px;
+                                            color: LabPalette.lab-muted;
+                                            vertical-alignment: center;
+                                            width: 64px;
+                                        }
+                                        Text {
+                                            text: "Pending";
+                                            accessible-label: "Pending";
+                                            font-size: 10px;
+                                            color: LabPalette.lab-faint;
+                                            vertical-alignment: center;
+                                            width: 64px;
+                                            horizontal-alignment: right;
+                                        }
                                     }
                                 }
                             }
@@ -2340,56 +2612,89 @@ export component StrategyLabScreen inherits Rectangle {
                     }
                     Rectangle {
                         height: 54px;
+                        Rectangle { y: 0; height: 1px; width: 100%; background: LabPalette.line; }
                         HorizontalLayout {
+                            x: 0; y: 0; width: parent.width; height: parent.height;
                             padding-left: 16px; padding-right: 16px;
                             spacing: 8px;
-                            alignment: center;
-                            Text { text: root.lab.sym-count-line; font-family: "monospace"; font-size: 10.5px; color: LabPalette.lab-muted; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Text {
+                                text: root.lab.sym-count-line;
+                                font-family: "monospace";
+                                font-size: 10.5px;
+                                color: LabPalette.lab-muted;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
                             Rectangle {
-                                width: 104px; height: 34px;
-                                border-radius: 8px;
+                                width: 104px;
                                 background: transparent;
-                                border-width: 1px;
-                                border-color: clta2.has-hover ? LabPalette.white-16 : LabPalette.line;
-                                clta2 := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.sym-clear(); }
+                                Rectangle {
+                                    width: parent.width; height: 34px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 8px;
+                                    background: clta2.has-hover ? LabPalette.white-04 : transparent;
+                                    border-width: 1px;
+                                    border-color: clta2.has-hover ? LabPalette.white-16 : LabPalette.line;
+                                    clta2 := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sym-clear(); }
+                                    }
+                                    Text { text: "Clear Selection"; color: clta2.has-hover ? LabPalette.lab-text : LabPalette.lab-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                                 }
-                                Text { text: "Clear Selection"; color: LabPalette.lab-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                             }
                             Rectangle {
-                                width: 104px; height: 34px;
-                                border-radius: 8px;
+                                width: 104px;
                                 background: transparent;
-                                border-width: 1px;
-                                border-color: alta.has-hover ? LabPalette.white-16 : LabPalette.line;
-                                alta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.sym-all-visible(); }
+                                Rectangle {
+                                    width: parent.width; height: 34px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 8px;
+                                    background: sym-dlg.sym-filter-local != 1 && alta.has-hover ? LabPalette.white-04 : transparent;
+                                    border-width: 1px;
+                                    border-color: sym-dlg.sym-filter-local != 1 && alta.has-hover ? LabPalette.white-16 : LabPalette.line;
+                                    opacity: sym-dlg.sym-filter-local == 1 ? 0.45 : 1.0;
+                                    alta := TouchArea {
+                                        // On the `Selected` tab every visible row is already selected;
+                                        // disabling prevents silently selecting hidden unselected symbols.
+                                        enabled: sym-dlg.sym-filter-local != 1;
+                                        mouse-cursor: sym-dlg.sym-filter-local != 1 ? pointer : default;
+                                        clicked => { root.sym-all-visible(); }
+                                    }
+                                    Text { text: "Select Filtered"; color: sym-dlg.sym-filter-local != 1 && alta.has-hover ? LabPalette.lab-text : LabPalette.lab-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                                 }
-                                Text { text: "Select Filtered"; color: LabPalette.lab-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                             }
                             Rectangle {
-                                width: 70px; height: 34px;
-                                border-radius: 8px;
-                                background: LabPalette.panel3;
-                                border-width: 1px;
-                                border-color: cnta.has-hover ? LabPalette.white-16 : LabPalette.line;
-                                cnta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.sym-close(); }
+                                width: 70px;
+                                background: transparent;
+                                Rectangle {
+                                    width: parent.width; height: 34px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 8px;
+                                    background: cnta.has-hover ? LabPalette.selected2 : LabPalette.panel3;
+                                    border-width: 1px;
+                                    border-color: cnta.has-hover ? LabPalette.white-16 : LabPalette.line;
+                                    cnta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sym-close(); }
+                                    }
+                                    Text { text: "Cancel"; color: cnta.has-hover ? LabPalette.lab-text : LabPalette.lab-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                                 }
-                                Text { text: "Cancel"; color: LabPalette.lab-muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
                             }
                             Rectangle {
-                                width: apptx.width + 28px; height: 34px;
-                                border-radius: 8px;
-                                background: LabPalette.run-ink;
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.sym-apply(); }
+                                width: apptx.width + 28px;
+                                background: transparent;
+                                Rectangle {
+                                    width: parent.width; height: 34px;
+                                    y: (parent.height - self.height) / 2;
+                                    border-radius: 8px;
+                                    background: appta.has-hover ? LabPalette.run-hover : LabPalette.run-ink;
+                                    appta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sym-apply(); }
+                                    }
+                                    apptx := Text { text: root.lab.sym-apply-label; accessible-label: root.lab.sym-apply-label; accessible-role: text; color: LabPalette.chip-bg; font-size: 11.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                                 }
-                                apptx := Text { text: root.lab.sym-apply-label; accessible-label: root.lab.sym-apply-label; accessible-role: text; color: LabPalette.chip-bg; font-size: 11.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                             }
                         }
                     }
@@ -2405,16 +2710,20 @@ export component StrategyLabScreen inherits Rectangle {
             }
             Rectangle {
                 x: Math.max(6px, Math.min(root.menu-x, parent.width - root.menu-w - 6px));
-                y: root.menu-y;
+                y: Math.max(6px, Math.min(root.menu-y, parent.height - self.height - 6px));
                 width: root.menu-w;
-                height: (root.menu-src == 3 ? root.library.length : root.menu-items.length) * 30px + 8px;
+                height: root.menu-src == 4
+                    ? Math.min(320px, (root.lab.trade-symbols.length + 1) * 28px + 8px)
+                    : root.menu-src == 5
+                        ? root.lab.trade-sort-labels.length * 30px + 8px
+                        : (root.menu-src == 3 ? root.library.length : root.menu-items.length) * 30px + 8px;
                 border-radius: 10px;
                 background: LabPalette.dialog-bg;
                 border-width: 1px;
                 border-color: LabPalette.white-16;
                 clip: true;
                 TouchArea { }
-                VerticalLayout {
+                if root.menu-src < 4: VerticalLayout {
                     padding: 4px;
                     spacing: 0;
                     for mopt in root.menu-items: Rectangle {
@@ -2458,6 +2767,79 @@ export component StrategyLabScreen inherits Rectangle {
                             text: librow.name + (librow.selected ? " · active" : "");
                             font-size: 11.5px;
                             color: librow.name == root.menu-current ? LabPalette.lab-text : LabPalette.soft;
+                            x: 10px; width: parent.width - 20px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                if root.menu-src == 4: ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        padding: 4px;
+                        spacing: 0;
+                        Rectangle {
+                            height: 28px;
+                            border-radius: 6px;
+                            background: root.lab.trade-symbol == "" ? LabPalette.selected2 : allstka.has-hover ? LabPalette.hover2 : transparent;
+                            allstka := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.trade-symbol-picked("");
+                                    root.menu-src = -1;
+                                }
+                            }
+                            Text {
+                                text: "All stocks (" + root.lab.trade-symbols.length + ")";
+                                font-size: 11.5px;
+                                color: root.lab.trade-symbol == "" ? LabPalette.lab-text : LabPalette.soft;
+                                x: 10px; width: parent.width - 20px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+                        for stksym in root.lab.trade-symbols: Rectangle {
+                            height: 28px;
+                            border-radius: 6px;
+                            background: stksym == root.lab.trade-symbol ? LabPalette.selected2 : stkt.has-hover ? LabPalette.hover2 : transparent;
+                            stkt := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.trade-symbol-picked(stksym);
+                                    root.menu-src = -1;
+                                }
+                            }
+                            Text {
+                                text: stksym;
+                                font-size: 11.5px;
+                                color: stksym == root.lab.trade-symbol ? LabPalette.lab-text : LabPalette.soft;
+                                x: 10px; width: parent.width - 20px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                if root.menu-src == 5: VerticalLayout {
+                    padding: 4px;
+                    spacing: 0;
+                    for sortlbl[sortidx] in root.lab.trade-sort-labels: Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        background: sortidx == root.lab.trade-sort ? LabPalette.selected2 : srtmta.has-hover ? LabPalette.hover2 : transparent;
+                        srtmta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.trade-sort-picked(sortidx);
+                                root.menu-src = -1;
+                            }
+                        }
+                        Text {
+                            text: sortlbl + (sortidx == root.lab.trade-sort ? (root.lab.trade-sort-desc ? "  ↓" : "  ↑") : "");
+                            font-size: 11.5px;
+                            color: sortidx == root.lab.trade-sort ? LabPalette.lab-text : LabPalette.soft;
                             x: 10px; width: parent.width - 20px;
                             overflow: elide;
                             vertical-alignment: center;

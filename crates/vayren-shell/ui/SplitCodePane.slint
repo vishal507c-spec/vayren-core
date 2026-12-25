@@ -11,6 +11,7 @@ import { LabMetaCell } from "lab_controls.slint";
 
 export component SplitCodePane inherits Rectangle {
     in property <LabHeader> lab;
+    out property <bool> editor-focused: code-ed.has-focus;
 
     callback close-requested();
     callback code-changed(string);
@@ -146,7 +147,7 @@ export component SplitCodePane inherits Rectangle {
         Rectangle {
             vertical-stretch: 1;
             background: LabPalette.code-bg;
-            TextEdit {
+            code-ed := TextEdit {
                 x: 12px;
                 y: 10px;
                 width: parent.width - 24px;

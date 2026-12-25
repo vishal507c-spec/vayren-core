@@ -90,6 +90,11 @@ impl SharedBackend {
         backend.send(command)
     }
 
+    pub fn lock_send_cancel(backend: &Self) -> BridgeResult<()> {
+        let handle = backend.current()?;
+        PythonBackend::lock_send_cancel(&handle)
+    }
+
     pub fn lock_send_streaming(
         backend: &Self,
         command: BackendCommand,
