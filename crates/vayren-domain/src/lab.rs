@@ -17,8 +17,8 @@
 use std::collections::HashMap;
 
 use crate::trade_forensic::{
-    self, ForensicBar, ForensicLruCache, ForensicSliceKey, PriceLevel, StaleRequestGuard,
-    TradeForensicInput, TradeForensicView, DEFAULT_POST_BARS, DEFAULT_PRE_BARS,
+    self, ForensicBar, ForensicLruCache, ForensicOverlayPayload, ForensicSliceKey, PriceLevel,
+    StaleRequestGuard, TradeForensicInput, TradeForensicView, DEFAULT_POST_BARS, DEFAULT_PRE_BARS,
 };
 use vayren_core::backtest_validation as validation;
 use vayren_core::lab_coverage::{self, CoverageFacts, CoverageInput};
@@ -555,6 +555,9 @@ pub struct TradeBarsRequest {
     pub timeframe: String,
     pub entry_ts: String,
     pub exit_ts: String,
+    pub strategy: String,
+    pub mode: String,
+    pub parameters: Vec<(String, f64)>,
     pub pre_bars: usize,
     pub post_bars: usize,
 }
@@ -711,12 +714,20 @@ pub struct LabState {
     /// picked by hand). Derived in `project`, never stored: a stale index
     /// would light up a cell the committed range does not match.
     pub range_preset_idx: i32,
-    /// Real store history bounds reported by the backend (`first_date` /
-    /// `last_date` of the anchor symbol). The §02 `MAX` preset is exactly
-    /// this pair — NOT the current selection, which would collapse `MAX` onto
-    /// whatever the user last picked. -1 = not reported yet.
+    /// Real store history bounds reported by the backend across ALL selected
+    /// symbols with valid local bars (`union_start_date` / `union_end_date`).
+    /// Calendar navigation and `MAX` use these union bounds so newer IPO
+    /// stocks never discard older stocks' history. -1/0 = not reported yet.
     pub data_bounds_start_days: i32,
     pub data_bounds_end_days: i32,
+    /// Strict common overlap bounds (`max(earliest)` ..= `min(latest)`) across
+    /// selected symbols with valid local bars.
+    pub common_bounds_start_days: i32,
+    pub common_bounds_end_days: i32,
+    /// Symbol(s) responsible for `common_bounds_start_days` (e.g. "KAYNES").
+    pub limiting_start_symbol: String,
+    pub has_common_overlap: bool,
+    pub has_staggered_starts: bool,
     /// The symbol whose bar count the coverage probe actually read. The strip
     /// names it, because a bar count for one symbol must never be printed as a
     /// total for the whole selection.
@@ -726,6 +737,10 @@ pub struct LabState {
     pub coverage: Option<CoverageFacts>,
     /// Live execution facts for an in-flight run. Inactive outside a run.
     pub progress: RunProgress,
+    /// Local wall-clock anchor so `Elapsed` ticks every second independently
+    /// of backend progress event arrival.
+    pub run_started_at: Option<std::time::Instant>,
+    pub local_elapsed_secs: f32,
     /// Ranking criterion dropdown (legacy box order echoed verbatim).
     pub rankby_labels: Vec<String>,
     pub rankby_current: i32,
@@ -765,7 +780,7 @@ pub struct LabState {
     /// monotonic stale-request guard, active bars & pending async fetch.
     pub forensic_cache: ForensicLruCache,
     pub forensic_req_guard: StaleRequestGuard,
-    pub forensic_active_bars: Option<(ForensicSliceKey, Vec<ForensicBar>)>,
+    pub forensic_active_bars: Option<(ForensicSliceKey, Vec<ForensicBar>, ForensicOverlayPayload)>,
     pub forensic_loading: bool,
     pub forensic_error: String,
     pub forensic_pending_req: Option<TradeBarsRequest>,
@@ -1139,19 +1154,12 @@ impl LabState {
         }
     }
 
-    /// Manual DD/MM/YYYY entry from the date picker's text fields.
-    /// Strict real-calendar validation (leap years, month lengths via
-    /// round-trip); invalid input NEVER touches the committed range and
-    /// surfaces through `dates_error`.
+    /// Manual date entry from the date picker's text fields.
+    /// Accepts DD/MM/YYYY (canonical UI format) and ISO YYYY-MM-DD with strict
+    /// real-calendar validation (leap years, month lengths via round-trip);
+    /// invalid input NEVER touches the committed range.
     pub fn interaction_dates_manual(&mut self, from: &str, to: &str) {
-        let parse = |s: &str| -> Option<i64> {
-            let parts: Vec<&str> = s.split('/').collect();
-            if parts.len() != 3 {
-                return None;
-            }
-            let d: i64 = parts[0].trim().parse().ok()?;
-            let m: i64 = parts[1].trim().parse().ok()?;
-            let y: i64 = parts[2].trim().parse().ok()?;
+        let valid_ymd = |y: i64, m: i64, d: i64| -> Option<i64> {
             if !(1970..=2099).contains(&y)
                 || !(1..=12).contains(&m)
                 || d < 1
@@ -1160,6 +1168,27 @@ impl LabState {
                 return None;
             }
             Some(iso_days_from_civil(y, m, d))
+        };
+        let parse = |s: &str| -> Option<i64> {
+            let trimmed = s.trim();
+            if trimmed.contains('/') {
+                let parts: Vec<&str> = trimmed.split('/').collect();
+                if parts.len() != 3 {
+                    return None;
+                }
+                let d: i64 = parts[0].trim().parse().ok()?;
+                let m: i64 = parts[1].trim().parse().ok()?;
+                let y: i64 = parts[2].trim().parse().ok()?;
+                return valid_ymd(y, m, d);
+            }
+            let parts: Vec<&str> = trimmed.split('-').collect();
+            if parts.len() != 3 {
+                return None;
+            }
+            let y: i64 = parts[0].trim().parse().ok()?;
+            let m: i64 = parts[1].trim().parse().ok()?;
+            let d: i64 = parts[2].trim().parse().ok()?;
+            valid_ymd(y, m, d)
         };
         match (parse(from), parse(to)) {
             (Some(s), Some(e)) if s <= e => {
@@ -1250,6 +1279,24 @@ impl LabState {
     /// Retire live progress once a run reaches a terminal outcome (or before a new run).
     pub fn clear_progress(&mut self) {
         self.progress = RunProgress::default();
+        self.run_started_at = None;
+        self.local_elapsed_secs = 0.0;
+    }
+
+    /// Update local wall-clock elapsed time while a run is active.
+    pub fn tick_run_elapsed(&mut self) -> bool {
+        if !self.run.is_active() {
+            return false;
+        }
+        let Some(started) = self.run_started_at else {
+            return false;
+        };
+        let next = started.elapsed().as_secs_f32();
+        if (next - self.local_elapsed_secs).abs() >= 0.25 {
+            self.local_elapsed_secs = next;
+            return true;
+        }
+        false
     }
 
     /// User asked to stop the in-flight run. Returns `true` iff the host should
@@ -1525,6 +1572,28 @@ impl LabState {
         })
     }
 
+    fn forensic_params_for_request(&self) -> (Vec<(String, f64)>, String) {
+        let mut pairs: Vec<(String, f64)> = self
+            .params
+            .iter()
+            .filter_map(|p| {
+                let k = p.key.trim();
+                let v = p.value.trim().parse::<f64>().ok()?;
+                if k.is_empty() || !v.is_finite() {
+                    return None;
+                }
+                Some((k.to_string(), v))
+            })
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let sig = pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("|");
+        (pairs, sig)
+    }
+
     fn prepare_forensic_slice(&mut self, abs_index: i32) {
         let Some(input) = self.build_forensic_input(abs_index) else {
             self.forensic_active_bars = None;
@@ -1533,16 +1602,25 @@ impl LabState {
             self.forensic_pending_req = None;
             return;
         };
-        let key = ForensicSliceKey::new(
+        let (parameters, params_sig) = self.forensic_params_for_request();
+        let mode = match self.mode {
+            LabMode::Long => "Long",
+            LabMode::Short => "Short",
+            LabMode::Compare => "Compare",
+        }
+        .to_string();
+        let key = ForensicSliceKey::new_with_strategy(
             &input.symbol,
             &input.timeframe,
             &input.entry_ts,
             &input.exit_ts,
+            &input.strategy_name,
+            &params_sig,
         );
-        if let Some(cached) = self.forensic_cache.get(&key) {
+        if let Some((cached_bars, cached_ov)) = self.forensic_cache.get_with_overlays(&key) {
             // Advance request_id so any earlier in-flight fetch cannot overwrite this cache hit.
             let _ = self.forensic_req_guard.next_id();
-            self.forensic_active_bars = Some((key, cached.to_vec()));
+            self.forensic_active_bars = Some((key, cached_bars.to_vec(), cached_ov.clone()));
             self.forensic_loading = false;
             self.forensic_error.clear();
             self.forensic_pending_req = None;
@@ -1559,6 +1637,9 @@ impl LabState {
             timeframe: input.timeframe,
             entry_ts: input.entry_ts,
             exit_ts: input.exit_ts,
+            strategy: input.strategy_name,
+            mode,
+            parameters,
             pre_bars: DEFAULT_PRE_BARS,
             post_bars: DEFAULT_POST_BARS,
         });
@@ -1578,6 +1659,24 @@ impl LabState {
         bars: Vec<ForensicBar>,
         error: Option<String>,
     ) -> bool {
+        self.apply_trade_bars_response_with_overlays(
+            request_id,
+            key,
+            bars,
+            ForensicOverlayPayload::default(),
+            error,
+        )
+    }
+
+    /// Apply an off-thread bar-slice + MARKET-overlay fetch result if still current.
+    pub fn apply_trade_bars_response_with_overlays(
+        &mut self,
+        request_id: u64,
+        key: ForensicSliceKey,
+        bars: Vec<ForensicBar>,
+        overlays: ForensicOverlayPayload,
+        error: Option<String>,
+    ) -> bool {
         if !self.forensic_req_guard.is_current(request_id) {
             return false;
         }
@@ -1589,9 +1688,10 @@ impl LabState {
         }
         self.forensic_error.clear();
         if !bars.is_empty() {
-            self.forensic_cache.insert(key.clone(), bars.clone());
+            self.forensic_cache
+                .insert_with_overlays(key.clone(), bars.clone(), overlays.clone());
         }
-        self.forensic_active_bars = Some((key, bars));
+        self.forensic_active_bars = Some((key, bars, overlays));
         true
     }
 
@@ -2381,6 +2481,8 @@ impl LabState {
         }
         self.clear_progress();
         self.run = RunState::Running;
+        self.run_started_at = Some(std::time::Instant::now());
+        self.local_elapsed_secs = 0.0;
         self.outdated = false;
         true
     }
@@ -2688,6 +2790,7 @@ pub struct LabView {
     pub forensic: TradeForensicView,
     pub trades: Vec<TradeRow>,
     pub equity: Vec<(f32, f32)>,
+    pub equity_path: String,
     pub drawdown: Vec<(f32, f32)>,
     pub risk_notes: Vec<String>,
     pub library: Vec<LibRow>,
@@ -2814,6 +2917,7 @@ pub struct LabView {
     /// — Slint never parses ISO, it consumes these ints directly.
     pub dates_start_days: i32,
     pub dates_end_days: i32,
+    pub date_bounds_hint: String,
     pub date_presets: Vec<LabPresetData>,
     // ── §02 CONFIGURE (three-row structured config) ──
     /// First ≤5 real timeframe labels for the segmented control; the rest stay
@@ -3039,25 +3143,34 @@ fn date_presets_for(today: i64) -> Vec<LabPresetData> {
     picker_presets(today, -1, -1)
 }
 
-/// Date-picker presets anchored on the store's real bounds: every span
-/// ends at the last available bar; a preset reaching before the first
-/// available bar stays visible but disabled (never dropped, never
-/// silently clamped onto MAX). Unknown bounds fall back to today-
-/// anchored spans (legacy behaviour) with MAX disabled.
-fn picker_presets(today: i64, first: i64, last: i64) -> Vec<LabPresetData> {
-    let end = if last >= first && last > 0 {
-        last
+/// Date-picker presets anchored on the store's UNION bounds, plus a `Common`
+/// overlap preset for heterogeneous IPO universes. Every duration span ends at
+/// `union_last`; a preset reaching before `union_first` stays visible but
+/// disabled. `Common` is enabled only when there is both a valid overlap and
+/// staggered start dates (`union_first < common_first`).
+#[allow(clippy::too_many_arguments)]
+fn picker_presets_with_common(
+    today: i64,
+    union_first: i64,
+    union_last: i64,
+    common_first: i64,
+    common_last: i64,
+    has_common_overlap: bool,
+    has_staggered_starts: bool,
+) -> Vec<LabPresetData> {
+    let end = if union_last >= union_first && union_last > 0 {
+        union_last
     } else {
         today
     };
-    let known = first > 0 && last >= first;
+    let known = union_first > 0 && union_last >= union_first;
     let mk = |label: &str, months: i64| {
         let start = sub_months(end, months);
         LabPresetData {
             label: label.to_string(),
-            start_days: start.max(if known { first } else { start }) as i32,
+            start_days: start.max(if known { union_first } else { start }) as i32,
             end_days: end as i32,
-            enabled: !known || start >= first,
+            enabled: !known || start >= union_first,
         }
     };
     let mut out = vec![
@@ -3071,11 +3184,43 @@ fn picker_presets(today: i64, first: i64, last: i64) -> Vec<LabPresetData> {
     ];
     out.push(LabPresetData {
         label: "MAX".to_string(),
-        start_days: if known { first as i32 } else { end as i32 },
+        start_days: if known {
+            union_first as i32
+        } else {
+            end as i32
+        },
         end_days: end as i32,
         enabled: known,
     });
+    let common_valid = known
+        && has_common_overlap
+        && has_staggered_starts
+        && common_first > 0
+        && common_last >= common_first;
+    out.push(LabPresetData {
+        label: "Common".to_string(),
+        start_days: if common_valid {
+            common_first as i32
+        } else {
+            end as i32
+        },
+        end_days: if common_valid {
+            common_last as i32
+        } else {
+            end as i32
+        },
+        enabled: common_valid,
+    });
     out
+}
+
+/// Date-picker presets anchored on the store's real bounds: every span
+/// ends at the last available bar; a preset reaching before the first
+/// available bar stays visible but disabled (never dropped, never
+/// silently clamped onto MAX). Unknown bounds fall back to today-
+/// anchored spans (legacy behaviour) with MAX/Common disabled.
+fn picker_presets(today: i64, first: i64, last: i64) -> Vec<LabPresetData> {
+    picker_presets_with_common(today, first, last, first, last, false, false)
 }
 
 /// §02 date-range presets, anchored on the REAL store bounds.
@@ -3280,6 +3425,26 @@ fn trade_matches(
     needle.is_empty()
         || contains_ignore_ascii_case(&row.symbol, needle)
         || contains_ignore_ascii_case(&row.reason, needle)
+}
+
+/// Build a single continuous SVG polyline path (`M ... L ...`) in
+/// `0..width × 0..height` so Slint renders an unbroken curve in 1 draw call.
+fn build_curve_path(points: &[(f32, f32)], width: f32, height: f32) -> String {
+    if points.len() < 2 {
+        return String::new();
+    }
+    use std::fmt::Write;
+    let mut out = String::with_capacity(points.len() * 18);
+    for (i, &(x, y)) in points.iter().enumerate() {
+        let sx = x.clamp(0.0, 1.0) * width;
+        let sy = (1.0 - y.clamp(0.0, 1.0)) * height;
+        if i == 0 {
+            let _ = write!(out, "M {sx:.1} {sy:.1}");
+        } else {
+            let _ = write!(out, " L {sx:.1} {sy:.1}");
+        }
+    }
+    out
 }
 
 /// Sort trade INDICES by the chosen column. The numeric path builds a
@@ -4199,22 +4364,30 @@ pub fn project(state: &LabState) -> LabView {
         state
             .build_forensic_input(state.selected_trade)
             .map(|input| {
-                let key = ForensicSliceKey::new(
+                let (_, params_sig) = state.forensic_params_for_request();
+                let key = ForensicSliceKey::new_with_strategy(
                     &input.symbol,
                     &input.timeframe,
                     &input.entry_ts,
                     &input.exit_ts,
+                    &input.strategy_name,
+                    &params_sig,
                 );
-                let bars = state
+                let active_match = state
                     .forensic_active_bars
                     .as_ref()
-                    .filter(|(k, _)| k == &key)
-                    .map(|(_, b)| b.as_slice())
+                    .filter(|(k, _, _)| k == &key);
+                let bars = active_match
+                    .map(|(_, b, _)| b.as_slice())
                     .or_else(|| state.forensic_cache.peek(&key))
                     .unwrap_or(&[]);
-                trade_forensic::project_forensic_view(
+                let overlays = active_match
+                    .map(|(_, _, ov)| ov)
+                    .or_else(|| state.forensic_cache.peek_overlays(&key));
+                trade_forensic::project_forensic_view_with_overlays(
                     &input,
                     bars,
+                    overlays,
                     state.forensic_loading,
                     &state.forensic_error,
                 )
@@ -4233,6 +4406,7 @@ pub fn project(state: &LabState) -> LabView {
     } else {
         (Vec::new(), None)
     };
+    let equity_path = build_curve_path(&shown_equity, 1000.0, 400.0);
     let shown_drawdown: Vec<(f32, f32)> = if show_results {
         results.drawdown.clone()
     } else {
@@ -4864,9 +5038,16 @@ pub fn project(state: &LabState) -> LabView {
     }
     .to_string();
     // Outside a run nothing is measured, so every duration is a dash — a bare
-    // "00:00" would be a fabricated elapsed time.
+    // "00:00" would be a fabricated elapsed time. While an active run started
+    // locally, tick elapsed time from the local monotonic clock so the modal
+    // never stays frozen at 00:00 waiting for the first backend event.
     let prog_elapsed = if prog_active {
-        clock_label(f64::from(progress.elapsed_secs))
+        let elapsed = if state.run_started_at.is_some() {
+            f64::from(progress.elapsed_secs.max(state.local_elapsed_secs))
+        } else {
+            f64::from(progress.elapsed_secs)
+        };
+        clock_label(elapsed)
     } else {
         "—".to_string()
     };
@@ -4952,6 +5133,7 @@ pub fn project(state: &LabState) -> LabView {
         trade_detail: trade_detail.unwrap_or_default(),
         forensic,
         equity: shown_equity,
+        equity_path,
         drawdown: shown_drawdown,
         risk_notes: if show_results {
             results.risk_notes.clone()
@@ -5140,10 +5322,48 @@ pub fn project(state: &LabState) -> LabView {
         today_days: today as i32,
         dates_start_days: start_days.map_or(-1, |v| v as i32),
         dates_end_days: end_days.map_or(-1, |v| v as i32),
-        date_presets: picker_presets(
+        date_bounds_hint: {
+            let u_start = state.data_bounds_start_days as i64;
+            let u_end = state.data_bounds_end_days as i64;
+            if u_start > 0 && u_end >= u_start {
+                if state.has_staggered_starts
+                    && state.has_common_overlap
+                    && state.common_bounds_start_days > 0
+                {
+                    let c_start = state.common_bounds_start_days as i64;
+                    if state.limiting_start_symbol.is_empty() {
+                        format!(
+                            "Full: {} · Common: {}",
+                            human_from_days(u_start),
+                            human_from_days(c_start)
+                        )
+                    } else {
+                        format!(
+                            "Full: {} · Common: {} (limited by {})",
+                            human_from_days(u_start),
+                            human_from_days(c_start),
+                            state.limiting_start_symbol
+                        )
+                    }
+                } else {
+                    format!(
+                        "Available: {} — {}",
+                        human_from_days(u_start),
+                        human_from_days(u_end)
+                    )
+                }
+            } else {
+                String::new()
+            }
+        },
+        date_presets: picker_presets_with_common(
             today,
             state.data_bounds_start_days as i64,
             state.data_bounds_end_days as i64,
+            state.common_bounds_start_days as i64,
+            state.common_bounds_end_days as i64,
+            state.has_common_overlap,
+            state.has_staggered_starts,
         ),
         tf_short,
         tf_short_idx,
@@ -6134,7 +6354,7 @@ mod tests {
         let first = parse_iso_days("2025-06-23").unwrap();
         let last = parse_iso_days("2026-12-23").unwrap();
         let presets = picker_presets(last, first, last);
-        assert_eq!(presets.len(), 8);
+        assert_eq!(presets.len(), 9);
         let enabled: Vec<(&str, bool)> = presets
             .iter()
             .map(|p| (p.label.as_str(), p.enabled))
@@ -6148,6 +6368,7 @@ mod tests {
         assert!(enabled.contains(&("5Y", false)));
         assert!(enabled.contains(&("10Y", false)));
         assert!(enabled.contains(&("MAX", true)));
+        assert!(enabled.contains(&("Common", false)));
         assert_eq!(presets[7].start_days as i64, first);
         assert_eq!(presets[7].end_days as i64, last);
     }
@@ -7654,9 +7875,9 @@ mod tests {
         let v = project(&st);
         assert!(v.dates_error.contains("valid calendar date"));
         assert_eq!(v.dates_human, "5 Jan 2026");
-        // Presets: eight quick ranges ending today (unknown bounds), all
-        // starts at or before ends; MAX stays disabled without bounds.
-        assert_eq!(v.date_presets.len(), 8);
+        // Presets: nine quick ranges ending today (unknown bounds), all
+        // starts at or before ends; MAX and Common stay disabled without bounds.
+        assert_eq!(v.date_presets.len(), 9);
         for p in &v.date_presets {
             assert_eq!(p.end_days, v.today_days);
             assert!(p.start_days <= p.end_days);
@@ -7664,6 +7885,129 @@ mod tests {
         assert_eq!(v.date_presets[0].label, "1M");
         assert_eq!(v.date_presets[7].label, "MAX");
         assert!(!v.date_presets[7].enabled, "MAX needs real bounds");
+        assert_eq!(v.date_presets[8].label, "Common");
+        assert!(!v.date_presets[8].enabled, "Common needs staggered bounds");
+    }
+
+    #[test]
+    fn union_vs_common_bounds_unlock_max_5y_10y_and_common_preset() {
+        let mut st = state_with_obr();
+        let bounds = serde_json::json!({
+            "first": "2016-06-10",
+            "last": "2026-12-24",
+            "union_start_date": "2016-06-10",
+            "union_end_date": "2026-12-24",
+            "common_start_date": "2022-11-22",
+            "common_end_date": "2026-12-24",
+            "limiting_start_symbol": "KAYNES",
+            "has_common_overlap": true,
+            "has_staggered_starts": true,
+        });
+        apply_date_bounds(&mut st, &bounds);
+        let v = project(&st);
+        let by_lbl = |lbl: &str| v.date_presets.iter().find(|p| p.label == lbl).unwrap();
+        assert!(
+            by_lbl("5Y").enabled,
+            "5Y must be enabled on 2016–2026 union"
+        );
+        assert!(
+            by_lbl("10Y").enabled,
+            "10Y must be enabled on 2016–2026 union"
+        );
+        let max_p = by_lbl("MAX");
+        let common_p = by_lbl("Common");
+        assert!(max_p.enabled);
+        assert!(common_p.enabled);
+        assert_eq!(iso_from_days(max_p.start_days as i64), "2016-06-10");
+        assert_eq!(iso_from_days(max_p.end_days as i64), "2026-12-24");
+        assert_eq!(iso_from_days(common_p.start_days as i64), "2022-11-22");
+        assert_eq!(iso_from_days(common_p.end_days as i64), "2026-12-24");
+        assert_eq!(
+            v.date_bounds_hint,
+            "Full: 10 Jun 2016 · Common: 22 Nov 2022 (limited by KAYNES)"
+        );
+
+        // User starts on MAX, then switches to a tighter universe: MAX follows.
+        st.cfg_dates_start = "2016-06-10".into();
+        st.cfg_dates_end = "2026-12-24".into();
+        let tighter = serde_json::json!({
+            "union_start_date": "2020-01-02",
+            "union_end_date": "2026-12-24",
+            "common_start_date": "2020-01-02",
+            "common_end_date": "2026-12-24",
+            "limiting_start_symbol": "TCS",
+            "has_common_overlap": true,
+            "has_staggered_starts": false,
+        });
+        apply_date_bounds(&mut st, &tighter);
+        assert_eq!(st.cfg_dates_start, "2020-01-02");
+        assert_eq!(st.cfg_dates_end, "2026-12-24");
+        let v2 = project(&st);
+        let common_u = v2
+            .date_presets
+            .iter()
+            .find(|p| p.label == "Common")
+            .unwrap();
+        assert!(
+            !common_u.enabled,
+            "redundant Common disabled on uniform start"
+        );
+        assert_eq!(v2.date_bounds_hint, "Available: 2 Jan 2020 — 24 Dec 2026");
+
+        // User on custom sub-range inside new union keeps it unchanged;
+        // manual entry accepts both DD/MM/YYYY and YYYY-MM-DD.
+        st.interaction_dates_manual("2023-03-01", "2025-06-15");
+        assert_eq!(st.cfg_dates_start, "2023-03-01");
+        assert_eq!(st.cfg_dates_end, "2025-06-15");
+        apply_date_bounds(&mut st, &bounds);
+        assert_eq!(st.cfg_dates_start, "2023-03-01");
+        assert_eq!(st.cfg_dates_end, "2025-06-15");
+    }
+
+    #[test]
+    fn local_elapsed_ticks_and_backend_error_exits_running_cleanly() {
+        let mut st = state_with_obr();
+        st.selected = Some(0);
+        st.engine_wired = true;
+        st.universe_symbols = vec!["RELIANCE".into()];
+        st.universe_selected = vec!["RELIANCE".into()];
+        st.universe_adopted = true;
+        assert!(st.start_run_with_id(42));
+        assert!(st.apply_progress_for_run(
+            42,
+            &serde_json::json!({
+                "stage": "data",
+                "done": 0,
+                "headline_total": 22,
+                "pct": 0.0,
+                "elapsed_secs": 0.0
+            })
+        ));
+        st.run_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+        assert!(st.tick_run_elapsed());
+        let running = project(&st);
+        assert!(running.prog_active);
+        assert!(
+            running.prog_elapsed != "—" && running.prog_elapsed != "00:00",
+            "local elapsed must tick independently of backend events, got {}",
+            running.prog_elapsed
+        );
+        // Simulate worker crash / IPC disconnect mid-run.
+        apply_snapshot_json(
+            &mut st,
+            &serde_json::json!({
+                "run": "failed",
+                "cfg_edit": {"config_error": "Run failed: backend closed the stream"}
+            }),
+        );
+        if st.run.is_active() {
+            st.fail_run();
+        }
+        st.clear_progress();
+        let after = project(&st);
+        assert_eq!(st.run, RunState::Failed);
+        assert!(!after.prog_active);
+        assert!(after.config_error.contains("backend closed the stream"));
     }
 
     // ── §02 range presets: real bounds, honest labels, one commit path ──
@@ -7814,6 +8158,7 @@ mod tests {
     #[test]
     fn the_capital_row_reuses_the_kernel_message_verbatim() {
         let mut st = state_with_obr();
+        st.selected = Some(0);
         st.engine_wired = true;
         st.cfg_capital = "0".into();
         let v = project(&st);
@@ -8895,7 +9240,75 @@ pub fn apply_coverage_json(state: &mut LabState, value: &serde_json::Value) {
         (_, read) if !read.is_empty() => format!("Store read error: {read}"),
         _ => String::new(),
     };
+    if let Some(bounds) = value.get("date_bounds") {
+        if bounds.is_object() && !bounds.as_object().is_some_and(|m| m.is_empty()) {
+            apply_date_bounds(state, bounds);
+        }
+    }
     state.apply_coverage(measured);
+}
+
+/// Apply union + common overlap bounds from a snapshot or coverage payload.
+/// Keeps backward compatibility with legacy `{first, last}` payloads and
+/// smoothly updates a user on `MAX` (or clamps out-of-range selections) to the
+/// new union bounds when the universe changes.
+pub fn apply_date_bounds(state: &mut LabState, bounds: &serde_json::Value) {
+    let prev_u_start = state.data_bounds_start_days as i64;
+    let prev_u_end = state.data_bounds_end_days as i64;
+    let pick_days = |primary: &str, fallback: &str| -> i32 {
+        let p = opt_str(bounds, primary);
+        let raw = if !p.trim().is_empty() {
+            p
+        } else {
+            opt_str(bounds, fallback)
+        };
+        parse_iso_days(raw.trim()).map(|v| v as i32).unwrap_or(-1)
+    };
+    let u_start = pick_days("union_start_date", "first");
+    let u_end = pick_days("union_end_date", "last");
+    let c_start = pick_days("common_start_date", "union_start_date");
+    let c_end = pick_days("common_end_date", "union_end_date");
+    let (c_start, c_end) = if c_start > 0 && c_end > 0 {
+        (c_start, c_end)
+    } else {
+        (u_start, u_end)
+    };
+    state.data_bounds_start_days = u_start;
+    state.data_bounds_end_days = u_end;
+    state.common_bounds_start_days = c_start;
+    state.common_bounds_end_days = c_end;
+    state.limiting_start_symbol = opt_str(bounds, "limiting_start_symbol");
+    state.has_common_overlap = bounds
+        .get("has_common_overlap")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(c_start > 0 && c_end >= c_start);
+    state.has_staggered_starts = bounds
+        .get("has_staggered_starts")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(u_start > 0 && c_start > 0 && u_start < c_start);
+
+    if u_start > 0 && u_end >= u_start {
+        let new_s = u_start as i64;
+        let new_e = u_end as i64;
+        if let (Some(cur_s), Some(cur_e)) = (
+            parse_iso_days(state.cfg_dates_start.trim()),
+            parse_iso_days(state.cfg_dates_end.trim()),
+        ) {
+            let was_on_max = prev_u_start > 0
+                && prev_u_end >= prev_u_start
+                && cur_s == prev_u_start
+                && cur_e == prev_u_end;
+            if was_on_max {
+                state.cfg_dates_start = iso_from_days(new_s);
+                state.cfg_dates_end = iso_from_days(new_e);
+            } else if cur_s < new_s || cur_e > new_e || cur_e < new_s || cur_s > new_e {
+                let cs = cur_s.clamp(new_s, new_e);
+                let ce = cur_e.clamp(cs, new_e);
+                state.cfg_dates_start = iso_from_days(cs);
+                state.cfg_dates_end = iso_from_days(ce);
+            }
+        }
+    }
 }
 
 pub fn apply_snapshot_json(state: &mut LabState, value: &serde_json::Value) {
@@ -9631,17 +10044,11 @@ fn apply_parity_keys(state: &mut LabState, value: &serde_json::Value) {
             }
         };
     }
-    // Real store history bounds. These are the ANCHOR symbol's actual
-    // first/last available dates, which is what the §02 `MAX` preset means —
-    // the committed `cfg_edit` dates are the user's SELECTION, and deriving
-    // `MAX` from those would shrink the preset onto whatever was last picked.
+    // Real store history bounds (union + strict common overlap across all
+    // selected symbols with valid bars). Calendar navigation and `MAX` use
+    // union bounds so newer IPO stocks never discard older stocks' history.
     if let Some(bounds) = value.get("data_bounds") {
-        state.data_bounds_start_days = parse_iso_days(opt_str(bounds, "first").trim())
-            .map(|v| v as i32)
-            .unwrap_or(-1);
-        state.data_bounds_end_days = parse_iso_days(opt_str(bounds, "last").trim())
-            .map(|v| v as i32)
-            .unwrap_or(-1);
+        apply_date_bounds(state, bounds);
     }
     if let Some(rankby) = value.get("rankby") {
         state.rankby_labels = rankby

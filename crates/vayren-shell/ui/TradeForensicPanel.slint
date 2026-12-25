@@ -1,14 +1,14 @@
 // Docked Trade Forensic Chart — 100% strategy-agnostic native Slint canvas.
 //
-// Renders pure vector candlesticks, volume histogram, shaded holding span,
-// Entry/Exit lines & callout pills, MFE/MAE leader-tick tags (with anti-
-// collision offsets from Rust), optional generic price levels (SL/TARGET/REF),
-// live hover crosshair + edge-clamped OHLCV & unrealized P&L tooltip, mouse-
-// wheel zoom around cursor, click-drag horizontal pan, and double-click reset.
-// Zero strategy names or timeframes are hardcoded here.
+// Renders pure vector candlesticks, volume histogram, the exact real strategy
+// indicator overlays reused 1:1 from MARKET (`OverlaySeg`, `MarkerGlyph`, and
+// right-axis ray pills), live hover crosshair + edge-clamped OHLCV tooltip,
+// mouse-wheel zoom around cursor, click-drag horizontal pan, and double-click
+// reset. Zero strategy names or timeframes are hardcoded here.
 
-import { LabPalette } from "palette.slint";
+import { LabPalette, VayrenPalette, VayrenDesign } from "palette.slint";
 import { LabTradeForensic, LabForensicCandle } from "lab_types.slint";
+import { OverlaySeg, MarkerGlyph } from "market.slint";
 
 component ForensicBtn inherits Rectangle {
     in property <string> lbl;
@@ -139,6 +139,11 @@ export component TradeForensicPanel inherits Rectangle {
     function idx-to-x(i: float, w: float) -> length {
         return (((i + 0.5) - root.vis-start) / Math.max(1.0, root.vis-n)) * w * 1px;
     }
+    // Map normalized full-slice x coordinate from MARKET projection into the
+    // current zoomed/panned forensic viewport (zero IPC on zoom/pan).
+    function map-ov-x(nx: float) -> float {
+        return ((nx * root.total-bars) - root.vis-start) / Math.max(1.0, root.vis-n);
+    }
     function fmt2(v: float) -> string {
         let sign = v < 0 ? "-" : "";
         let a = Math.abs(v);
@@ -147,15 +152,6 @@ export component TradeForensicPanel inherits Rectangle {
         let frac = Math.mod(cents, 100.0);
         let pad = frac < 10.0 ? "0" : "";
         return sign + whole + "." + pad + frac;
-    }
-    function fmt-signed-rupee(v: float) -> string {
-        return (v >= 0 ? "+₹" : "-₹") + root.fmt2(Math.abs(v));
-    }
-    function fmt-signed-r(v: float) -> string {
-        return (v >= 0 ? "+" : "-") + root.fmt2(Math.abs(v)) + "R";
-    }
-    function fmt-signed-pct(v: float) -> string {
-        return (v >= 0 ? "+" : "-") + root.fmt2(Math.abs(v)) + "%";
     }
 
     border-radius: 12px;
@@ -214,17 +210,7 @@ export component TradeForensicPanel inherits Rectangle {
                         color: LabPalette.lab-muted;
                         vertical-alignment: center;
                     }
-                    Text {
-                        text: root.data.pnl-text;
-                        font-size: 12.5px;
-                        font-weight: 700;
-                        font-family: "monospace";
-                        color: root.data.is-win ? LabPalette.lab-profit : LabPalette.lab-loss;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                        min-width: 0;
-                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
                     ForensicBtn {
                         icon-kind: 4;
                         on: root.data.has-prev;
@@ -254,49 +240,11 @@ export component TradeForensicPanel inherits Rectangle {
                     }
                 }
 
-                // Row 2: MFE / MAE / optional SL pills
-                if root.data.has-mfe-mae || root.data.sl-badge != "": HorizontalLayout {
+                // Row 2: optional SL pill
+                if root.data.sl-badge != "": HorizontalLayout {
                     height: 20px;
                     spacing: 6px;
-                    if root.data.has-mfe-mae: Rectangle {
-                        height: 20px;
-                        border-radius: 5px;
-                        background: LabPalette.forensic-pill-pos-bg;
-                        border-width: 1px;
-                        border-color: LabPalette.green-30;
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            Text {
-                                text: root.data.mfe-pill;
-                                font-size: 10px;
-                                font-family: "monospace";
-                                font-weight: 600;
-                                color: LabPalette.lab-profit;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                    if root.data.has-mfe-mae: Rectangle {
-                        height: 20px;
-                        border-radius: 5px;
-                        background: LabPalette.forensic-pill-neg-bg;
-                        border-width: 1px;
-                        border-color: LabPalette.red-35;
-                        HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            Text {
-                                text: root.data.mae-pill;
-                                font-size: 10px;
-                                font-family: "monospace";
-                                font-weight: 600;
-                                color: LabPalette.lab-loss;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                    if root.data.sl-badge != "": Rectangle {
+                    Rectangle {
                         height: 20px;
                         border-radius: 5px;
                         background: LabPalette.lab-elevated;
@@ -464,55 +412,6 @@ export component TradeForensicPanel inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                // Shaded trade holding span (same-bar uses >= 1 slot width).
-                Rectangle {
-                    property <length> ex: root.idx-to-x(root.data.entry-bar-idx, chart-box.pw-f) - chart-box.slot-w * 0.5px;
-                    property <length> xx: root.idx-to-x(root.data.exit-bar-idx, chart-box.pw-f) + chart-box.slot-w * 0.5px;
-                    property <length> lx: Math.max(0px, ex);
-                    property <length> rx: Math.min(chart-box.plot-w, xx);
-                    visible: rx > lx;
-                    x: lx;
-                    y: 0;
-                    width: Math.max(0px, rx - lx);
-                    height: chart-box.full-plot-h;
-                    background: root.data.is-win ? LabPalette.forensic-span-pos : LabPalette.forensic-span-neg;
-                }
-
-                // Optional generic horizontal strategy overlay levels (e.g., SL / TARGET / REF).
-                for lv in root.data.levels: Rectangle {
-                    x: 0;
-                    y: root.px-to-y(lv.price, chart-box.ph-f);
-                    width: chart-box.plot-w;
-                    height: 1px;
-                    background: lv.role == "sl" ? LabPalette.lab-amber : lv.role == "target" ? LabPalette.lab-profit : LabPalette.forensic-cyan;
-                    opacity: 0.65;
-                }
-                for lv in root.data.levels: Text {
-                    x: 6px;
-                    y: Math.max(2px, root.px-to-y(lv.price, chart-box.ph-f) - 13px);
-                    text: lv.price-label;
-                    font-size: 9px;
-                    font-family: "monospace";
-                    color: lv.role == "sl" ? LabPalette.lab-amber : lv.role == "target" ? LabPalette.lab-profit : LabPalette.forensic-cyan;
-                }
-
-                // Dashed Entry price line (simulated with lightweight crisp hairline).
-                Rectangle {
-                    x: 0;
-                    y: root.px-to-y(root.data.entry-px, chart-box.ph-f);
-                    width: chart-box.plot-w;
-                    height: 1px;
-                    background: root.data.is-long ? LabPalette.green-35 : LabPalette.red-35;
-                }
-                // Dashed Exit price line.
-                Rectangle {
-                    x: 0;
-                    y: root.px-to-y(root.data.exit-px, chart-box.ph-f);
-                    width: chart-box.plot-w;
-                    height: 1px;
-                    background: LabPalette.white-20;
-                }
-
                 // Candlesticks (wicks + bodies) — pure vector rectangles.
                 for c[ci] in root.data.candles: Rectangle {
                     visible: ci >= Math.floor(root.vis-start) - 1 && ci <= Math.ceil(root.vis-start + root.vis-n) + 1;
@@ -570,153 +469,117 @@ export component TradeForensicPanel inherits Rectangle {
                     opacity: c.in-trade ? 0.55 : 0.30;
                 }
 
+                // Exact real strategy indicator overlays reused 1:1 from MARKET.
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: chart-box.plot-w;
+                    height: chart-box.price-h;
+                    background: transparent;
+                    clip: true;
+
+                    for s in root.data.plot-segments: OverlaySeg {
+                        x1: root.map-ov-x(s.x1);
+                        y1: s.y1;
+                        x2: root.map-ov-x(s.x2);
+                        y2: s.y2;
+                        plot-w: chart-box.plot-w;
+                        grid-h: chart-box.price-h;
+                        wide: s.wide;
+                        thin: s.thin;
+                        stroke: s.color == 10 ? VayrenPalette.ref-high
+                            : s.color == 11 ? VayrenPalette.ref-low
+                            : s.color == 2 ? VayrenPalette.pos
+                            : s.color == 1 ? VayrenPalette.amber
+                            : s.color == 3 ? VayrenPalette.neg
+                            : s.color == 4 ? VayrenPalette.strat-blue
+                            : s.color == 5 ? VayrenPalette.strat-purple
+                            : s.color == 6 ? VayrenPalette.strat-orange
+                            : s.color == 0 ? VayrenPalette.text
+                            : VayrenPalette.accent;
+                    }
+
+                    for m in root.data.markers: MarkerGlyph {
+                        property <float> mx: root.map-ov-x(m.x);
+                        visible: mx >= -0.05 && mx <= 1.05;
+                        gx: mx;
+                        gy: m.y;
+                        kind: m.kind;
+                        ink: m.color == 14 ? VayrenPalette.arrow-buy
+                            : m.color == 15 ? VayrenPalette.arrow-sell
+                            : m.color == 13 ? VayrenPalette.trade-arrow
+                            : m.color == 7 ? VayrenPalette.trade-sell
+                            : m.color == 8 ? VayrenPalette.trade-buy
+                            : m.color == 9 ? VayrenPalette.trade-eod
+                            : m.color == 12 ? VayrenPalette.trade-nt
+                            : m.color == 16 ? VayrenPalette.trade-sl
+                            : m.color == 1 ? VayrenPalette.amber
+                            : m.color == 3 ? VayrenPalette.neg
+                            : m.color == 4 ? VayrenPalette.strat-blue
+                            : m.color == 5 ? VayrenPalette.strat-purple
+                            : m.color == 6 ? VayrenPalette.muted
+                            : VayrenPalette.pos;
+                        label: m.label;
+                        pill: m.pill;
+                        pill-solid: m.pill-solid;
+                        tip: m.tip;
+                        plot-w: chart-box.plot-w;
+                        grid-h: chart-box.price-h;
+                        pill-w: m.pill-w * 1px;
+                        trade-label: m.trade-label;
+                        label-verb: m.label-verb;
+                        label-price: m.label-price;
+                        label-pnl: m.label-pnl;
+                        pnl-tone: m.pnl-tone;
+                        label-off: m.label-off * 1px;
+                    }
+                }
+
+                // Right-axis strategy ray level pills (same style as MARKET).
+                for r in root.data.ray-levels: Rectangle {
+                    property <color> ink: r.color == 2 ? VayrenPalette.pos
+                        : r.color == 1 ? VayrenPalette.amber
+                        : r.color == 3 ? VayrenPalette.neg
+                        : r.color == 4 ? VayrenPalette.strat-blue
+                        : r.color == 5 ? VayrenPalette.strat-purple
+                        : r.color == 6 ? VayrenPalette.strat-orange
+                        : r.color == 0 ? VayrenPalette.text
+                        : VayrenPalette.accent;
+                    property <length> lbl-h: 18px;
+                    x: chart-box.plot-w + 1px;
+                    y: Math.max(1px, Math.min(r.pos * chart-box.price-h - self.lbl-h / 2, chart-box.price-h - self.lbl-h - 1px));
+                    width: root.axis-r - 4px;
+                    height: self.lbl-h;
+                    background: VayrenPalette.bg1;
+                    border-width: 1px;
+                    border-color: self.ink;
+                    border-radius: VayrenDesign.radius-sm;
+                    clip: true;
+
+                    Text {
+                        x: 5px;
+                        y: 0px;
+                        width: parent.width - 10px;
+                        height: parent.height;
+                        text: r.label;
+                        color: parent.ink;
+                        font-size: VayrenDesign.fs-label;
+                        font-weight: 600;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
                 // Right axis hairline & bottom axis hairline.
                 Rectangle { x: chart-box.plot-w; y: 0; width: 1px; height: chart-box.full-plot-h; background: LabPalette.line; }
                 Rectangle { x: 0; y: chart-box.full-plot-h; width: parent.width; height: 1px; background: LabPalette.line; }
-
-                // ── ENTRY & EXIT CALLOUT PILLS (tightly hug label text) ───
-                Rectangle {
-                    property <length> ax: root.idx-to-x(root.data.entry-bar-idx, chart-box.pw-f);
-                    property <length> ay: root.px-to-y(root.data.entry-px, chart-box.ph-f) + root.data.entry-y-offset * 1px;
-                    property <length> pw: entry-lbl.preferred-width + 14px;
-                    visible: ax >= 0px && ax <= chart-box.plot-w;
-                    x: Math.max(4px, Math.min(chart-box.plot-w - pw - 4px, ax - pw - 6px));
-                    y: Math.max(4px, Math.min(chart-box.price-h - 22px, ay - 9px));
-                    width: pw;
-                    height: 18px;
-                    border-radius: 4px;
-                    background: root.data.is-long ? LabPalette.forensic-pill-pos-bg : LabPalette.forensic-pill-neg-bg;
-                    border-width: 1px;
-                    border-color: root.data.is-long ? LabPalette.lab-profit : LabPalette.lab-loss;
-                    entry-lbl := Text {
-                        x: 7px;
-                        width: self.preferred-width;
-                        height: 100%;
-                        text: root.data.entry-label;
-                        font-size: 9px; font-weight: 700; font-family: "monospace";
-                        color: root.data.is-long ? LabPalette.lab-profit : LabPalette.lab-loss;
-                        vertical-alignment: center;
-                    }
-                }
-                // Exit × marker & pill
-                Text {
-                    property <length> ax: root.idx-to-x(root.data.exit-bar-idx, chart-box.pw-f);
-                    property <length> ay: root.px-to-y(root.data.exit-px, chart-box.ph-f);
-                    visible: ax >= 0px && ax <= chart-box.plot-w;
-                    x: ax - 6px; y: ay - 8px;
-                    width: 12px; height: 16px;
-                    text: "×";
-                    font-size: 13px; font-weight: 700;
-                    color: LabPalette.lab-loss;
-                    horizontal-alignment: center; vertical-alignment: center;
-                }
-                Rectangle {
-                    property <length> ax: root.idx-to-x(root.data.exit-bar-idx, chart-box.pw-f);
-                    property <length> ay: root.px-to-y(root.data.exit-px, chart-box.ph-f) + root.data.exit-y-offset * 1px;
-                    property <length> pw: exit-lbl.preferred-width + 14px;
-                    visible: ax >= 0px && ax <= chart-box.plot-w;
-                    x: Math.max(4px, Math.min(chart-box.plot-w - pw - 4px, ax + 10px));
-                    y: Math.max(4px, Math.min(chart-box.price-h - 22px, ay - 9px));
-                    width: pw;
-                    height: 18px;
-                    border-radius: 4px;
-                    background: LabPalette.forensic-tooltip-bg;
-                    border-width: 1px;
-                    border-color: LabPalette.lab-loss;
-                    exit-lbl := Text {
-                        x: 7px;
-                        width: self.preferred-width;
-                        height: 100%;
-                        text: root.data.exit-label;
-                        font-size: 9px; font-weight: 600; font-family: "monospace";
-                        color: LabPalette.lab-text;
-                        vertical-alignment: center;
-                    }
-                }
-
-                // ── MFE & MAE WICK MARKERS (with leader tick + tight pill) ─
-                if root.data.has-mfe-mae: Rectangle {
-                    property <length> ax: root.idx-to-x(root.data.mfe-bar-idx, chart-box.pw-f);
-                    property <length> wy: root.px-to-y(root.data.mfe-price, chart-box.ph-f);
-                    property <length> ty: Math.max(4px, Math.min(chart-box.price-h - 21px, wy + root.data.mfe-y-offset * 1px - 8px));
-                    property <length> pw: mfe-lbl.preferred-width + 12px;
-                    visible: ax >= 0px && ax <= chart-box.plot-w;
-                    x: 0; y: 0; width: chart-box.plot-w; height: chart-box.price-h; background: transparent;
-                    Rectangle {
-                        x: ax; y: Math.min(wy, ty + 8px);
-                        width: 1px; height: Math.max(2px, Math.abs(ty + 8px - wy));
-                        background: LabPalette.lab-profit; opacity: 0.7;
-                    }
-                    Rectangle {
-                        x: Math.max(4px, Math.min(chart-box.plot-w - pw - 4px, ax - pw / 2));
-                        y: ty;
-                        width: pw;
-                        height: 17px;
-                        border-radius: 4px;
-                        background: LabPalette.forensic-pill-pos-bg;
-                        border-width: 1px;
-                        border-color: LabPalette.green-35;
-                        mfe-lbl := Text {
-                            x: 6px;
-                            width: self.preferred-width;
-                            height: 100%;
-                            text: root.data.mfe-tag;
-                            font-size: 8.5px; font-weight: 700; font-family: "monospace";
-                            color: LabPalette.lab-profit;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-                if root.data.has-mfe-mae: Rectangle {
-                    property <length> ax: root.idx-to-x(root.data.mae-bar-idx, chart-box.pw-f);
-                    property <length> wy: root.px-to-y(root.data.mae-price, chart-box.ph-f);
-                    property <length> ty: Math.max(4px, Math.min(chart-box.price-h - 21px, wy + root.data.mae-y-offset * 1px - 8px));
-                    property <length> pw: mae-lbl.preferred-width + 12px;
-                    visible: ax >= 0px && ax <= chart-box.plot-w;
-                    x: 0; y: 0; width: chart-box.plot-w; height: chart-box.price-h; background: transparent;
-                    Rectangle {
-                        x: ax; y: Math.min(wy, ty + 8px);
-                        width: 1px; height: Math.max(2px, Math.abs(ty + 8px - wy));
-                        background: LabPalette.lab-loss; opacity: 0.7;
-                    }
-                    Rectangle {
-                        x: Math.max(4px, Math.min(chart-box.plot-w - pw - 4px, ax - pw / 2));
-                        y: ty;
-                        width: pw;
-                        height: 17px;
-                        border-radius: 4px;
-                        background: LabPalette.forensic-pill-neg-bg;
-                        border-width: 1px;
-                        border-color: LabPalette.red-35;
-                        mae-lbl := Text {
-                            x: 6px;
-                            width: self.preferred-width;
-                            height: 100%;
-                            text: root.data.mae-tag;
-                            font-size: 8.5px; font-weight: 700; font-family: "monospace";
-                            color: LabPalette.lab-loss;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
 
                 // ── HOVER CROSSHAIR & EDGE-CLAMPED TOOLTIP ────────────────
                 if root.hover-on && root.hover-mx >= 0.0 && root.hover-mx <= chart-box.pw-f && root.hover-my >= 0.0 && root.hover-my <= chart-box.ph-f: Rectangle {
                     x: 0; y: 0; width: 100%; height: 100%; background: transparent;
                     property <length> sx: root.idx-to-x(chart-box.hover-idx, chart-box.pw-f);
                     property <float> hover-px: root.p-max - (root.hover-my / Math.max(1.0, chart-box.ph-f)) * root.p-span;
-                    property <float> unrl-move: root.data.is-long
-                        ? (chart-box.hc.close - root.data.entry-px)
-                        : (root.data.entry-px - chart-box.hc.close);
-                    property <string> unrl-line: root.data.has-qty && root.data.has-risk
-                        ? "P&L: " + root.fmt-signed-rupee(unrl-move * root.data.qty) + " (" + root.fmt-signed-r(unrl-move / root.data.risk-per-unit) + ")"
-                        : root.data.has-qty
-                        ? "P&L: " + root.fmt-signed-rupee(unrl-move * root.data.qty)
-                        : root.data.has-risk
-                        ? "P&L: " + root.fmt-signed-r(unrl-move / root.data.risk-per-unit)
-                        : root.data.entry-px > 0.0001
-                        ? "P&L: " + root.fmt-signed-pct((unrl-move / root.data.entry-px) * 100.0)
-                        : "";
 
                     // Vertical & horizontal crosshair lines.
                     Rectangle { x: sx; y: 0; width: 1px; height: chart-box.full-plot-h; background: LabPalette.white-20; }
@@ -752,7 +615,7 @@ export component TradeForensicPanel inherits Rectangle {
                     // Edge-clamped frosted floating tooltip.
                     Rectangle {
                         property <length> tw: 184px;
-                        property <length> th: chart-box.hc.in-trade && unrl-line != "" ? 76px : 60px;
+                        property <length> th: 60px;
                         property <length> raw-x: sx + 14px;
                         property <length> raw-y: root.hover-my * 1px + 14px;
                         x: raw-x + tw > chart-box.plot-w - 4px ? Math.max(4px, sx - tw - 14px) : Math.max(4px, raw-x);
@@ -768,11 +631,6 @@ export component TradeForensicPanel inherits Rectangle {
                             Text { text: chart-box.hc.ts; font-size: 9.5px; font-weight: 700; font-family: "monospace"; color: LabPalette.lab-text; }
                             Text { text: "O: " + chart-box.hc.o-str + "  H: " + chart-box.hc.h-str; font-size: 9.5px; font-family: "monospace"; color: LabPalette.soft; }
                             Text { text: "L: " + chart-box.hc.l-str + "  C: " + chart-box.hc.c-str + "  V: " + chart-box.hc.v-str; font-size: 9.5px; font-family: "monospace"; color: LabPalette.soft; }
-                            if chart-box.hc.in-trade && unrl-line != "": Text {
-                                text: unrl-line;
-                                font-size: 9.5px; font-weight: 700; font-family: "monospace";
-                                color: unrl-move >= 0 ? LabPalette.lab-profit : LabPalette.lab-loss;
-                            }
                         }
                     }
                 }

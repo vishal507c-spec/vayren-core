@@ -619,12 +619,20 @@ def _viewport_update(
     return overlay
 
 
-def _load_trade_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]:
+def _load_trade_bars(
+    repository: Any,
+    command: dict[str, Any],
+    *,
+    strategy_dir: str | None = None,
+) -> dict[str, Any]:
     """Read-only sliced OHLCV window for Strategy Lab's Trade Forensic Chart.
 
     Reuses the existing MarketDataService repository so symbol normalization,
     SQLite schema, timestamp semantics, and timeframe aggregation stay 1:1 with
-    backtests and Market View. Never writes to any DB.
+    backtests and Market View. When a strategy is provided, computes indicator
+    overlays via an isolated ephemeral MarketStrategyService (same pipeline and
+    payload schema as MARKET) without mutating MARKET's active indicators or
+    writing to any DB.
     """
     raw_symbol = str(command.get("symbol") or "").strip().upper()
     # Accept bare symbols ("AARTIIND") as well as exchange-qualified EQ tickers
@@ -672,6 +680,9 @@ def _load_trade_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]
         post_bars = max(0, min(500, int(command.get("post_bars") or 30)))
     except (TypeError, ValueError):
         pre_bars, post_bars = 40, 30
+    strategy_name = str(command.get("strategy") or command.get("strategy_id") or "").strip()
+    raw_params = command.get("parameters")
+    parameters = raw_params if isinstance(raw_params, dict) else {}
     empty: dict[str, Any] = {
         "symbol": raw_symbol or symbol,
         "timeframe": timeframe or "",
@@ -679,6 +690,10 @@ def _load_trade_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]
         "exit_ts": exit_ts,
         "request_id": request_id,
         "bars": [],
+        "strategy_markers": [],
+        "strategy_rays": [],
+        "strategy_lines": [],
+        "strategy_text": [],
         "error": "",
     }
     if repository is None or not symbol or not entry_ts:
@@ -749,8 +764,15 @@ def _load_trade_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]
         pad_post = max(14, (post_bars // 5) + 12)
     start_s = (e_day - timedelta(days=pad_pre)).isoformat()
     end_s = (x_day + timedelta(days=pad_post)).isoformat()
+    # Fetch additional prior warmup bars when computing strategy overlays so
+    # session/indicator state matches MARKET 1:1 without mutating MARKET state.
+    if strategy_name and strategy_dir:
+        warmup_days = max(400, pad_pre) if tf_low in ("1d", "d", "day") else max(120, pad_pre)
+        fetch_start_s = (e_day - timedelta(days=warmup_days)).isoformat()
+    else:
+        fetch_start_s = start_s
     try:
-        bars = repository.get_bars(symbol, timeframe, start=start_s, end=end_s)
+        bars = repository.get_bars(symbol, timeframe, start=fetch_start_s, end=end_s)
     except Exception as exc:  # noqa: BLE001 - missing symbol/range returns clean empty state
         msg = str(exc)
         if "no candle" in msg.lower() or "not found" in msg.lower() or "no data" in msg.lower():
@@ -778,9 +800,73 @@ def _load_trade_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]
     lo_i = max(0, e_idx - pre_bars)
     hi_i = min(len(bars), x_idx + post_bars + 1)
     sliced = bars[lo_i:hi_i]
+    overlay_payload: dict[str, list[dict[str, Any]]] = {
+        "strategy_markers": [],
+        "strategy_rays": [],
+        "strategy_lines": [],
+        "strategy_text": [],
+    }
+    if strategy_name and strategy_dir and sliced:
+        try:
+            from app.services.market_strategy_service import MarketStrategyService
+
+            svc = MarketStrategyService(strategy_dir=strategy_dir)
+            ok, _ = svc.dispatch(f"indicator:add:{strategy_name}", strategy_dir=strategy_dir)
+            if ok:
+                if parameters:
+                    num_params: dict[str, float] = {}
+                    for pk, pv in parameters.items():
+                        try:
+                            fv = float(pv)
+                        except (TypeError, ValueError):
+                            continue
+                        if fv == fv and abs(fv) != float("inf"):
+                            num_params[str(pk)] = fv
+                    if num_params:
+                        reg = svc._get_registry(strategy_dir)
+                        try:
+                            from app.services.market_strategy_service import (
+                                _resolve_indicator_def,
+                                _specs_for_def,
+                            )
+
+                            defn = _resolve_indicator_def(strategy_name, reg)
+                            allowed = {spec.key for spec in _specs_for_def(defn, reg)}
+                            filtered = {k: v for k, v in num_params.items() if k in allowed}
+                        except Exception:  # noqa: BLE001 - graceful param filter fallback
+                            filtered = {}
+                        if filtered:
+                            svc.dispatch(
+                                f"indicator:params:{strategy_name}:{json.dumps(filtered)}",
+                                strategy_dir=strategy_dir,
+                            )
+                svc.build_overlay(
+                    symbol=symbol,
+                    timeframe=str(timeframe or ""),
+                    bars=tuple(bars),
+                    strategy_dir=strategy_dir,
+                )
+                clipped = svc.slice_overlay_for_bars(
+                    symbol=symbol,
+                    timeframe=str(timeframe or ""),
+                    page_bars=tuple(sliced),
+                    strategy_dir=strategy_dir,
+                )
+                for key in (
+                    "strategy_markers",
+                    "strategy_rays",
+                    "strategy_lines",
+                    "strategy_text",
+                ):
+                    rows = clipped.get(key)
+                    if isinstance(rows, list):
+                        overlay_payload[key] = rows
+        except Exception:  # noqa: BLE001 - indicator overlay failure must never hide candles
+            pass
     return {
         **empty,
         "bars": [_bar_to_dict(b) for b in sliced],
+        **overlay_payload,
     }
 
 
@@ -3253,6 +3339,55 @@ def _lab_store_symbol(raw: object, data_dir: str | Path) -> tuple[str, str]:
     return "", f"{text}: {verdict.reason or verdict.status}"
 
 
+def _compute_universe_date_bounds(
+    repository: Any,
+    symbols: list[str],
+    store_dir: str | Path,
+) -> dict:
+    """Compute union and strict-common date bounds across symbols with bars.
+
+    Symbols that fail identity resolution, have no local DB, or contain 0 bars
+    are skipped so they never collapse either union or common bounds.
+    """
+    if repository is None or not symbols:
+        return {}
+    seen: set[str] = set()
+    ranges: list[tuple[str, str, str]] = []
+    for raw in symbols:
+        bare, error = _lab_store_symbol(raw, store_dir)
+        if error or not bare or bare in seen:
+            continue
+        seen.add(bare)
+        try:
+            first, last = repository.date_range(bare)
+        except Exception:  # noqa: BLE001
+            continue
+        if first and last and first <= last:
+            ranges.append((bare, first, last))
+    if not ranges:
+        return {}
+    union_start = min(first for _, first, _ in ranges)
+    union_end = max(last for _, _, last in ranges)
+    common_start = max(first for _, first, _ in ranges)
+    common_end = min(last for _, _, last in ranges)
+    limiting = sorted(sym for sym, first, _ in ranges if first == common_start)
+    if len(limiting) > 1:
+        limiting_label = f"{limiting[0]} (+{len(limiting) - 1} more)"
+    else:
+        limiting_label = limiting[0]
+    return {
+        "first": union_start,
+        "last": union_end,
+        "union_start_date": union_start,
+        "union_end_date": union_end,
+        "common_start_date": common_start,
+        "common_end_date": common_end,
+        "limiting_start_symbol": limiting_label,
+        "has_common_overlap": common_start <= common_end,
+        "has_staggered_starts": union_start < common_start,
+    }
+
+
 def _lab_coverage(
     repository: Any,
     symbols: list[str],
@@ -3322,6 +3457,7 @@ def _lab_coverage(
     except Exception as exc:  # noqa: BLE001
         read_errors.append(f"{probed[0]}: {exc}")
         present = 0
+    date_bounds = _compute_universe_date_bounds(repository, mapped, store_dir)
     # The window, the timeframe and the ANCHOR travel with the counts: the Rust
     # kernel derives the expected bar count from the window, and the screen can
     # only name the symbol the bar count actually belongs to.
@@ -3337,6 +3473,7 @@ def _lab_coverage(
         "sampled": len(probed) < len(mapped),
         "resolution_errors": resolution_errors,
         "read_errors": read_errors,
+        "date_bounds": date_bounds,
     }
 
 
@@ -3409,16 +3546,19 @@ def _lab_workspace(
     )
     if universe_symbols and repository is not None and store_dir is not None:
         try:
+            bounds_symbols = selected_symbols if selected_symbols else universe_symbols
+            bounds = _compute_universe_date_bounds(repository, bounds_symbols, store_dir)
             anchor_raw = selected_symbols[0] if selected_symbols else universe_symbols[0]
             anchor, anchor_error = _lab_store_symbol(anchor_raw, store_dir)
             if anchor_error:
                 raise ValueError(anchor_error)
             timeframes = list(repository.available_timeframes(anchor))
-            first_date, last_date = repository.date_range(anchor)
+            first_date = str(bounds.get("union_start_date") or "")
+            last_date = str(bounds.get("union_end_date") or "")
         except Exception:  # noqa: BLE001
-            timeframes, first_date, last_date = [], "", ""
+            timeframes, first_date, last_date, bounds = [], "", "", {}
     else:
-        timeframes, first_date, last_date = [], "", ""
+        timeframes, first_date, last_date, bounds = [], "", "", {}
     timeframe = str(command.get("timeframe") or "").strip()
     strat_tf = strat_def.timeframe if strat_def and strat_def.timeframe else ""
     asked_timeframe = timeframe
@@ -3453,10 +3593,10 @@ def _lab_workspace(
     mode = str(command.get("mode") or default_mode).strip().lower()
     if mode not in ("buy", "sell", "compare"):
         mode = default_mode
-    # Real store bounds of the ANCHOR symbol. The Lab's MAX date-range preset
-    # is exactly this pair, so it needs the store's own facts, not the user's
-    # current selection (which would collapse MAX onto whatever was picked).
-    data_bounds: dict = {"first": first_date, "last": last_date} if first_date and last_date else {}
+    # Union + strict-common bounds across all selected symbols with bars.
+    # Calendar navigation and MAX use union bounds so older stocks keep their
+    # full history even when newer IPO stocks exist in the same universe.
+    data_bounds: dict = bounds if bounds else {}
     notes = [universe_error] if universe_error else []
     if selection_notice:
         notes.append(selection_notice)
@@ -4706,6 +4846,18 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                         should_cancel=_LAB_CANCEL.is_set,
                     )
                     _emit({"type": "lab_snapshot", "data": snapshot}, req_id)
+                except Exception as exc:  # noqa: BLE001 - never leave UI stuck RUNNING
+                    logger.exception("run_backtest crashed: %s", exc)
+                    _emit(
+                        {
+                            "type": "lab_snapshot",
+                            "data": {
+                                "run": "failed",
+                                "cfg_edit": {"config_error": f"Run failed: {exc}"},
+                            },
+                        },
+                        req_id,
+                    )
                 finally:
                     _LAB_CANCEL.clear()
             elif cmd_type == "connect_broker":
@@ -4925,7 +5077,11 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                         _emit(
                             {
                                 "type": "trade_bars",
-                                "data": _load_trade_bars(repository, c),
+                                "data": _load_trade_bars(
+                                    repository,
+                                    c,
+                                    strategy_dir=str(strategy_dir),
+                                ),
                             },
                             r,
                         )

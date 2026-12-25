@@ -20,19 +20,20 @@ pub use crate::ShellScreen;
 use crate::{
     ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CapabilityRowView, CredentialFieldView,
     DlCalDay, DlPlan, DlSourceItem, DlStatus, DlStock, DlSymbolRow, LabBoardCell, LabCheckData,
-    LabDetailMetric, LabForensicCandle, LabForensicLevel, LabHeader, LabKpi, LabLibraryRow,
-    LabMatrixRow, LabParam, LabPoint, LabPreset, LabRankRow, LabTradeForensic, LabTradeMetric,
-    LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow, LiveEventRow,
-    LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder,
-    LivePipelineStep, LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat,
-    LiveSymbolRow, LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle,
-    MarketIndicator, MarketLiveLevel, MarketMarker, MarketPerfRow, MarketPlotSeg, MarketPopupRow,
-    MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage, MarketSettingsRow, MarketTick,
-    MarketTimeframe, MarketTradeContext, MarketWatchRow, PortfolioAlloc, PortfolioFill,
-    PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition, PortfolioRisk,
-    ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup, ResearchEvidenceDim,
-    ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv, ResearchKvGroup,
-    ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
+    LabDetailMetric, LabForensicCandle, LabForensicLevel, LabForensicMarker, LabForensicRayLevel,
+    LabForensicSeg, LabHeader, LabKpi, LabLibraryRow, LabMatrixRow, LabParam, LabPoint, LabPreset,
+    LabRankRow, LabTradeForensic, LabTradeMetric, LabTradeRow, LiveActiveStrategy, LiveBar,
+    LiveEligibility, LiveEligibilityRow, LiveEventRow, LiveFill, LiveFooter, LiveGate, LiveKv,
+    LiveMarket, LiveMarketData, LiveOrder, LivePipelineStep, LivePosition, LiveRemoteGateway,
+    LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow, LiveWatchlistRow, LiveWebSocket,
+    MarketAddStockRow, MarketCandle, MarketIndicator, MarketLiveLevel, MarketMarker, MarketPerfRow,
+    MarketPlotSeg, MarketPopupRow, MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage,
+    MarketSettingsRow, MarketTick, MarketTimeframe, MarketTradeContext, MarketWatchRow,
+    PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition,
+    PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup,
+    ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv,
+    ResearchKvGroup, ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow,
+    ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -3680,6 +3681,55 @@ fn to_slint_forensic(f: &vayren_domain::TradeForensicView) -> LabTradeForensic {
                 .collect::<Vec<_>>(),
         ))
         .into(),
+        plot_segments: Rc::new(slint::VecModel::from(
+            f.plot_segments
+                .iter()
+                .map(|s| LabForensicSeg {
+                    x1: s.x1,
+                    y1: s.y1,
+                    x2: s.x2,
+                    y2: s.y2,
+                    color: s.color,
+                    wide: s.wide,
+                    thin: s.thin,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        markers: Rc::new(slint::VecModel::from(
+            f.markers
+                .iter()
+                .map(|m| LabForensicMarker {
+                    x: m.x,
+                    y: m.y,
+                    kind: m.kind,
+                    color: m.color,
+                    label: m.label.clone().into(),
+                    pill: m.pill,
+                    pill_solid: m.pill_solid,
+                    tip: m.tip,
+                    pill_w: m.pill_w,
+                    trade_label: m.trade_label,
+                    label_verb: m.label_verb.clone().into(),
+                    label_price: m.label_price.clone().into(),
+                    label_pnl: m.label_pnl.clone().into(),
+                    pnl_tone: m.pnl_tone,
+                    label_off: m.label_off,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        ray_levels: Rc::new(slint::VecModel::from(
+            f.ray_levels
+                .iter()
+                .map(|r| LabForensicRayLevel {
+                    pos: r.pos,
+                    label: r.label.clone().into(),
+                    color: r.color,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
     }
 }
 
@@ -3713,6 +3763,7 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         summary_line: view.summary_line.into(),
         empty_reason: view.empty_reason.into(),
         equity_caption: view.equity_caption.into(),
+        equity_path: view.equity_path.into(),
         drawdown_caption: view.drawdown_caption.into(),
         ranking_count: view.ranking_count.into(),
         run_stop: view.run_stop,
@@ -3868,6 +3919,7 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         today_days: view.today_days,
         dates_start_days: view.dates_start_days,
         dates_end_days: view.dates_end_days,
+        date_bounds_hint: view.date_bounds_hint.into(),
         // §02 CONFIGURE — the three-row structured config card.
         tf_short_idx: view.tf_short_idx,
         range_preset_idx: view.range_preset_idx,

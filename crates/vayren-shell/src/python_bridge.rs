@@ -164,12 +164,19 @@ pub enum BackendCommand {
         limit: i64,
         generation: u64,
     },
-    /// Read-only sliced OHLCV window for Strategy Lab's docked Trade Forensic Chart.
+    /// Read-only sliced OHLCV window + exact MARKET indicator overlays for
+    /// Strategy Lab's docked Trade Forensic Chart.
     LoadTradeBars {
         symbol: String,
         timeframe: String,
         entry_ts: String,
         exit_ts: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strategy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parameters: Option<serde_json::Map<String, serde_json::Value>>,
         pre_bars: usize,
         post_bars: usize,
         request_id: u64,
@@ -401,8 +408,112 @@ fn extract_req_id(line: &str) -> Option<u64> {
 }
 
 /// Python backend process handle (thread-safe multiplexed stdin/stdout router).
+/// Owns a Windows Job Object configured with `KILL_ON_JOB_CLOSE` so closing
+/// or crashing the desktop shell tears down Python AND any spawned descendant
+/// processes with zero orphans left behind.
+#[cfg(target_os = "windows")]
+struct JobGuard(*mut std::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for JobGuard {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for JobGuard {}
+
+#[cfg(target_os = "windows")]
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                job_win32::CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod job_win32 {
+    use std::ffi::c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: i32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        pub fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub fn attach_kill_on_close(process_handle: *mut c_void) -> Option<super::JobGuard> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 || AssignProcessToJobObject(job, process_handle) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(super::JobGuard(job))
+        }
+    }
+}
+
 pub struct PythonBackend {
     process: Arc<Mutex<Child>>,
+    #[cfg(target_os = "windows")]
+    _job: Option<JobGuard>,
     stdin: Arc<Mutex<ChildStdin>>,
     next_req_id: AtomicU64,
     waiters: Arc<Mutex<HashMap<u64, PendingSink>>>,
@@ -523,18 +634,13 @@ impl PythonBackend {
 
     /// Spawn the headless Python backend with no console window ever.
     ///
-    /// The windowless interpreter (`pythonw`) is preferred; plain `python`
-    /// is the fallback with its console creation suppressed. Either way the
-    /// user never sees a terminal — the Slint window is the only surface.
-    /// Blocks until the "ready" message arrives or the spawn fails. Returns
-    /// the ready data on success.
+    /// Prefers `python` with `CREATE_NO_WINDOW` (fast startup and working
+    /// stderr pipe with zero console flash); falls back to `pythonw` if
+    /// `python` fails to spawn or complete the ready handshake.
     pub fn spawn(data_dir: &str, strategy_dir: &str) -> BridgeResult<(Self, ReadyData)> {
-        // Windowless interpreter first; plain interpreter (still console-
-        // suppressed) on ANY pythonw failure — a stub can spawn yet never
-        // speak the protocol, so the whole handshake decides, not the spawn.
-        match Self::spawn_ready("pythonw", data_dir, strategy_dir) {
+        match Self::spawn_ready("python", data_dir, strategy_dir) {
             Ok(ready) => Ok(ready),
-            Err(first) => match Self::spawn_ready("python", data_dir, strategy_dir) {
+            Err(first) => match Self::spawn_ready("pythonw", data_dir, strategy_dir) {
                 Ok(ready) => Ok(ready),
                 Err(_) => Err(first),
             },
@@ -548,6 +654,11 @@ impl PythonBackend {
         strategy_dir: &str,
     ) -> BridgeResult<(Self, ReadyData)> {
         let mut child = Self::spawn_child(program, data_dir, strategy_dir)?;
+        #[cfg(target_os = "windows")]
+        let job = {
+            use std::os::windows::io::AsRawHandle;
+            job_win32::attach_kill_on_close(child.as_raw_handle().cast())
+        };
 
         let stdin = child
             .stdin
@@ -675,6 +786,8 @@ impl PythonBackend {
                     });
                 let backend = Self {
                     process: Arc::new(Mutex::new(child)),
+                    #[cfg(target_os = "windows")]
+                    _job: job,
                     stdin: Arc::new(Mutex::new(stdin)),
                     next_req_id: AtomicU64::new(1),
                     waiters,

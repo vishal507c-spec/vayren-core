@@ -60,6 +60,7 @@ from broker.session_state import map_broker_status, next_action_for
 CALLBACK_PORT = 9474
 _LOGGER = logging.getLogger(__name__)
 _SESSION_JOB = "session-check"
+_SESSION_JOB_PASSIVE = "session-check-passive"
 _LOGIN_JOB = "interactive-login"
 _HEALTH_JOB = "health-check"
 _RECOVERY_JOB = "order-stream-recovery"
@@ -134,6 +135,12 @@ class BrokerManager:
     HEALTH_REFRESH_INTERVAL_S: float = 60.0
     #: Beyond this the verified snapshot is reported stale, never LIVE-ready.
     VERIFICATION_STALE_AFTER_S: float = 180.0
+    #: Persistent passive desktop-startup cooldown after HTTP 429 (honors larger Retry-After).
+    PASSIVE_RATE_LIMIT_COOLDOWN_S: float = 600.0
+    #: Cap for persisted passive rate-limit cooldown so a bad header never locks out forever.
+    PASSIVE_RATE_LIMIT_MAX_COOLDOWN_S: float = 3600.0
+    #: Persistent passive desktop-startup cooldown after non-429 auth failure.
+    PASSIVE_FAILURE_COOLDOWN_S: float = 180.0
 
     state_changed = Signal(str)  # broker_id
     message = Signal(str)  # user-safe log line (never secrets)
@@ -193,6 +200,10 @@ class BrokerManager:
         self._op_lock = threading.Lock()
         self._generations: dict[str, int] = dict.fromkeys(self._specs, 0)
         self._desired: dict[str, str] = dict.fromkeys(self._specs, "DISCONNECTED")
+        self._pending_checks: set[str] = set()
+        self._active_connect_pending: set[str] = set()
+        self._auto_auth_inflight: set[str] = set()
+        self._passive_cooldown: dict[str, dict[str, Any]] = {}
         self._unified: dict[str, dict[str, Any]] = {}
         for broker_id in self._specs:
             self._unified[broker_id] = {
@@ -226,6 +237,7 @@ class BrokerManager:
                 "token_reused": False,
             }
         self._load_intents()
+        self._load_passive_cooldowns()
         # Startup crash reset: reset any stale in-progress status from an interrupted process
         for state in self._states.values():
             if state.get("status") in (BrokerStatus.AUTHENTICATING, BrokerStatus.CONFIGURING):
@@ -473,10 +485,20 @@ class BrokerManager:
         self._worker.submit(_LOGIN_JOB, broker_id)
         return True, "browser opening — complete the login on the broker's site"
 
-    def submit_check(self, broker_id: str) -> None:
-        """Queue the read-only startup/session check (async)."""
-        if broker_id in self._specs:
-            self._worker.submit(_SESSION_JOB, broker_id)
+    def submit_check(self, broker_id: str, *, passive: bool = True) -> bool:
+        """Queue a single-flight read-only startup/session check (async).
+
+        Returns True when queued, False when unknown or already queued/in-flight.
+        """
+        if broker_id not in self._specs:
+            return False
+        with self._lock:
+            if broker_id in self._pending_checks or broker_id in self._auto_auth_inflight:
+                return False
+            self._pending_checks.add(broker_id)
+        job = _SESSION_JOB_PASSIVE if passive else _SESSION_JOB
+        self._worker.submit(job, broker_id)
+        return True
 
     def refresh_funds(self, broker_id: str) -> None:
         """Run or queue an immediate health & funds check for a broker."""
@@ -721,6 +743,10 @@ class BrokerManager:
             generation = int(self._generations[broker_id])
             self._desired[broker_id] = "CONNECTED"
             self._auth_started_at.pop(broker_id, None)
+            self._pending_checks.add(broker_id)
+            self._active_connect_pending.add(broker_id)
+        # Explicit user-initiated Connect bypasses passive desktop-startup cooldown.
+        self._clear_passive_cooldown(broker_id)
         self._save_intents()
         self._audit.record(
             request_id=request_id,
@@ -987,6 +1013,7 @@ class BrokerManager:
             retry_until = float(uni.get("retry_until", 0.0) or 0.0)
             token_reused = bool(uni.get("token_reused", False))
         retry_after_s = max(0.0, retry_until - time.monotonic()) if retry_until > 0.0 else 0.0
+        passive_rem, passive_kind = self._passive_cooldown_state(broker_id)
         runtime = self._runtime_state()
         raw_details = state.get("details")
         details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
@@ -1012,6 +1039,9 @@ class BrokerManager:
             unified_state = "DEGRADED"
         if self._retry_armed(broker_id):
             unified_state = "RATE_LIMITED"
+        elif passive_rem > 0.0 and passive_kind == "RATE_LIMITED" and unified_state != "CONNECTED":
+            unified_state = "RATE_LIMITED"
+            retry_after_s = passive_rem
         if unified_state == "CONNECTED" and not self._adapter_verified(broker_id):
             if not self._retry_armed(broker_id):
                 self.submit_check(broker_id)
@@ -1340,12 +1370,23 @@ class BrokerManager:
         spec = self._specs.get(broker_id)
         if spec is None:
             return
-        if kind in (_SESSION_JOB, _LOGIN_JOB, _HEALTH_JOB, _RECOVERY_JOB):
+        if kind in (_SESSION_JOB, _SESSION_JOB_PASSIVE, _LOGIN_JOB, _HEALTH_JOB, _RECOVERY_JOB):
             # Serialize with a START-time verification on the calling thread:
             # both mutate/read the same adapter and must never overlap.
             with self._io_lock(broker_id):
-                if kind == _SESSION_JOB:
-                    self._job_session_check(spec)
+                if kind in (_SESSION_JOB, _SESSION_JOB_PASSIVE):
+                    passive = kind == _SESSION_JOB_PASSIVE
+                    try:
+                        if passive:
+                            with self._lock:
+                                if broker_id in self._active_connect_pending:
+                                    return
+                        self._job_session_check(spec, passive=passive)
+                    finally:
+                        with self._lock:
+                            self._pending_checks.discard(broker_id)
+                            if not passive:
+                                self._active_connect_pending.discard(broker_id)
                 elif kind == _LOGIN_JOB:
                     self._job_login(spec)
                 elif kind == _RECOVERY_JOB:
@@ -1367,7 +1408,7 @@ class BrokerManager:
                 return
             self._set_status(broker_id, BrokerStatus.ERROR, "background operation failed")
 
-    def _job_session_check(self, spec: BrokerSpec) -> None:
+    def _job_session_check(self, spec: BrokerSpec, *, passive: bool = False) -> None:
         generation = self._generation(spec.broker_id)
         if self._desired_state(spec.broker_id) != "CONNECTED":
             return
@@ -1380,7 +1421,9 @@ class BrokerManager:
             return
         stored = self._session_store(spec).load_token()
         if stored is None:
-            if self._try_auto_auth(spec, config, generation=generation):
+            if self._try_auto_auth(
+                spec, config, generation=generation, passive=passive, skip_validate=True
+            ):
                 return
             self._set_status(spec.broker_id, BrokerStatus.LOGIN_REQUIRED, "no active session")
             self._touch_error(spec.broker_id, "AUTH", "no active session")
@@ -1420,11 +1463,19 @@ class BrokerManager:
             elif kind == "RATE_LIMITED":
                 delay = backoff_with_jitter(1, base_s=5.0)
                 self._arm_retry(spec.broker_id, delay)
+                self._arm_passive_cooldown(
+                    spec.broker_id,
+                    "RATE_LIMITED",
+                    safe,
+                    max(self.PASSIVE_RATE_LIMIT_COOLDOWN_S, self._retry_hint_seconds(safe)),
+                )
                 self._set_status(
                     spec.broker_id, BrokerStatus.ERROR, f"rate limited — retry in {delay:.0f}s"
                 )
                 self._touch_error(spec.broker_id, kind, safe)
-            elif self._try_auto_auth(spec, config, generation=generation):
+            elif self._try_auto_auth(
+                spec, config, generation=generation, passive=passive, skip_validate=True
+            ):
                 return
             else:
                 self._set_status(
@@ -1439,7 +1490,8 @@ class BrokerManager:
                 )
             self._bump_version(spec.broker_id)
             return
-        # Valid saved token: reuse, no new login, verify expected account.
+        # Valid saved token: reuse, no new login, clear passive cooldown, verify expected account.
+        self._clear_passive_cooldown(spec.broker_id)
         self._activate(spec, config, token, reason, generation=generation, token_reused=True)
 
     @staticmethod
@@ -1480,7 +1532,13 @@ class BrokerManager:
         return "UNKNOWN", text
 
     def _try_auto_auth(
-        self, spec: BrokerSpec, config: dict[str, str], generation: int | None = None
+        self,
+        spec: BrokerSpec,
+        config: dict[str, str],
+        generation: int | None = None,
+        *,
+        passive: bool = False,
+        skip_validate: bool = False,
     ) -> bool:
         """Run the venue's automatic authentication when wired.
 
@@ -1489,18 +1547,72 @@ class BrokerManager:
         the exact reason). ``None`` hook (Zerodha default) returns False
         so the caller keeps the legacy LOGIN_REQUIRED path — Zerodha
         behavior is unchanged.
+
+        When ``passive=True`` (desktop startup / background check), honors
+        persistent cooldowns, enforces single-flight dedupe, disables silent
+        Selenium/chromedriver fallback, and persists cooldowns on failure so
+        repeated restarts never hammer the venue.
         """
         auto_auth = getattr(spec, "auto_authenticate", None)
         if auto_auth is None:
             return False
         if generation is None:
             generation = self._generation(spec.broker_id)
+        if passive:
+            rem, cd_kind = self._passive_cooldown_state(spec.broker_id)
+            if rem > 0.0:
+                cd_reason = str(
+                    self._passive_cooldown.get(spec.broker_id, {}).get("reason") or ""
+                ).strip()
+                if cd_kind == "RATE_LIMITED":
+                    msg = (
+                        f"auto-login paused after HTTP 429 — retry in {rem:.0f}s (or click Connect)"
+                    )
+                    _LOGGER.warning(
+                        "[Auth] %s passive auto-auth skipped (429 cooldown %.0fs left)",
+                        spec.broker_id,
+                        rem,
+                    )
+                    self._set_status(spec.broker_id, BrokerStatus.ERROR, msg)
+                    self._touch_error(spec.broker_id, "RATE_LIMITED", cd_reason or msg)
+                else:
+                    msg = (
+                        f"auto-login paused after recent failure — retry in {rem:.0f}s "
+                        "(or click Connect)"
+                    )
+                    _LOGGER.info(
+                        "[Auth] %s passive startup auto-auth skipped (cooldown %.0fs remaining)",
+                        spec.broker_id,
+                        rem,
+                    )
+                    self._set_status(spec.broker_id, BrokerStatus.LOGIN_REQUIRED, msg)
+                    self._touch_error(spec.broker_id, cd_kind or "AUTH", cd_reason or msg)
+                self._audit.record(
+                    broker_id=spec.broker_id,
+                    action="AUTO_AUTH skipped",
+                    result=cd_kind or "COOLDOWN",
+                    reason=f"passive cooldown {rem:.0f}s remaining",
+                )
+                self._bump_version(spec.broker_id)
+                return True
+        with self._lock:
+            if spec.broker_id in self._auto_auth_inflight:
+                _LOGGER.info(
+                    "[Auth] %s auto-auth already in flight — skipping duplicate", spec.broker_id
+                )
+                return True
+            self._auto_auth_inflight.add(spec.broker_id)
         self._set_status(
             spec.broker_id, BrokerStatus.AUTHENTICATING, "authenticating automatically…"
         )
         self._bump_version(spec.broker_id)
+        auth_kwargs: dict[str, Any] = {}
+        if passive and _accepts_keyword(auto_auth, "allow_selenium_fallback"):
+            auth_kwargs["allow_selenium_fallback"] = False
+        if skip_validate and _accepts_keyword(auto_auth, "skip_validate"):
+            auth_kwargs["skip_validate"] = True
         try:
-            ok, message = auto_auth(config, self._session_store(spec))
+            ok, message = auto_auth(config, self._session_store(spec), **auth_kwargs)
         except Exception as exc:
             if (
                 generation != self._generation(spec.broker_id)
@@ -1515,15 +1627,41 @@ class BrokerManager:
                 return True
             kind, safe = classify_exception(exc)
             if kind == "RATE_LIMITED":
-                delay = self._arm_rate_limit(spec.broker_id, safe)
-                self._set_status(
+                passive_delay = self._arm_passive_cooldown(
                     spec.broker_id,
-                    BrokerStatus.ERROR,
-                    f"rate limited by venue — retry in {delay:.0f}s: {redact(safe)}",
+                    "RATE_LIMITED",
+                    safe,
+                    max(self.PASSIVE_RATE_LIMIT_COOLDOWN_S, self._retry_hint_seconds(safe)),
                 )
+                if passive:
+                    _LOGGER.warning(
+                        "[Auth] %s passive auto-auth hit HTTP 429 — paused %.0fs (no Selenium)",
+                        spec.broker_id,
+                        passive_delay,
+                    )
+                    self._set_status(
+                        spec.broker_id,
+                        BrokerStatus.ERROR,
+                        f"rate limited — auto-login paused {passive_delay:.0f}s (or click Connect)",
+                    )
+                else:
+                    delay = self._arm_rate_limit(spec.broker_id, safe)
+                    self._set_status(
+                        spec.broker_id,
+                        BrokerStatus.ERROR,
+                        f"rate limited by venue — retry in {delay:.0f}s: {redact(safe)}",
+                    )
             elif kind in ("NETWORK", "TIMEOUT"):
+                if passive:
+                    self._arm_passive_cooldown(
+                        spec.broker_id, kind, safe, self.PASSIVE_FAILURE_COOLDOWN_S
+                    )
                 self._set_status(spec.broker_id, BrokerStatus.DISCONNECTED, redact(safe))
             else:
+                if passive:
+                    self._arm_passive_cooldown(
+                        spec.broker_id, kind, safe, self.PASSIVE_FAILURE_COOLDOWN_S
+                    )
                 self._set_status(
                     spec.broker_id,
                     BrokerStatus.LOGIN_REQUIRED,
@@ -1532,6 +1670,9 @@ class BrokerManager:
             self._touch_error(spec.broker_id, kind, safe)
             self._bump_version(spec.broker_id)
             return True
+        finally:
+            with self._lock:
+                self._auto_auth_inflight.discard(spec.broker_id)
         if (
             generation != self._generation(spec.broker_id)
             or self._desired_state(spec.broker_id) != "CONNECTED"
@@ -1549,14 +1690,32 @@ class BrokerManager:
             safe_text = redact(safe)
             if kind == "RATE_LIMITED":
                 # The venue answered HTTP 429. Auto-auth already stopped its
-                # own retries; arm the manager's cooldown so repeated CONNECT
-                # clicks cannot hammer the same quota again.
-                delay = self._arm_rate_limit(spec.broker_id, safe_text)
-                self._set_status(
+                # own retries and skipped Selenium. Persist passive cooldown so
+                # reopening the app cannot hammer the same quota again.
+                passive_delay = self._arm_passive_cooldown(
                     spec.broker_id,
-                    BrokerStatus.ERROR,
-                    f"rate limited by venue — retry in {delay:.0f}s: {safe_text}",
+                    "RATE_LIMITED",
+                    safe_text,
+                    max(self.PASSIVE_RATE_LIMIT_COOLDOWN_S, self._retry_hint_seconds(safe_text)),
                 )
+                if passive:
+                    _LOGGER.warning(
+                        "[Auth] %s passive auto-auth hit HTTP 429 — paused %.0fs (no Selenium)",
+                        spec.broker_id,
+                        passive_delay,
+                    )
+                    self._set_status(
+                        spec.broker_id,
+                        BrokerStatus.ERROR,
+                        f"rate limited — auto-login paused {passive_delay:.0f}s (or click Connect)",
+                    )
+                else:
+                    delay = self._arm_rate_limit(spec.broker_id, safe_text)
+                    self._set_status(
+                        spec.broker_id,
+                        BrokerStatus.ERROR,
+                        f"rate limited by venue — retry in {delay:.0f}s: {safe_text}",
+                    )
                 self._touch_error(spec.broker_id, kind, safe_text)
                 self._audit.record(
                     broker_id=spec.broker_id,
@@ -1566,6 +1725,10 @@ class BrokerManager:
                 )
                 self._bump_version(spec.broker_id)
                 return True
+            if passive:
+                self._arm_passive_cooldown(
+                    spec.broker_id, kind, safe_text, self.PASSIVE_FAILURE_COOLDOWN_S
+                )
             if "mismatch" in safe_text.lower() and "redirect" in safe_text.lower():
                 safe_text = (
                     "Redirect URI mismatch: Ensure the Redirect URI in VAYREN matches "
@@ -1592,6 +1755,7 @@ class BrokerManager:
             )
             self._bump_version(spec.broker_id)
             return True
+        self._clear_passive_cooldown(spec.broker_id)
         self._activate(spec, config, token, message, generation=generation)
         return True
 
@@ -1969,6 +2133,120 @@ class BrokerManager:
         except Exception:
             pass
 
+    def _passive_cooldown_path(self) -> Path:
+        return Path(self._data_dir) / "broker" / "auto_auth_cooldown.json"
+
+    def _load_passive_cooldowns(self) -> None:
+        try:
+            import json
+
+            path = self._passive_cooldown_path()
+            if not path.is_file():
+                return
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            now = time.time()
+            with self._lock:
+                for broker_id, row in data.items():
+                    if broker_id not in self._specs or not isinstance(row, dict):
+                        continue
+                    try:
+                        until = float(row.get("until", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        until = 0.0
+                    if until > now:
+                        self._passive_cooldown[broker_id] = {
+                            "until": until,
+                            "kind": str(row.get("kind", "AUTH") or "AUTH"),
+                            "reason": redact(str(row.get("reason", "") or ""))[:500],
+                        }
+        except Exception:
+            pass
+
+    def _save_passive_cooldowns(self, payload: dict[str, dict[str, Any]] | None = None) -> None:
+        try:
+            import json
+            import os
+            import tempfile
+
+            path = self._passive_cooldown_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            if payload is None:
+                with self._lock:
+                    data = {
+                        bid: {
+                            "until": float(row.get("until", 0.0) or 0.0),
+                            "kind": str(row.get("kind", "AUTH") or "AUTH"),
+                            "reason": redact(str(row.get("reason", "") or ""))[:500],
+                        }
+                        for bid, row in self._passive_cooldown.items()
+                        if float(row.get("until", 0.0) or 0.0) > now
+                    }
+            else:
+                data = {
+                    bid: row
+                    for bid, row in payload.items()
+                    if float(row.get("until", 0.0) or 0.0) > now
+                }
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(data, indent=2))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, path)
+            finally:
+                if tmp_path.exists():
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink()
+        except Exception:
+            pass
+
+    def _passive_cooldown_state(self, broker_id: str) -> tuple[float, str]:
+        now = time.time()
+        with self._lock:
+            row = self._passive_cooldown.get(broker_id)
+            if not isinstance(row, dict):
+                return 0.0, ""
+            until = float(row.get("until", 0.0) or 0.0)
+            if until <= now:
+                self._passive_cooldown.pop(broker_id, None)
+                return 0.0, ""
+            return until - now, str(row.get("kind", "") or "")
+
+    def _arm_passive_cooldown(
+        self, broker_id: str, kind: str, reason: str, delay_s: float
+    ) -> float:
+        bounded = max(5.0, min(float(delay_s), self.PASSIVE_RATE_LIMIT_MAX_COOLDOWN_S))
+        entry = {
+            "until": time.time() + bounded,
+            "kind": str(kind or "AUTH"),
+            "reason": redact(str(reason or ""))[:500],
+        }
+        with self._lock:
+            snapshot = {bid: dict(row) for bid, row in self._passive_cooldown.items()}
+            snapshot[broker_id] = entry
+        # Commit atomically to disk BEFORE publishing in-memory state so any
+        # caller observing RATE_LIMITED sees the persisted cooldown file.
+        self._save_passive_cooldowns(snapshot)
+        with self._lock:
+            self._passive_cooldown[broker_id] = entry
+        return bounded
+
+    def _clear_passive_cooldown(self, broker_id: str) -> None:
+        changed = False
+        with self._lock:
+            if broker_id in self._passive_cooldown:
+                self._passive_cooldown.pop(broker_id, None)
+                changed = True
+        if changed:
+            self._save_passive_cooldowns()
+
     def _save_intents(self) -> None:
         try:
             import json
@@ -2074,11 +2352,16 @@ class BrokerManager:
 
     @staticmethod
     def _retry_hint_seconds(message: str) -> float:
-        """Honour the venue's own ``retry in Ns`` hint; floor at 5s."""
-        match = re.search(r"retry in\s*(\d+(?:\.\d+)?)\s*s", str(message or ""), re.I)
-        if match:
-            with contextlib.suppress(ValueError):
-                return max(5.0, float(match.group(1)))
+        """Honour the venue's own ``retry in Ns`` or ``Retry-After=Ns`` hint; floor at 5s."""
+        text = str(message or "")
+        for pat in (
+            r"retry in\s*(\d+(?:\.\d+)?)\s*s",
+            r"retry-after\s*[:=]\s*(\d+(?:\.\d+)?)\s*s",
+        ):
+            match = re.search(pat, text, re.I)
+            if match:
+                with contextlib.suppress(ValueError):
+                    return max(5.0, float(match.group(1)))
         return 5.0
 
     def _arm_rate_limit(self, broker_id: str, message: str) -> float:

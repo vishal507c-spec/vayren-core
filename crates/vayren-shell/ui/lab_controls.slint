@@ -454,12 +454,13 @@ export component LabDateRangePicker inherits Rectangle {
     in property <int> end-days;
     in property <int> today-days;
     in property <[LabPreset]> presets;
+    in property <string> bounds-hint;
     callback committed(string, string);
     callback manual-committed(string, string);
     callback cancelled();
 
-    width: 296px;
-    height: 392px;
+    width: 380px;
+    height: 414px;
     border-radius: 12px;
     background: LabPalette.dialog-bg;
     border-width: 1px;
@@ -516,12 +517,20 @@ export component LabDateRangePicker inherits Rectangle {
     property <int> a-start: root.st-start == -2 ? root.start-days : root.st-start;
     property <int> a-end: root.st-end == -2 ? root.end-days : root.st-end;
     property <int> hover-days: -1;
-    // Manual DD/MM/YYYY entry mirrors (synced from calendar picks).
+    // Manual DD/MM/YYYY entry mirrors (initialized on open and synced from
+    // every calendar pick or preset click — never blank when valid).
     property <string> from-text: "";
     property <string> to-text: "";
     property <string> manual-error: "";
-    changed a-start => { if (root.a-start >= 0) { root.from-text = root.dmy(root.a-start); } }
-    changed a-end => { if (root.a-end >= 0) { root.to-text = root.dmy(root.a-end); } }
+    function sync-texts() {
+        root.from-text = root.a-start >= 0 ? root.dmy(root.a-start) : "";
+        root.to-text = root.a-end >= 0 ? root.dmy(root.a-end) : "";
+    }
+    init => { root.sync-texts(); }
+    changed start-days => { if (root.st-start == -2) { root.sync-texts(); } }
+    changed end-days => { if (root.st-end == -2) { root.sync-texts(); } }
+    changed a-start => { root.from-text = root.a-start >= 0 ? root.dmy(root.a-start) : ""; }
+    changed a-end => { root.to-text = root.a-end >= 0 ? root.dmy(root.a-end) : ""; }
     // live preview end: committed/hovered while the START is already set
     property <int> eff-end: root.a-end >= 0 ? root.a-end
         : root.a-start >= 0 && root.hover-days >= root.a-start ? root.hover-days : -1;
@@ -539,12 +548,14 @@ export component LabDateRangePicker inherits Rectangle {
         } else {
             root.st-end = z;
         }
+        root.sync-texts();
         root.vshift = 0;
     }
     function apply-preset(p: LabPreset) {
         if (p.enabled) {
             root.st-start = p.start-days;
             root.st-end = p.end-days;
+            root.sync-texts();
             root.vshift = 0;
         }
     }
@@ -679,18 +690,21 @@ export component LabDateRangePicker inherits Rectangle {
                 }
             }
         }
-        // presets — one-click research periods
+        // presets — one-click research periods (1M..10Y, MAX, Common)
         HorizontalLayout {
-            spacing: 5px;
+            spacing: 4px;
             height: 22px;
             for p in root.presets: Rectangle {
+                property <bool> is-active: p.enabled && p.start-days == root.a-start && p.end-days == root.a-end;
                 height: 22px;
-                width: pptx.width + 12px;
+                width: pptx.preferred-width + 10px;
                 border-radius: 99px;
-                background: p.start-days == root.a-start && p.end-days == root.a-end ? LabPalette.teal-06 : transparent;
+                background: self.is-active ? LabPalette.lab-active-tint : transparent;
                 border-width: 1px;
-                border-color: !p.enabled ? LabPalette.line2 : prta.has-hover ? LabPalette.teal-40 : LabPalette.line2;
-                opacity: p.enabled ? 1 : 0.45;
+                border-color: !p.enabled ? LabPalette.line2
+                    : self.is-active ? LabPalette.lab-active-tab
+                    : prta.has-hover ? LabPalette.teal-40 : LabPalette.line2;
+                opacity: p.enabled ? 1 : 0.42;
                 prta := TouchArea {
                     enabled: p.enabled;
                     mouse-cursor: p.enabled ? pointer : default;
@@ -700,7 +714,9 @@ export component LabDateRangePicker inherits Rectangle {
                     text: p.label;
                     accessible-label: p.label;
                     accessible-role: text;
-                    font-size: 10px; color: LabPalette.lab-muted;
+                    font-size: 9.5px;
+                    font-weight: parent.is-active ? 700 : 500;
+                    color: parent.is-active ? LabPalette.lab-active-tab : LabPalette.lab-muted;
                     horizontal-alignment: center; vertical-alignment: center;
                 }
             }
@@ -765,6 +781,15 @@ export component LabDateRangePicker inherits Rectangle {
                 font-size: 10px;
                 color: LabPalette.lab-loss;
             }
+        }
+        // transparency context — union vs common overlap limiting symbol
+        if root.bounds-hint != "": Text {
+            text: root.bounds-hint;
+            accessible-label: root.bounds-hint;
+            accessible-role: text;
+            font-size: 9.5px;
+            color: LabPalette.dim;
+            overflow: elide;
         }
         // footer — what will be tested + actions
         Rectangle {

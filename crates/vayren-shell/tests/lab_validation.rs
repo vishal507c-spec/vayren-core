@@ -198,6 +198,19 @@ pub fn lab_editor_presenter_and_empty_universe_are_exclusive() {
         "misleading live block removed from editor"
     );
 
+    // Split Code pane is strictly hidden by default on entry.
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        0,
+        "split pane hidden by default"
+    );
+    click(&ui, "Split code");
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        1,
+        "Split code button opens pane"
+    );
+
     // Clean presenter: single "Saved" label from the pane (status bar
     // shows nothing extra when clean).
     assert!(!by_label(&ui, "Saved").is_empty(), "clean presenter label");
@@ -382,6 +395,43 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
     shell::apply_lab(&ui, &shared.borrow());
     click(&ui, "Overview");
 
+    // Split Code pane starts hidden and stays hidden across tab switches,
+    // strategy selection, and backtest results until explicitly toggled.
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        0,
+        "split pane hidden by default after tabs and results"
+    );
+    if !shared.borrow().strategies.is_empty() {
+        shared.borrow_mut().interaction_select(0);
+        shell::apply_lab(&ui, &shared.borrow());
+        assert_eq!(
+            by_label(&ui, "lab-split-pane").len(),
+            0,
+            "split pane stays hidden after strategy selection"
+        );
+    }
+
+    // Ctrl+\ opens Split Code, × closes it, and Ctrl+\ opens it again.
+    press_ctrl(&ui, "\\".into());
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        1,
+        "Ctrl+\\ opens split pane"
+    );
+    click(&ui, "Close strategy code");
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        0,
+        "close button hides split pane"
+    );
+    press_ctrl(&ui, "\\".into());
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        1,
+        "Ctrl+\\ re-opens split pane"
+    );
+
     // Focus the code editor (real pointer path), then drive shortcuts.
     let editors = ElementHandle::find_by_element_type_name(&ui, "TextEdit").collect::<Vec<_>>();
     assert!(!editors.is_empty(), "code editor TextEdit not found");
@@ -406,7 +456,7 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
         "Ctrl+B restores sidebar"
     );
 
-    // Ctrl+\ toggles Split Code.
+    // Ctrl+\ toggles Split Code (close -> reopen).
     assert_eq!(by_label(&ui, "lab-split-pane").len(), 1, "split pane shown");
     press_ctrl(&ui, "\\".into());
     assert_eq!(
@@ -504,6 +554,19 @@ pub fn lab_control_click_paths() {
     }
     click(&ui, "All");
 
+    // Split Code pane starts hidden; open it explicitly before testing editor buttons.
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        0,
+        "split pane hidden by default"
+    );
+    click(&ui, "Split code");
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        1,
+        "Split code button opens pane"
+    );
+
     // Compile button: pending compile presenter + queued action.
     click(&ui, "Compile");
     assert!(
@@ -578,8 +641,12 @@ pub fn lab_control_click_paths() {
     }
     shell::apply_lab(&ui, &shared.borrow());
 
-    // Split Code button toggles the pane (mouse path, distinct from Ctrl+\).
-    assert_eq!(by_label(&ui, "lab-split-pane").len(), 1, "split pane shown");
+    // Split Code button closes and re-opens the pane (mouse path, distinct from Ctrl+\).
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        1,
+        "split pane open after earlier click"
+    );
     click(&ui, "Split code");
     assert_eq!(
         by_label(&ui, "lab-split-pane").len(),
@@ -591,6 +658,12 @@ pub fn lab_control_click_paths() {
         by_label(&ui, "lab-split-pane").len(),
         1,
         "Split code button restores pane"
+    );
+    click(&ui, "Split code");
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        0,
+        "Split code button closes pane again"
     );
 
     // RUN BACKTEST button: start_run slot + queued run action.

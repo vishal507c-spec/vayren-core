@@ -65,8 +65,14 @@ def _schema_rows(fields: Iterable[Any] | None) -> tuple[dict[str, object], ...]:
 def fyers_management_spec() -> BrokerSpec:
     """The FYERS venue's SYSTEM → BROKERS management wiring."""
 
-    def _auto_authenticate(config: dict[str, str], session_store: object) -> tuple[bool, str]:
-        """Startup/check-time automatic login (API-first, Selenium fallback)."""
+    def _auto_authenticate(
+        config: dict[str, str],
+        session_store: object,
+        *,
+        allow_selenium_fallback: bool = True,
+        skip_validate: bool = False,
+    ) -> tuple[bool, str]:
+        """Startup/check-time automatic login (API-first; never Selenium on 429)."""
         credentials = FyersCredentials(
             app_id=config.get("app_id", ""),
             secret=config.get("secret", ""),
@@ -79,26 +85,46 @@ def fyers_management_spec() -> BrokerSpec:
         api_possible, api_why = api_engine.auto_login_possible()
         message = ""
         if api_possible:
-            ok, message = api_engine.ensure_session(session_store)
+            if skip_validate:
+                ok, message = api_engine.ensure_session(session_store, skip_validate=True)
+            else:
+                ok, message = api_engine.ensure_session(session_store)
             if ok:
                 return ok, message
+            low_msg = message.lower()
+            if any(
+                k in low_msg for k in ("429", "rate limit", "rate limited", "too many requests")
+            ):
+                logging.getLogger(__name__).warning(
+                    "FYERS API auto-auth rate limited (%s) — skipping Selenium fallback",
+                    message,
+                )
+                return False, message
             fatal_keywords = (
                 "mismatch",
                 "unauthorized",
                 "invalid",
                 "rejected",
-                "HTTP 400",
-                "HTTP 401",
-                "HTTP 403",
+                "http 400",
+                "http 401",
+                "http 403",
                 "pin",
                 "totp",
                 "otp",
             )
-            if any(k in message.lower() for k in fatal_keywords):
+            if any(k in low_msg for k in fatal_keywords):
+                return False, message
+            if not allow_selenium_fallback:
+                logging.getLogger(__name__).info(
+                    "FYERS API auto-auth failed (%s) — Selenium fallback disabled for startup",
+                    message,
+                )
                 return False, message
             logging.getLogger(__name__).info(
                 "FYERS API auto-auth failed (%s) — trying Selenium fallback", message
             )
+        if not allow_selenium_fallback:
+            return False, (message or api_why)
         try:
             return FyersSeleniumAuthEngine(credentials).ensure_session(session_store)
         except BrowserUnavailableError as exc:

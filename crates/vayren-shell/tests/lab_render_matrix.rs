@@ -228,11 +228,11 @@ fn lab_render_matrix_16_cases() {
             save_png(&dir, &name, &frame);
 
             let colors = distinct_colors(&frame);
-            // Split Code is open by default: the compact tier (<1220) and the
-            // split<=1280 rule both hide the sidebar. Detect it from the
-            // deterministic left-edge surface (sidebar panel #0f151d when
-            // shown, workspace base #090d12 when hidden).
-            let sidebar_expected = w >= 1220 && w > 1280;
+            // Split Code is hidden by default: only the compact tier (<1220)
+            // hides the sidebar. Detect it from the deterministic left-edge
+            // surface (sidebar panel #0f151d when shown, workspace base #090d12
+            // when hidden).
+            let sidebar_expected = w >= 1220;
             let edge = px(&frame, 6, 320);
             let sidebar_found =
                 edge[0].abs_diff(15) <= 4 && edge[1].abs_diff(21) <= 4 && edge[2].abs_diff(29) <= 4;
@@ -313,6 +313,58 @@ fn lab_selector_and_calendar_visuals() {
     let frame = render(&ui, &win, 1536, 864);
     save_png(&dir, "selector_strategy_1536x864", &frame);
     eprintln!("SELECTOR strategy shot saved");
+
+    // Date-range picker with staggered union (2016–2026) vs common (2022–2026)
+    // bounds: open once at 1280x720, assert it actually appeared, and capture
+    // across all three DPI widths.
+    state.sym_open = false;
+    state.cfg_dates_start = "2016-06-10".into();
+    state.cfg_dates_end = "2026-12-24".into();
+    vayren_shell::lab::apply_date_bounds(
+        &mut state,
+        &serde_json::json!({
+            "union_start_date": "2016-06-10",
+            "union_end_date": "2026-12-24",
+            "common_start_date": "2022-11-22",
+            "common_end_date": "2026-12-24",
+            "limiting_start_symbol": "KAYNES",
+            "has_common_overlap": true,
+            "has_staggered_starts": true,
+        }),
+    );
+    shell::apply_lab(&ui, &state);
+    let _ = render(&ui, &win, 1280, 720);
+    let base = render(&ui, &win, 1280, 720);
+    let date_btn = slint::LogicalPosition::new(760.0, 72.0);
+    let _ = win.dispatch_event(slint::platform::WindowEvent::PointerMoved { position: date_btn });
+    let _ = win.dispatch_event(slint::platform::WindowEvent::PointerPressed {
+        position: date_btn,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    let _ = win.dispatch_event(slint::platform::WindowEvent::PointerReleased {
+        position: date_btn,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    for (w, h) in [(1280u32, 720u32), (1536u32, 864u32), (1920u32, 1080u32)] {
+        let _ = render(&ui, &win, w, h);
+        let dp = render(&ui, &win, w, h);
+        if w == 1280 {
+            let diff = base
+                .as_slice()
+                .iter()
+                .zip(dp.as_slice())
+                .filter(|(a, b)| {
+                    a.r.abs_diff(b.r) > 2 || a.g.abs_diff(b.g) > 2 || a.b.abs_diff(b.b) > 2
+                })
+                .count();
+            assert!(
+                diff > 10_000,
+                "date picker popup did not open (diff={diff})"
+            );
+        }
+        save_png(&dir, &format!("datepicker_{w}x{h}"), &dp);
+        eprintln!("DATEPICKER {w}x{h} saved");
+    }
 }
 
 #[test]
@@ -328,7 +380,7 @@ fn lab_responsive_breakpoints_both_directions() {
     ui.set_lab_ws_tab(0);
 
     let widths = [1219u32, 1220, 1279, 1280, 1281, 1600, 1601];
-    let expected = [false, false, false, false, true, true, true];
+    let expected = [false, true, true, true, true, true, true];
     for pass in 0..2 {
         let iter: Vec<(u32, bool)> = if pass == 0 {
             widths
@@ -497,9 +549,88 @@ fn lab_forensic_3dpi_matrix() {
         max_drawdown_pct: Some(63.14),
         ..LabResults::default()
     });
-    // Pre-populate LRU cache & select AEGISLOG #4016.
-    let key = ForensicSliceKey::new("AEGISLOG", "30m", &entry_ts, &exit_ts);
-    state.forensic_cache.insert(key.clone(), bars);
+    // Pre-populate LRU cache with bars + exact MARKET-schema indicator overlays.
+    let strat_name = state
+        .selected
+        .and_then(|i| state.strategies.get(i))
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    let mut param_pairs: Vec<(String, f64)> = state
+        .params
+        .iter()
+        .filter_map(|p| {
+            let k = p.key.trim();
+            let v = p.value.trim().parse::<f64>().ok()?;
+            (!k.is_empty() && v.is_finite()).then_some((k.to_string(), v))
+        })
+        .collect();
+    param_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let params_sig = param_pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("|");
+    let key = ForensicSliceKey::new_with_strategy(
+        "AEGISLOG",
+        "30m",
+        &entry_ts,
+        &exit_ts,
+        &strat_name,
+        &params_sig,
+    );
+    let overlays = vayren_domain::trade_forensic::ForensicOverlayPayload {
+        strategy_rays: vec![
+            vayren_domain::market::StrategyRay {
+                start: 38,
+                price: bars[38].high + 0.85,
+                cap: 12,
+                layer: 30,
+                order: 0,
+                semantic: "reference_high".into(),
+            },
+            vayren_domain::market::StrategyRay {
+                start: 38,
+                price: bars[38].low - 0.15,
+                cap: 12,
+                layer: 30,
+                order: 1,
+                semantic: "reference_low".into(),
+            },
+        ],
+        strategy_markers: vec![
+            vayren_domain::market::StrategyMarker {
+                bar: 40,
+                price: bars[40].high,
+                kind: "DOWN_ARROW".into(),
+                text: "SELL 127.02".into(),
+                layer: 60,
+                order: 1,
+                semantic: "entry_sell".into(),
+            },
+            vayren_domain::market::StrategyMarker {
+                bar: 47,
+                price: bars[47].high,
+                kind: "CIRCLE_X".into(),
+                text: String::new(),
+                layer: 60,
+                order: 6,
+                semantic: "exit_sl".into(),
+            },
+            vayren_domain::market::StrategyMarker {
+                bar: 58,
+                price: bars[58].low,
+                kind: "TRIANGLE_BLUE".into(),
+                text: "EOD 126.40".into(),
+                layer: 60,
+                order: 3,
+                semantic: "exit_eod".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    state
+        .forensic_cache
+        .insert_with_overlays(key.clone(), bars, overlays);
     let t0 = std::time::Instant::now();
     state.interaction_trade_pick(1);
     let pick_us = t0.elapsed().as_micros();

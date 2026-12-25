@@ -14,7 +14,7 @@ import { LabCtlButton, LabCtlInput, LabSegmented } from "lab_controls.slint";
 
 export component CommandBar inherits Rectangle {
     in property <LabHeader> lab;
-    in property <bool> split-open: true;
+    in property <bool> split-open: false;
     in property <bool> sidebar-open: true;
     // 0 compact (<1220), 1 standard (1220..1600), 2 wide (>1600).
     in property <int> tier: 1;
@@ -52,9 +52,13 @@ export component CommandBar inherits Rectangle {
         Rectangle {
             height: 44px;
             HorizontalLayout {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
                 padding-left: 8px;
                 padding-right: 8px;
-                spacing: 8px;
+                spacing: 6px;
                 alignment: center;
 
                 Rectangle {
