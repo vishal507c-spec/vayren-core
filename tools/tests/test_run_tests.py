@@ -367,3 +367,56 @@ def test_remote_latency_runs_isolated_after_wave2_parallel_steps(
     assert len(order) == 3
     assert "test_snapshot_wedge_repro.py" in " ".join(order[-1])
     assert "-n" not in order[-1]
+
+
+def test_rustc_version_env_override_matches_and_invalidates(
+    _fake_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VAYREN_RUSTC_VERSION", "rustc 1.98.1 (test-hash)")
+    _make_tree(_fake_root, fresh=True)
+    assert run_tests.native_fresh() is True
+    # Changing the override string must fail-closed immediately.
+    monkeypatch.setenv("VAYREN_RUSTC_VERSION", "rustc 1.99.0 (other-hash)")
+    assert run_tests.native_fresh() is False
+
+
+def test_lpt_partition_is_disjoint_complete_and_balanced() -> None:
+    files = [f"src/app/tests/test_{i:02d}.py" for i in range(10)]
+    weights = {"src/app/tests/test_00.py": 50.0, "src/app/tests/test_01.py": 40.0}
+    bins = run_tests._partition_files_lpt(files, 2, weights)
+    assert len(bins) == 2
+    assert sorted(bins[0] + bins[1]) == files
+    assert set(bins[0]).isdisjoint(bins[1])
+    # Heaviest two files must land in separate shards.
+    assert ("src/app/tests/test_00.py" in bins[0]) != ("src/app/tests/test_00.py" in bins[1])
+    assert ("src/app/tests/test_01.py" in bins[0]) != ("src/app/tests/test_01.py" in bins[1])
+
+
+def test_app_shards_cover_all_files_once_and_keep_latency_on_shard_zero(
+    _fake_root: Path,
+) -> None:
+    app_dir = _fake_root / "src" / "app" / "tests"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(6):
+        (app_dir / f"test_mod_{i}.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    lat = _fake_root / run_tests.APP_LATENCY_FILES[0]
+    lat.write_text("def test_lat(): pass\n", encoding="utf-8")
+    s0 = run_tests._build_steps(["src/app/tests"], safe_parallel=True, shard_index=0, shard_total=2)
+    s1 = run_tests._build_steps(["src/app/tests"], safe_parallel=True, shard_index=1, shard_total=2)
+    s0_files = [p for _, paths, _ in s0 for p in paths]
+    s1_files = [p for _, paths, _ in s1 for p in paths]
+    expected_all = sorted(f"src/app/tests/{p.name}" for p in app_dir.glob("test_*.py"))
+    assert sorted(s0_files + s1_files) == expected_all
+    assert set(s0_files).isdisjoint(s1_files)
+    assert run_tests.APP_LATENCY_FILES[0] in s0_files
+    assert run_tests.APP_LATENCY_FILES[0] not in s1_files
+
+
+def test_order_lpt_puts_slowest_steps_first() -> None:
+    wave = [
+        ("fast", ["a"], []),
+        ("slow", ["b"], []),
+        ("mid", ["c"], []),
+    ]
+    ordered = run_tests._order_lpt(wave, {"fast": 1.0, "slow": 45.0, "mid": 12.0})
+    assert [label for label, _, _ in ordered] == ["slow", "mid", "fast"]

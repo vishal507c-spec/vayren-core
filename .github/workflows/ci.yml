@@ -62,6 +62,7 @@ jobs:
       rust_shell_mode: ${{ steps.ci.outputs.rust_shell_mode }}
       run_desktop_test: ${{ steps.ci.outputs.run_desktop_test }}
       run_build_test: ${{ steps.ci.outputs.run_build_test }}
+      run_app_shard_2: ${{ steps.ci.outputs.run_app_shard_2 }}
       build_test_only: ${{ steps.ci.outputs.build_test_only }}
       build_test_pytest: ${{ steps.ci.outputs.build_test_pytest }}
       run_py_strategy: ${{ steps.ci.outputs.run_py_strategy }}
@@ -179,6 +180,8 @@ jobs:
     if: needs.plan.outputs.run_build_core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      rustc_version: ${{ steps.export-rustc.outputs.rustc_version }}
     env:
       CARGO_BUILD_JOBS: "4"
       CARGO_INCREMENTAL: "0"
@@ -213,6 +216,8 @@ jobs:
       - name: Build release kernel cdylib
         if: steps.core-bin.outputs.cache-hit != 'true'
         run: python tools/build_rust.py --core-only
+      - id: export-rustc
+        run: echo "rustc_version=$(rustc --version)" >> "$GITHUB_OUTPUT"
       - name: Prune workspace artifacts before deps cache save
         if: steps.core-bin.outputs.cache-hit != 'true' && steps.core-deps.outputs.cache-hit != 'true'
         run: |
@@ -441,9 +446,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      VAYREN_RUSTC_VERSION: ${{ needs.build-core.outputs.rustc_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         id: py
         with:
@@ -466,12 +471,49 @@ jobs:
           path: target/release
       - run: |
           set -euo pipefail
-          if [ -n "${{ needs.plan.outputs.build_test_only }}" ]; then
+          if [ "${{ needs.plan.outputs.run_app_shard_2 }}" = "true" ]; then
+            python tools/run_tests.py --skip-build --core-only --safe-parallel --shard-index 0 --shard-total 2 --only ${{ needs.plan.outputs.build_test_only }}
+          elif [ -n "${{ needs.plan.outputs.build_test_only }}" ]; then
             python tools/run_tests.py --skip-build --core-only --safe-parallel --only ${{ needs.plan.outputs.build_test_only }}
           else
             python tools/run_tests.py --verify-core-only
             python -m pytest ${{ needs.plan.outputs.build_test_pytest }} -q --no-header
           fi
+
+  py-shard-app-2:
+    needs: [plan, build-core]
+    if: needs.plan.outputs.run_app_shard_2 == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      VAYREN_RUSTC_VERSION: ${{ needs.build-core.outputs.rustc_version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: py
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: venv-dev
+        with:
+          path: .venv
+          key: venv-dev-v2-${{ runner.os }}-${{ runner.arch }}-py${{ steps.py.outputs.python-version }}-${{ needs.plan.outputs.py_deps_hash }}
+      - name: Setup virtualenv
+        if: steps.venv-dev.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install -q --no-cache-dir uv==0.10.8
+          uv venv .venv --python python
+          uv pip install --python .venv/bin/python -e ".[dev,data]" pytest-xdist
+      - run: echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: core-cdylib
+          path: target/release
+      - run: |
+          set -euo pipefail
+          python tools/run_tests.py --skip-build --core-only --safe-parallel --shard-index 1 --shard-total 2 --only src/app/tests
 
   py-shard-core-strategy:
     needs: [plan, build-core]
@@ -481,9 +523,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      VAYREN_RUSTC_VERSION: ${{ needs.build-core.outputs.rustc_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         id: py
         with:
@@ -521,9 +563,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      VAYREN_RUSTC_VERSION: ${{ needs.build-core.outputs.rustc_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         id: py
         with:
@@ -561,9 +603,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      VAYREN_RUSTC_VERSION: ${{ needs.build-core.outputs.rustc_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         id: py
         with:
@@ -602,9 +644,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      VAYREN_RUSTC_VERSION: ${{ needs.build-core.outputs.rustc_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         id: py
         with:
@@ -642,9 +684,9 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      VAYREN_RUSTC_VERSION: ${{ needs.build-core.outputs.rustc_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         id: py
         with:
@@ -762,10 +804,71 @@ jobs:
         if: needs.plan.outputs.run_rust_shell == 'true'
         run: |
           set -euo pipefail
-          CGU_FLAGS=(--config 'profile.dev.package.vayren-shell.codegen-units=16' --config 'profile.test.package.vayren-shell.codegen-units=16')
+          CGU_FLAGS=(--config 'profile.dev.package.vayren-shell.codegen-units=256' --config 'profile.test.package.vayren-shell.codegen-units=256')
           MODE="${{ needs.plan.outputs.rust_shell_mode }}"
           if [ "$MODE" = "all" ]; then
-            cargo test -p vayren-shell --all-targets --manifest-path Cargo.toml --timings "${CGU_FLAGS[@]}"
+            cargo test -p vayren-shell --all-targets --no-run --manifest-path Cargo.toml --timings --message-format=json-render-diagnostics "${CGU_FLAGS[@]}" > /tmp/vayren-shell-build.jsonl
+            TIMING_HTML=$(ls -t target/cargo-timings/cargo-timing-*.html 2>/dev/null | head -n1 || true)
+            if [ -n "$TIMING_HTML" ]; then
+              python3 tools/parse_timings.py "$TIMING_HTML" | head -n 45 || true
+            fi
+            python3 - <<'PY'
+          import concurrent.futures, json, pathlib, subprocess, sys
+
+          bins = {}
+          for line in pathlib.Path("/tmp/vayren-shell-build.jsonl").read_text(encoding="utf-8", errors="replace").splitlines():
+              if not line.startswith("{"):
+                  continue
+              try:
+                  rec = json.loads(line)
+              except ValueError:
+                  continue
+              if rec.get("reason") != "compiler-artifact" or not rec.get("profile", {}).get("test"):
+                  continue
+              exe = rec.get("executable")
+              tgt = rec.get("target") or {}
+              name = tgt.get("name", "")
+              kind = (tgt.get("kind") or [""])[0]
+              if exe:
+                  bins[(name, kind)] = exe
+
+          expected = {
+              ("vayren_shell", "lib"),
+              ("vayren-shell", "bin"),
+              ("lab_render_matrix", "test"),
+              ("lab_ui_harness", "test"),
+              ("shell_suite", "test"),
+          }
+          missing = sorted(expected - set(bins))
+          if missing:
+              print(f"FAIL: missing test executables: {missing} (found={sorted(bins)})")
+              sys.exit(1)
+
+          tasks = [
+              ("lib", [bins[("vayren_shell", "lib")]]),
+              ("bin", [bins[("vayren-shell", "bin")]]),
+              ("render", [bins[("lab_render_matrix", "test")]]),
+              ("ui_harness", [bins[("lab_ui_harness", "test")]]),
+              ("shell_fast", [bins[("shell_suite", "test")], "--skip", "lab_perf::lab_perf_measurements_report"]),
+              ("shell_perf", [bins[("shell_suite", "test")], "--exact", "lab_perf::lab_perf_measurements_report"]),
+          ]
+
+          def run_one(item):
+              label, cmd = item
+              proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+              return label, proc.returncode, proc.stdout + proc.stderr
+
+          rc = 0
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              for label, code, out in pool.map(run_one, tasks):
+                  if code != 0:
+                      print(f"=== FAIL: {label} (rc={code}) ===\n{out}")
+                      rc = 1
+                  else:
+                      summary = [ln for ln in out.splitlines() if "test result:" in ln or "lab_perf" in ln]
+                      print(f"=== PASS: {label} ===\n" + "\n".join(summary[-4:]))
+          sys.exit(rc)
+          PY
           elif [ "$MODE" = "lib" ]; then
             cargo test -p vayren-shell --lib --manifest-path Cargo.toml "${CGU_FLAGS[@]}"
             cargo check -p vayren-shell --bins --manifest-path Cargo.toml "${CGU_FLAGS[@]}"
@@ -830,7 +933,7 @@ jobs:
 
   gate:
     name: CI gate
-    needs: [plan, quality, validators, build-core, rust-core, rust-views, build-test, py-shard-core-strategy, py-shard-execution, py-shard-broker-remote, test-shard-stateful, test-shard-pure, test-shard-rust-shell]
+    needs: [plan, quality, validators, build-core, rust-core, rust-views, build-test, py-shard-app-2, py-shard-core-strategy, py-shard-execution, py-shard-broker-remote, test-shard-stateful, test-shard-pure, test-shard-rust-shell]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -851,6 +954,8 @@ jobs:
       RES_RUST_VIEWS: ${{ needs.rust-views.result }}
       REQ_BUILD_TEST: ${{ needs.plan.outputs.run_build_test }}
       RES_BUILD_TEST: ${{ needs.build-test.result }}
+      REQ_APP_SHARD_2: ${{ needs.plan.outputs.run_app_shard_2 }}
+      RES_APP_SHARD_2: ${{ needs.py-shard-app-2.result }}
       REQ_PY_STRATEGY: ${{ needs.plan.outputs.run_py_strategy }}
       RES_PY_STRATEGY: ${{ needs.py-shard-core-strategy.result }}
       REQ_PY_EXECUTION: ${{ needs.plan.outputs.run_py_execution }}
@@ -881,6 +986,7 @@ jobs:
               ("rust-core", os.environ.get("REQ_RUST_CORE"), os.environ.get("RES_RUST_CORE")),
               ("rust-views", os.environ.get("REQ_RUST_VIEWS"), os.environ.get("RES_RUST_VIEWS")),
               ("build-test", os.environ.get("REQ_BUILD_TEST"), os.environ.get("RES_BUILD_TEST")),
+              ("py-shard-app-2", os.environ.get("REQ_APP_SHARD_2"), os.environ.get("RES_APP_SHARD_2")),
               ("py-shard-core-strategy", os.environ.get("REQ_PY_STRATEGY"), os.environ.get("RES_PY_STRATEGY")),
               ("py-shard-execution", os.environ.get("REQ_PY_EXECUTION"), os.environ.get("RES_PY_EXECUTION")),
               ("py-shard-broker-remote", os.environ.get("REQ_PY_BROKER"), os.environ.get("RES_PY_BROKER")),

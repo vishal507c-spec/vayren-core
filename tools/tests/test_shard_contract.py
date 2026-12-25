@@ -100,7 +100,7 @@ def test_shard_jobs_exist() -> None:
     runs, _ = _ci_jobs()
     for name in SHARD_JOBS:
         assert name in runs, f"shard job missing from ci.yml: {name}"
-    for name in (*SHARD_JOBS, "build-test", "quality", "validators"):
+    for name in (*SHARD_JOBS, "build-test", "py-shard-app-2", "quality", "validators"):
         assert name in needs.get("gate", []), f"gate must wait for {name}"
 
 

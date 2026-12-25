@@ -282,18 +282,25 @@ def _aggregate_hash(files: dict[str, str], root: Path | None = None) -> str:
         hasher.update(relpath.encode())
         hasher.update(b"\0")
         hasher.update(bytes.fromhex(files[relpath]))
-    rustc = shutil.which("rustc")
-    version = "unavailable"
-    if rustc:
-        try:
-            version = (
-                subprocess.run(
-                    [rustc, "--version"], capture_output=True, text=True, timeout=10
-                ).stdout.strip()
-                or "unavailable"
-            )
-        except (OSError, subprocess.SubprocessError):
-            version = "unavailable"
+    # CI jobs that download a pre-built kernel artifact may pass the exact
+    # `rustc --version` emitted by build-core to avoid installing rustup on
+    # pure Python shards. Locally (env unset) always invoke `rustc --version`.
+    rustc_override = os.environ.get("VAYREN_RUSTC_VERSION", "").strip()
+    if rustc_override:
+        version = rustc_override
+    else:
+        rustc = shutil.which("rustc")
+        version = "unavailable"
+        if rustc:
+            try:
+                version = (
+                    subprocess.run(
+                        [rustc, "--version"], capture_output=True, text=True, timeout=10
+                    ).stdout.strip()
+                    or "unavailable"
+                )
+            except (OSError, subprocess.SubprocessError):
+                version = "unavailable"
     hasher.update(f"rustc={version}".encode())
     for key in sorted(os.environ):
         if key == "RUSTFLAGS" or key.startswith("CARGO_PROFILE_"):
@@ -529,8 +536,78 @@ def ensure_native(
     return 0
 
 
+def _durations_path() -> Path:
+    return ROOT / ".pytest_cache" / "vayren_step_durations.json"
+
+
+def _load_step_durations() -> dict[str, float]:
+    """Load historical per-step wall-clock seconds for LPT wave scheduling."""
+    try:
+        raw = json.loads(_durations_path().read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float)) and v >= 0.0
+        }
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_step_durations(observed: dict[str, float]) -> None:
+    """Persist rolling EMA step durations under `.pytest_cache` (gitignored)."""
+    if not observed:
+        return
+    prev = _load_step_durations()
+    merged = dict(prev)
+    for key, val in observed.items():
+        if key in merged:
+            merged[key] = round(0.6 * val + 0.4 * merged[key], 3)
+        else:
+            merged[key] = round(val, 3)
+    target = _durations_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError:
+        return
+
+
+def _order_lpt(
+    wave: list[tuple[str, list[str], list[str]]],
+    durations: dict[str, float],
+) -> list[tuple[str, list[str], list[str]]]:
+    """Schedule longest-expected steps first (LPT) to avoid tail stragglers."""
+    return sorted(wave, key=lambda step: (-durations.get(step[0], 0.0), step[0]))
+
+
+def _partition_files_lpt(
+    files: list[str],
+    shard_total: int,
+    durations: dict[str, float] | None = None,
+) -> list[list[str]]:
+    """Deterministically bin-pack files into `shard_total` balanced shards (LPT).
+
+    Guarantees union == set(files) and pairwise disjoint shards.
+    """
+    unique = sorted(dict.fromkeys(files))
+    bins: list[list[str]] = [[] for _ in range(shard_total)]
+    loads: list[float] = [0.0] * shard_total
+    weights = durations or {}
+    # Sort heaviest first (default equal weight = 1.0, alphabetical tie-break).
+    ranked = sorted(unique, key=lambda f: (-weights.get(f, 1.0), f))
+    for item in ranked:
+        target = min(range(shard_total), key=lambda i: (loads[i], i))
+        bins[target].append(item)
+        loads[target] += weights.get(item, 1.0)
+    return [sorted(b) for b in bins]
+
+
 def _build_steps(
-    parts: list[str], *, safe_parallel: bool
+    parts: list[str],
+    *,
+    safe_parallel: bool,
+    shard_index: int | None = None,
+    shard_total: int | None = None,
 ) -> list[tuple[str, list[str], list[str]]]:
     """Expand partitions into (label, paths, extra_args) steps.
 
@@ -539,11 +616,15 @@ def _build_steps(
     into the proven-pure allowlist (parallel) plus a serial complement that
     includes the mutators and any unclassified file. The union of paths is
     always exactly PARTS - nothing dropped, nothing duplicated.
+    Optional ``shard_index`` / ``shard_total`` splits parallel ``src/app/tests``
+    deterministically via LPT bin-packing while keeping latency files on shard 0.
     """
     import importlib.util
 
     xdist_ok = importlib.util.find_spec("xdist") is not None
     parallel_args = ["-n", str(SAFE_PARALLEL_WORKERS), "--dist", "loadfile"] if xdist_ok else []
+    use_shard = shard_index is not None and shard_total is not None and shard_total > 1
+    durations = _load_step_durations() if use_shard else {}
     steps: list[tuple[str, list[str], list[str]]] = []
     for part in parts:
         if safe_parallel and part in SAFE_PARALLEL_PARTS:
@@ -556,8 +637,19 @@ def _build_steps(
                 for p in (ROOT / "src" / "app" / "tests").glob("test_*.py")
                 if f"src/app/tests/{p.name}" not in latency_set
             )
+            if use_shard:
+                assert shard_index is not None and shard_total is not None
+                bins = _partition_files_lpt(parallel_app, shard_total, durations)
+                parallel_app = bins[shard_index]
+                if shard_index != 0:
+                    latency = []
             if parallel_app:
-                steps.append(("src/app/tests (parallel)", parallel_app, parallel_args))
+                lbl = (
+                    f"src/app/tests (parallel shard {shard_index}/{shard_total})"
+                    if use_shard
+                    else "src/app/tests (parallel)"
+                )
+                steps.append((lbl, parallel_app, parallel_args))
             if latency:
                 steps.append(("src/app/tests (latency, serial)", latency, []))
         elif safe_parallel and part == "src/remote/tests":
@@ -634,7 +726,32 @@ def main(argv: list[str] | None = None) -> int:
         "only (execution+broker partitions and the pure tools allowlist); "
         "everything else stays serial",
     )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="stop on first test failure (-x) for rapid local feedback (never used in full CI)",
+    )
+    parser.add_argument(
+        "--shard-index",
+        type=int,
+        default=None,
+        help="0-based shard index for balanced CI splitting of src/app/tests",
+    )
+    parser.add_argument(
+        "--shard-total",
+        type=int,
+        default=None,
+        help="total shard count (>=2) for balanced CI splitting of src/app/tests",
+    )
     args = parser.parse_args(argv)
+    if (args.shard_index is None) != (args.shard_total is None):
+        parser.error("--shard-index and --shard-total must be supplied together")
+    if args.shard_total is not None and (
+        args.shard_total < 2
+        or args.shard_index is None
+        or not (0 <= args.shard_index < args.shard_total)
+    ):
+        parser.error("require --shard-total >= 2 and 0 <= --shard-index < --shard-total")
     env = os.environ.copy()
 
     skip_build = args.skip_build or args.verify_core_only
@@ -664,11 +781,19 @@ def main(argv: list[str] | None = None) -> int:
 
     env["VAYREN_INCLUDED_SUITES"] = ",".join(parts)
     failed: list[str] = []
+    observed_durations: dict[str, float] = {}
     total_start = time.perf_counter()
-    steps = _build_steps(parts, safe_parallel=args.safe_parallel)
+    steps = _build_steps(
+        parts,
+        safe_parallel=args.safe_parallel,
+        shard_index=args.shard_index,
+        shard_total=args.shard_total,
+    )
+    durations_hist = _load_step_durations()
 
     def _run_one_step(step: tuple[str, list[str], list[str]]) -> tuple[str, int, float]:
         label, paths, extra = step
+        pytest_extra = [*extra, "-x"] if args.fail_fast else list(extra)
         start = time.perf_counter()
         proc = subprocess.run(
             [
@@ -678,7 +803,7 @@ def main(argv: list[str] | None = None) -> int:
                 *paths,
                 "-q",
                 "--no-header",
-                *extra,
+                *pytest_extra,
             ],
             env=env,
         )
@@ -702,7 +827,11 @@ def main(argv: list[str] | None = None) -> int:
             "src/risk/tests",
             "tools/forensics/tests",
         }
-        wave1 = [s for s in steps if s[0] in wave1_names]
+        wave1 = [
+            s
+            for s in steps
+            if s[0] in wave1_names or s[0].startswith("src/app/tests (parallel shard ")
+        ]
         wave1b = [s for s in steps if s[0] == "src/app/tests (latency, serial)"]
         wave2b = [s for s in steps if s[0] == "src/remote/tests (latency, serial)"]
         wave3 = [s for s in steps if s[0] == "tools/tests (pure, parallel)"]
@@ -714,27 +843,38 @@ def main(argv: list[str] | None = None) -> int:
         for wave in (wave1, wave1b, wave2, wave2b, wave3, wave4):
             if not wave:
                 continue
-            wave = _rebalance_wave_workers(wave, budget=total_budget)
+            wave = _order_lpt(_rebalance_wave_workers(wave, budget=total_budget), durations_hist)
             if len(wave) == 1:
                 label, rc, elapsed = _run_one_step(wave[0])
+                observed_durations[label] = elapsed
                 status = "PASS" if rc == 0 else f"FAIL rc={rc}"
                 print(f"[{status:>12}] {label}  ({elapsed:.1f}s)", flush=True)
                 if rc != 0:
                     failed.append(label)
+                    if args.fail_fast:
+                        break
             else:
                 with ThreadPoolExecutor(max_workers=min(4, len(wave))) as pool:
                     for label, rc, elapsed in pool.map(_run_one_step, wave):
+                        observed_durations[label] = elapsed
                         status = "PASS" if rc == 0 else f"FAIL rc={rc}"
                         print(f"[{status:>12}] {label}  ({elapsed:.1f}s)", flush=True)
                         if rc != 0:
                             failed.append(label)
+                if failed and args.fail_fast:
+                    break
     else:
         for step in steps:
             label, rc, elapsed = _run_one_step(step)
+            observed_durations[label] = elapsed
             status = "PASS" if rc == 0 else f"FAIL rc={rc}"
             print(f"[{status:>12}] {label}  ({elapsed:.1f}s)", flush=True)
             if rc != 0:
                 failed.append(label)
+                if args.fail_fast:
+                    break
+
+    _save_step_durations(observed_durations)
 
     total = time.perf_counter() - total_start
     print("")
