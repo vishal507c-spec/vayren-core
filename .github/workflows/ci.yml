@@ -380,7 +380,7 @@ jobs:
           PY
       - run: |
           if [ "${{ needs.plan.outputs.is_full_mode }}" = "true" ]; then
-            VIEW_ARGS="-p vayren-strategy-lab-view -p vayren-portfolio-view -p vayren-system-view"
+            VIEW_ARGS="-p vayren-strategy-lab-view -p vayren-portfolio-view -p vayren-system-view -p vayren-live-view"
           else
             VIEW_ARGS="${{ needs.plan.outputs.rust_views_args }}"
           fi
@@ -517,9 +517,7 @@ jobs:
           print(f"SLINT_RESTORED_VIEWS={restored}")
           PY
       - run: |
-          cargo test -p vayren-market-view -p vayren-research-view -p vayren-live-view --manifest-path Cargo.toml \
-            --config 'profile.dev.package.vayren-live-view.codegen-units=256' \
-            --config 'profile.test.package.vayren-live-view.codegen-units=256' \
+          cargo test -p vayren-market-view -p vayren-research-view --manifest-path Cargo.toml \
             --config 'profile.dev.package.vayren-market-view.codegen-units=256' \
             --config 'profile.test.package.vayren-market-view.codegen-units=256' \
             --config 'profile.dev.package.vayren-research-view.codegen-units=256' \
@@ -894,7 +892,7 @@ jobs:
           CGU_FLAGS=(--config 'profile.dev.package.vayren-shell.codegen-units=256' --config 'profile.test.package.vayren-shell.codegen-units=256')
           MODE="${{ needs.plan.outputs.rust_shell_mode }}"
           if [ "$MODE" = "all" ]; then
-            cargo test -p vayren-shell --bins --tests --no-run --manifest-path Cargo.toml --timings --message-format=json-render-diagnostics "${CGU_FLAGS[@]}" > /tmp/vayren-shell-build.jsonl
+            cargo test -p vayren-shell --bins --test shell_suite --test lab_render_matrix --test lab_ui_harness --no-run --manifest-path Cargo.toml --timings --message-format=json-render-diagnostics "${CGU_FLAGS[@]}" > /tmp/vayren-shell-build.jsonl
             TIMING_HTML=$(ls -t target/cargo-timings/cargo-timing-*.html 2>/dev/null | head -n1 || true)
             if [ -n "$TIMING_HTML" ]; then
               python3 tools/parse_timings.py "$TIMING_HTML" | head -n 45 || true
