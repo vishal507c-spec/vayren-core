@@ -13,19 +13,27 @@ export component StatusBar inherits Rectangle {
     clip: true;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 12px;
+        padding-right: 12px;
         spacing: 10px;
-        alignment: center;
 
         Rectangle {
-            width: 7px;
-            height: 7px;
-            border-radius: 4px;
-            background: root.lab.state-tone == 2 ? LabPalette.lab-profit
-                : root.lab.state-tone == 3 ? LabPalette.lab-loss
-                : root.lab.state-tone == 4 ? LabPalette.lab-amber
-                : LabPalette.lab-active-tab;
+            width: 8px;
+            background: transparent;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: root.lab.state-tone == 2 ? LabPalette.lab-profit
+                    : root.lab.state-tone == 3 ? LabPalette.lab-loss
+                    : root.lab.state-tone == 4 ? LabPalette.lab-amber
+                    : LabPalette.lab-active-tab;
+            }
         }
         Text {
             text: root.lab.state-label == "" ? "Ready" : root.lab.state-label;

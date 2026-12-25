@@ -237,27 +237,38 @@ class FyersAutoAuthEngine:
             )
         return True, "ready"
 
-    def ensure_session(self, session_store: Any) -> tuple[bool, str]:
+    def ensure_session(
+        self, session_store: Any, *, skip_validate: bool = False
+    ) -> tuple[bool, str]:
         """Return a live session, authenticating automatically if needed."""
         creds = self._credentials
         ready, reason = self.available()
         if not ready:
             return False, reason
         flow = FyersAuthFlow(self._http)
-        cached = _stored_access_token(session_store)
-        if cached:
-            ok, detail = flow.validate(creds.app_id, cached)
-            if ok:
-                log.info("[FyersAutoAuth] Saved session valid.")
-                return True, f"session live ({detail})"
-            d_lower = detail.lower()
-            is_auth_issue = any(
-                k in d_lower
-                for k in ("token", "expired", "invalid", "session", "unauthorized", "400", "401")
-            )
-            if "unreachable" in d_lower and not is_auth_issue:
-                return False, detail
-            log.warning("[FyersAutoAuth] Stored session expired — re-authenticating …")
+        if not skip_validate:
+            cached = _stored_access_token(session_store)
+            if cached:
+                ok, detail = flow.validate(creds.app_id, cached)
+                if ok:
+                    log.info("[FyersAutoAuth] Saved session valid.")
+                    return True, f"session live ({detail})"
+                d_lower = detail.lower()
+                is_auth_issue = any(
+                    k in d_lower
+                    for k in (
+                        "token",
+                        "expired",
+                        "invalid",
+                        "session",
+                        "unauthorized",
+                        "400",
+                        "401",
+                    )
+                )
+                if "unreachable" in d_lower and not is_auth_issue:
+                    return False, detail
+                log.warning("[FyersAutoAuth] Stored session expired — re-authenticating …")
         possible, why = self.auto_login_possible()
         if not possible:
             return False, why

@@ -69,6 +69,40 @@ export struct LabForensicLevel {
     role: string,
 }
 
+export struct LabForensicSeg {
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    color: int,
+    wide: bool,
+    thin: bool,
+}
+
+export struct LabForensicMarker {
+    x: float,
+    y: float,
+    kind: int,
+    color: int,
+    label: string,
+    pill: int,
+    pill-solid: bool,
+    tip: int,
+    pill-w: float,
+    trade-label: bool,
+    label-verb: string,
+    label-price: string,
+    label-pnl: string,
+    pnl-tone: int,
+    label-off: float,
+}
+
+export struct LabForensicRayLevel {
+    pos: float,
+    label: string,
+    color: int,
+}
+
 export struct LabTradeForensic {
     open: bool,
     loading: bool,
@@ -118,6 +152,9 @@ export struct LabTradeForensic {
     vol-top-label: string,
     candles: [LabForensicCandle],
     levels: [LabForensicLevel],
+    plot-segments: [LabForensicSeg],
+    markers: [LabForensicMarker],
+    ray-levels: [LabForensicRayLevel],
 }
 
 export struct LabHeader {
@@ -142,6 +179,7 @@ export struct LabHeader {
     summary-line: string,
     empty-reason: string,
     equity-caption: string,
+    equity-path: string,
     drawdown-caption: string,
     ranking-count: string,
     run-stop: bool,
@@ -258,6 +296,7 @@ export struct LabHeader {
     // Rust parses the ISO fields once — Slint never re-parses strings.
     dates-start-days: int,
     dates-end-days: int,
+    date-bounds-hint: string,   // "Full: 10 Jun 2016 · Common: 22 Nov 2022 (limited by KAYNES)"
     // ── §02 CONFIGURE (three-row structured config) ──
     tf-short-idx: int,          // selected cell inside tf-short, -1 = behind MORE
     range-preset-idx: int,      // active preset cell, -1 = a hand-picked range

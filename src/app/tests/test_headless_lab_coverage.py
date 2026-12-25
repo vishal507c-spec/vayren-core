@@ -136,3 +136,164 @@ def test_a_symbol_with_no_database_is_skipped_not_counted(store: MarketDataServi
     # The selection still counts as two; only AAA is known to cover the window.
     assert result["symbols_total"] == 2
     assert result["symbols_covering"] == 1
+
+
+def test_union_and_common_date_bounds_ignore_missing_and_empty_stocks(tmp_path: Path) -> None:
+    from strategy.instrument_registry import get_instrument_registry
+
+    registry = get_instrument_registry()
+    for name in ("OLDCO", "NEWIPO", "EMPTYDB", "UNIFORM1", "UNIFORM2"):
+        registry.register_display(f"NSE:{name}")
+    _write_db(
+        tmp_path / "OLDCO.db",
+        ["2016-06-10 09:15:00", "2026-12-24 15:15:00"],
+    )
+    _write_db(
+        tmp_path / "NEWIPO.db",
+        ["2022-11-22 09:15:00", "2026-12-24 15:15:00"],
+    )
+    _write_db(tmp_path / "EMPTYDB.db", [])
+    _write_db(tmp_path / "UNIFORM1.db", ["2020-01-02 09:15:00", "2026-12-24 15:15:00"])
+    _write_db(tmp_path / "UNIFORM2.db", ["2020-01-02 09:15:00", "2026-12-24 15:15:00"])
+    svc = MarketDataService(tmp_path)
+
+    mixed = _lab_coverage(svc, ["NEWIPO", "OLDCO", "EMPTYDB"], "2016-06-10", "2026-12-24", "30m")
+    assert mixed is not None
+    bounds = mixed["date_bounds"]
+    assert bounds["union_start_date"] == "2016-06-10"
+    assert bounds["union_end_date"] == "2026-12-24"
+    assert bounds["common_start_date"] == "2022-11-22"
+    assert bounds["common_end_date"] == "2026-12-24"
+    assert bounds["limiting_start_symbol"] == "NEWIPO"
+    assert bounds["has_common_overlap"] is True
+    assert bounds["has_staggered_starts"] is True
+
+    uniform = _lab_coverage(svc, ["UNIFORM1", "UNIFORM2"], "2020-01-02", "2026-12-24", "30m")
+    assert uniform is not None
+    ub = uniform["date_bounds"]
+    assert ub["union_start_date"] == "2020-01-02"
+    assert ub["common_start_date"] == "2020-01-02"
+    assert ub["has_staggered_starts"] is False
+
+
+def test_staggered_start_backtest_runs_full_union_without_fabricating_bars(
+    tmp_path: Path,
+) -> None:
+    from datetime import date, timedelta
+
+    from app.services.backtest_service import run_backtest
+    from strategy.instrument_registry import get_instrument_registry
+
+    data_dir = tmp_path / "data"
+    strat_dir = tmp_path / "strats"
+    data_dir.mkdir()
+    strat_dir.mkdir()
+    registry = get_instrument_registry()
+    for name in ("STAGOLD", "STAGNEW"):
+        registry.register_display(f"NSE:{name}")
+
+    slots = [
+        "09:15",
+        "09:45",
+        "10:15",
+        "10:45",
+        "11:15",
+        "11:45",
+        "12:15",
+        "12:45",
+        "13:15",
+        "13:45",
+        "14:15",
+        "14:45",
+        "15:15",
+    ]
+
+    def _write_obr_db(path: Path, start_d: date, num_days: int = 10) -> None:
+        con = sqlite3.connect(str(path))
+        con.execute(
+            "CREATE TABLE ohlcv(candle_time TEXT PRIMARY KEY, open REAL NOT NULL,"
+            " high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,"
+            " volume INTEGER NOT NULL)"
+        )
+        rows = []
+        d = start_d
+        added = 0
+        while added < num_days:
+            if d.weekday() < 5:
+                base = 100.0 + added * 0.1
+                day_label = d.isoformat()
+                for hm in slots:
+                    if hm == "09:15":
+                        o, h, lo, c = base, base + 1.0, base - 1.0, base
+                    elif hm == "09:45":
+                        o, h, lo, c = base, base + 0.5, base - 0.5, base
+                    elif hm == "10:15":
+                        o, h, lo, c = base, base + 0.8, base - 0.8, base
+                    elif hm == "10:45":
+                        o, h, lo, c = base, base + 0.6, base - 1.5, base - 1.0
+                    elif hm == "11:15":
+                        o, h, lo, c = base - 1.0, base + 0.7, base - 1.6, base - 1.55
+                    elif hm == "11:45":
+                        o, h, lo, c = base - 1.55, base + 0.9, base - 1.6, base + 0.85
+                    else:
+                        o, h, lo, c = base, base + 0.2, base - 0.2, base
+                    rows.append((f"{day_label} {hm}:00", o, h, lo, c, 5000))
+                added += 1
+            d += timedelta(days=1)
+        con.executemany(
+            "INSERT INTO ohlcv(candle_time, open, high, low, close, volume)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        con.commit()
+        con.close()
+
+    _write_obr_db(data_dir / "STAGOLD.db", date(2016, 6, 10), 10)
+    _write_obr_db(data_dir / "STAGNEW.db", date(2022, 11, 22), 10)
+
+    combined = run_backtest(
+        "OBR C1C4",
+        ["STAGOLD", "STAGNEW"],
+        "30m",
+        "2016-06-10",
+        "2026-12-24",
+        1_000_000.0,
+        "sell",
+        data_dir,
+        strat_dir,
+    )
+    old_only = run_backtest(
+        "OBR C1C4",
+        ["STAGOLD"],
+        "30m",
+        "2016-06-10",
+        "2016-06-30",
+        1_000_000.0,
+        "sell",
+        data_dir,
+        strat_dir,
+    )
+    new_only = run_backtest(
+        "OBR C1C4",
+        ["STAGNEW"],
+        "30m",
+        "2022-11-22",
+        "2022-12-15",
+        1_000_000.0,
+        "sell",
+        data_dir,
+        strat_dir,
+    )
+
+    def _sig(trades: list[dict]) -> list[tuple]:
+        return [(t["entry_time"], t["entry_px"], t["exit_time"], t["exit_px"]) for t in trades]
+
+    old_trades = [t for t in combined["trades"] if t["symbol"] == "STAGOLD"]
+    new_trades = [t for t in combined["trades"] if t["symbol"] == "STAGNEW"]
+    assert old_trades and new_trades
+    assert all(t["entry_time"].startswith("2016-") for t in old_trades)
+    assert all(t["entry_time"].startswith("2022-") for t in new_trades)
+    assert _sig(old_trades) == _sig(old_only["trades"])
+    assert _sig(new_trades) == _sig(new_only["trades"])
+    assert len(combined["ranking"]) == 2
+    assert combined["metrics"]["total_trades"] == len(old_trades) + len(new_trades)

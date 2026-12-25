@@ -1214,7 +1214,7 @@ component IndicatorBarRow inherits Rectangle {
 }
 
 // A rotated hairline segment between two normalized points (plot overlays).
-component OverlaySeg inherits Rectangle {
+export component OverlaySeg inherits Rectangle {
     in property <float> x1;
     in property <float> y1;
     in property <float> x2;
@@ -1248,7 +1248,7 @@ component OverlaySeg inherits Rectangle {
 // verb/price/P&L segments (12px medium) with a thin 1px elbow connector
 // and a small triangle pointing at the anchor with clearance from the
 // wick. Legacy non-trade markers keep their pills.
-component MarkerGlyph inherits Rectangle {
+export component MarkerGlyph inherits Rectangle {
     in property <float> gx;
     in property <float> gy;
     in property <int> kind;

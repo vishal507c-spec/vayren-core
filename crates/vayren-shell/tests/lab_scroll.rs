@@ -130,12 +130,34 @@ fn lab_has_no_page_scroll_and_internal_editor_scrolls() {
         "wheel over neutral chrome scrolled the page: {neutral_diff} px differ"
     );
 
-    // 2) Internal scroll: wheel over the split-code editor scrolls the
-    //    editor's own document, not the page.
+    // 2) Split Code starts hidden; clicking the CommandBar "Split code" button
+    //    opens the right-docked editor pane (large visual diff on the frame).
     let at = LogicalPosition::new(1100.0, 350.0);
+    let split_btn = LogicalPosition::new(1070.0, 72.0);
+    let _ = win.dispatch_event(WindowEvent::PointerMoved {
+        position: split_btn,
+    });
+    let _ = win.dispatch_event(WindowEvent::PointerPressed {
+        position: split_btn,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    let _ = win.dispatch_event(WindowEvent::PointerReleased {
+        position: split_btn,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    let _ = render(&ui, &win, w, h);
+    let open_top = render(&ui, &win, w, h);
+    let opened = differing_pixels(&top, &open_top);
+    assert!(
+        opened > 10_000,
+        "Split code click should open the editor pane, only {opened} px differed"
+    );
+
+    // 3) Internal scroll: wheel over the split-code editor scrolls the
+    //    editor's own document, not the page.
     wheel(&win, at, -240.0);
     let probe = render(&ui, &win, w, h);
-    let down = if differing_pixels(&top, &probe) > 0 {
+    let down = if differing_pixels(&open_top, &probe) > 0 {
         -240.0
     } else {
         240.0
@@ -146,7 +168,7 @@ fn lab_has_no_page_scroll_and_internal_editor_scrolls() {
     }
     let bottom = render(&ui, &win, w, h);
     save_ppm("bottom", &bottom);
-    let moved = differing_pixels(&top, &bottom);
+    let moved = differing_pixels(&open_top, &bottom);
     assert!(
         moved > 4000,
         "editor content barely moved: {moved} differing pixels (neutral floor {neutral_diff})"
@@ -168,7 +190,7 @@ fn lab_has_no_page_scroll_and_internal_editor_scrolls() {
     }
     let back = render(&ui, &win, w, h);
     save_ppm("back", &back);
-    let residue = differing_pixels(&top, &back);
+    let residue = differing_pixels(&open_top, &back);
     assert!(
         residue * 200 < (w * h) as usize,
         "upward editor scroll did not restore the top: {residue} px differ"

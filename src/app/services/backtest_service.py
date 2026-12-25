@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from typing import Any
@@ -411,6 +412,15 @@ def _prefetch_bars(
             return symbol, None, str(exc)
 
     if workers == 1 or total < 2:
+        if run is not None and symbols:
+            run.load_progress(
+                done=0,
+                total=total,
+                symbol=symbols[0],
+                mean_secs=None,
+                eta_secs=None,
+                elapsed_secs=0.0,
+            )
         for symbol in symbols:
             # The load stage is the longest stretch of a run, so it must be
             # cancellable too — not just the execution loop.
@@ -502,6 +512,13 @@ def _resolve_exec_workers(requested: int | None, total: int, market) -> int:
             return 1
         return workers
     if total < 16 or not poolable:
+        return 1
+    # Windows multiprocessing uses `spawn`: inside `python -m app.headless`
+    # with diverted stdout/CREATE_NO_WINDOW pipes, ProcessPoolExecutor can
+    # deadlock at 0/N and leak orphan `spawn_main` workers after exit.
+    # Default to safe in-process sequential execution on Windows; explicit
+    # `exec_workers=N` stays available for opt-in/parity tests.
+    if sys.platform == "win32":
         return 1
     return max(1, min(8, os.cpu_count() or 1))
 

@@ -8,6 +8,11 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::market::{
+    self, MarketBar, MarketState, MarketStatus, MarkerGlyph, PlotSegment, RayLevel, StrategyLine,
+    StrategyMarker, StrategyRay, StrategyText,
+};
+
 pub const DEFAULT_PRE_BARS: usize = 40;
 pub const DEFAULT_POST_BARS: usize = 30;
 pub const FORENSIC_LRU_CAPACITY: usize = 32;
@@ -33,22 +38,56 @@ pub struct ForensicBar {
     pub volume: f64,
 }
 
-/// Cache key for a loaded trade chart bar window.
+/// Strategy-agnostic raw indicator overlay payload emitted by MARKET's
+/// `MarketStrategyService` (exact same schema as `MARKET` tab snapshots).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ForensicOverlayPayload {
+    pub strategy_markers: Vec<StrategyMarker>,
+    pub strategy_rays: Vec<StrategyRay>,
+    pub strategy_lines: Vec<StrategyLine>,
+    pub strategy_text: Vec<StrategyText>,
+}
+
+impl ForensicOverlayPayload {
+    pub fn is_empty(&self) -> bool {
+        self.strategy_markers.is_empty()
+            && self.strategy_rays.is_empty()
+            && self.strategy_lines.is_empty()
+            && self.strategy_text.is_empty()
+    }
+}
+
+/// Cache key for a loaded trade chart bar window and its strategy overlays.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ForensicSliceKey {
     pub symbol: String,
     pub timeframe: String,
     pub entry_ts: String,
     pub exit_ts: String,
+    pub strategy: String,
+    pub params_sig: String,
 }
 
 impl ForensicSliceKey {
     pub fn new(symbol: &str, timeframe: &str, entry_ts: &str, exit_ts: &str) -> Self {
+        Self::new_with_strategy(symbol, timeframe, entry_ts, exit_ts, "", "")
+    }
+
+    pub fn new_with_strategy(
+        symbol: &str,
+        timeframe: &str,
+        entry_ts: &str,
+        exit_ts: &str,
+        strategy: &str,
+        params_sig: &str,
+    ) -> Self {
         Self {
             symbol: symbol.trim().to_uppercase(),
             timeframe: timeframe.trim().to_lowercase(),
             entry_ts: normalize_ts_key(entry_ts),
             exit_ts: normalize_ts_key(exit_ts),
+            strategy: strategy.trim().to_lowercase(),
+            params_sig: params_sig.trim().to_string(),
         }
     }
 }
@@ -100,11 +139,13 @@ impl StaleRequestGuard {
     }
 }
 
-/// Bounded in-memory LRU cache of the last `capacity` trade bar slices.
+/// Bounded in-memory LRU cache of the last `capacity` trade bar slices and
+/// their optional strategy indicator overlays.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForensicLruCache {
     capacity: usize,
     entries: HashMap<ForensicSliceKey, Vec<ForensicBar>>,
+    overlays: HashMap<ForensicSliceKey, ForensicOverlayPayload>,
     order: VecDeque<ForensicSliceKey>,
 }
 
@@ -120,6 +161,7 @@ impl ForensicLruCache {
         Self {
             capacity: cap,
             entries: HashMap::with_capacity(cap),
+            overlays: HashMap::with_capacity(cap),
             order: VecDeque::with_capacity(cap),
         }
     }
@@ -140,29 +182,59 @@ impl ForensicLruCache {
         self.entries.get(key).map(|v| v.as_slice())
     }
 
+    pub fn get_with_overlays(
+        &mut self,
+        key: &ForensicSliceKey,
+    ) -> Option<(&[ForensicBar], &ForensicOverlayPayload)> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        self.touch(key);
+        let bars = self.entries.get(key)?.as_slice();
+        let overlays = self.overlays.get(key)?;
+        Some((bars, overlays))
+    }
+
     pub fn peek(&self, key: &ForensicSliceKey) -> Option<&[ForensicBar]> {
         self.entries.get(key).map(|v| v.as_slice())
     }
 
+    pub fn peek_overlays(&self, key: &ForensicSliceKey) -> Option<&ForensicOverlayPayload> {
+        self.overlays.get(key)
+    }
+
     pub fn insert(&mut self, key: ForensicSliceKey, bars: Vec<ForensicBar>) {
+        self.insert_with_overlays(key, bars, ForensicOverlayPayload::default());
+    }
+
+    pub fn insert_with_overlays(
+        &mut self,
+        key: ForensicSliceKey,
+        bars: Vec<ForensicBar>,
+        overlays: ForensicOverlayPayload,
+    ) {
         if self.entries.contains_key(&key) {
             self.entries.insert(key.clone(), bars);
+            self.overlays.insert(key.clone(), overlays);
             self.touch(&key);
             return;
         }
         while self.entries.len() >= self.capacity {
             if let Some(evicted) = self.order.pop_front() {
                 self.entries.remove(&evicted);
+                self.overlays.remove(&evicted);
             } else {
                 break;
             }
         }
         self.order.push_back(key.clone());
-        self.entries.insert(key, bars);
+        self.entries.insert(key.clone(), bars);
+        self.overlays.insert(key, overlays);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.overlays.clear();
         self.order.clear();
     }
 
@@ -295,6 +367,7 @@ fn format_axis_time(raw: &str, show_date: bool) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlicedWindow {
     pub bars: Vec<ForensicBar>,
+    pub start_offset: usize,
     pub entry_idx: usize,
     pub exit_idx: usize,
 }
@@ -321,6 +394,7 @@ pub fn slice_bars_around_trade(
     let end_excl = (exit_pos + post_bars + 1).min(bars.len());
     Some(SlicedWindow {
         bars: bars[start..end_excl].to_vec(),
+        start_offset: start,
         entry_idx: entry_pos - start,
         exit_idx: exit_pos - start,
     })
@@ -697,6 +771,96 @@ pub struct TradeForensicView {
     pub vol_top_label: String,
     pub candles: Vec<ForensicCandleView>,
     pub levels: Vec<ForensicLevelView>,
+    pub plot_segments: Vec<PlotSegment>,
+    pub markers: Vec<MarkerGlyph>,
+    pub ray_levels: Vec<RayLevel>,
+}
+
+fn shift_overlays_for_window(
+    overlays: &ForensicOverlayPayload,
+    start_offset: usize,
+    window_len: usize,
+) -> ForensicOverlayPayload {
+    if overlays.is_empty() || window_len == 0 {
+        return ForensicOverlayPayload::default();
+    }
+    let shift = start_offset as i32;
+    let wlen = window_len as i32;
+    let strategy_markers = overlays
+        .strategy_markers
+        .iter()
+        .filter_map(|m| {
+            let b = m.bar - shift;
+            if b < 0 || b >= wlen {
+                return None;
+            }
+            let mut copy = m.clone();
+            copy.bar = b;
+            Some(copy)
+        })
+        .collect();
+    let strategy_rays = overlays
+        .strategy_rays
+        .iter()
+        .filter_map(|r| {
+            let raw_start = r.start - shift;
+            if raw_start >= wlen {
+                return None;
+            }
+            if raw_start < 0 {
+                if r.cap > 0 {
+                    let rem = r.cap + raw_start;
+                    if rem <= 0 {
+                        return None;
+                    }
+                    let mut copy = r.clone();
+                    copy.start = 0;
+                    copy.cap = rem;
+                    return Some(copy);
+                }
+                let mut copy = r.clone();
+                copy.start = 0;
+                return Some(copy);
+            }
+            let mut copy = r.clone();
+            copy.start = raw_start;
+            Some(copy)
+        })
+        .collect();
+    let strategy_lines = overlays
+        .strategy_lines
+        .iter()
+        .filter_map(|ln| {
+            let s = ln.start_bar - shift;
+            let e = ln.end_bar - shift;
+            if e < 0 || s >= wlen {
+                return None;
+            }
+            let mut copy = ln.clone();
+            copy.start_bar = s.max(0);
+            copy.end_bar = e.min(wlen - 1);
+            (copy.end_bar >= copy.start_bar).then_some(copy)
+        })
+        .collect();
+    let strategy_text = overlays
+        .strategy_text
+        .iter()
+        .filter_map(|tx| {
+            let b = tx.bar - shift;
+            if b < 0 || b >= wlen {
+                return None;
+            }
+            let mut copy = tx.clone();
+            copy.bar = b;
+            Some(copy)
+        })
+        .collect();
+    ForensicOverlayPayload {
+        strategy_markers,
+        strategy_rays,
+        strategy_lines,
+        strategy_text,
+    }
 }
 
 /// Project generic trade metadata + bar slice into the Slint vector payload.
@@ -706,14 +870,19 @@ pub fn project_forensic_view(
     loading: bool,
     error_msg: &str,
 ) -> TradeForensicView {
+    project_forensic_view_with_overlays(input, raw_bars, None, loading, error_msg)
+}
+
+/// Project generic trade metadata + bar slice + exact MARKET indicator overlays.
+pub fn project_forensic_view_with_overlays(
+    input: &TradeForensicInput,
+    raw_bars: &[ForensicBar],
+    overlays: Option<&ForensicOverlayPayload>,
+    loading: bool,
+    error_msg: &str,
+) -> TradeForensicView {
     let is_long = !input.side.eq_ignore_ascii_case("SHORT");
     let is_win = input.pnl.unwrap_or(0.0) >= 0.0;
-    let pnl_text = match (finite_opt(input.pnl), finite_opt(input.r_multiple)) {
-        (Some(p), Some(r)) => format!("{} ({})", fmt_signed_rupee(p), fmt_signed_r(r)),
-        (Some(p), None) => fmt_signed_rupee(p),
-        (None, Some(r)) => fmt_signed_r(r),
-        (None, None) => "—".to_string(),
-    };
     let bars_lbl = match input.bars_held {
         Some(n) => format!("{n} BARS"),
         None => "— BARS".to_string(),
@@ -763,7 +932,7 @@ pub fn project_forensic_view(
         side: input.side.to_uppercase(),
         is_long,
         is_win,
-        pnl_text,
+        pnl_text: String::new(),
         context_line,
         display_index: input.display_index,
         filtered_total: input.filtered_total,
@@ -793,30 +962,13 @@ pub fn project_forensic_view(
         return view;
     };
 
-    let mfe_mae = compute_mfe_mae(input, &sliced.bars, sliced.entry_idx, sliced.exit_idx);
-    if let Some(ref mm) = mfe_mae {
-        view.has_mfe_mae = true;
-        view.mfe_pill = mm.mfe.pill_text.clone();
-        view.mae_pill = mm.mae.pill_text.clone();
-        view.mfe_bar_idx = mm.mfe.bar_idx as i32;
-        view.mfe_price = mm.mfe.price as f32;
-        view.mfe_tag = mm.mfe.tag_text.clone();
-        view.mae_bar_idx = mm.mae.bar_idx as i32;
-        view.mae_price = mm.mae.price as f32;
-        view.mae_tag = mm.mae.tag_text.clone();
-        if let Some(q) = mm.qty {
-            view.has_qty = true;
-            view.qty = q as f32;
-        }
-        if let Some(r) = mm.risk_per_unit {
-            view.has_risk = true;
-            view.risk_per_unit = r as f32;
-        }
-    }
+    let shifted_overlays = overlays
+        .map(|ov| shift_overlays_for_window(ov, sliced.start_offset, sliced.bars.len()))
+        .unwrap_or_default();
 
-    // Price scale with ~12% vertical padding so markers & wicks never clip.
-    let mut lo = input.entry_px.min(input.exit_px);
-    let mut hi = input.entry_px.max(input.exit_px);
+    // Price scale with ~14% vertical padding so markers & wicks never clip.
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
     let mut vol_max = 0.0_f64;
     for b in &sliced.bars {
         if b.low.is_finite() {
@@ -829,11 +981,31 @@ pub fn project_forensic_view(
             vol_max = vol_max.max(b.volume);
         }
     }
-    for lv in &input.overlay_levels {
-        if lv.price.is_finite() && lv.price > 0.0 {
-            lo = lo.min(lv.price);
-            hi = hi.max(lv.price);
+    for r in &shifted_overlays.strategy_rays {
+        if r.price.is_finite() {
+            lo = lo.min(r.price);
+            hi = hi.max(r.price);
         }
+    }
+    for ln in &shifted_overlays.strategy_lines {
+        if ln.start_price.is_finite() {
+            lo = lo.min(ln.start_price);
+            hi = hi.max(ln.start_price);
+        }
+        if ln.end_price.is_finite() {
+            lo = lo.min(ln.end_price);
+            hi = hi.max(ln.end_price);
+        }
+    }
+    for m in &shifted_overlays.strategy_markers {
+        if m.price.is_finite() {
+            lo = lo.min(m.price);
+            hi = hi.max(m.price);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        lo = input.entry_px.min(input.exit_px);
+        hi = input.entry_px.max(input.exit_px);
     }
     if !lo.is_finite() || !hi.is_finite() {
         return view;
@@ -844,8 +1016,8 @@ pub fn project_forensic_view(
     let p_max = hi + pad;
     let p_span = (p_max - p_min).max(1e-6);
 
-    // Simple anti-collision offsets (logical px) for Entry/Exit/MFE/MAE tags
-    // when two labels land close in both bar X and price Y.
+    // Simple anti-collision offsets (logical px) for Entry/Exit tags
+    // when both labels land close in both bar X and price Y.
     let norm_y = |px: f64| -> f64 { ((p_max - px) / p_span).clamp(0.0, 1.0) };
     let mut entry_off = 0.0_f32;
     let mut exit_off = 0.0_f32;
@@ -854,31 +1026,6 @@ pub fn project_forensic_view(
     {
         entry_off = -20.0;
         exit_off = 20.0;
-    }
-    let mut mfe_off = if is_long { -18.0_f32 } else { 18.0_f32 };
-    let mut mae_off = if is_long { 18.0_f32 } else { -18.0_f32 };
-    if let Some(ref mm) = mfe_mae {
-        if (mm.mfe.bar_idx as i32 - mm.mae.bar_idx as i32).abs() <= 3
-            && (norm_y(mm.mfe.price) - norm_y(mm.mae.price)).abs() < 0.12
-        {
-            if is_long {
-                mfe_off = -26.0;
-                mae_off = 26.0;
-            } else {
-                mfe_off = 26.0;
-                mae_off = -26.0;
-            }
-        }
-        if (mm.mfe.bar_idx as i32 - sliced.entry_idx as i32).abs() <= 2
-            && (norm_y(mm.mfe.price) - norm_y(input.entry_px)).abs() < 0.10
-        {
-            mfe_off += if is_long { -16.0 } else { 16.0 };
-        }
-        if (mm.mae.bar_idx as i32 - sliced.exit_idx as i32).abs() <= 2
-            && (norm_y(mm.mae.price) - norm_y(input.exit_px)).abs() < 0.10
-        {
-            mae_off += if is_long { 16.0 } else { -16.0 };
-        }
     }
 
     let mut prev_day = String::new();
@@ -930,6 +1077,40 @@ pub fn project_forensic_view(
         })
         .collect();
 
+    let (plot_segments, markers, ray_levels) = if !shifted_overlays.is_empty() && !sliced.bars.is_empty()
+    {
+        // Reuse the exact authoritative MARKET projection engine (1:1 parity).
+        let mut mini = MarketState::default();
+        mini.selected_symbol = input.symbol.clone();
+        mini.timeframe = input.timeframe.clone();
+        mini.bars = sliced
+            .bars
+            .iter()
+            .map(|b| MarketBar {
+                time: normalize_ts_key(&b.ts),
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: b.volume.max(0.0),
+            })
+            .collect();
+        mini.first = 0.0;
+        mini.count = mini.bars.len().max(1);
+        mini.width_cap = mini.bars.len().max(1);
+        mini.price_axis_h = 360.0;
+        mini.price_manual = Some((p_min, p_max));
+        mini.status = MarketStatus::Ready;
+        mini.strategy_markers = shifted_overlays.strategy_markers;
+        mini.strategy_rays = shifted_overlays.strategy_rays;
+        mini.strategy_lines = shifted_overlays.strategy_lines;
+        mini.strategy_text = shifted_overlays.strategy_text;
+        let mv = market::project(&mini);
+        (mv.plot_segments, mv.markers, mv.ray_levels)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
     view.has_bars = !candles.is_empty();
     view.loading = false;
     view.empty_message.clear();
@@ -937,8 +1118,6 @@ pub fn project_forensic_view(
     view.exit_bar_idx = sliced.exit_idx as i32;
     view.entry_y_offset = entry_off;
     view.exit_y_offset = exit_off;
-    view.mfe_y_offset = mfe_off;
-    view.mae_y_offset = mae_off;
     view.price_min = p_min as f32;
     view.price_max = p_max as f32;
     view.vol_max = safe_vol_max as f32;
@@ -946,6 +1125,9 @@ pub fn project_forensic_view(
     view.vol_top_label = format_volume(safe_vol_max);
     view.candles = candles;
     view.levels = levels;
+    view.plot_segments = plot_segments;
+    view.markers = markers;
+    view.ray_levels = ray_levels;
     view
 }
 
@@ -1084,6 +1266,12 @@ mod tests {
         assert!(view.has_bars);
         assert_eq!(view.entry_bar_idx, view.exit_bar_idx);
         assert_ne!(view.entry_y_offset, view.exit_y_offset);
+        assert!(view.pnl_text.is_empty());
+        assert!(!view.has_mfe_mae);
+        assert!(view.mfe_pill.is_empty());
+        assert!(view.mae_pill.is_empty());
+        assert!(view.mfe_tag.is_empty());
+        assert!(view.mae_tag.is_empty());
     }
 
     #[test]
@@ -1173,5 +1361,64 @@ mod tests {
         // 2016-06-14 08:15:00 UTC == 2016-06-14 13:45:00 IST (1465892100s).
         assert_eq!(normalize_ts_key("1465892100"), "2016-06-14 13:45:00");
         assert_eq!(normalize_ts_key("1465892100000"), "2016-06-14 13:45:00");
+    }
+
+    #[test]
+    fn projects_market_indicator_overlays_and_clips_rays_across_window() {
+        let bars = mk_bars(60);
+        let inp = base_input("SHORT", &bars[45].ts, &bars[50].ts);
+        let ov = ForensicOverlayPayload {
+            strategy_rays: vec![
+                // Starts before window (start_offset = 5): remaining cap = 8 + (3 - 5) = 6.
+                StrategyRay {
+                    start: 3,
+                    price: bars[3].high,
+                    cap: 8,
+                    layer: 30,
+                    order: 0,
+                    semantic: "reference_high".into(),
+                },
+                StrategyRay {
+                    start: 43,
+                    price: bars[43].low,
+                    cap: 5,
+                    layer: 30,
+                    order: 1,
+                    semantic: "reference_low".into(),
+                },
+            ],
+            strategy_markers: vec![
+                StrategyMarker {
+                    bar: 45,
+                    price: bars[45].low,
+                    kind: "DOWN_ARROW".into(),
+                    text: "SELL 104.50".into(),
+                    layer: 60,
+                    order: 1,
+                    semantic: "entry_sell".into(),
+                },
+                StrategyMarker {
+                    bar: 50,
+                    price: bars[50].high,
+                    kind: "CIRCLE_X".into(),
+                    text: String::new(),
+                    layer: 60,
+                    order: 6,
+                    semantic: "exit_sl".into(),
+                },
+            ],
+            ..ForensicOverlayPayload::default()
+        };
+        let view = project_forensic_view_with_overlays(&inp, &bars, Some(&ov), false, "");
+        assert!(view.has_bars);
+        // REF HIGH (color 10, thin) + REF LOW (color 11, thin) come verbatim from market::project.
+        assert_eq!(view.plot_segments.len(), 2);
+        assert!(view.plot_segments.iter().all(|s| s.thin));
+        assert!(view.plot_segments.iter().any(|s| s.color == 10));
+        assert!(view.plot_segments.iter().any(|s| s.color == 11));
+        assert_eq!(view.markers.len(), 2);
+        assert!(view.markers.iter().any(|m| m.kind == 9 && m.label_verb == "SELL"));
+        assert!(view.markers.iter().any(|m| m.kind == 10 && m.color == 16));
+        assert!(view.ray_levels.is_empty());
     }
 }

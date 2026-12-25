@@ -11,8 +11,61 @@ use crate::python_bridge::{
 use crate::AppWindow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Deterministic local log path for GUI launch diagnostics and panic reports.
+pub fn startup_log_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("VAYREN").join("logs").join("startup.log")
+}
+
+/// Append one timestamped diagnostic line (never panics or blocks launch).
+pub fn log_startup(message: &str) {
+    let path = startup_log_path();
+    let _ = write_startup_log_to(&path, message);
+}
+
+fn write_startup_log_to(path: &Path, message: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "[epoch={secs} pid={pid}] {message}")
+}
+
+/// Install a panic hook so crashes under `windows_subsystem = "windows"` are
+/// always persisted to `startup.log` instead of vanishing silently.
+pub fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        log_startup(&format!("PANIC at {loc}: {payload}"));
+        prev(info);
+    }));
+}
 
 /// Mutex-guarded handle to an optionally initialized `PythonBackend`.
 ///
@@ -277,29 +330,32 @@ mod win32 {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn focus_existing_window() {
+    pub fn focus_existing_window() -> bool {
         let title = to_wide_null("VAYREN");
-        for _ in 0..10 {
-            let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
-            if !hwnd.is_null() {
-                unsafe {
-                    if IsIconic(hwnd) != 0 {
-                        ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    SetForegroundWindow(hwnd);
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
                 }
-                return;
+                SetForegroundWindow(hwnd);
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            return true;
         }
+        false
     }
 }
 
 /// Acquire a per-user Windows single-instance mutex scoped to `data_dir`.
 ///
-/// When another desktop instance already owns the mutex, focuses its `VAYREN`
-/// window and returns [`SingleInstanceOutcome::DuplicateFocused`] so the second
-/// process exits cleanly without spawning a duplicate Python backend.
+/// When another live desktop instance owns the mutex:
+/// - If its `VAYREN` window is found, restores/focuses it and returns
+///   [`SingleInstanceOutcome::DuplicateFocused`].
+/// - If the previous owner was exiting and releases the mutex within 2s,
+///   re-acquires cleanly as [`SingleInstanceOutcome::Primary`].
+/// - If no window appears after 2s (hung/windowless zombie holding the mutex),
+///   logs the fallback and proceeds as [`SingleInstanceOutcome::Primary`] so a
+///   user click never vanishes silently into nothing.
 pub fn acquire_single_instance(data_dir: &str, argv: &[String]) -> SingleInstanceOutcome {
     if !should_enforce_single_instance(argv) {
         return SingleInstanceOutcome::Bypassed;
@@ -308,21 +364,39 @@ pub fn acquire_single_instance(data_dir: &str, argv: &[String]) -> SingleInstanc
     {
         let mutex_name = single_instance_mutex_name(data_dir);
         let wide = win32::to_wide_null(&mutex_name);
-        let handle = unsafe { win32::CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr()) };
-        if handle.is_null() {
-            return SingleInstanceOutcome::Primary(SingleInstanceGuard {
-                handle: std::ptr::null_mut(),
-            });
-        }
-        let err = unsafe { win32::GetLastError() };
-        if err == win32::ERROR_ALREADY_EXISTS {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+        loop {
+            let handle = unsafe { win32::CreateMutexW(std::ptr::null_mut(), 0, wide.as_ptr()) };
+            if handle.is_null() {
+                log_startup("single_instance: CreateMutexW returned null; proceeding as primary");
+                return SingleInstanceOutcome::Primary(SingleInstanceGuard {
+                    handle: std::ptr::null_mut(),
+                });
+            }
+            let err = unsafe { win32::GetLastError() };
+            if err != win32::ERROR_ALREADY_EXISTS {
+                log_startup(&format!("single_instance: acquired primary ({mutex_name})"));
+                return SingleInstanceOutcome::Primary(SingleInstanceGuard { handle });
+            }
             unsafe {
                 win32::CloseHandle(handle);
             }
-            win32::focus_existing_window();
-            return SingleInstanceOutcome::DuplicateFocused;
+            if win32::focus_existing_window() {
+                log_startup(&format!(
+                    "single_instance: duplicate_focused existing VAYREN window ({mutex_name})"
+                ));
+                return SingleInstanceOutcome::DuplicateFocused;
+            }
+            if std::time::Instant::now() >= deadline {
+                log_startup(&format!(
+                    "single_instance: mutex held with no visible VAYREN window after 2s; proceeding as primary ({mutex_name})"
+                ));
+                return SingleInstanceOutcome::Primary(SingleInstanceGuard {
+                    handle: std::ptr::null_mut(),
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        SingleInstanceOutcome::Primary(SingleInstanceGuard { handle })
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -396,5 +470,17 @@ mod tests {
         let err = slot.send(BackendCommand::ListSymbols).unwrap_err();
         assert!(err.to_string().contains("Retry"));
         assert!(slot.shutdown_if_present().is_ok());
+    }
+
+    #[test]
+    fn startup_log_appends_pid_and_message() {
+        let path = std::env::temp_dir()
+            .join(format!("vayren_startup_test_{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        write_startup_log_to(&path, "launch ok").unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(body.contains("pid="));
+        assert!(body.contains("launch ok"));
     }
 }

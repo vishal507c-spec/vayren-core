@@ -385,3 +385,11 @@ def test_process_pool_matches_sequential_1_to_1(tmp_path: Path) -> None:
         assert got["exit_px"] == pytest.approx(want["exit_px"], rel=1e-12)
         assert got["pnl"] == pytest.approx(want["pnl"], rel=1e-9, abs=1e-6)
         assert got["r_multiple"] == pytest.approx(want["r_multiple"], rel=1e-9, abs=1e-9)
+
+
+def test_windows_auto_exec_workers_stays_sequential(monkeypatch) -> None:
+    from app.services import backtest_service as bs
+
+    monkeypatch.setattr(bs.sys, "platform", "win32")
+    assert bs._resolve_exec_workers(None, 22, None) == 1
+    assert bs._resolve_exec_workers(3, 22, None) == 3
