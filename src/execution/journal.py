@@ -7,6 +7,7 @@ record; latency tracking is pure measurement (no performance claims).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from dataclasses import dataclass, field
@@ -15,6 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from execution.native_execution import native_percentile
+
+logger = logging.getLogger(__name__)
 
 # Records that must be durable BEFORE the action they describe proceeds
 # (order intent submission MUST be on disk before the broker call, so a
@@ -68,27 +71,48 @@ class ExecutionJournal:
         # sync_durable() before EVERY broker mutation (intent durable
         # before submit — unchanged guarantee) and once at step end.
         self._pending_sync = False
+        self._write_errors = 0
+        self._last_write_error = ""
+
+    @property
+    def write_errors(self) -> int:
+        return self._write_errors
+
+    @property
+    def last_write_error(self) -> str:
+        return self._last_write_error
 
     def record(self, kind: str, timestamp: str | None = None, **payload: Any) -> JournalEntry:
         entry = JournalEntry(kind=kind, timestamp=timestamp or utcnow_iso(), payload=dict(payload))
         self._entries.append(entry)
         if self._path is not None and not self._read_only:
             with self._lock:
-                if self._handle is None:
-                    self._path.parent.mkdir(parents=True, exist_ok=True)
-                    # SIM115: long-lived append handle is intentional (Phase-3
-                    # perf: per-record open/close measured ~1ms/record).
-                    self._handle = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
-                self._handle.write(
-                    json.dumps({"kind": entry.kind, "ts": entry.timestamp, **entry.payload}) + "\n"
-                )
-                self._handle.flush()
-                if entry.kind in _DURABLE_KINDS:
-                    # Mark pending power-loss sync; the fsync itself is
-                    # group-committed by sync_durable() (called by the
-                    # session before every broker mutation and at step
-                    # end), so one placement costs 1-2 fsyncs, not 5.
-                    self._pending_sync = True
+                try:
+                    if self._handle is None:
+                        self._path.parent.mkdir(parents=True, exist_ok=True)
+                        # SIM115: long-lived append handle is intentional (Phase-3
+                        # perf: per-record open/close measured ~1ms/record).
+                        self._handle = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
+                    self._handle.write(
+                        json.dumps({"kind": entry.kind, "ts": entry.timestamp, **entry.payload})
+                        + "\n"
+                    )
+                    self._handle.flush()
+                    if entry.kind in _DURABLE_KINDS:
+                        # Mark pending power-loss sync; the fsync itself is
+                        # group-committed by sync_durable() (called by the
+                        # session before every broker mutation and at step
+                        # end), so one placement costs 1-2 fsyncs, not 5.
+                        self._pending_sync = True
+                except OSError as exc:
+                    self._write_errors += 1
+                    self._last_write_error = str(exc)
+                    logger.error(
+                        "EXECUTION_JOURNAL_WRITE_FAILED kind=%s path=%s err=%s",
+                        entry.kind,
+                        self._path,
+                        exc,
+                    )
         return entry
 
     def sync_durable(self) -> bool:

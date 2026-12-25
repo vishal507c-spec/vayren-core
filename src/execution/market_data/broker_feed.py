@@ -21,6 +21,7 @@ underlying face's poll cadence — never confused with tick streaming.
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import time
 from collections.abc import Callable, Collection
@@ -43,6 +44,8 @@ from execution.market_data.native_normalizer import (
 )
 from execution.market_data.provider import MarketDataProvider
 from market import Bucket, bucket_start, fold_tick, session_anchor_seconds, timeframe_seconds
+
+logger = logging.getLogger(__name__)
 
 #: Venue wall clock (IST: Asia/Kolkata).
 VENUE_TZ = timezone(timedelta(hours=5, minutes=30))
@@ -164,6 +167,7 @@ class BrokerFeedProvider(MarketDataProvider):
         self._last_close: dict[str, float] = {}
         self._last_tick_time: dict[str, str] = {}
         self._prev_close: dict[str, float] = {}
+        self._verified_prev_close: dict[str, float] = {}
         self._last_error = ""
         self._history_face = history_face
         self._backfill_events: list[CandleEvent] = []
@@ -193,7 +197,16 @@ class BrokerFeedProvider(MarketDataProvider):
     @property
     def prev_close(self) -> dict[str, float]:
         """Latest authoritative previous trading day close per symbol."""
-        return dict(self._prev_close)
+        out = dict(self._prev_close)
+        out.update(self._verified_prev_close)
+        return out
+
+    def set_verified_prev_close(self, symbol: str, close: float) -> None:
+        """Pin broker Daily-Candle verified Previous Close (blocks WS overwrite)."""
+        val = float(close)
+        if math.isfinite(val) and val > 0.0:
+            self._verified_prev_close[symbol] = val
+            self._prev_close[symbol] = val
 
     @property
     def overflow_dropped(self) -> int:
@@ -330,6 +343,7 @@ class BrokerFeedProvider(MarketDataProvider):
         self._last_close = {}
         self._last_tick_time = {}
         self._prev_close = {}
+        self._verified_prev_close = {}
         self._last_error = ""
 
     def disconnect(self) -> None:
@@ -410,38 +424,52 @@ class BrokerFeedProvider(MarketDataProvider):
             return None
 
     @staticmethod
-    def _parse_nse_equity_key(raw: str) -> str | None:
+    def _parse_strict_equity_key(raw: str) -> tuple[str, str, str] | None:
         text = str(raw or "").strip().upper()
         if not text:
             return None
         if ":" in text:
             parts = [part.strip() for part in text.split(":")]
             if len(parts) == 2 and all(parts):
-                exchange, bare = parts
+                exchange, ticker = parts
                 segment = "EQUITY"
             elif len(parts) == 3 and all(parts):
-                exchange, segment, bare = parts
+                exchange, segment, ticker = parts
             else:
                 return None
-            if exchange != "NSE" or segment != "EQUITY":
+            if segment != "EQUITY":
                 return None
         else:
-            bare = text
-        if bare.endswith("-EQ"):
-            bare = bare[:-3]
-        return bare or None
+            exchange = ""
+            ticker = text
+        if ticker.endswith("-EQ") and len(ticker) > 3:
+            return exchange, ticker[:-3], "EQ"
+        if "-" in ticker:
+            base, _, series = ticker.rpartition("-")
+            return exchange, base, series
+        return exchange, ticker, "EQ"
 
     def _match_symbol(self, raw_sym: str) -> str | None:
         if raw_sym in self._subscribed:
             return raw_sym
-        bare_raw = self._parse_nse_equity_key(raw_sym)
-        if bare_raw is None:
+        raw_up = raw_sym.strip().upper()
+        parsed_raw = self._parse_strict_equity_key(raw_up)
+        if parsed_raw is None:
             return None
+        r_ex, r_base, r_ser = parsed_raw
         for sub in self._subscribed:
-            if sub == raw_sym:
+            if sub.strip().upper() == raw_up:
                 return sub
-            bare_sub = self._parse_nse_equity_key(sub)
-            if bare_sub is not None and bare_raw == bare_sub:
+            parsed_sub = self._parse_strict_equity_key(sub)
+            if parsed_sub is None:
+                continue
+            s_ex, s_base, s_ser = parsed_sub
+            if r_base != s_base or r_ser != s_ser:
+                continue
+            if r_ex and s_ex:
+                if r_ex == s_ex:
+                    return sub
+            elif (r_ex in ("", "NSE")) and (s_ex in ("", "NSE")):
                 return sub
         return None
 
@@ -498,12 +526,17 @@ class BrokerFeedProvider(MarketDataProvider):
         self._last_tick_time[symbol] = stamp
         self._last_seen[symbol] = self._clock()
 
-        try:
-            pc = float(quote.get("prev_close", 0.0) or quote.get("prev_close_price", 0.0) or 0.0)
-            if pc > 0 and math.isfinite(pc):
-                self._prev_close[symbol] = pc
-        except (TypeError, ValueError):
-            pass
+        # Unverified WS quote prev_close must NEVER overwrite a broker-verified
+        # Daily Candle Previous Close (BUG-05).
+        if symbol not in self._verified_prev_close:
+            try:
+                pc = float(
+                    quote.get("prev_close", 0.0) or quote.get("prev_close_price", 0.0) or 0.0
+                )
+                if pc > 0 and math.isfinite(pc):
+                    self._prev_close[symbol] = pc
+            except (TypeError, ValueError):
+                pass
 
         size_s = self._size_s()
         if not size_s:
@@ -525,7 +558,14 @@ class BrokerFeedProvider(MarketDataProvider):
         if held is not None and fresh:
             if held[0][:10] != bucket[:10]:
                 # Day boundary: never flush a prior trading day's partial bucket
-                # as an executable live candle on the next day's opening tick.
+                # as an executable live candle on the next day's opening tick,
+                # and never derive Previous Close from this partial bucket.
+                logger.info(
+                    "BROKER_FEED_PARTIAL_BUCKET_DROPPED symbol=%s bucket=%s new_bucket=%s",
+                    symbol,
+                    held[0],
+                    bucket,
+                )
                 self._buckets.pop(symbol, None)
                 self._last_dayvol.pop(symbol, None)
                 held = None

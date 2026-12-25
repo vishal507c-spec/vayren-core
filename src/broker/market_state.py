@@ -106,6 +106,8 @@ class MarketStateStore:
         self._wall_clock = wall_clock
         self._lock = threading.Lock()
         self._entries: dict[str, _Entry] = {}
+        self._aliases: dict[str, str] = {}
+        self._ambiguous_aliases: set[str] = set()
         self._generation = 0
         self._feed_healthy = False
         self._seq = 0
@@ -138,6 +140,46 @@ class MarketStateStore:
             if int(generation) != self._generation:
                 self._generation = int(generation)
             self._feed_healthy = bool(healthy)
+
+    def _resolve_locked(self, symbol: str) -> str | None:
+        sym = str(symbol or "").strip().upper()
+        if not sym or sym in self._ambiguous_aliases:
+            return None
+        return self._aliases.get(sym, sym)
+
+    def register_alias(self, alias: str, canonical: str) -> bool:
+        """Bind a verified alias to one canonical instrument key (O(1) lookup).
+
+        Rejects conflicting bindings safely: if two distinct canonical
+        instruments ever claim the same alias, the alias is marked ambiguous
+        and refused on both writes and reads rather than merging prices.
+        """
+        a = str(alias or "").strip().upper()
+        c = str(canonical or "").strip().upper()
+        if not a or not c:
+            return False
+        with self._lock:
+            if a in self._ambiguous_aliases or c in self._ambiguous_aliases:
+                return False
+            if a == c:
+                return True
+            existing = self._aliases.get(a)
+            if existing is not None and existing != c:
+                del self._aliases[a]
+                self._ambiguous_aliases.add(a)
+                return False
+            self._aliases[a] = c
+            return True
+
+    def unregister_alias(self, alias: str, canonical: str | None = None) -> None:
+        """Remove an alias binding when no longer owned by ``canonical``."""
+        a = str(alias or "").strip().upper()
+        c = str(canonical or "").strip().upper() if canonical is not None else None
+        if not a:
+            return
+        with self._lock:
+            if c is None or self._aliases.get(a) == c:
+                self._aliases.pop(a, None)
 
     def update(
         self,
@@ -185,21 +227,29 @@ class MarketStateStore:
             return False
         recv = float(now_mono) if now_mono is not None else self._clock()
         with self._lock:
-            gen = self._generation if generation is None else int(generation)
-            entry = self._entries.get(sym)
-            if (
-                entry is not None
-                and entry.generation == gen
-                and ex_ts is not None
-                and entry.exchange_ts is not None
-                and ex_ts < entry.exchange_ts
-            ):
-                self._rejected_out_of_order += 1
+            sym_key = self._resolve_locked(sym)
+            if sym_key is None:
+                self._rejected_invalid += 1
                 return False
+            gen = self._generation if generation is None else int(generation)
+            entry = self._entries.get(sym_key)
+            if entry is not None and entry.generation == gen:
+                if (
+                    ex_ts is not None
+                    and entry.exchange_ts is not None
+                    and ex_ts < entry.exchange_ts
+                ):
+                    self._rejected_out_of_order += 1
+                    return False
+                if ex_ts is None and entry.exchange_ts is not None:
+                    self._rejected_out_of_order += 1
+                    return False
             tick_size = entry.tick_size if entry is not None else None
             if self._tick_size_for is not None and tick_size is None:
                 try:
-                    raw_tick = self._tick_size_for(sym)
+                    raw_tick = self._tick_size_for(sym_key)
+                    if raw_tick is None and sym != sym_key:
+                        raw_tick = self._tick_size_for(sym)
                     if raw_tick is not None:
                         cand_tick = float(raw_tick)
                         if math.isfinite(cand_tick) and cand_tick > 0.0:
@@ -209,8 +259,8 @@ class MarketStateStore:
             self._seq += 1
             beat = float(heartbeat_mono) if heartbeat_mono is not None else recv
             if entry is None:
-                self._entries[sym] = _Entry(
-                    symbol=sym,
+                self._entries[sym_key] = _Entry(
+                    symbol=sym_key,
                     price=px,
                     tick_size=tick_size,
                     exchange_ts=ex_ts,
@@ -237,8 +287,12 @@ class MarketStateStore:
 
     def prune(self, keep: Iterable[str]) -> int:
         """Drop states for symbols no longer subscribed (bounded memory)."""
-        keep_set = {str(s) for s in keep}
         with self._lock:
+            keep_set: set[str] = set()
+            for s in keep:
+                resolved = self._resolve_locked(str(s))
+                if resolved is not None:
+                    keep_set.add(resolved)
             stale = [s for s in self._entries if s not in keep_set]
             for sym in stale:
                 del self._entries[sym]
@@ -249,7 +303,10 @@ class MarketStateStore:
     def snapshot(self, symbol: str) -> SymbolMarketState | None:
         """Latest immutable state for one symbol (copy under short lock)."""
         with self._lock:
-            entry = self._entries.get(str(symbol or "").strip())
+            key = self._resolve_locked(symbol)
+            if key is None:
+                return None
+            entry = self._entries.get(key)
             return entry.snapshot() if entry is not None else None
 
     def all_snapshots(self) -> Mapping[str, SymbolMarketState]:
@@ -269,6 +326,7 @@ class MarketStateStore:
                 "rejected_invalid": self._rejected_invalid,
                 "rejected_out_of_order": self._rejected_out_of_order,
                 "symbols": len(self._entries),
+                "ambiguous_aliases": len(self._ambiguous_aliases),
                 "generation": self._generation,
                 "feed_healthy": self._feed_healthy,
             }

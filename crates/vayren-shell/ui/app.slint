@@ -120,6 +120,8 @@ export component AppWindow inherits Window {
     callback lab-trade-scrolled(float);
     callback lab-trade-search-changed(string);
     callback lab-trade-sort-picked(int);
+    callback lab-trade-sort-order-toggled();
+    callback lab-trade-symbol-picked(string);
     callback lab-trade-side-picked(int);
     callback lab-trade-result-picked(int);
     callback lab-trade-viewport-reported(length);
@@ -1354,6 +1356,8 @@ export component AppWindow inherits Window {
                     trade-scrolled(px) => { root.lab-trade-scrolled(px); }
                     trade-search-changed(text) => { root.lab-trade-search-changed(text); }
                     trade-sort-picked(idx) => { root.lab-trade-sort-picked(idx); }
+                    trade-sort-order-toggled() => { root.lab-trade-sort-order-toggled(); }
+                    trade-symbol-picked(sym) => { root.lab-trade-symbol-picked(sym); }
                     trade-side-picked(idx) => { root.lab-trade-side-picked(idx); }
                     trade-result-picked(idx) => { root.lab-trade-result-picked(idx); }
                     trade-viewport-reported(h) => { root.lab-trade-viewport-reported(h); }

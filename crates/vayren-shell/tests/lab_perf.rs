@@ -11,7 +11,9 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, SoftwareRenderer};
+use slint::platform::software_renderer::{
+    MinimalSoftwareWindow, RepaintBufferType, SoftwareRenderer,
+};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 use slint::{ComponentHandle, Model, PhysicalSize, Rgb8Pixel, SharedPixelBuffer};
 use vayren_shell::lab::{Kpi, LabResults, LabState, RankRow, Tone, TradeRow};
@@ -56,9 +58,24 @@ fn pct(mut samples: Vec<f64>, p: f64) -> f64 {
 fn big_state(rows: usize) -> LabState {
     let mut state = shell::demo_lab_state();
     let kpis = vec![
-        Kpi { label: "NET P&L".into(), value: "+₹1,000.00".into(), tone: Tone::Positive, emphasized: true },
-        Kpi { label: "TRADES".into(), value: rows.to_string(), tone: Tone::Neutral, emphasized: false },
-        Kpi { label: "MAX DRAWDOWN".into(), value: "-1.00%".into(), tone: Tone::Negative, emphasized: false },
+        Kpi {
+            label: "NET P&L".into(),
+            value: "+₹1,000.00".into(),
+            tone: Tone::Positive,
+            emphasized: true,
+        },
+        Kpi {
+            label: "TRADES".into(),
+            value: rows.to_string(),
+            tone: Tone::Neutral,
+            emphasized: false,
+        },
+        Kpi {
+            label: "MAX DRAWDOWN".into(),
+            value: "-1.00%".into(),
+            tone: Tone::Negative,
+            emphasized: false,
+        },
     ];
     let ranking: Vec<RankRow> = (0..rows)
         .map(|i| RankRow {
@@ -102,12 +119,17 @@ fn big_state(rows: usize) -> LabState {
         max_drawdown_pct: Some(1.00),
         ranking,
         trades,
-        equity: (0..60).map(|i| (i as f32 / 59.0, i as f32 / 59.0)).collect(),
-        drawdown: (0..60).map(|i| (i as f32 / 59.0, 1.0 - i as f32 / 59.0)).collect(),
+        equity: (0..60)
+            .map(|i| (i as f32 / 59.0, i as f32 / 59.0))
+            .collect(),
+        drawdown: (0..60)
+            .map(|i| (i as f32 / 59.0, 1.0 - i as f32 / 59.0))
+            .collect(),
         equity_y: Some((9_000.0, 11_000.0)),
         drawdown_y: Some((-1.0, 0.0)),
         equity_raw: Vec::new(),
         risk_notes: Vec::new(),
+        forensic_meta: Default::default(),
     });
     state
 }
@@ -115,8 +137,10 @@ fn big_state(rows: usize) -> LabState {
 #[test]
 fn lab_perf_measurements_report() {
     let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(MiniPlatform { window: win.clone() }))
-        .expect("software platform installs once per test binary");
+    slint::platform::set_platform(Box::new(MiniPlatform {
+        window: win.clone(),
+    }))
+    .expect("software platform installs once per test binary");
     let ui = vayren_shell::AppWindow::new().unwrap();
     shell::apply(&ui, &shell::demo_snapshot());
     let mut state = big_state(100_000);
@@ -133,8 +157,14 @@ fn lab_perf_measurements_report() {
     eprintln!(
         "PERF delegates: ranking model={rank_count} window_count={rank_window_count} trades model={trade_count} window_count={trade_window_count} (dataset 100000)"
     );
-    assert!(rank_window_count < 200, "rank band must stay viewport-bounded");
-    assert!(trade_window_count < 200, "trade band must stay viewport-bounded");
+    assert!(
+        rank_window_count < 200,
+        "rank band must stay viewport-bounded"
+    );
+    assert!(
+        trade_window_count < 200,
+        "trade band must stay viewport-bounded"
+    );
 
     // Frame render samples (steady state).
     let mut frames = Vec::new();

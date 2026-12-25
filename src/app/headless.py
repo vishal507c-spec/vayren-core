@@ -619,6 +619,171 @@ def _viewport_update(
     return overlay
 
 
+def _load_trade_bars(repository: Any, command: dict[str, Any]) -> dict[str, Any]:
+    """Read-only sliced OHLCV window for Strategy Lab's Trade Forensic Chart.
+
+    Reuses the existing MarketDataService repository so symbol normalization,
+    SQLite schema, timestamp semantics, and timeframe aggregation stay 1:1 with
+    backtests and Market View. Never writes to any DB.
+    """
+    raw_symbol = str(command.get("symbol") or "").strip().upper()
+    # Accept bare symbols ("AARTIIND") as well as exchange-qualified EQ tickers
+    # ("NSE:AARTIIND", "NSE:AARTIIND-EQ") without altering non-EQ series codes.
+    symbol = (
+        _normalize_watch_symbol(raw_symbol)
+        if (":" in raw_symbol or raw_symbol.endswith("-EQ"))
+        else raw_symbol
+    )
+    raw_tf = str(command.get("timeframe") or "").strip()
+    tf_aliases = {
+        "1": "1m",
+        "1min": "1m",
+        "3": "3m",
+        "3min": "3m",
+        "5": "5m",
+        "5min": "5m",
+        "10": "10m",
+        "10min": "10m",
+        "15": "15m",
+        "15min": "15m",
+        "30": "30m",
+        "30min": "30m",
+        "45": "45m",
+        "45min": "45m",
+        "60": "1h",
+        "60m": "1h",
+        "60min": "1h",
+        "1hr": "1h",
+        "120": "2h",
+        "120m": "2h",
+        "d": "1d",
+        "day": "1d",
+        "daily": "1d",
+    }
+    timeframe = tf_aliases.get(raw_tf.lower(), raw_tf) or None
+    entry_ts = str(command.get("entry_ts") or "").strip()
+    exit_ts = str(command.get("exit_ts") or "").strip() or entry_ts
+    try:
+        request_id = int(command.get("request_id") or 0)
+    except (TypeError, ValueError):
+        request_id = 0
+    try:
+        pre_bars = max(0, min(500, int(command.get("pre_bars") or 40)))
+        post_bars = max(0, min(500, int(command.get("post_bars") or 30)))
+    except (TypeError, ValueError):
+        pre_bars, post_bars = 40, 30
+    empty: dict[str, Any] = {
+        "symbol": raw_symbol or symbol,
+        "timeframe": timeframe or "",
+        "entry_ts": entry_ts,
+        "exit_ts": exit_ts,
+        "request_id": request_id,
+        "bars": [],
+        "error": "",
+    }
+    if repository is None or not symbol or not entry_ts:
+        return empty
+    from datetime import date, datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+
+    def _norm_key(raw: str) -> str:
+        text = raw.strip()
+        if not text:
+            return ""
+        # Handle numeric Unix epoch timestamps (seconds or milliseconds) as IST.
+        num_probe = text[1:] if text.startswith("-") else text
+        if num_probe.isdigit() and len(num_probe) >= 9:
+            try:
+                val = int(text)
+                secs = val / 1000.0 if abs(val) >= 100_000_000_000 else float(val)
+                return datetime.fromtimestamp(secs, tz=ist).strftime("%Y-%m-%d %H:%M:%S")
+            except (OSError, OverflowError, ValueError):
+                pass
+        text = text.replace("T", " ")
+        # Strip trailing UTC/offset suffixes (both +HH:MM and -HH:MM after date).
+        if text.endswith("Z"):
+            text = text[:-1]
+        plus_idx = text.find("+")
+        if plus_idx >= 10:
+            text = text[:plus_idx]
+        else:
+            time_sep = text.find(" ")
+            if time_sep >= 10:
+                minus_idx = text.find("-", time_sep)
+                if minus_idx > time_sep:
+                    text = text[:minus_idx]
+        # Drop fractional seconds if present.
+        dot_idx = text.find(".")
+        if dot_idx >= 10:
+            text = text[:dot_idx]
+        text = text.strip()
+        if len(text) >= 19:
+            return text[:19]
+        if len(text) == 16:
+            return f"{text}:00"
+        return text
+
+    def _parse_iso_day(raw: str) -> date | None:
+        text = _norm_key(raw)
+        if len(text) < 10:
+            return None
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+
+    e_day = _parse_iso_day(entry_ts)
+    x_day = _parse_iso_day(exit_ts) or e_day
+    if e_day is None or x_day is None:
+        return empty
+    if x_day < e_day:
+        e_day, x_day = x_day, e_day
+    # Generous calendar padding for weekends/holidays so SQLite stays tiny.
+    tf_low = (timeframe or "15m").lower()
+    if tf_low in ("1d", "d", "day"):
+        pad_pre = max(20, int(pre_bars * 1.8) + 14)
+        pad_post = max(20, int(post_bars * 1.8) + 14)
+    else:
+        pad_pre = max(14, (pre_bars // 5) + 12)
+        pad_post = max(14, (post_bars // 5) + 12)
+    start_s = (e_day - timedelta(days=pad_pre)).isoformat()
+    end_s = (x_day + timedelta(days=pad_post)).isoformat()
+    try:
+        bars = repository.get_bars(symbol, timeframe, start=start_s, end=end_s)
+    except Exception as exc:  # noqa: BLE001 - missing symbol/range returns clean empty state
+        msg = str(exc)
+        if "no candle" in msg.lower() or "not found" in msg.lower() or "no data" in msg.lower():
+            return empty
+        return {**empty, "error": msg}
+    if not bars:
+        return empty
+    e_key = _norm_key(entry_ts)
+    x_key = _norm_key(exit_ts)
+    keys = [_norm_key(str(getattr(b, "timestamp", ""))) for b in bars]
+    e_idx = next((i for i, k in enumerate(keys) if k == e_key), None)
+    if e_idx is None and len(e_key) >= 10:
+        dp = e_key[:10]
+        e_idx = next((i for i, k in enumerate(keys) if len(k) == 10 and k == dp), None)
+    if e_idx is None:
+        e_idx = next((i for i, k in enumerate(keys) if k >= e_key), len(bars) - 1)
+    x_idx = next((i for i, k in enumerate(keys) if k == x_key), None)
+    if x_idx is None and len(x_key) >= 10:
+        dp = x_key[:10]
+        x_idx = next((i for i, k in enumerate(keys) if len(k) == 10 and k == dp), None)
+    if x_idx is None:
+        x_idx = next((i for i, k in enumerate(keys) if k >= x_key), len(bars) - 1)
+    if x_idx < e_idx:
+        x_idx = e_idx
+    lo_i = max(0, e_idx - pre_bars)
+    hi_i = min(len(bars), x_idx + post_bars + 1)
+    sliced = bars[lo_i:hi_i]
+    return {
+        **empty,
+        "bars": [_bar_to_dict(b) for b in sliced],
+    }
+
+
 def _load_older_bars(
     repository: Any,
     command: dict[str, Any],
@@ -4753,6 +4918,22 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                         _run_market_snap(command, req_id, gen)
                     else:
                         market_pool.submit(_run_market_snap, command, req_id, gen)
+                    continue
+                if cmd_type == "load_trade_bars":
+
+                    def _do_trade_bars(c: dict = command, r: Any = req_id) -> None:
+                        _emit(
+                            {
+                                "type": "trade_bars",
+                                "data": _load_trade_bars(repository, c),
+                            },
+                            r,
+                        )
+
+                    if req_id is None:
+                        _do_trade_bars()
+                    else:
+                        market_pool.submit(_do_trade_bars)
                     continue
                 if cmd_type == "load_older_bars":
 

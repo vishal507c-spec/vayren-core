@@ -2721,14 +2721,21 @@ def _doctor_report(files: list[str] | None = None) -> dict[str, object]:
             graph_info["error"] = "unreadable"
 
     shell_tests_dir = ROOT / "crates" / "vayren-shell" / "tests"
-    suite_path = shell_tests_dir / "shell_suite.rs"
-    on_disk = sorted(p.name for p in shell_tests_dir.glob("*.rs") if p.name != "shell_suite.rs")
-    registered: list[str] = []
-    if suite_path.is_file():
-        registered = sorted(
-            re.findall(r'#\[path\s*=\s*"([^"]+)"\]', suite_path.read_text(encoding="utf-8"))
-        )
-    shell_suite_ok = on_disk == registered
+    cargo_toml_path = ROOT / "crates" / "vayren-shell" / "Cargo.toml"
+    cargo_text = cargo_toml_path.read_text(encoding="utf-8") if cargo_toml_path.is_file() else ""
+    entries = set(re.findall(r'path\s*=\s*"tests/([^"]+\.rs)"', cargo_text))
+    entries.add("shell_suite.rs")
+    covered: set[str] = set(entries)
+    for entry in entries:
+        entry_path = shell_tests_dir / entry
+        if entry_path.is_file():
+            covered.update(
+                re.findall(r'#\[path\s*=\s*"([^"]+)"\]', entry_path.read_text(encoding="utf-8"))
+            )
+    on_disk_set = {p.name for p in shell_tests_dir.glob("*.rs")}
+    on_disk = sorted(on_disk_set - entries)
+    registered = sorted(covered - entries)
+    shell_suite_ok = on_disk_set == covered
 
     caches = {
         "debug_incremental_mb": _dir_size_mb(ROOT / "target" / "debug" / "incremental"),

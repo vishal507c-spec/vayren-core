@@ -13,6 +13,8 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from execution.models.order import Fill
 from execution.protection import ProtectionState, advance, prepare_plan
 
@@ -24,6 +26,12 @@ slm: Any = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(slm)
 SYMBOL = slm.SYMBOL
 REF_HIGH = slm.REF_HIGH
+
+
+@pytest.fixture(autouse=True)
+def _pin_simulated_session_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep LiveSession's session date aligned with the pinned trading day."""
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: slm.SESSION_DATE)
 
 
 def _session(tick: float | None = 0.01):
@@ -261,7 +269,7 @@ def test_emergency_exit_when_price_beyond_stop_without_protection() -> None:
     assert "EOD_EXIT_SENT" in kinds
     market_orders = [p for p in venue.placed if p.order_type == "MARKET"]
     assert market_orders and market_orders[-1].side == "BUY"
-    assert session._protection_lifecycle[f"{SYMBOL}|{slm.ist_session_date()}"] == str(
+    assert session._protection_lifecycle[f"{SYMBOL}|{slm.SESSION_DATE}"] == str(
         ProtectionState.EMERGENCY_EXIT_PENDING
     )
 

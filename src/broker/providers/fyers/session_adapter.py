@@ -985,7 +985,9 @@ class FyersSessionAdapter:
         if not tag:
             return []
 
-        status = order.get("status")
+        status = (
+            order.get("status") if order.get("status") is not None else order.get("org_ord_status")
+        )
         state = _order_status(status)
         known_terminal = self._is_confirmed_terminal(tag, order_id)
         if state in _TERMINAL_STATUS_NAMES:
@@ -994,13 +996,55 @@ class FyersSessionAdapter:
         # 4 transit and 6 pending mean the venue still works the order.
         # Ignore late WORKING/OPEN ack frames once a terminal state is confirmed.
         if state == STATUS_OPEN and known_terminal is None:
-            events.append(
-                {
-                    "type": "ack",
-                    "client_order_id": tag,
-                    "broker_order_id": order_id,
-                }
+            ack_ev: dict[str, Any] = {
+                "type": "ack",
+                "client_order_id": tag,
+                "broker_order_id": order_id,
+                "broker_status": str(state),
+                "confirmation_source": "ws_on_orders",
+            }
+            if order.get("type") is not None:
+                ack_ev["accepted_order_type"] = self._normalized_order_type(order.get("type"))
+            raw_stop = (
+                order.get("stopPrice") if "stopPrice" in order else order.get("trigger_price")
             )
+            opt_stop = _optional_amount(raw_stop)
+            if opt_stop is not None:
+                ack_ev["accepted_trigger_price"] = opt_stop
+            opt_lim = _optional_amount(order.get("limitPrice")) if "limitPrice" in order else None
+            if opt_lim is not None:
+                ack_ev["accepted_limit_price"] = opt_lim
+            raw_qty = order.get("qty") if order.get("qty") is not None else order.get("quantity")
+            opt_qty = _optional_amount(raw_qty)
+            if opt_qty is not None:
+                ack_ev["accepted_quantity"] = opt_qty
+            raw_filled = (
+                order.get("filledQty")
+                if order.get("filledQty") is not None
+                else order.get("qty_filled")
+            )
+            opt_filled = _optional_amount(raw_filled)
+            if opt_filled is not None:
+                ack_ev["filled_quantity"] = opt_filled
+            raw_rem = (
+                order.get("remainingQuantity")
+                if order.get("remainingQuantity") is not None
+                else (
+                    order.get("remainingQty")
+                    if order.get("remainingQty") is not None
+                    else order.get("qty_remaining")
+                )
+            )
+            opt_rem = _optional_amount(raw_rem)
+            if opt_rem is not None:
+                ack_ev["pending_quantity"] = opt_rem
+            ws_msg = order.get("message") or order.get("oms_msg") or ""
+            if ws_msg:
+                ack_ev["rejection_reason"] = str(ws_msg)
+            ws_ts = order.get("orderDateTime") or order.get("time_oms") or ""
+            if ws_ts:
+                ack_ev["broker_timestamp"] = str(ws_ts)
+            events.append(ack_ev)
 
         # Check fills from order update if trades wasn't received
         cum_filled = 0.0
@@ -1602,12 +1646,27 @@ class FyersSessionAdapter:
 
     def _normalized_order(self, row: dict[str, Any]) -> dict[str, Any]:
         """One venue order row in the broker-neutral shape."""
-        venue_status = row.get("status")
+        venue_status = (
+            row.get("status") if row.get("status") is not None else row.get("org_ord_status")
+        )
         order_tag = str(row.get("orderTag") or row.get("ordertag") or "")
         qty = _safe_amount(row.get("qty"))
-        filled_qty = _safe_amount(row.get("filledQty"))
-        raw_rem = row.get("remainingQuantity")
+        filled_raw = (
+            row.get("filledQty") if row.get("filledQty") is not None else row.get("qty_filled")
+        )
+        filled_qty = _safe_amount(filled_raw)
+        raw_rem = (
+            row.get("remainingQuantity")
+            if row.get("remainingQuantity") is not None
+            else (
+                row.get("remainingQty")
+                if row.get("remainingQty") is not None
+                else row.get("qty_remaining")
+            )
+        )
         rem_qty = _safe_amount(raw_rem) if raw_rem is not None else max(0.0, qty - filled_qty)
+        trigger_opt = _optional_amount(row.get("stopPrice")) if "stopPrice" in row else None
+        limit_opt = _optional_amount(row.get("limitPrice")) if "limitPrice" in row else None
         return {
             "client_order_id": _client_order_id(order_tag, self._tag_candidates()),
             "order_tag": order_tag,
@@ -1617,15 +1676,15 @@ class FyersSessionAdapter:
             "symbol": str(row.get("symbol", "")),
             "side": row.get("side", 1),
             "order_type": self._normalized_order_type(row.get("type")),
-            "trigger_price": _safe_amount(row.get("stopPrice")),
-            "limit_price": _safe_amount(row.get("limitPrice")),
+            "trigger_price": trigger_opt,
+            "limit_price": limit_opt,
             "quantity": row.get("qty", 0),
             "filled_qty": filled_qty,
             "remaining_qty": rem_qty,
             "traded_price": _safe_amount(row.get("tradedPrice")),
             "product": str(row.get("productType") or row.get("product") or "").upper(),
-            "order_date_time": str(row.get("orderDateTime", "")),
-            "message": str(row.get("message", "") or ""),
+            "order_date_time": str(row.get("orderDateTime") or row.get("time_oms") or ""),
+            "message": str(row.get("message") or row.get("oms_msg") or ""),
             "account_id": str(row.get("fy_id") or row.get("clientId") or self._account_id or ""),
         }
 
@@ -2217,13 +2276,18 @@ class FyersSessionAdapter:
         if validity not in ("DAY", "IOC"):
             validity = "DAY"
 
-        # Log ORDER_REQUEST safely (never credentials)
+        # Log ORDER_REQUEST safely (never credentials; exact trigger/limit included)
         logger.info(
-            "ORDER_REQUEST broker=FYERS mode=LIVE symbol=%s side=%s qty=%d order_type=%s",
+            "ORDER_REQUEST broker=FYERS mode=LIVE client_order_id=%s symbol=%s side=%s "
+            "qty=%d order_type=%s product=%s trigger_price=%.4f limit_price=%.4f",
+            client_order_id,
             symbol,
             side_str,
             qty,
             order_type_str,
+            product_type,
+            stop_price,
+            limit_price,
         )
 
         payload: dict[str, Any] = {
@@ -2277,7 +2341,9 @@ class FyersSessionAdapter:
             )
 
         logger.info(
-            "ORDER_RESPONSE broker=FYERS broker_order_id=%s status=ACCEPTED",
+            "ORDER_RESPONSE broker=FYERS client_order_id=%s broker_order_id=%s "
+            "status=ACCEPTED confirmation_source=broker_response",
+            client_order_id,
             broker_id,
         )
 
@@ -3146,6 +3212,19 @@ class FyersSessionAdapter:
         ):
             raise AuthError(f"{context}: {message}", code="AUTH_EXPIRED", http_status=401)
         raise BrokerError(f"{context}: {message}", code=ErrorCode.NETWORK_ERROR)
+
+
+def _optional_amount(value: Any) -> float | None:
+    """Parse finite numeric amount preserving ``None`` (missing) vs ``0.0`` (explicit zero)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
 
 
 def _safe_amount(value: Any) -> float:

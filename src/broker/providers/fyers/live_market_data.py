@@ -383,6 +383,10 @@ class FyersLiveMarketData:
         self._overflow_dropped = 0
         self._subscriptions: set[str] = set()
         self._venue_to_requested: dict[str, str] = {}
+        self._alias_to_venue: dict[str, str] = {}
+        self._ambiguous_aliases: set[str] = set()
+        self._venue_requesters: dict[str, set[tuple[str, str]]] = {}
+        self._sub_lock = threading.RLock()
         self._timeframe: str = "1m"
         self._state = STATE_DISCONNECTED
         self._last_error_reason: str = ""
@@ -520,50 +524,145 @@ class FyersLiveMarketData:
         if symbols:
             self.subscribe(symbols)
 
-    def subscribe(self, symbols: tuple[str, ...]) -> None:
-        """Add symbols to active subscriptions and subscribe via socket."""
-        to_add = [self._normalize_symbol(s) for s in symbols if s]
-        if not to_add:
-            return
-        for s in symbols:
-            if s:
-                norm = self._normalize_symbol(s)
-                self._venue_to_requested[norm] = s
-                bare = s.split(":")[-1].strip().upper()
-                self._venue_to_requested[bare] = s
-                if not bare.endswith("-EQ"):
-                    self._venue_to_requested[f"{bare}-EQ"] = s
-                else:
-                    self._venue_to_requested[bare[:-3]] = s
-                if not s.endswith("-EQ"):
-                    self._venue_to_requested[f"{s}-EQ"] = s
-        self._subscriptions.update(to_add)
+    def _register_alias_safe(self, alias: str, venue: str) -> bool:
+        """Bind a verified alias -> canonical venue symbol; reject conflicts."""
+        a = str(alias or "").strip().upper()
+        v = str(venue or "").strip().upper()
+        if not a or not v:
+            return False
+        if a in self._ambiguous_aliases:
+            return False
+        if a == v:
+            self._alias_to_venue[a] = v
+            return True
+        existing = self._alias_to_venue.get(a)
+        if existing is not None and existing != v:
+            self._alias_to_venue.pop(a, None)
+            self._ambiguous_aliases.add(a)
+            self._market_state.register_alias(a, v)  # marks ambiguous in store too
+            logger.warning(
+                "MARKET_SYMBOL_ALIAS_CONFLICT broker=FYERS alias=%s existing=%s incoming=%s",
+                a,
+                existing,
+                v,
+            )
+            return False
+        self._alias_to_venue[a] = v
+        return self._market_state.register_alias(a, v)
 
-        if self._state == STATE_CONNECTED and self._ws_client is not None:
+    @staticmethod
+    def _verified_aliases_for(venue: str, requested: str) -> tuple[str, ...]:
+        """Return safe aliases preserving exchange and explicit non-EQ series.
+
+        Never strips ``-BE``, ``-BZ``, ``-SM``, ``-ST``, ``-INDEX``, etc.
+        Bare (exchange-less) aliases are emitted ONLY for ``NSE:<BASE>-EQ``.
+        """
+        v = str(venue or "").strip().upper()
+        req = str(requested or "").strip().upper()
+        aliases: list[str] = [v]
+        if req and req not in aliases:
+            aliases.append(req)
+        if ":" in v:
+            exchange, _, ticker = v.partition(":")
+            if ticker.endswith("-EQ") and len(ticker) > 3:
+                base = ticker[:-3]
+                ex_unsuffixed = f"{exchange}:{base}"
+                if ex_unsuffixed not in aliases:
+                    aliases.append(ex_unsuffixed)
+                if exchange == "NSE" and base not in aliases:
+                    aliases.append(base)
+        return tuple(aliases)
+
+    def _choose_preferred_requester(self, requesters: set[tuple[str, str]]) -> str:
+        """Prefer non-chart owners when promoting a canonical requested label."""
+        non_chart = sorted(
+            req for owner, req in requesters if not str(owner).lower().startswith("market_chart")
+        )
+        if non_chart:
+            return non_chart[0]
+        return sorted(req for _owner, req in requesters)[0]
+
+    def subscribe(self, symbols: tuple[str, ...], *, owner: str = "default") -> None:
+        """Add symbols for ``owner``; send only genuinely new venue symbols."""
+        owner_id = str(owner or "default").strip() or "default"
+        raw_items = [str(s).strip() for s in symbols if str(s or "").strip()]
+        if not raw_items:
+            return
+        to_subscribe_wire: list[str] = []
+        wire_labels: list[str] = []
+        with self._sub_lock:
+            for s in raw_items:
+                req_key = s.upper()
+                norm = self._normalize_symbol(req_key)
+                if not norm:
+                    continue
+                is_new_venue = norm not in self._subscriptions
+                requesters = self._venue_requesters.setdefault(norm, set())
+                requesters.add((owner_id, req_key))
+                # Never overwrite an existing live/primary mapping when a secondary
+                # alias (e.g. chart subscribing NSE:SAGILITY-EQ after LIVE's
+                # NSE:SAGILITY) registers for the exact same verified venue symbol.
+                if norm not in self._venue_to_requested:
+                    self._venue_to_requested[norm] = req_key
+                elif (
+                    self._venue_to_requested[norm].endswith("-EQ")
+                    and not req_key.endswith("-EQ")
+                    and not owner_id.lower().startswith("market_chart")
+                ):
+                    # Keep non-chart caller label stable while MarketStateStore
+                    # always stores canonical venue and resolves all verified aliases.
+                    pass
+                for alias in self._verified_aliases_for(norm, req_key):
+                    self._register_alias_safe(alias, norm)
+                if is_new_venue:
+                    self._subscriptions.add(norm)
+                    to_subscribe_wire.append(norm)
+                    wire_labels.append(req_key)
+            client = self._ws_client
+            connected = self._state == STATE_CONNECTED
+
+        if to_subscribe_wire and connected and client is not None:
             try:
-                if hasattr(self._ws_client, "subscribe"):
-                    result = self._ws_client.subscribe(symbols=to_add, data_type="SymbolUpdate")
-                    self._record_subscribe_result(result, list(symbols))
-                    logger.info("MARKET_WS_SUBSCRIBED broker=FYERS symbols=%s", to_add)
+                if hasattr(client, "subscribe"):
+                    result = client.subscribe(symbols=to_subscribe_wire, data_type="SymbolUpdate")
+                    self._record_subscribe_result(result, wire_labels)
+                    logger.info("MARKET_WS_SUBSCRIBED broker=FYERS symbols=%s", to_subscribe_wire)
             except Exception as exc:
-                for sym in to_add:
+                for sym in to_subscribe_wire:
                     self._subscribe_results[sym] = f"EXCEPTION: {type(exc).__name__}"
                 logger.error("MARKET_WS_SUBSCRIBE_FAILED broker=FYERS reason=%s", exc)
 
-    def unsubscribe(self, symbols: tuple[str, ...]) -> None:
-        """Remove symbols from active subscriptions."""
-        to_remove = [self._normalize_symbol(s) for s in symbols if s]
-        if not to_remove:
+    def unsubscribe(self, symbols: tuple[str, ...], *, owner: str = "default") -> None:
+        """Detach ``owner`` from symbols; drop upstream only when zero owners remain."""
+        owner_id = str(owner or "default").strip() or "default"
+        raw_items = [str(s).strip() for s in symbols if str(s or "").strip()]
+        if not raw_items:
             return
-        for s in symbols:
-            if s:
-                self._venue_to_requested.pop(self._normalize_symbol(s), None)
-        self._subscriptions.difference_update(to_remove)
+        to_remove: list[str] = []
+        with self._sub_lock:
+            for s in raw_items:
+                req_key = s.upper()
+                norm = self._normalize_symbol(req_key)
+                if not norm:
+                    continue
+                requesters = self._venue_requesters.get(norm)
+                if not requesters:
+                    continue
+                requesters.discard((owner_id, req_key))
+                if not requesters:
+                    self._venue_requesters.pop(norm, None)
+                    self._subscriptions.discard(norm)
+                    self._venue_to_requested.pop(norm, None)
+                    to_remove.append(norm)
+                elif self._venue_to_requested.get(norm) == req_key:
+                    self._venue_to_requested[norm] = self._choose_preferred_requester(requesters)
+            client = self._ws_client
+            connected = self._state == STATE_CONNECTED
 
-        if self._state == STATE_CONNECTED and self._ws_client is not None:
+        if to_remove and connected and client is not None:
             try:
-                if hasattr(self._ws_client, "unsubscribe"):
-                    self._ws_client.unsubscribe(symbols=to_remove)
+                if hasattr(client, "unsubscribe"):
+                    client.unsubscribe(symbols=to_remove)
                     logger.info("MARKET_WS_UNSUBSCRIBED broker=FYERS symbols=%s", to_remove)
             except Exception as exc:
                 logger.error("MARKET_WS_UNSUBSCRIBE_FAILED broker=FYERS reason=%s", exc)
@@ -738,7 +837,7 @@ class FyersLiveMarketData:
         """
         now = now_epoch if now_epoch is not None else time.monotonic()
         rows: dict[str, dict[str, Any]] = {}
-        for requested in sorted(self._venue_to_requested.values())[:64]:
+        for requested in sorted(set(self._venue_to_requested.values()))[:64]:
             venue = self._normalize_symbol(requested)
             raw = self._raw_counts.get(venue, 0)
             decoded = self._decoded_counts.get(requested, 0)
@@ -1104,13 +1203,16 @@ class FyersLiveMarketData:
                 self._last_latency_ms = max(0.0, (time.time() - float(exch_ts)) * 1000.0)
         # Single-writer market state update (same ingest thread, no locks
         # beyond the store's short one; ordered stream is untouched below).
+        # Key by verified canonical venue symbol so every registered alias
+        # (e.g. NSE:SAGILITY and NSE:SAGILITY-EQ) reads the exact same state.
         for ev in normalized_events:
             ex_ts = ev.get("exchange_timestamp")
             px = ev.get("price")
             if not isinstance(px, (int, float)):
                 continue
+            canonical_key = str(ev.get("venue_symbol") or ev.get("symbol") or "")
             self._market_state.update(
-                str(ev.get("symbol") or ""),
+                canonical_key,
                 float(px),
                 exchange_ts=float(ex_ts) if isinstance(ex_ts, (int, float)) else None,
                 last_trade_ts=str(ev.get("timestamp") or ""),
@@ -1159,10 +1261,14 @@ class FyersLiveMarketData:
         A tick without a positive price yields nothing: there is no honest
         quote to fold.
         """
-        raw_sym = str(msg.get("symbol") or "").strip()
+        raw_sym = str(msg.get("symbol") or "").strip().upper()
         if not raw_sym:
             return ()
-        symbol = self._venue_to_requested.get(raw_sym, raw_sym)
+        with self._sub_lock:
+            if raw_sym in self._ambiguous_aliases:
+                return ()
+            venue = self._alias_to_venue.get(raw_sym) or self._normalize_symbol(raw_sym)
+            symbol = self._venue_to_requested.get(venue, raw_sym)
         ts_str = self._extract_timestamp(msg)
         raw_ltp = self._safe_float(msg.get("ltp"))
         price = raw_ltp
@@ -1216,6 +1322,7 @@ class FyersLiveMarketData:
                 pass
         quote: dict[str, Any] = {
             "symbol": symbol,
+            "venue_symbol": venue,
             "price": price,
             "timestamp": ts_str,
             "volume": volume,
@@ -1298,15 +1405,19 @@ class FyersLiveMarketData:
         return datetime.now(_VENUE_TZ).isoformat()
 
     def _normalize_symbol(self, symbol: str) -> str:
-        s = str(symbol or "").strip()
+        s = str(symbol or "").strip().upper()
         if not s:
             return ""
         if ":" not in s:
-            return f"NSE:{s}-EQ"
+            return f"NSE:{s}-EQ" if "-" not in s else f"NSE:{s}"
         exchange, _, ticker = s.partition(":")
+        exchange = exchange.strip().upper()
+        ticker = ticker.strip().upper()
+        if not exchange or not ticker:
+            return ""
         if not ticker.endswith("-EQ") and "-" not in ticker:
             return f"{exchange}:{ticker}-EQ"
-        return s
+        return f"{exchange}:{ticker}"
 
 
 __all__ = [

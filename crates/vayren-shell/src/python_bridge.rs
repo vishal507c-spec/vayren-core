@@ -164,6 +164,16 @@ pub enum BackendCommand {
         limit: i64,
         generation: u64,
     },
+    /// Read-only sliced OHLCV window for Strategy Lab's docked Trade Forensic Chart.
+    LoadTradeBars {
+        symbol: String,
+        timeframe: String,
+        entry_ts: String,
+        exit_ts: String,
+        pre_bars: usize,
+        post_bars: usize,
+        request_id: u64,
+    },
     /// Incremental live 15m candle delta for the active MARKET symbol/timeframe.
     GetMarketDelta {
         symbol: String,
@@ -327,6 +337,7 @@ pub enum BackendResponse {
     RecoveryHealth { data: serde_json::Value },
     ViewportUpdate { data: serde_json::Value },
     OlderBars { data: serde_json::Value },
+    TradeBars { data: serde_json::Value },
     DownloadSnapshot { data: serde_json::Value },
     SystemSnapshot { data: serde_json::Value },
     PortfolioSnapshot { data: serde_json::Value },
@@ -855,6 +866,33 @@ impl PythonBackend {
         backend.send_command(command)
     }
 
+    /// Fire-and-forget cancellation: writes `cancel_backtest` without registering
+    /// a `OneShot` waiter, because `headless.py` sets `_LAB_CANCEL` and emits no
+    /// standalone response line. Blocking in `send_command` caused a 120s timeout
+    /// that killed the healthy Python backend process.
+    pub fn send_cancel(&self) -> BridgeResult<()> {
+        if let Ok(err) = self.reader_error.lock() {
+            if let Some(ref msg) = *err {
+                return Err(bridge_error(msg));
+            }
+        }
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let raw_json = serde_json::to_string(&BackendCommand::CancelBacktest)
+            .map_err(|e| bridge_error(format!("encode: {e}")))?;
+        let json = splice_req_id(&raw_json, req_id);
+        let mut stdin = self
+            .stdin
+            .lock()
+            .map_err(|e| bridge_error(format!("stdin lock: {e}")))?;
+        writeln!(stdin, "{json}")
+            .and_then(|()| stdin.flush())
+            .map_err(|err| bridge_error(format!("write: {err}")))
+    }
+
+    pub fn lock_send_cancel(backend: &Arc<PythonBackend>) -> BridgeResult<()> {
+        backend.send_cancel()
+    }
+
     /// Concurrent multiplexed streaming round-trip through a shared handle.
     pub fn lock_send_streaming(
         backend: &Arc<PythonBackend>,
@@ -949,6 +987,19 @@ mod tests {
                 assert_eq!(data.version, "1.18.0");
             }
             _ => panic!("Expected Ready response"),
+        }
+    }
+
+    #[test]
+    fn test_trade_bars_response_deserialization() {
+        let json = r#"{"type":"trade_bars","data":{"symbol":"AARTIIND","timeframe":"30m","bars":[{"time":"2016-06-14 13:45:00","open":124.7,"high":125.1,"low":124.5,"close":124.9,"volume":1200}]}}"#;
+        let response: BackendResponse = serde_json::from_str(json).unwrap();
+        match response {
+            BackendResponse::TradeBars { data } => {
+                assert_eq!(data["symbol"], "AARTIIND");
+                assert_eq!(data["bars"].as_array().unwrap().len(), 1);
+            }
+            _ => panic!("Expected TradeBars response"),
         }
     }
 

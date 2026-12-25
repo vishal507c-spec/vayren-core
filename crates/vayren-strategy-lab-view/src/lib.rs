@@ -47,8 +47,95 @@ use slint::platform::{
     software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
     Platform, PointerEventButton, WindowAdapter, WindowEvent,
 };
-use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel};
+use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel, VecModel};
 use vayren_domain::lab::{self, LabState};
+
+fn to_slint_forensic(f: &vayren_domain::TradeForensicView) -> LabTradeForensic {
+    LabTradeForensic {
+        open: f.open,
+        loading: f.loading,
+        has_bars: f.has_bars,
+        empty_message: f.empty_message.clone().into(),
+        symbol: f.symbol.clone().into(),
+        trade_id: f.trade_id.clone().into(),
+        side: f.side.clone().into(),
+        is_long: f.is_long,
+        is_win: f.is_win,
+        pnl_text: f.pnl_text.clone().into(),
+        context_line: f.context_line.clone().into(),
+        display_index: f.display_index,
+        filtered_total: f.filtered_total,
+        prev_abs_index: f.prev_abs_index,
+        next_abs_index: f.next_abs_index,
+        has_prev: f.has_prev,
+        has_next: f.has_next,
+        mfe_pill: f.mfe_pill.clone().into(),
+        mae_pill: f.mae_pill.clone().into(),
+        sl_badge: f.sl_badge.clone().into(),
+        has_mfe_mae: f.has_mfe_mae,
+        mfe_bar_idx: f.mfe_bar_idx,
+        mfe_price: f.mfe_price,
+        mfe_tag: f.mfe_tag.clone().into(),
+        mfe_y_offset: f.mfe_y_offset,
+        mae_bar_idx: f.mae_bar_idx,
+        mae_price: f.mae_price,
+        mae_tag: f.mae_tag.clone().into(),
+        mae_y_offset: f.mae_y_offset,
+        entry_bar_idx: f.entry_bar_idx,
+        exit_bar_idx: f.exit_bar_idx,
+        entry_px: f.entry_px,
+        exit_px: f.exit_px,
+        entry_label: f.entry_label.clone().into(),
+        exit_label: f.exit_label.clone().into(),
+        entry_y_offset: f.entry_y_offset,
+        exit_y_offset: f.exit_y_offset,
+        qty: f.qty,
+        has_qty: f.has_qty,
+        risk_per_unit: f.risk_per_unit,
+        has_risk: f.has_risk,
+        price_min: f.price_min,
+        price_max: f.price_max,
+        vol_max: f.vol_max,
+        vol_mid_label: f.vol_mid_label.clone().into(),
+        vol_top_label: f.vol_top_label.clone().into(),
+        candles: Rc::new(VecModel::from(
+            f.candles
+                .iter()
+                .map(|c| LabForensicCandle {
+                    index: c.index,
+                    ts: c.ts.clone().into(),
+                    time_label: c.time_label.clone().into(),
+                    is_date_boundary: c.is_date_boundary,
+                    open: c.open,
+                    high: c.high,
+                    low: c.low,
+                    close: c.close,
+                    volume: c.volume,
+                    o_str: c.o_str.clone().into(),
+                    h_str: c.h_str.clone().into(),
+                    l_str: c.l_str.clone().into(),
+                    c_str: c.c_str.clone().into(),
+                    v_str: c.v_str.clone().into(),
+                    bullish: c.bullish,
+                    in_trade: c.in_trade,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        levels: Rc::new(VecModel::from(
+            f.levels
+                .iter()
+                .map(|lv| LabForensicLevel {
+                    label: lv.label.clone().into(),
+                    price_label: lv.price_label.clone().into(),
+                    price: lv.price,
+                    role: lv.role.clone().into(),
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    }
+}
 
 pub const ABI_VERSION: u32 = 1;
 const MIN_SCALE: f32 = 0.25;
@@ -141,8 +228,16 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         trade_side_filter: view.trade_side_filter,
         trade_result_filter: view.trade_result_filter,
         trade_sort: view.trade_sort,
+        trade_sort_desc: view.trade_sort_desc,
         trade_sort_labels: Rc::new(slint::VecModel::from(
             view.trade_sort_labels
+                .into_iter()
+                .map(slint::SharedString::from)
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        trade_symbols: Rc::new(slint::VecModel::from(
+            view.trade_symbols
                 .into_iter()
                 .map(slint::SharedString::from)
                 .collect::<Vec<_>>(),
@@ -305,6 +400,7 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         prog_cancelled: view.prog_cancelled,
         prog_long: view.prog_long,
         prog_watchdog: view.prog_watchdog.into(),
+        forensic: to_slint_forensic(&view.forensic),
     });
     // Ranking virtual-window geometry: the host is a pass-through, so the same
     // Rust-derived window the shell pushes must land here too.
@@ -827,6 +923,20 @@ fn wire_view(ui: &LabHostWindow, state: Rc<RefCell<LabState>>) {
         LabState::interaction_trade_viewport
     );
     ui.on_trade_sort_picked(bind(ui, &state, |s, i| s.interaction_tradesort(i)));
+    ui.on_trade_sort_order_toggled(bind0(ui, &state, |s| s.interaction_trade_sort_toggle()));
+    {
+        let strong = state.clone();
+        let weak = ui.as_weak();
+        ui.on_trade_symbol_picked(move |symbol| {
+            {
+                let mut guard = strong.borrow_mut();
+                guard.interaction_trade_symbol(symbol.as_str());
+            }
+            if let Some(ui) = weak.upgrade() {
+                apply_state(&ui, &strong.borrow());
+            }
+        });
+    }
     ui.on_trade_side_picked(bind(ui, &state, |s, i| s.interaction_trade_side(i)));
     ui.on_trade_result_picked(bind(ui, &state, |s, i| s.interaction_trade_result(i)));
     ui.on_trade_detail_close(bind0(ui, &state, |s| s.interaction_trade_detail_close()));

@@ -3105,12 +3105,32 @@ class LiveTradingService:
                         "type": str(item.get("order_type", "")),
                         "price": float(item.get("avg_fill_price") or 0.0),
                         "limit_price": float(item.get("limit_price") or 0.0),
+                        "stop_price": (
+                            None
+                            if item.get("stop_price") is None
+                            else float(item.get("stop_price") or 0.0)
+                        ),
+                        "trigger_price": (
+                            None
+                            if item.get("stop_price") is None
+                            else float(item.get("stop_price") or 0.0)
+                        ),
                         "intent_id": str(item.get("intent_id", "") or ""),
                         "status": state_str,
                         "broker": broker_name,
                         "reason": reason_str,
                         "filled_qty": float(item.get("filled_qty", 0.0) or 0.0),
                     }
+                    audit_rec = None
+                    audit_obj = getattr(session, "order_audit", None)
+                    if audit_obj is not None and callable(getattr(audit_obj, "get", None)):
+                        audit_rec = audit_obj.get(order_row["order_id"])
+                    if audit_rec is not None:
+                        order_row["verification_state"] = audit_rec.verification_state.value
+                        latest_c = audit_rec.latest_confirmation
+                        if latest_c is not None:
+                            order_row["accepted_trigger_price"] = latest_c.accepted_trigger_price
+                            order_row["confirmation_source"] = latest_c.confirmation_source
                     order_row["remaining_qty"] = max(
                         0.0, float(order_row["quantity"]) - float(order_row["filled_qty"])
                     )
@@ -4254,12 +4274,22 @@ class LiveTradingService:
 
                 def _fetch_sym(sym: str) -> tuple[str, tuple[Bar, ...], str]:
                     try:
+                        # BUG-03: OBR C1C4 LIVE never falls back to Local PC CandleDB
+                        # or EC2 candle_buffer.db as authoritative strategy candle truth.
+                        strat_label = str(
+                            getattr(record, "name", None)
+                            or getattr(record, "id", None)
+                            or self._config.strategy_name
+                            or ""
+                        )
+                        is_obr_strat = "obr" in strat_label.lower()
                         bars, rep = fetch_and_validate_session_candles(
                             trading_face,
                             sym,
                             self._config.timeframe,
                             data_dir=self._data_dir,
                             fail_fast=False,
+                            allow_local_cache=(not is_obr_strat),
                         )
                         if rep.status == "FAILED":
                             return sym, (), str(rep.detail or f"{sym} missing session candles")
@@ -4382,6 +4412,36 @@ class LiveTradingService:
                 session_account = str(
                     self._confirmed_account_id or self._broker_view().get("account_id") or ""
                 )
+                strat_label_live = str(
+                    getattr(record, "name", None)
+                    or getattr(record, "id", None)
+                    or self._config.strategy_name
+                    or ""
+                )
+                obr_candle_svc: Any = None
+                if (
+                    mode == ExecutionMode.LIVE
+                    and "obr" in strat_label_live.lower()
+                    and trading_face is not None
+                    and callable(getattr(trading_face, "history", None))
+                ):
+                    with contextlib.suppress(Exception):
+                        from data.nse_calendar import get_smart_nse_calendar
+                        from execution.market_data.obr_broker_candles import (
+                            ObrBrokerCandleService,
+                            VerifiedPrevCloseManager,
+                        )
+
+                        smart_cal = get_smart_nse_calendar()
+                        obr_candle_svc = ObrBrokerCandleService(
+                            broker_name=str(self._live_venue_id or "fyers"),
+                            calendar=smart_cal,
+                            prev_close_manager=VerifiedPrevCloseManager(
+                                broker_name=str(self._live_venue_id or "fyers"),
+                                calendar=smart_cal,
+                                cache_path=self._data_dir / "live" / "prev_close_cache.json",
+                            ),
+                        )
                 session = LiveSession(
                     SessionConfig(
                         mode=mode,
@@ -4409,6 +4469,7 @@ class LiveTradingService:
                     tick_metadata_version=lambda: int(
                         str(self._tick_registry.status().get("version") or 0)
                     ),
+                    obr_candle_service=obr_candle_svc,
                 )
                 with attempted_lock:
                     attempted_sessions[symbol] = session

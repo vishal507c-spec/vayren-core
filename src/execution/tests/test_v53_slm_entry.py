@@ -14,6 +14,8 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from execution.events import CandleEvent
 from execution.models.contract import StrategyRuntimeContract
 from execution.models.order import BrokerOrder, OrderPlan, OrderState
@@ -33,17 +35,26 @@ IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 
 
 def _session_day() -> datetime.date:
-    """Most recent weekday for the simulated trading session.
+    """Deterministic verified regular NSE trading day for the simulated session.
 
-    The harness simulates a real NSE session; on weekends the venue-clock
-    gate would (correctly) refuse every order, making these tests
-    time-of-day dependent. Pinning the SIMULATED session to a weekday keeps
-    the assertions identical and the run deterministic on any day.
+    The harness simulates a real NSE session; on weekends and exchange holidays
+    (e.g. 2026-12-25 Christmas) the production venue-clock gate correctly refuses
+    every order. Pinning the simulated clock to Thursday 2026-12-24 (verified
+    ``REGULAR_TRADING`` in SmartNseCalendar, circular CMTR71775) keeps all tests
+    deterministic regardless of the host wall-clock date without weakening the
+    production market-open guard.
     """
-    day = datetime.date.fromisoformat(ist_session_date())
-    while day.weekday() >= 5:
-        day -= datetime.timedelta(days=1)
-    return day
+    return datetime.date(2026, 12, 24)
+
+
+SESSION_DATE = _session_day().isoformat()
+
+
+@pytest.fixture(autouse=True)
+def _pin_simulated_session_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep LiveSession's session date aligned with the pinned trading day."""
+    monkeypatch.setattr("execution.runtime.session.ist_session_date", lambda: SESSION_DATE)
+    monkeypatch.setitem(globals(), "ist_session_date", lambda: SESSION_DATE)
 
 
 def _bar_iso(seq: int) -> str:

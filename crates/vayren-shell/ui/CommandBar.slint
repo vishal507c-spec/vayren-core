@@ -203,20 +203,26 @@ export component CommandBar inherits Rectangle {
                     width: 104px;
                     height: 32px;
                     border-radius: 8px;
-                    background: cancta.has-hover ? LabPalette.run-error-bg : transparent;
+                    background: !root.lab.prog-cancelled && cancta.has-hover ? LabPalette.run-error-bg : transparent;
                     border-width: 1px;
-                    border-color: cancta.has-hover ? LabPalette.red-35 : LabPalette.white-16;
+                    border-color: root.lab.prog-cancelled ? LabPalette.lab-amber
+                        : cancta.has-hover ? LabPalette.red-35 : LabPalette.white-16;
                     cancta := TouchArea {
-                        mouse-cursor: pointer;
+                        enabled: !root.lab.prog-cancelled;
+                        mouse-cursor: root.lab.prog-cancelled ? default : pointer;
                         clicked => { root.run-cancel-requested(); }
                     }
                     Text {
-                        text: "Cancel run";
+                        text: root.lab.prog-cancelled ? "Cancelling…" : "Cancel run";
+                        accessible-label: root.lab.prog-cancelled ? "Cancelling…" : "Cancel run";
+                        accessible-role: text;
                         font-size: 11px;
                         font-weight: 650;
-                        color: cancta.has-hover ? LabPalette.red-soft : LabPalette.soft;
+                        color: root.lab.prog-cancelled ? LabPalette.lab-amber
+                            : cancta.has-hover ? LabPalette.red-soft : LabPalette.soft;
                         horizontal-alignment: center;
                         vertical-alignment: center;
+                        opacity: root.lab.prog-cancelled ? 0.85 : 1.0;
                     }
                 }
 

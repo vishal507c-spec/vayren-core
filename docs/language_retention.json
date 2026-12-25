@@ -260,6 +260,18 @@
       "migration_target": "crates/vayren-core/src/aggregate.rs",
       "migration_condition": "Rust session runtime (session lifecycle, journal, ledger, reconcile, arming) exists and is proven by the restored parity/safety suite; until then this file is the only live path."
     },
+    "src/execution/market_data/obr_broker_candles.py": {
+      "state": "TEMPORARILY_RETAINED",
+      "reason": "BUG-03 & BUG-05 broker-API orchestration over the existing Python LiveSession/adapter boundary: single-flight daily-close verification (with injected SmartNseCalendar) and strict half-open 1-minute broker historical window acquisition for OBR C1C4 LIVE parity with VAYREN OS v5.3.0. File role: broker historical IO + validation cache.",
+      "migration_target": "crates/vayren-core/src/execution/",
+      "migration_condition": "Migrate alongside LiveSession and broker historical adapter when the Rust execution runtime replaces the Python LIVE session."
+    },
+    "src/execution/order_verification.py": {
+      "state": "TEMPORARILY_RETAINED",
+      "reason": "BUG-04 four-stage order verification and protective SL audit tracker wired directly into the Python LiveSession, ExecutionJournal, and FYERS WS/REST order reconciliation path. File role: audit/verification tracker (zero broker mutation authority).",
+      "migration_target": "crates/vayren-core/src/execution/",
+      "migration_condition": "Migrate alongside LiveSession and ExecutionJournal when the Rust execution runtime replaces the Python LIVE session."
+    },
     "src/execution/market_data/provider.py": {
       "state": "TEMPORARILY_RETAINED",
       "reason": "Restored 2026-10-02 from d0cc3f9^ with the execution subsystem. Market-data providers (SQLite tail, broker feed, replay, stream normalizer) are Python; bucket alignment, closed-bar counting and aggregation are Rust (market.native_aggregate).",

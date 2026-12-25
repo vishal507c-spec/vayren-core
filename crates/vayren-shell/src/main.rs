@@ -1187,7 +1187,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Download(u64, bool, Option<serde_json::Value>),
         LabSelect(u64, Option<serde_json::Value>),
         LabRun(u64, Option<serde_json::Value>),
-        LabCoverage(u64, Option<serde_json::Value>),
+        LabCoverage(u64, String, Option<serde_json::Value>),
+        LabCompile(u64, Option<serde_json::Value>),
+        LabTradeBars(
+            u64,
+            vayren_domain::ForensicSliceKey,
+            Option<serde_json::Value>,
+        ),
         /// Result of one stock-universe save: `(strategy_id, saved, error)`.
         /// The domain drops a reply whose strategy is no longer selected.
         LabUniverse(String, bool, String, Option<u64>, Vec<String>),
@@ -1218,6 +1224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let download_seq = Arc::new(AtomicU64::new(0));
     let live_seq = Arc::new(AtomicU64::new(0));
     let lab_coverage_seq = Arc::new(AtomicU64::new(0));
+    let lab_trade_bars_seq = Arc::new(AtomicU64::new(0));
     let lab_select_seq = Arc::new(AtomicU64::new(0));
     let lab_run_seq = Arc::new(AtomicU64::new(0));
     fn spawn_fetch(
@@ -1236,9 +1243,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | BackendResponse::RecoveryHealth { data }
                     | BackendResponse::ViewportUpdate { data }
                     | BackendResponse::OlderBars { data }
+                    | BackendResponse::TradeBars { data }
                     | BackendResponse::DownloadSnapshot { data }
                     | BackendResponse::LabSnapshot { data }
                     | BackendResponse::LabCoverage { data }
+                    | BackendResponse::StrategyValidated { data }
                     | BackendResponse::SystemSnapshot { data } => Some(data),
                     BackendResponse::Error { data } => {
                         eprintln!("Fetch backend error: {}", data.message);
@@ -1290,8 +1299,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&lab_run_seq);
+        let state_for_run = lab_state.clone();
         move |request: shell::LabRunRequest| {
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            state_for_run.borrow_mut().bind_active_run_id(id);
             let command = BackendCommand::RunBacktest {
                 strategy: request.strategy,
                 symbols: request.symbols,
@@ -1355,12 +1366,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Data-completeness probe for the §02 strip: the backend counts real rows
     // for the current selection, `lab.rs` turns the counts plus the window into
     // the percentage. Absent measurement leaves the strip hidden.
+    let fetch_lab_trade_bars: Rc<dyn Fn(lab::TradeBarsRequest)> = Rc::new({
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&lab_trade_bars_seq);
+        move |request: lab::TradeBarsRequest| {
+            // Keep domain request_id in the atomic guard so stale responses are dropped.
+            seq.store(request.request_id, Ordering::SeqCst);
+            let key = request.key.clone();
+            let req_id = request.request_id;
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::LoadTradeBars {
+                    symbol: request.symbol,
+                    timeframe: request.timeframe,
+                    entry_ts: request.entry_ts,
+                    exit_ts: request.exit_ts,
+                    pre_bars: request.pre_bars,
+                    post_bars: request.post_bars,
+                    request_id: req_id,
+                },
+                move |data| FetchResult::LabTradeBars(req_id, key, data),
+            );
+        }
+    });
     let fetch_lab_coverage: Rc<dyn Fn(shell::LabCoverageRequest)> = Rc::new({
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
         let seq = Arc::clone(&lab_coverage_seq);
         move |request: shell::LabCoverageRequest| {
             let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let req_key = lab::coverage_key_for(
+                &request.symbols,
+                &request.timeframe,
+                &request.start,
+                &request.end,
+            );
             spawn_fetch(
                 &backend,
                 &tx,
@@ -1371,23 +1413,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     end: Some(request.end).filter(|s| !s.is_empty()),
                     full: request.full,
                 },
-                move |data| FetchResult::LabCoverage(id, data),
+                move |data| FetchResult::LabCoverage(id, req_key, data),
             );
         }
     });
+    let fetch_lab_coverage_ack = fetch_lab_coverage.clone();
     // CANCEL: the backend polls this flag between symbols, so the stop is
     // graceful and a partial run is reported as cancelled, never as complete.
-    // Sent on a worker thread: this closure runs on the UI thread (inside a
-    // Slint callback), and a synchronous lock_send here waits behind the
-    // running backtest's backend lock — the window stops pumping messages
-    // and Windows reports VAYREN Not Responding for up to the 20s deadline.
+    // Fire-and-forget on a worker thread: `headless.py` emits no standalone
+    // reply for `cancel_backtest`, so `lock_send` previously timed out after
+    // 120s and killed the healthy Python backend process.
     let fetch_lab_cancel: Rc<dyn Fn()> = Rc::new({
         let backend = Arc::clone(&backend);
         move || {
             let backend = Arc::clone(&backend);
             std::thread::spawn(move || {
-                if let Err(err) = SharedBackend::lock_send(&backend, BackendCommand::CancelBacktest)
-                {
+                if let Err(err) = SharedBackend::lock_send_cancel(&backend) {
                     eprintln!("Cancel request failed: {err}");
                 }
             });
@@ -1471,7 +1512,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let last_synced_broker_key: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     shell::wire_with_settings(&ui, settings_writer.clone());
     shell::wire_zoom(&ui, zoom.clone());
-    shell::wire_lab(
+    shell::wire_lab_with_forensic(
         &ui,
         lab_state.clone(),
         fetch_lab_workspace,
@@ -1479,6 +1520,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fetch_lab_coverage,
         fetch_lab_cancel,
         fetch_lab_save,
+        fetch_lab_trade_bars,
     );
     shell::wire_portfolio(&ui, portfolio_state.clone());
     shell::wire_research(&ui, research_state.clone());
@@ -2012,6 +2054,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // event must never overwrite the current run's facts.
         let mut progress_dropped: u64 = 0;
         let run_seq = Arc::clone(&lab_run_seq);
+        let coverage_seq = Arc::clone(&lab_coverage_seq);
+        let fetch_coverage_timer = fetch_lab_coverage_ack.clone();
         let server_op_timer_pending = server_op_pending.clone();
         let timer_broker_form = broker_form.clone();
         let restart_sm_timer = restart_sm.clone();
@@ -2067,6 +2111,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             });
                         }
                     }
+                }
+                // Lab compile requests: dispatch through existing ValidateStrategy
+                // so "Compiling…" resolves cleanly with either valid status or
+                // the real syntax/security error (never stuck forever).
+                if let Some((rev, code)) = lab_state.borrow_mut().take_compile_request() {
+                    spawn_fetch(
+                        &backend,
+                        &tx,
+                        BackendCommand::ValidateStrategy { code },
+                        move |data| FetchResult::LabCompile(rev, data),
+                    );
                 }
                 // Lab stock-universe saves: drained here, sent on a worker,
                 // answered through FetchResult::LabUniverse. Strategy Lab operates
@@ -2799,7 +2854,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut current_bars_revision = String::new();
                 let mut latest_lab_select: Option<(u64, Option<serde_json::Value>)> = None;
                 let mut latest_lab_run: Option<(u64, Option<serde_json::Value>)> = None;
-                let mut latest_lab_coverage: Option<(u64, Option<serde_json::Value>)> = None;
+                let mut latest_lab_coverage: Option<(u64, String, Option<serde_json::Value>)> = None;
+                let mut latest_lab_compile: Option<(u64, Option<serde_json::Value>)> = None;
+                let mut latest_lab_trade_bars: Option<(
+                    u64,
+                    vayren_domain::ForensicSliceKey,
+                    Option<serde_json::Value>,
+                )> = None;
                 // Every universe reply applies (none may be coalesced away: each
                 // one is a distinct save outcome for its own strategy).
                 let mut lab_universe_results: Vec<(String, bool, String, Option<u64>, Vec<String>)> =
@@ -3175,7 +3236,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             lab_universe_results.push((strategy, saved, error, revision, acknowledged));
                         }
                         FetchResult::LabRun(id, data) => {
+                            let expected = run_seq.load(Ordering::SeqCst);
                             if id > last_run
+                                && id == expected
                                 && latest_lab_run
                                     .as_ref()
                                     .map_or(true, |(prev_id, _)| id > *prev_id)
@@ -3183,25 +3246,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 latest_lab_run = Some((id, data));
                             }
                         }
-                        FetchResult::LabCoverage(id, data) => {
-                            if id > last_coverage
+                        FetchResult::LabTradeBars(id, key, data) => {
+                            if id == lab_trade_bars_seq.load(Ordering::SeqCst)
+                                && latest_lab_trade_bars
+                                    .as_ref()
+                                    .map_or(true, |(prev_id, _, _)| id >= *prev_id)
+                            {
+                                latest_lab_trade_bars = Some((id, key, data));
+                            }
+                        }
+                        FetchResult::LabCoverage(id, req_key, data) => {
+                            let expected_cov = coverage_seq.load(Ordering::SeqCst);
+                            if id == expected_cov
+                                && id > last_coverage
                                 && latest_lab_coverage
                                     .as_ref()
-                                    .map_or(true, |(prev_id, _)| id > *prev_id)
+                                    .map_or(true, |(prev_id, _, _)| id > *prev_id)
                             {
-                                latest_lab_coverage = Some((id, data));
+                                latest_lab_coverage = Some((id, req_key, data));
+                            }
+                        }
+                        FetchResult::LabCompile(rev, data) => {
+                            if latest_lab_compile
+                                .as_ref()
+                                .map_or(true, |(prev_rev, _)| rev >= *prev_rev)
+                            {
+                                latest_lab_compile = Some((rev, data));
                             }
                         }
                         // Progress is coalesced below: keep only the latest per
                         // tick batch. Seq-guard: an event whose run id is not
-                        // the currently expected run is stale — drop and count
-                        // it instead of overwriting current facts.
+                        // the currently expected active run (or has already
+                        // reached terminal state) is dropped so delayed frames
+                        // can never reopen a completed/cancelled/failed popup.
                         FetchResult::LabProgress(id, event) => {
                             let expected = run_seq.load(Ordering::SeqCst);
-                            if id != expected {
+                            if id != expected || id <= last_run {
                                 progress_dropped += 1;
                                 eprintln!(
-                                    "Lab progress: dropped stale event for run {id} (expected {expected}, {progress_dropped} dropped total)"
+                                    "Lab progress: dropped stale event for run {id} (expected {expected}, last_run {last_run}, {progress_dropped} dropped total)"
                                 );
                                 continue;
                             }
@@ -3674,39 +3757,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         shell::apply_lab(&ui, &lab_state.borrow());
                     }
                 }
+                // Apply coalesced progress strictly BEFORE terminal run results,
+                // and skip progress for any run whose terminal LabRun arrived in
+                // this same batch or earlier so `done` never reopens the popup.
+                if let Some((prog_id, event)) = latest_progress {
+                    let expected = run_seq.load(Ordering::SeqCst);
+                    let superseded_by_terminal = latest_lab_run
+                        .as_ref()
+                        .is_some_and(|(run_id, _)| prog_id <= *run_id);
+                    if prog_id == expected && prog_id > last_run && !superseded_by_terminal {
+                        if lab_state
+                            .borrow_mut()
+                            .apply_progress_for_run(prog_id, &event)
+                        {
+                            shell::apply_lab_progress(&ui, &lab_state.borrow());
+                        }
+                    } else {
+                        progress_dropped += 1;
+                    }
+                }
                 if let Some((id, data)) = latest_lab_run {
                     last_run = id;
                     match data {
                         Some(data) => {
-                            lab::apply_snapshot_json(&mut lab_state.borrow_mut(), &data);
-                            // Success retires the panel; failure/cancel keeps
-                            // the evidence on screen instead of wiping it.
-                            lab_state.borrow_mut().clear_progress();
+                            let mut st = lab_state.borrow_mut();
+                            lab::apply_snapshot_json(&mut st, &data);
+                            st.terminal_run_id = st.terminal_run_id.max(id);
+                            st.clear_progress();
                         }
-                        None => lab_state.borrow_mut().fail_run(),
+                        None => {
+                            let mut st = lab_state.borrow_mut();
+                            st.bind_active_run_id(id);
+                            st.fail_run();
+                        }
                     }
                     shell::apply_lab(&ui, &lab_state.borrow());
                 }
-                // One coalesced progress apply per tick (latest wins).
-                if let Some((_, event)) = latest_progress {
-                    lab_state.borrow_mut().apply_progress(&event);
-                    shell::apply_lab_progress(&ui, &lab_state.borrow());
+                if let Some((rev, data)) = latest_lab_compile {
+                    let err = match data {
+                        Some(v) => {
+                            let is_valid = v
+                                .get("is_valid")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            if is_valid {
+                                None
+                            } else {
+                                let syntax = v
+                                    .get("syntax_error")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty());
+                                let viol = v
+                                    .get("security_violations")
+                                    .and_then(|x| x.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty());
+                                Some(
+                                    syntax
+                                        .or(viol)
+                                        .unwrap_or("Strategy validation failed")
+                                        .to_string(),
+                                )
+                            }
+                        }
+                        None => Some("Compile check failed (no backend response)".to_string()),
+                    };
+                    lab_state.borrow_mut().apply_compile_result(rev, err);
+                    shell::apply_lab(&ui, &lab_state.borrow());
                 }
                 if !lab_universe_results.is_empty() {
                     let mut any_saved = false;
+                    let mut coverage_to_probe: Option<shell::LabCoverageRequest> = None;
                     for (strategy, saved, error, revision, acknowledged) in lab_universe_results {
                         if saved {
                             any_saved = true;
                         }
-                        lab_state.borrow_mut().apply_universe_ack(
+                        let mut st = lab_state.borrow_mut();
+                        let prev_cov_key = st.coverage_key();
+                        st.apply_universe_ack(
                             &acknowledged,
                             &strategy,
                             saved,
                             &error,
                             revision,
                         );
+                        if saved && st.coverage_key() != prev_cov_key {
+                            coverage_to_probe = shell::LabCoverageRequest::gather(&st);
+                        }
                     }
                     shell::apply_lab(&ui, &lab_state.borrow());
+                    if let Some(request) = coverage_to_probe {
+                        fetch_coverage_timer(request);
+                    }
                     if any_saved && !is_remote {
                         let id = live_seq.fetch_add(1, Ordering::SeqCst) + 1;
                         live_busy += 1;
@@ -3732,13 +3875,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         next_live_poll = std::time::Instant::now() + std::time::Duration::from_secs(1);
                     }
                 }
-                if let Some((id, data)) = latest_lab_coverage {
+                if let Some((id, key, data)) = latest_lab_trade_bars {
+                    let (bars, err) = match data {
+                        Some(payload) if !payload.is_null() => {
+                            let err_msg = payload
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let parsed: Vec<vayren_domain::ForensicBar> = payload
+                                .get("bars")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|b| {
+                                            let ts = b
+                                                .get("time")
+                                                .or_else(|| b.get("timestamp"))
+                                                .and_then(|v| v.as_str())?;
+                                            Some(vayren_domain::ForensicBar {
+                                                ts: ts.to_string(),
+                                                open: b.get("open").and_then(|v| v.as_f64())?,
+                                                high: b.get("high").and_then(|v| v.as_f64())?,
+                                                low: b.get("low").and_then(|v| v.as_f64())?,
+                                                close: b.get("close").and_then(|v| v.as_f64())?,
+                                                volume: b
+                                                    .get("volume")
+                                                    .and_then(|v| v.as_f64())
+                                                    .unwrap_or(0.0),
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (parsed, err_msg)
+                        }
+                        _ => (Vec::new(), None),
+                    };
+                    if lab_state
+                        .borrow_mut()
+                        .apply_trade_bars_response(id, key, bars, err)
+                    {
+                        shell::apply_lab(&ui, &lab_state.borrow());
+                    }
+                }
+                if let Some((id, req_key, data)) = latest_lab_coverage {
                     last_coverage = id;
                     if let Some(data) = data {
                         // An empty payload means "not measurable" — the strip
-                        // stays hidden rather than showing a 0%.
-                        if !data.is_null() {
-                            lab::apply_coverage_json(&mut lab_state.borrow_mut(), &data);
+                        // stays hidden rather than showing a 0%. Stale replies
+                        // from an earlier symbol/timeframe/date selection are
+                        // dropped by `apply_coverage_json_for_key`.
+                        if !data.is_null()
+                            && lab::apply_coverage_json_for_key(
+                                &mut lab_state.borrow_mut(),
+                                &req_key,
+                                &data,
+                            )
+                        {
                             shell::apply_lab(&ui, &lab_state.borrow());
                         }
                     }

@@ -159,6 +159,20 @@ class LabUniverseService:
             return UniverseLoad(error=str(exc), stale=True, read_only=True)
         return self._shared_store.load()
 
+    def _has_local_candle_db(self, symbol: str) -> bool:
+        """True only when ``{SYMBOL}.db`` exists locally with a SQLite header."""
+        clean = str(symbol or "").strip().upper()
+        if not clean or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in clean):
+            return False
+        path = self._data_dir / f"{clean}.db"
+        if not path.is_file():
+            return False
+        try:
+            with open(path, "rb") as handle:
+                return handle.read(16) == b"SQLite format 3\x00"
+        except OSError:
+            return False
+
     def set_shared_selection(
         self, symbols: list[str] | tuple[str, ...], *, expected_revision: int
     ) -> dict[str, Any]:
@@ -169,8 +183,10 @@ class LabUniverseService:
             return {"state": "refused", "error": loaded.error or NOT_INITIALIZED_MESSAGE}
         if loaded.read_only:
             return {"state": "refused", "error": loaded.error or "Universe is read-only."}
+        self.catalog()
         registry = get_instrument_registry()
         member_by_id = dict(zip(current.member_ids, current.members, strict=True))
+        added_members: list[tuple[str, str]] = []
         selected_ids: list[str] = []
         selected: list[str] = []
         seen: set[str] = set()
@@ -183,22 +199,42 @@ class LabUniverseService:
             result = registry.resolve(reference)
             if result.status != "RESOLVED" or result.instrument is None:
                 return {"state": "refused", "error": f"{reference}: {result.status}"}
-            instrument_id = result.instrument.instrument_id
+            instrument = result.instrument
+            instrument_id = instrument.instrument_id
             if instrument_id not in member_by_id:
-                return {"state": "refused", "error": f"{reference} is outside the shared Universe."}
+                # Newly downloaded candle DBs added after initial migration are
+                # valid data-backed members; catalog symbols with NO local DB
+                # remain strictly refused.
+                if instrument.exchange == "NSE" and self._has_local_candle_db(instrument.symbol):
+                    member_by_id[instrument_id] = instrument.display
+                    added_members.append((instrument_id, instrument.display))
+                else:
+                    return {
+                        "state": "refused",
+                        "error": f"{reference} is outside the shared Universe.",
+                    }
             if instrument_id not in seen:
                 seen.add(instrument_id)
                 selected_ids.append(instrument_id)
                 selected.append(member_by_id[instrument_id])
+        member_ids = list(current.member_ids)
+        members = list(current.members)
+        unresolved = current.unresolved
+        if added_members:
+            added_displays = {disp for _, disp in added_members}
+            for inst_id, disp in sorted(added_members, key=lambda pair: pair[1]):
+                member_ids.append(inst_id)
+                members.append(disp)
+            unresolved = tuple(pair for pair in current.unresolved if pair[0] not in added_displays)
         try:
             saved = self._shared_store.commit(
-                member_ids=current.member_ids,
-                members=current.members,
+                member_ids=tuple(member_ids),
+                members=tuple(members),
                 selected_ids=tuple(selected_ids),
                 selected=tuple(selected),
                 expected_revision=expected_revision,
                 source="strategy-lab-selection",
-                unresolved=current.unresolved,
+                unresolved=unresolved,
                 note="Shared selection updated from Strategy Lab.",
             )
         except ResearchUniverseError as exc:

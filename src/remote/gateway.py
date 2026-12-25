@@ -270,6 +270,7 @@ class HeadlessGateway(BackendGateway):
         self._live_client_lock = threading.Lock()
         self._market_stream_lock = threading.Lock()
         self._market_stream_symbol: str = ""
+        self._market_stream_symbols: dict[str, str] = {}
         self._market_stream_last_poll: float = 0.0
         self._market_stream_consumer: str = "market_chart"
         self._ec2_ws_consumer: str = "ec2_candle_buffer"
@@ -764,7 +765,10 @@ class HeadlessGateway(BackendGateway):
             venue_syms = tuple(v for v in (self._venue_symbol_for_nse(s) for s in target_syms) if v)
             if venue_syms and hasattr(md, "subscribe"):
                 with contextlib.suppress(Exception):
-                    md.subscribe(venue_syms)
+                    try:
+                        md.subscribe(venue_syms, owner=self._ec2_ws_consumer)
+                    except TypeError:
+                        md.subscribe(venue_syms)
             self._ec2_ws_subscribed = target_syms
 
         if not target_syms:
@@ -1219,7 +1223,38 @@ class HeadlessGateway(BackendGateway):
             if not rest.endswith("-EQ") and "-" not in rest:
                 return f"{exch}:{rest}-EQ"
             return s
-        return f"NSE:{s}-EQ"
+        return f"NSE:{s}-EQ" if "-" not in s else f"NSE:{s}"
+
+    @staticmethod
+    def _market_stream_match(wanted: str, quote_symbol: str) -> bool:
+        """Strict exchange+series match for chart quote filtering."""
+        w = str(wanted or "").strip().upper()
+        q = str(quote_symbol or "").strip().upper()
+        if not w or not q:
+            return False
+        if w == q:
+            return True
+        w_v = HeadlessGateway._venue_symbol_for_nse(w)
+        q_v = HeadlessGateway._venue_symbol_for_nse(q)
+        return bool(w_v and q_v and w_v == q_v)
+
+    @staticmethod
+    def _safe_owner_subscribe(md: Any, symbols: tuple[str, ...], owner: str) -> None:
+        if not symbols or not hasattr(md, "subscribe"):
+            return
+        with contextlib.suppress(Exception):
+            try:
+                md.subscribe(symbols, owner=owner)
+            except TypeError:
+                md.subscribe(symbols)
+
+    @staticmethod
+    def _safe_owner_unsubscribe(md: Any, symbols: tuple[str, ...], owner: str) -> None:
+        """Only unsubscribe upstream when the adapter supports owner isolation."""
+        if not symbols or not hasattr(md, "unsubscribe"):
+            return
+        with contextlib.suppress(TypeError, Exception):
+            md.unsubscribe(symbols, owner=owner)
 
     def _active_market_data_face(self) -> tuple[Any | None, str, bool]:
         from data.download_broker_adapter import _selected_broker
@@ -1243,15 +1278,30 @@ class HeadlessGateway(BackendGateway):
         except Exception as exc:  # noqa: BLE001
             return None, str(exc), False
 
-    def _release_market_stream_consumer(self) -> None:
+    def _release_market_stream_consumer(self, consumer_id: str | None = None) -> None:
         with self._market_stream_lock:
-            self._market_stream_symbol = ""
+            cid = str(consumer_id or self._market_stream_consumer).strip()
+            if consumer_id is None:
+                released = list(self._market_stream_symbols.items())
+                self._market_stream_symbols.clear()
+                self._market_stream_symbol = ""
+            else:
+                prev_sym = self._market_stream_symbols.pop(cid, "")
+                released = [(cid, prev_sym)] if prev_sym else []
+                if cid == self._market_stream_consumer:
+                    self._market_stream_symbol = ""
             self._market_stream_last_poll = 0.0
-            cid = self._market_stream_consumer
         md, _bid, _ok = self._active_market_data_face()
-        if md is not None and hasattr(md, "unregister_consumer"):
-            with contextlib.suppress(Exception):
-                md.unregister_consumer(cid)
+        if md is None:
+            return
+        for rel_cid, rel_sym in released:
+            rel_venue = self._venue_symbol_for_nse(rel_sym)
+            if rel_venue:
+                self._safe_owner_unsubscribe(md, (rel_venue,), rel_cid)
+        if hasattr(md, "unregister_consumer"):
+            for rel_cid in {cid, *(r_cid for r_cid, _ in released)}:
+                with contextlib.suppress(Exception):
+                    md.unregister_consumer(rel_cid)
 
     def _apply_market_stream(self, action: dict[str, Any]) -> dict[str, Any]:
         """Non-stealing read-only live tick poll for desktop MARKET chart."""
@@ -1262,8 +1312,9 @@ class HeadlessGateway(BackendGateway):
         from data.settings import special_session_status
 
         op = str(action.get("op") or "").strip()
+        req_cid = str(action.get("consumer_id") or "").strip() or self._market_stream_consumer
         if op == "unsubscribe":
-            self._release_market_stream_consumer()
+            self._release_market_stream_consumer(req_cid if "consumer_id" in action else None)
             return {"ok": True, "subscribed_symbol": ""}
 
         md, detail, connected = self._active_market_data_face()
@@ -1292,13 +1343,15 @@ class HeadlessGateway(BackendGateway):
         bare_sym = self._normalize_bare_symbol(raw_sym)
         if op == "status":
             healthy, reason = md.health() if hasattr(md, "health") else (True, "connected")
+            with self._market_stream_lock:
+                cur_sym = self._market_stream_symbols.get(req_cid, self._market_stream_symbol)
             return {
                 "ok": True,
                 "connected": bool(healthy),
                 "reason": str(reason or ""),
                 "market_open": bool(session_info.get("is_open", False)),
                 "session": str(session_info.get("session") or ""),
-                "subscribed_symbol": self._market_stream_symbol,
+                "subscribed_symbol": cur_sym,
                 "data_age_s": getattr(md, "data_age_s", None),
                 "ticks": [],
             }
@@ -1308,17 +1361,22 @@ class HeadlessGateway(BackendGateway):
 
         venue_sym = self._venue_symbol_for_nse(raw_sym)
         with self._market_stream_lock:
-            cid = self._market_stream_consumer
-            need_sub = bare_sym != self._market_stream_symbol
-            self._market_stream_symbol = bare_sym
+            cid = req_cid
+            prev_venue = self._market_stream_symbols.get(cid, "")
+            need_sub = venue_sym != prev_venue
+            self._market_stream_symbols[cid] = venue_sym
+            if cid == self._market_stream_consumer:
+                self._market_stream_symbol = bare_sym
             self._market_stream_last_poll = time.monotonic()
 
         if hasattr(md, "register_consumer"):
             with contextlib.suppress(Exception):
                 md.register_consumer(cid)
-        if need_sub and venue_sym and hasattr(md, "subscribe"):
-            with contextlib.suppress(Exception):
-                md.subscribe((venue_sym,))
+        if need_sub:
+            if prev_venue:
+                self._safe_owner_unsubscribe(md, (prev_venue,), cid)
+            if venue_sym:
+                self._safe_owner_subscribe(md, (venue_sym,), cid)
 
         if op == "subscribe":
             healthy, reason = md.health() if hasattr(md, "health") else (True, "connected")
@@ -1342,8 +1400,8 @@ class HeadlessGateway(BackendGateway):
         for q in raw_quotes or ():
             if not isinstance(q, dict):
                 continue
-            q_sym = self._normalize_bare_symbol(str(q.get("symbol") or ""))
-            if q_sym != bare_sym:
+            q_raw = str(q.get("venue_symbol") or q.get("symbol") or "")
+            if not self._market_stream_match(venue_sym, q_raw):
                 continue
             ticks.append(
                 {

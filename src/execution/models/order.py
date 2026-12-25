@@ -57,6 +57,7 @@ class BrokerOrder:
     quantity: float
     order_type: str = "MARKET"
     limit_price: float | None = None
+    stop_price: float | None = None
     state: OrderState = OrderState.CREATED
     filled_qty: float = 0.0
     avg_fill_price: float | None = None
@@ -77,6 +78,7 @@ class BrokerOrder:
             quantity=self.quantity,
             order_type=self.order_type,
             limit_price=self.limit_price,
+            stop_price=self.stop_price,
             state=state,
             filled_qty=self.filled_qty,
             avg_fill_price=self.avg_fill_price,

@@ -21,7 +21,11 @@ fn by_label(ui: &vayren_shell::AppWindow, label: &str) -> Vec<ElementHandle> {
 
 fn click(ui: &vayren_shell::AppWindow, label: &str) {
     let hits = by_label(ui, label);
-    assert_eq!(hits.len(), 1, "expected exactly one element labelled {label:?}");
+    assert_eq!(
+        hits.len(),
+        1,
+        "expected exactly one element labelled {label:?}"
+    );
     hits[0].mock_single_click(slint::platform::PointerEventButton::Left);
 }
 
@@ -34,9 +38,24 @@ fn money_state(net: f64, dd: f64) -> LabState {
     state.universe_symbols = vec!["RELIANCE".into()];
     state.universe_selected = vec!["RELIANCE".into()];
     let kpis = vec![
-        Kpi { label: "NET P&L".into(), value: "-₹925.76".into(), tone: Tone::Negative, emphasized: true },
-        Kpi { label: "TRADES".into(), value: "12".into(), tone: Tone::Neutral, emphasized: false },
-        Kpi { label: "MAX DRAWDOWN".into(), value: "-76.10%".into(), tone: Tone::Negative, emphasized: false },
+        Kpi {
+            label: "NET P&L".into(),
+            value: "-₹925.76".into(),
+            tone: Tone::Negative,
+            emphasized: true,
+        },
+        Kpi {
+            label: "TRADES".into(),
+            value: "12".into(),
+            tone: Tone::Neutral,
+            emphasized: false,
+        },
+        Kpi {
+            label: "MAX DRAWDOWN".into(),
+            value: "-76.10%".into(),
+            tone: Tone::Negative,
+            emphasized: false,
+        },
     ];
     let ranking: Vec<RankRow> = (0..30)
         .map(|i| RankRow {
@@ -80,12 +99,17 @@ fn money_state(net: f64, dd: f64) -> LabState {
         max_drawdown_pct: Some(dd),
         ranking,
         trades,
-        equity: (0..60).map(|i| (i as f32 / 59.0, 1.0 - i as f32 / 59.0)).collect(),
-        drawdown: (0..60).map(|i| (i as f32 / 59.0, i as f32 / 59.0)).collect(),
+        equity: (0..60)
+            .map(|i| (i as f32 / 59.0, 1.0 - i as f32 / 59.0))
+            .collect(),
+        drawdown: (0..60)
+            .map(|i| (i as f32 / 59.0, i as f32 / 59.0))
+            .collect(),
         equity_y: Some((9_074.24, 10_000.0)),
         drawdown_y: Some((-76.10, 0.0)),
         equity_raw: Vec::new(),
         risk_notes: Vec::new(),
+        forensic_meta: Default::default(),
     });
     state
 }
@@ -109,19 +133,24 @@ fn wired_ui(state: &LabState) -> (vayren_shell::AppWindow, Rc<RefCell<LabState>>
     (ui, shared)
 }
 
-
-
-
-
 pub fn lab_money_readbacks_match_in_overview_and_analytics() {
     let state = money_state(-925.76, 76.10);
     let (ui, shared) = wired_ui(&state);
 
     // Overview (default tab): canonical ending capital + frozen start +
     // canonical drawdown, exactly one rendered copy of each value.
-    assert!(!by_label(&ui, "₹9,074.24").is_empty(), "ending capital (Overview)");
-    assert!(!by_label(&ui, "₹10,000.00").is_empty(), "run starting capital (Overview)");
-    assert!(!by_label(&ui, "-76.10%").is_empty(), "canonical max drawdown (Overview)");
+    assert!(
+        !by_label(&ui, "₹9,074.24").is_empty(),
+        "ending capital (Overview)"
+    );
+    assert!(
+        !by_label(&ui, "₹10,000.00").is_empty(),
+        "run starting capital (Overview)"
+    );
+    assert!(
+        !by_label(&ui, "-76.10%").is_empty(),
+        "canonical max drawdown (Overview)"
+    );
 
     // Draft capital move must not rewrite the old run's ending capital.
     {
@@ -129,13 +158,25 @@ pub fn lab_money_readbacks_match_in_overview_and_analytics() {
         guard.interaction_capital("25000");
     }
     shell::apply_lab(&ui, &shared.borrow());
-    assert!(!by_label(&ui, "₹9,074.24").is_empty(), "ending capital survives draft edit");
-    assert!(!by_label(&ui, "₹10,000.00").is_empty(), "run capital survives draft edit");
+    assert!(
+        !by_label(&ui, "₹9,074.24").is_empty(),
+        "ending capital survives draft edit"
+    );
+    assert!(
+        !by_label(&ui, "₹10,000.00").is_empty(),
+        "run capital survives draft edit"
+    );
 
     // Analytics tab shows the same canonical values (real click path).
     click(&ui, "Analytics");
-    assert!(!by_label(&ui, "₹9,074.24").is_empty(), "ending capital (Analytics)");
-    assert!(!by_label(&ui, "-76.10%").is_empty(), "canonical max drawdown (Analytics)");
+    assert!(
+        !by_label(&ui, "₹9,074.24").is_empty(),
+        "ending capital (Analytics)"
+    );
+    assert!(
+        !by_label(&ui, "-76.10%").is_empty(),
+        "canonical max drawdown (Analytics)"
+    );
 }
 
 pub fn lab_editor_presenter_and_empty_universe_are_exclusive() {
@@ -146,8 +187,16 @@ pub fn lab_editor_presenter_and_empty_universe_are_exclusive() {
 
     // The editor no longer carries a saved-universe block at all (stock
     // selection lives in the CommandBar selector): zero copies here.
-    assert_eq!(by_label(&ui, "No stocks saved").len(), 0, "no empty-universe text in the editor pane");
-    assert_eq!(by_label(&ui, "LIVE TRADE STOCKS").len(), 0, "misleading live block removed from editor");
+    assert_eq!(
+        by_label(&ui, "No stocks saved").len(),
+        0,
+        "no empty-universe text in the editor pane"
+    );
+    assert_eq!(
+        by_label(&ui, "LIVE TRADE STOCKS").len(),
+        0,
+        "misleading live block removed from editor"
+    );
 
     // Clean presenter: single "Saved" label from the pane (status bar
     // shows nothing extra when clean).
@@ -161,7 +210,10 @@ pub fn lab_editor_presenter_and_empty_universe_are_exclusive() {
     }
     shell::apply_lab(&ui, &shared.borrow());
     let dirty = by_label(&ui, "Unsaved changes");
-    assert!(!dirty.is_empty(), "pane + status bar mirror the one presenter label");
+    assert!(
+        !dirty.is_empty(),
+        "pane + status bar mirror the one presenter label"
+    );
     assert_eq!(by_label(&ui, "Review, then save.").len(), 0);
     assert_eq!(by_label(&ui, "Saved").len(), 0);
 }
@@ -223,7 +275,11 @@ pub fn lab_table_header_body_geometry() {
     if head.is_empty() {
         head = by_label(&ui, "NET P&L ▲");
     }
-    assert_eq!(head.len(), 1, "column header NET P&L (with optional sort arrow)");
+    assert_eq!(
+        head.len(),
+        1,
+        "column header NET P&L (with optional sort arrow)"
+    );
     let hp = head[0].absolute_position();
     let hs2 = head[0].size();
     let cell = by_label(&ui, "-₹925.76");
@@ -257,12 +313,16 @@ pub fn lab_table_header_body_geometry() {
 
 fn press(ui: &vayren_shell::AppWindow, text: slint::SharedString) {
     use slint::ComponentHandle;
-    let _ = ui.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text });
+    let _ = ui
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text });
 }
 
 fn release(ui: &vayren_shell::AppWindow, text: slint::SharedString) {
     use slint::ComponentHandle;
-    let _ = ui.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+    let _ = ui
+        .window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
 }
 
 /// Ctrl+<key> through the REAL key path: Slint tracks modifiers from
@@ -285,9 +345,18 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
 
     // Chart axes (Overview equity): Y tick labels from the raw ranges, X
     // tick labels from the run's configured range endpoints.
-    assert!(!by_label(&ui, "₹10,000.00").is_empty(), "equity Y-max tick or run capital");
-    assert!(!by_label(&ui, "19 Sep 2019").is_empty(), "equity X first date tick");
-    assert!(!by_label(&ui, "18 Aug 2026").is_empty(), "equity X last date tick");
+    assert!(
+        !by_label(&ui, "₹10,000.00").is_empty(),
+        "equity Y-max tick or run capital"
+    );
+    assert!(
+        !by_label(&ui, "19 Sep 2019").is_empty(),
+        "equity X first date tick"
+    );
+    assert!(
+        !by_label(&ui, "18 Aug 2026").is_empty(),
+        "equity X last date tick"
+    );
 
     // Drawdown lens: Y ticks are the canonical extremes (0.00% .. -76.10%).
     // Click the tab first (it pins the lens through the real callback path),
@@ -298,8 +367,14 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
         guard.lens = 3;
     }
     shell::apply_lab(&ui, &shared.borrow());
-    assert!(!by_label(&ui, "0.00%").is_empty(), "drawdown Y-max tick 0.00%");
-    assert!(!by_label(&ui, "-76.10%").is_empty(), "drawdown Y-min tick -76.10%");
+    assert!(
+        !by_label(&ui, "0.00%").is_empty(),
+        "drawdown Y-max tick 0.00%"
+    );
+    assert!(
+        !by_label(&ui, "-76.10%").is_empty(),
+        "drawdown Y-min tick -76.10%"
+    );
     {
         let mut guard = shared.borrow_mut();
         guard.lens = 0;
@@ -313,18 +388,38 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
     editors[0].mock_single_click(slint::platform::PointerEventButton::Left);
 
     // Ctrl+B toggles the sidebar (preference + effective visibility).
-    assert_eq!(by_label(&ui, "lab-sidebar").len(), 1, "sidebar shown at 1600px");
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        1,
+        "sidebar shown at 1600px"
+    );
     press_ctrl(&ui, "b".into());
-    assert_eq!(by_label(&ui, "lab-sidebar").len(), 0, "Ctrl+B hides sidebar");
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        0,
+        "Ctrl+B hides sidebar"
+    );
     press_ctrl(&ui, "b".into());
-    assert_eq!(by_label(&ui, "lab-sidebar").len(), 1, "Ctrl+B restores sidebar");
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        1,
+        "Ctrl+B restores sidebar"
+    );
 
     // Ctrl+\ toggles Split Code.
     assert_eq!(by_label(&ui, "lab-split-pane").len(), 1, "split pane shown");
     press_ctrl(&ui, "\\".into());
-    assert_eq!(by_label(&ui, "lab-split-pane").len(), 0, "Ctrl+\\ hides split pane");
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        0,
+        "Ctrl+\\ hides split pane"
+    );
     press_ctrl(&ui, "\\".into());
-    assert_eq!(by_label(&ui, "lab-split-pane").len(), 1, "Ctrl+\\ restores split pane");
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        1,
+        "Ctrl+\\ restores split pane"
+    );
 
     // Make the buffer dirty through the wired state, then Ctrl+S must reach
     // the save binding (pending action queued) exactly once per press.
@@ -356,10 +451,16 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
 
     // Esc closes the symbol popover opened through the real button path.
     click(&ui, "RELIANCE");
-    assert!(shared.borrow().sym_open, "universe button must open the selector");
+    assert!(
+        shared.borrow().sym_open,
+        "universe button must open the selector"
+    );
     press(&ui, slint::platform::Key::Escape.into());
     release(&ui, slint::platform::Key::Escape.into());
-    assert!(!shared.borrow().sym_open, "Esc must close the symbol selector");
+    assert!(
+        !shared.borrow().sym_open,
+        "Esc must close the symbol selector"
+    );
 
     // Plain typing still edits (shortcuts must not swallow normal keys):
     // dispatching a letter with the editor focused reaches the TextEdit.
@@ -370,7 +471,10 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
     // the buffer may not have landed yet without an event-loop tick; what
     // must hold is that text input did not trigger a shortcut side effect.
     let guard = shared.borrow();
-    assert!(guard.code == before || guard.code.contains('x'), "typing reached editor or debounce pending");
+    assert!(
+        guard.code == before || guard.code.contains('x'),
+        "typing reached editor or debounce pending"
+    );
 }
 
 pub fn lab_control_click_paths() {
@@ -382,7 +486,10 @@ pub fn lab_control_click_paths() {
     click(&ui, "Short");
     {
         let dbg = format!("{:?}", shared.borrow().mode);
-        assert!(dbg.contains("Short"), "mode segmented must set SHORT mode, got {dbg}");
+        assert!(
+            dbg.contains("Short"),
+            "mode segmented must set SHORT mode, got {dbg}"
+        );
     }
     click(&ui, "Long");
 
@@ -390,15 +497,25 @@ pub fn lab_control_click_paths() {
     click(&ui, "Favorites");
     {
         let dbg = format!("{:?}", shared.borrow().filter);
-        assert!(dbg.contains("Favorite"), "filter segmented must set Favorites, got {dbg}");
+        assert!(
+            dbg.contains("Favorite"),
+            "filter segmented must set Favorites, got {dbg}"
+        );
     }
     click(&ui, "All");
 
     // Compile button: pending compile presenter + queued action.
     click(&ui, "Compile");
-    assert!(!by_label(&ui, "Compiling…").is_empty(), "compile presenter after Compile click");
     assert!(
-        shared.borrow().pending_actions.iter().any(|a| a.starts_with("compile:")),
+        !by_label(&ui, "Compiling…").is_empty(),
+        "compile presenter after Compile click"
+    );
+    assert!(
+        shared
+            .borrow()
+            .pending_actions
+            .iter()
+            .any(|a| a.starts_with("compile:")),
         "Compile click must queue a compile action"
     );
     {
@@ -416,7 +533,10 @@ pub fn lab_control_click_paths() {
     click(&ui, "Reset");
     {
         let guard = shared.borrow();
-        assert_eq!(guard.code, guard.synced_code, "Reset must restore synced code");
+        assert_eq!(
+            guard.code, guard.synced_code,
+            "Reset must restore synced code"
+        );
     }
 
     // Dirty again -> Save changes button queues the save (button path, not Ctrl+S).
@@ -428,7 +548,11 @@ pub fn lab_control_click_paths() {
     shell::apply_lab(&ui, &shared.borrow());
     click(&ui, "Save changes");
     assert!(
-        shared.borrow().pending_actions.iter().any(|a| a.starts_with("save:")),
+        shared
+            .borrow()
+            .pending_actions
+            .iter()
+            .any(|a| a.starts_with("save:")),
         "Save button must queue a save action"
     );
 
@@ -436,9 +560,18 @@ pub fn lab_control_click_paths() {
     // "+ Add" live-block button is gone by redesign); open it through the
     // universe button and verify the new dialog chrome + Apply label.
     click(&ui, "RELIANCE");
-    assert!(shared.borrow().sym_open, "universe button must open the selector");
-    assert!(!by_label(&ui, "Select Backtest Stocks").is_empty(), "selector title");
-    assert!(!by_label(&ui, "Apply 1 Stock").is_empty(), "apply label carries draft count");
+    assert!(
+        shared.borrow().sym_open,
+        "universe button must open the selector"
+    );
+    assert!(
+        !by_label(&ui, "Select Backtest Stocks").is_empty(),
+        "selector title"
+    );
+    assert!(
+        !by_label(&ui, "Apply 1 Stock").is_empty(),
+        "apply label carries draft count"
+    );
     {
         let mut guard = shared.borrow_mut();
         guard.interaction_symclose();
@@ -448,9 +581,17 @@ pub fn lab_control_click_paths() {
     // Split Code button toggles the pane (mouse path, distinct from Ctrl+\).
     assert_eq!(by_label(&ui, "lab-split-pane").len(), 1, "split pane shown");
     click(&ui, "Split code");
-    assert_eq!(by_label(&ui, "lab-split-pane").len(), 0, "Split code button hides pane");
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        0,
+        "Split code button hides pane"
+    );
     click(&ui, "Split code");
-    assert_eq!(by_label(&ui, "lab-split-pane").len(), 1, "Split code button restores pane");
+    assert_eq!(
+        by_label(&ui, "lab-split-pane").len(),
+        1,
+        "Split code button restores pane"
+    );
 
     // RUN BACKTEST button: start_run slot + queued run action.
     {
@@ -492,8 +633,14 @@ pub fn lab_remaining_click_paths() {
 
     // Parameter inputs show their configured values on load (never blank
     // when a value exists — the production string-value regression).
-    assert!(!by_label(&ui, "Commission %").is_empty(), "commission label rendered");
-    assert!(!by_label(&ui, "Line Extension (Bars)").is_empty(), "line extension label rendered");
+    assert!(
+        !by_label(&ui, "Commission %").is_empty(),
+        "commission label rendered"
+    );
+    assert!(
+        !by_label(&ui, "Line Extension (Bars)").is_empty(),
+        "line extension label rendered"
+    );
 
     // Edit the commission input through the real TextInput path and commit
     // with Enter: the domain param must carry the new value.
@@ -508,7 +655,10 @@ pub fn lab_remaining_click_paths() {
     release(&ui, slint::platform::Key::Return.into());
     {
         let guard = shared.borrow();
-        assert_eq!(guard.params[0].value, "0.25", "param commit must reach the domain");
+        assert_eq!(
+            guard.params[0].value, "0.25",
+            "param commit must reach the domain"
+        );
         assert_eq!(guard.params[1].value, "3", "sibling param untouched");
     }
 
@@ -525,11 +675,15 @@ pub fn lab_remaining_click_paths() {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .expect("timeframe button labelled 15m");
-    assert!(tf_button.absolute_position().y < 150.0, "picked the command-bar copy");
+    assert!(
+        tf_button.absolute_position().y < 150.0,
+        "picked the command-bar copy"
+    );
     tf_button.mock_single_click(slint::platform::PointerEventButton::Left);
     click(&ui, "30m");
     assert_eq!(
-        shared.borrow().config.timeframe, "30m",
+        shared.borrow().config.timeframe,
+        "30m",
         "timeframe menu pick must set the timeframe"
     );
 
@@ -541,7 +695,11 @@ pub fn lab_remaining_click_paths() {
     }
     click(&ui, "Export trades");
     assert!(
-        shared.borrow().pending_actions.iter().any(|a| a.contains("export")),
+        shared
+            .borrow()
+            .pending_actions
+            .iter()
+            .any(|a| a.contains("export")),
         "Export trades must queue an export action, got {:?}",
         shared.borrow().pending_actions
     );
@@ -566,11 +724,18 @@ pub fn lab_remaining_click_paths() {
     obr_row.mock_single_click(slint::platform::PointerEventButton::Left);
     {
         let guard = shared.borrow();
-        assert_eq!(guard.sym_draft.len(), 2, "draft replaced by strategy stocks");
+        assert_eq!(
+            guard.sym_draft.len(),
+            2,
+            "draft replaced by strategy stocks"
+        );
         assert_eq!(guard.selected, Some(0), "backtest strategy unchanged");
         assert_eq!(guard.sym_source_name.as_deref(), Some("OBR"));
     }
-    assert!(!by_label(&ui, "Apply 2 Stocks").is_empty(), "apply label carries imported count");
+    assert!(
+        !by_label(&ui, "Apply 2 Stocks").is_empty(),
+        "apply label carries imported count"
+    );
     // Cancel-path close: Escape discards the popup (draft stays local
     // until Apply — closing without Apply never persists). Focus the
     // selector search first, as a user would, so the key event lands.
@@ -578,6 +743,156 @@ pub fn lab_remaining_click_paths() {
     press(&ui, slint::platform::Key::Escape.into());
     release(&ui, slint::platform::Key::Escape.into());
     assert!(!shared.borrow().sym_open, "Escape closes the selector");
+
+    // Reopen with mixed selection: on the `Selected` tab, `Select Filtered`
+    // must be disabled so it never silently selects hidden unselected rows.
+    {
+        let mut guard = shared.borrow_mut();
+        guard.universe_symbols = vec!["RELIANCE".into(), "TCS".into(), "INFY".into()];
+        guard.universe_selected = vec!["RELIANCE".into()];
+        guard.sym_draft = vec!["RELIANCE".into()];
+        guard.sym_source_name = None;
+        guard.sym_open = true;
+    }
+    shell::apply_lab(&ui, &shared.borrow());
+    click(&ui, "Selected");
+    click(&ui, "Select Filtered");
+    assert_eq!(
+        shared.borrow().sym_draft,
+        vec!["RELIANCE".to_string()],
+        "Select Filtered on Selected tab must not pull in hidden unselected stocks"
+    );
+    let all_chips = by_label(&ui, "All");
+    let modal_all = all_chips
+        .iter()
+        .max_by(|a, b| {
+            a.absolute_position()
+                .x
+                .partial_cmp(&b.absolute_position().x)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("stock selector All chip");
+    modal_all.mock_single_click(slint::platform::PointerEventButton::Left);
+    click(&ui, "Close stock selector");
+    assert!(
+        !shared.borrow().sym_open,
+        "header close button closes selector"
+    );
+}
+
+pub fn lab_progress_popup_and_cancel_click_paths() {
+    use std::cell::Cell;
+    use vayren_shell::lab::{apply_snapshot_json, RunState};
+
+    let mut state = shell::demo_lab_state();
+    state.engine_wired = true;
+    state.selected = Some(0);
+    state.timeframes = vec!["15m".into(), "30m".into()];
+    state.timeframe_index = 1;
+    state.cfg_capital = "10000".into();
+    state.cfg_dates_start = "2026-01-01".into();
+    state.cfg_dates_end = "2026-12-24".into();
+    state.universe_symbols = vec!["RELIANCE".into(), "TCS".into()];
+    state.universe_selected = state.universe_symbols.clone();
+    state.saved_universe_symbols = state.universe_symbols.clone();
+    state.cfg_universe_csv = "RELIANCE,TCS".into();
+    state.cfg_universe_count = 2;
+    state.universe_adopted = true;
+    assert!(state.start_run_with_id(1));
+    assert!(state.apply_progress_for_run(
+        1,
+        &serde_json::json!({
+            "stage": "done",
+            "done": 2,
+            "headline_total": 2,
+            "pct": 100.0,
+            "completed": 2
+        })
+    ));
+
+    let cancel_calls = Rc::new(Cell::new(0usize));
+    let ui = vayren_shell::AppWindow::new().unwrap();
+    let shared = Rc::new(RefCell::new(state));
+    shell::apply(&ui, &shell::demo_snapshot());
+    shell::apply_lab(&ui, &shared.borrow());
+    let cc = cancel_calls.clone();
+    shell::wire_lab(
+        &ui,
+        shared.clone(),
+        Rc::new(|_| {}),
+        Rc::new(|_| {}),
+        Rc::new(|_| {}),
+        Rc::new(move || {
+            cc.set(cc.get() + 1);
+        }),
+        Rc::new(|_, _| {}),
+    );
+    shell::select(&ui, ShellScreen::Lab);
+    ui.window().set_size(slint::LogicalSize::new(1600.0, 900.0));
+
+    // At 100% `done` (before terminal snapshot), popup stays open as FINALIZING.
+    assert!(ui.get_lab().prog_active);
+    assert_eq!(ui.get_lab().prog_stage.as_str(), "Finalizing results");
+    assert!(
+        !by_label(&ui, "Cancel run").is_empty(),
+        "CommandBar Cancel run visible"
+    );
+    assert!(
+        !by_label(&ui, "CANCEL RUN").is_empty(),
+        "Popup CANCEL RUN visible"
+    );
+
+    // Test 15: click CommandBar Cancel run -> sent exactly once, enters Cancelling.
+    click(&ui, "Cancel run");
+    assert_eq!(cancel_calls.get(), 1);
+    assert_eq!(shared.borrow().run, RunState::Cancelling);
+    assert!(ui.get_lab().prog_cancelled);
+    assert!(!by_label(&ui, "Cancelling…").is_empty());
+    assert!(!by_label(&ui, "CANCELLING…").is_empty());
+
+    // Clicking popup cancel while Cancelling must not dispatch a second cancel.
+    click(&ui, "CANCELLING…");
+    assert_eq!(
+        cancel_calls.get(),
+        1,
+        "cancel must fire at most once per active run"
+    );
+
+    // Authoritative terminal completion closes popup immediately & rejects late progress.
+    apply_snapshot_json(
+        &mut shared.borrow_mut(),
+        &serde_json::json!({
+            "run": "complete",
+            "config": {"capital": "₹10,000"},
+            "results": {"metrics": {"net_profit": 2808.05, "total_trades": 630}}
+        }),
+    );
+    shell::apply_lab(&ui, &shared.borrow());
+    assert!(!ui.get_lab().prog_active, "popup closed after completion");
+    assert_eq!(ui.get_lab().state_label.as_str(), "✓ COMPLETE");
+    assert!(by_label(&ui, "Cancel run").is_empty());
+    assert!(by_label(&ui, "CANCEL RUN").is_empty());
+
+    // Second run: verify clicking popup CANCEL RUN button directly triggers cancel once.
+    assert!(shared.borrow_mut().start_run_with_id(2));
+    assert!(shared.borrow_mut().apply_progress_for_run(
+        2,
+        &serde_json::json!({"stage": "calculate", "done": 1, "headline_total": 2, "pct": 50.0})
+    ));
+    shell::apply_lab(&ui, &shared.borrow());
+    click(&ui, "CANCEL RUN");
+    assert_eq!(
+        cancel_calls.get(),
+        2,
+        "popup CANCEL RUN button must trigger backend cancel"
+    );
+    apply_snapshot_json(
+        &mut shared.borrow_mut(),
+        &serde_json::json!({"run": "cancelled"}),
+    );
+    shell::apply_lab(&ui, &shared.borrow());
+    assert!(!ui.get_lab().prog_active);
+    assert_eq!(ui.get_lab().state_label.as_str(), "■ CANCELLED");
 }
 
 /// One sequential entry point: the Slint platform is process-global, so the
@@ -590,4 +905,5 @@ pub fn run_all() {
     lab_keyboard_shortcuts_and_chart_axes();
     lab_control_click_paths();
     lab_remaining_click_paths();
+    lab_progress_popup_and_cancel_click_paths();
 }
