@@ -129,6 +129,8 @@ pub struct PortfolioState {
     pub selected_position: Option<usize>,
     /// Last-refresh stamp (`Updated HH:MM:SS`), set by the bridge.
     pub updated_label: String,
+    /// AFML-guided post-trade execution ledger & risk analytics state.
+    pub afml: crate::portfolio_afml::AfmlState,
 }
 
 impl PortfolioState {

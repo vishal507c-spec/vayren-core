@@ -133,7 +133,7 @@ def _emit(payload: dict, req_id: Any = None) -> bool:
     """
     try:
         wire_obj = {**payload, "req_id": req_id} if req_id is not None else payload
-        line = json.dumps(wire_obj, ensure_ascii=False)
+        line = json.dumps(wire_obj, ensure_ascii=False, separators=(",", ":"))
         with _IPC_LOCK:
             _IPC_STREAM.write(line + "\n")
             _IPC_STREAM.flush()
@@ -2507,9 +2507,48 @@ def _safe_disconnect_service(data_dir: str, strategy_dir: str, broker_manager: A
     return coordinator
 
 
-def _portfolio_snapshot(data_dir: str, strategy_dir: str) -> dict:
-    """Build the native Portfolio snapshot from the trading service."""
-    return _trading_service_snapshot(data_dir, strategy_dir)
+def _portfolio_snapshot(
+    data_dir: str,
+    strategy_dir: str,
+    broker_manager: Any = None,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict:
+    """Build the native Portfolio snapshot enriched with read-only AFML analytics."""
+    snap = _trading_service_snapshot(data_dir, strategy_dir, broker_manager)
+    try:
+        from app.services.portfolio_analytics_service import build_portfolio_afml_report
+
+        funds = snap.get("funds") if isinstance(snap.get("funds"), dict) else {}
+        cap_raw = funds.get("equity") or funds.get("available") or 10_000.0
+        try:
+            starting_capital = float(cap_raw)
+        except (TypeError, ValueError):
+            starting_capital = 10_000.0
+        if not starting_capital > 0.0:
+            starting_capital = 10_000.0
+        snap["afml"] = build_portfolio_afml_report(
+            data_dir,
+            starting_capital=starting_capital,
+            extra_fills=list(snap.get("fills") or ()),
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except Exception as exc:  # noqa: BLE001
+        snap["afml"] = {
+            "has_data": False,
+            "error": str(exc),
+            "total_trades": 0,
+            "total_fills": 0,
+            "symbols_tracked": 0,
+            "summary": {},
+            "stocks": [],
+            "trades": [],
+            "sizing_rows": [],
+            "notes": [f"AFML analytics unavailable: {exc}"],
+        }
+    return snap
 
 
 _LAB_ROWS_CACHE: dict[str, tuple[tuple, list[dict]]] = {}
@@ -3441,9 +3480,11 @@ def _lab_coverage(
     probed = mapped if full else mapped[:_LAB_COVERAGE_SAMPLE]
     covering = 0
     read_errors: list[str] = []
+    ranges: list[tuple[str, str, str]] = []
+    seen_ranges: set[str] = set()
     for symbol in probed:
         try:
-            first, _last = repository.date_range(symbol)
+            first, last = repository.date_range(symbol)
         except Exception as exc:  # noqa: BLE001
             read_errors.append(f"{symbol}: {exc}")
             continue
@@ -3452,12 +3493,48 @@ def _lab_coverage(
         # requiring the full history here would warn about nothing.
         if first and first <= end:
             covering += 1
+        if first and last and first <= last and symbol not in seen_ranges:
+            seen_ranges.add(symbol)
+            ranges.append((symbol, first, last))
     try:
         present = len(repository.get_bars(probed[0], timeframe, start=start, end=end))
     except Exception as exc:  # noqa: BLE001
         read_errors.append(f"{probed[0]}: {exc}")
         present = 0
-    date_bounds = _compute_universe_date_bounds(repository, mapped, store_dir)
+    # Compute union/common bounds directly from already-fetched date ranges;
+    # only query symbols not yet probed (when sampled=True).
+    for symbol in mapped:
+        if symbol in seen_ranges:
+            continue
+        try:
+            first, last = repository.date_range(symbol)
+        except Exception:  # noqa: BLE001
+            continue
+        if first and last and first <= last:
+            seen_ranges.add(symbol)
+            ranges.append((symbol, first, last))
+    if ranges:
+        union_start = min(first for _, first, _ in ranges)
+        union_end = max(last for _, _, last in ranges)
+        common_start = max(first for _, first, _ in ranges)
+        common_end = min(last for _, _, last in ranges)
+        limiting = sorted(sym for sym, first, _ in ranges if first == common_start)
+        limiting_label = (
+            f"{limiting[0]} (+{len(limiting) - 1} more)" if len(limiting) > 1 else limiting[0]
+        )
+        date_bounds: dict = {
+            "first": union_start,
+            "last": union_end,
+            "union_start_date": union_start,
+            "union_end_date": union_end,
+            "common_start_date": common_start,
+            "common_end_date": common_end,
+            "limiting_start_symbol": limiting_label,
+            "has_common_overlap": common_start <= common_end,
+            "has_staggered_starts": union_start < common_start,
+        }
+    else:
+        date_bounds = {}
     # The window, the timeframe and the ANCHOR travel with the counts: the Rust
     # kernel derives the expected bar count from the window, and the screen can
     # only name the symbol the bar count actually belongs to.
@@ -3829,11 +3906,17 @@ def _lab_run(
     # Identity check uses the SAME canonical resolver as the data path: a
     # display identity and its bare store ticker must map to the same target,
     # while a foreign/unknown identity is an explicit error, never a guess.
+    resolved_cache: dict[str, tuple[str, str]] = {}
+
     def _mapped(values: list[str]) -> tuple[list[str], list[str]]:
         mapped: list[str] = []
         errors: list[str] = []
         for value in values:
-            bare, error = _lab_store_symbol(value, data_dir)
+            hit = resolved_cache.get(value)
+            if hit is None:
+                hit = _lab_store_symbol(value, data_dir)
+                resolved_cache[value] = hit
+            bare, error = hit
             if error:
                 errors.append(error)
             else:
@@ -3916,9 +3999,35 @@ def _lab_run(
         return workspace
 
     legs: list[RunProgress] = []
+    compare_total = max(1, 2 * len(symbols))
+    if mode == "compare":
+        progress.total = compare_total
 
-    def _fresh_progress() -> RunProgress:
-        leg = RunProgress(max(1, len(symbols)), progress._emit, should_cancel)  # noqa: SLF001
+    def _leg_emitter(offset: int):
+        raw_emit = progress._emit  # noqa: SLF001
+        if raw_emit is None:
+            return None
+
+        def _emit_offset(snap: dict) -> None:
+            merged = dict(snap)
+            leg_completed = int(snap.get("completed") or 0)
+            leg_failed = list(snap.get("failed") or [])
+            leg_skipped = list(snap.get("skipped") or [])
+            done_total = min(
+                compare_total, offset + leg_completed + len(leg_failed) + len(leg_skipped)
+            )
+            merged["total"] = compare_total
+            merged["headline_total"] = compare_total
+            merged["completed"] = min(compare_total, offset + leg_completed)
+            merged["done"] = done_total
+            merged["remaining"] = max(0, compare_total - done_total)
+            merged["pct"] = round(done_total * 100.0 / compare_total, 1)
+            raw_emit(merged)
+
+        return _emit_offset
+
+    def _fresh_progress(offset: int = 0) -> RunProgress:
+        leg = RunProgress(max(1, len(symbols)), _leg_emitter(offset), should_cancel)
         legs.append(leg)
         return leg
 
@@ -3949,7 +4058,7 @@ def _lab_run(
                 data_dir,
                 strategy_dir,
                 repository,
-                progress=_fresh_progress(),
+                progress=_fresh_progress(0),
                 should_cancel=should_cancel,
                 parameters=user_parameters,
             )
@@ -3973,7 +4082,7 @@ def _lab_run(
                 data_dir,
                 strategy_dir,
                 repository,
-                progress=_fresh_progress(),
+                progress=_fresh_progress(len(symbols)),
                 should_cancel=should_cancel,
                 parameters=user_parameters,
             )
@@ -4661,7 +4770,13 @@ def run_headless_backend(args: argparse.Namespace) -> int:
                 )
                 _emit({"type": "system_snapshot", "data": snapshot}, req_id)
             elif cmd_type == "get_portfolio_snapshot":
-                snapshot = _portfolio_snapshot(str(data_dir), str(strategy_dir))
+                snapshot = _portfolio_snapshot(
+                    str(data_dir),
+                    str(strategy_dir),
+                    broker_manager,
+                    start_date=command.get("start"),
+                    end_date=command.get("end"),
+                )
                 _emit({"type": "portfolio_snapshot", "data": snapshot}, req_id)
             elif cmd_type == "get_live_snapshot":
                 snapshot = _trading_service_snapshot(

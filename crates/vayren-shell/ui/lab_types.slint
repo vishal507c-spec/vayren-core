@@ -157,6 +157,32 @@ export struct LabTradeForensic {
     ray-levels: [LabForensicRayLevel],
 }
 
+export struct LabStockInspector {
+    open: bool,
+    symbol: string,
+    strategy-name: string,
+    direction: string,
+    direction-is-long: bool,
+    profit: string,
+    loss: string,
+    wl: string,
+    win-pct: string,
+    pf: string,
+    pf-tone: int,
+    exp: string,
+    exp-tone: int,
+    curr-ls: string,
+    max-ls: string,
+    max-ls-tone: int,
+    meta-line: string,
+    total-tested-days: string,
+    equity-title: string,
+    equity-path: string,
+    equity-fill-path: string,
+    equity-positive: bool,
+    has-equity: bool,
+}
+
 export struct LabHeader {
     has-strategy: bool,    name: string,
     description: string,
@@ -331,6 +357,8 @@ export struct LabHeader {
     prog-long: bool,
     prog-watchdog: string,      // "LONG-RUNNING — 00:47" / "" when healthy
     forensic: LabTradeForensic,
+    stock-unit: int,            // 0 = % Normalized, 1 = Points (Pts), 2 = R-Multiples
+    stock-inspector: LabStockInspector,
 }
 
 export struct LabPreset {
@@ -363,11 +391,16 @@ export struct LabRankRow {
     symbol: string,
     pnl: string,
     ret: string,
+    wl: string,
     trades: string,
     win: string,
     pf: string,
+    exp: string,
+    exp-tone: int,
     dd: string,
     sharpe: string,
+    max-ls: string,
+    tested-days: string,
     pnl-tone: int,
     pf-tone: int,
     unranked: bool,

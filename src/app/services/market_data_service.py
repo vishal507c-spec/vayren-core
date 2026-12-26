@@ -19,13 +19,14 @@ does SQL IO, timestamp parsing/formatting and row validation only.
 
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import logging
 import math
 import os
-import pickle
 import sqlite3
+import struct
 import sys
 import threading
 from dataclasses import dataclass
@@ -50,6 +51,48 @@ _BARS_CACHE_MAX_ROWS = 6_000_000
 # the db-rev in the key self-invalidates when a store file changes.
 _DISK_BARS_DIRNAME = ".bars_cache"
 _DISK_BARS_MAX_ROWS_PER_ENTRY = 200_000
+_VBC_MAGIC = b"VBC1"
+_VBC_HDR = struct.Struct("<4sIII")
+_INF = float("inf")
+_DAY_STR_BY_ORD: dict[int, str] = {}
+_TIME_STR_BY_SEC: dict[int, str] = {}
+_EXCLUDED_DAYS_CACHE: tuple[dict[date, str], frozenset[str]] | None = None
+
+
+def _excluded_days() -> frozenset[str]:
+    global _EXCLUDED_DAYS_CACHE
+    from data.candle_policy import EXCLUDED_SESSIONS
+
+    cached = _EXCLUDED_DAYS_CACHE
+    if cached is not None and cached[0] == EXCLUDED_SESSIONS:
+        return cached[1]
+    days = frozenset(day.isoformat() for day in EXCLUDED_SESSIONS)
+    _EXCLUDED_DAYS_CACHE = (dict(EXCLUDED_SESSIONS), days)
+    return days
+
+
+def _day_str(ordinal: int) -> str:
+    text = _DAY_STR_BY_ORD.get(ordinal)
+    if text is None:
+        text = date.fromordinal(ordinal).isoformat()
+        _DAY_STR_BY_ORD[ordinal] = text
+    return text
+
+
+def _time_str(sec_of_day: int) -> str:
+    text = _TIME_STR_BY_SEC.get(sec_of_day)
+    if text is None:
+        s = sec_of_day % 86_400
+        text = f"{s // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}"
+        _TIME_STR_BY_SEC[sec_of_day] = text
+    return text
+
+
+def _open_ro(path: Path, timeout: float = 10.0) -> sqlite3.Connection:
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=timeout)
+    con.execute("PRAGMA temp_store=MEMORY")
+    con.execute("PRAGMA cache_size=-16384")
+    return con
 
 
 class MarketDataError(Exception):
@@ -229,6 +272,7 @@ class MarketDataService:
         self._quote_cache: dict[str, tuple[_DbRev | float, Quote]] = {}
         self._load_persisted_quote_cache()
         self._base_seconds_cache: dict[str, int] = {}
+        self._date_range_cache: dict[str, tuple[_DbRev, tuple[str, str]]] = {}
         self._bars_cache: dict[tuple, tuple] = {}
         self._bars_cache_rows = 0
         self._disk_bars_dir = self._data_dir / _DISK_BARS_DIRNAME
@@ -250,6 +294,7 @@ class MarketDataService:
             self._discovery = None
             self._row_cache.clear()
             self._base_seconds_cache.clear()
+            self._date_range_cache.clear()
             self._bars_cache.clear()
             self._bars_cache_rows = 0
             self._ambiguity_cache = None
@@ -396,7 +441,7 @@ class MarketDataService:
             )
             params = ()
         try:
-            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10.0)
+            con = _open_ro(path, timeout=10.0)
         except sqlite3.Error as exc:
             raise MarketDataError(f"Cannot open {symbol} database: {exc}") from exc
         try:
@@ -408,20 +453,85 @@ class MarketDataService:
                 ) from exc
         finally:
             con.close()
-        # Insertion-ordered: every query above returns one direction (ASC, or
-        # DESC for the limit-only tail), and stamps are unique after the
-        # keep-first dedup below — so insertion order IS ascending order and
-        # the old `sorted()` re-sort (O(n log n) string compares per symbol
-        # per run) is redundant. The DESC tail is reversed once at the end.
+        # Fast path: SQLite returns TEXT PK stamps in ascending order (except
+        # the DESC limit-only tail). Validate ISO day/clock strings with tiny
+        # per-day/per-clock caches and verify strict finiteness+positivity via
+        # float comparisons; any unusual row drops straight into the exact
+        # original slow validation path so malformed-row handling is unchanged.
         descending = limit is not None and start is None and end is None
-        by_stamp: dict[str, tuple[str, float, float, float, float, int]] = {}
+        excluded_days = _excluded_days()
+        rows: list[tuple[str, float, float, float, float, int]] = []
+        by_stamp: dict[str, tuple[str, float, float, float, float, int]] | None = None
         invalid = 0
         duplicates = 0
-        from data.candle_policy import EXCLUDED_SESSIONS
-
-        excluded_days = frozenset(day.isoformat() for day in EXCLUDED_SESSIONS)
+        last_good_day = ""
+        valid_clocks: dict[str, bool] = {}
+        prev_stamp = ""
+        inf = _INF
         for row in raw:
             stamp_raw, o, h, lo, c, v = row[0], row[1], row[2], row[3], row[4], row[5]
+            if (
+                type(stamp_raw) is str
+                and len(stamp_raw) == 19
+                and stamp_raw[4] == "-"
+                and stamp_raw[7] == "-"
+                and stamp_raw[10] == " "
+                and stamp_raw[13] == ":"
+                and stamp_raw[16] == ":"
+                and type(o) is float
+                and type(h) is float
+                and type(lo) is float
+                and type(c) is float
+                and type(v) is int
+                and v >= 0
+                and lo > 0.0
+                and h < inf
+                and h >= lo
+                and h >= o
+                and h >= c
+                and lo <= o
+                and lo <= c
+            ):
+                dk = stamp_raw[:10]
+                if dk != last_good_day:
+                    try:
+                        date(int(dk[0:4]), int(dk[5:7]), int(dk[8:10]))
+                    except ValueError:
+                        invalid += 1
+                        continue
+                    if dk in excluded_days:
+                        continue
+                    if start is not None and dk < start:
+                        continue
+                    if end is not None and dk > end:
+                        continue
+                    last_good_day = dk
+                clk = stamp_raw[11:]
+                clk_ok = valid_clocks.get(clk)
+                if clk_ok is None:
+                    try:
+                        hh, mm, ss = int(clk[0:2]), int(clk[3:5]), int(clk[6:8])
+                        clk_ok = 0 <= hh < 24 and 0 <= mm < 60 and 0 <= ss < 60
+                    except ValueError:
+                        clk_ok = False
+                    valid_clocks[clk] = clk_ok
+                if clk_ok:
+                    rec = (stamp_raw, o, h, lo, c, v)
+                    if by_stamp is None:
+                        if not descending and stamp_raw > prev_stamp:
+                            rows.append(rec)
+                            prev_stamp = stamp_raw
+                            continue
+                        if descending and (not prev_stamp or stamp_raw < prev_stamp):
+                            rows.append(rec)
+                            prev_stamp = stamp_raw
+                            continue
+                        by_stamp = {r[0]: r for r in rows}
+                    if stamp_raw in by_stamp:
+                        duplicates += 1
+                        continue
+                    by_stamp[stamp_raw] = rec
+                    continue
             moment = _parse_stamp(stamp_raw)
             if moment is None:
                 invalid += 1
@@ -462,10 +572,21 @@ class MarketDataService:
                 continue
             if end is not None and stamp[:10] > end:
                 continue
+            rec = (stamp, fo, fh, fl, fc, volume)
+            if by_stamp is None:
+                if not descending and stamp > prev_stamp:
+                    rows.append(rec)
+                    prev_stamp = stamp
+                    continue
+                if descending and (not prev_stamp or stamp < prev_stamp):
+                    rows.append(rec)
+                    prev_stamp = stamp
+                    continue
+                by_stamp = {r[0]: r for r in rows}
             if stamp in by_stamp:
                 duplicates += 1
                 continue
-            by_stamp[stamp] = (stamp, fo, fh, fl, fc, volume)
+            by_stamp[stamp] = rec
         if invalid:
             logger.warning("%s: skipped %d invalid OHLCV rows", symbol, invalid)
         if duplicates:
@@ -475,7 +596,8 @@ class MarketDataService:
                 duplicates,
                 duplicates,
             )
-        rows = list(by_stamp.values())
+        if by_stamp is not None:
+            rows = list(by_stamp.values())
         if descending:
             rows.reverse()
         if start is None and end is None and limit is None:
@@ -522,32 +644,144 @@ class MarketDataService:
 
     def _disk_bars_path(self, key: tuple) -> Path:
         digest = hashlib.sha256(repr(key).encode()).hexdigest()
-        return self._disk_bars_dir / f"{digest}.pkl"
+        return self._disk_bars_dir / f"{digest}.vbc"
 
     def _load_disk_bars(self, key: tuple) -> tuple | None:
-        """Persisted window for `key`, or None (miss/corrupt/disabled)."""
+        """Persisted flat columnar window for `key`, or None (miss/corrupt/disabled)."""
         if not self._disk_bars_enabled():
             return None
+        from market import Bar
+
         try:
             raw = self._disk_bars_path(key).read_bytes()
-            stored_key, bars = pickle.loads(raw)  # local cache dir; trusted
+            if len(raw) < _VBC_HDR.size:
+                return None
+            magic, key_len, n, ts_len = _VBC_HDR.unpack_from(raw, 0)
+            if magic != _VBC_MAGIC:
+                return None
+            expected_key = repr(key).encode("utf-8")
+            off = _VBC_HDR.size
+            if key_len != len(expected_key) or raw[off : off + key_len] != expected_key:
+                return None
+            off += key_len
+            need = off + 40 * n + ts_len
+            if len(raw) != need:
+                return None
+            if n == 0:
+                return ()
+            o_arr = array.array("d")
+            o_arr.frombytes(raw[off : off + 8 * n])
+            off += 8 * n
+            h_arr = array.array("d")
+            h_arr.frombytes(raw[off : off + 8 * n])
+            off += 8 * n
+            lo_arr = array.array("d")
+            lo_arr.frombytes(raw[off : off + 8 * n])
+            off += 8 * n
+            c_arr = array.array("d")
+            c_arr.frombytes(raw[off : off + 8 * n])
+            off += 8 * n
+            v_arr = array.array("q")
+            v_arr.frombytes(raw[off : off + 8 * n])
+            off += 8 * n
+            stamps = raw[off : off + ts_len].decode("ascii").split("\n")
+            if len(stamps) != n:
+                return None
+            sym = key[0]
+            wanted = key[1]
+            _new = object.__new__
+            _set = object.__setattr__
+            out: list[Any] = [None] * n
+            for i in range(n):
+                bar = _new(Bar)
+                _set(bar, "symbol", sym)
+                _set(bar, "open", o_arr[i])
+                _set(bar, "high", h_arr[i])
+                _set(bar, "low", lo_arr[i])
+                _set(bar, "close", c_arr[i])
+                _set(bar, "volume", v_arr[i])
+                _set(bar, "timestamp", stamps[i])
+                _set(bar, "bar_size", wanted)
+                _set(bar, "vwap", None)
+                _set(bar, "trades", None)
+                _set(bar, "source", "zerodha-sqlite")
+                out[i] = bar
+            return tuple(out)
         except Exception:  # noqa: BLE001 - cache is best-effort by contract
             return None
-        if stored_key != key or not isinstance(bars, tuple):
-            return None
-        return bars
 
     def _store_disk_bars(self, key: tuple, bars: tuple) -> None:
         if not self._disk_bars_enabled() or len(bars) > _DISK_BARS_MAX_ROWS_PER_ENTRY:
             return
         try:
+            key_bytes = repr(key).encode("utf-8")
+            n = len(bars)
+            o_arr = array.array("d", (b.open for b in bars))
+            h_arr = array.array("d", (b.high for b in bars))
+            lo_arr = array.array("d", (b.low for b in bars))
+            c_arr = array.array("d", (b.close for b in bars))
+            v_arr = array.array("q", (b.volume for b in bars))
+            ts_bytes = "\n".join(b.timestamp for b in bars).encode("ascii")
+            hdr = _VBC_HDR.pack(_VBC_MAGIC, len(key_bytes), n, len(ts_bytes))
+            payload = (
+                hdr
+                + key_bytes
+                + o_arr.tobytes()
+                + h_arr.tobytes()
+                + lo_arr.tobytes()
+                + c_arr.tobytes()
+                + v_arr.tobytes()
+                + ts_bytes
+            )
             self._disk_bars_dir.mkdir(parents=True, exist_ok=True)
             path = self._disk_bars_path(key)
             tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
-            tmp.write_bytes(pickle.dumps((key, bars), protocol=4))
+            tmp.write_bytes(payload)
             os.replace(tmp, path)
         except Exception:  # noqa: BLE001 - cache is best-effort by contract
             pass
+
+    def _base_seconds_from_rows(
+        self, symbol: str, rows: list[tuple[str, float, float, float, float, int]]
+    ) -> int:
+        from market.native_aggregate import mode
+
+        sample = rows[-200:] if len(rows) > 200 else rows
+        if len(sample) < 2:
+            raise MarketDataError(
+                f"Insufficient data for {symbol}: only {len(sample)} usable candle(s)"
+            )
+        epochs: list[int] = []
+        last_dk = ""
+        last_ord_secs = 0
+        for stamp, *_ in sample:
+            if len(stamp) == 19 and stamp[4] == "-" and stamp[7] == "-":
+                dk = stamp[:10]
+                if dk != last_dk:
+                    last_dk = dk
+                    last_ord_secs = (
+                        date(int(dk[0:4]), int(dk[5:7]), int(dk[8:10])).toordinal() * 86_400
+                    )
+                epochs.append(
+                    last_ord_secs
+                    + int(stamp[11:13]) * 3600
+                    + int(stamp[14:16]) * 60
+                    + int(stamp[17:19])
+                )
+            else:
+                moment = _parse_stamp(stamp)
+                if moment is not None:
+                    epochs.append(int(moment.timestamp()))
+        deltas = [b - a for a, b in zip(epochs, epochs[1:], strict=False) if b > a]
+        if not deltas:
+            raise MarketDataError(f"{symbol} database has no ordered candle timestamps")
+        base = mode(deltas)
+        if base is None or base <= 0:
+            raise MarketDataError(f"Cannot detect base timeframe for {symbol}")
+        res = int(base)
+        with self._cache_lock:
+            self._base_seconds_cache[symbol.upper()] = res
+        return res
 
     def _base_seconds(self, symbol: str) -> int:
         """Detected base bar duration via the kernel mode of timestamp deltas."""
@@ -556,26 +790,10 @@ class MarketDataService:
             cached_base = self._base_seconds_cache.get(sym_key)
         if cached_base is not None:
             return cached_base
-        from market.native_aggregate import mode
-
         rows = self._read_rows(symbol, None, None, limit=200)
         if len(rows) < 2:
             rows = self._read_rows(symbol, None, None)
-        if len(rows) < 2:
-            raise MarketDataError(
-                f"Insufficient data for {symbol}: only {len(rows)} usable candle(s)"
-            )
-        epochs = [datetime.strptime(stamp, _STAMP_FORMAT).timestamp() for stamp, *_ in rows]
-        deltas = [int(b - a) for a, b in zip(epochs, epochs[1:], strict=False) if b > a]
-        if not deltas:
-            raise MarketDataError(f"{symbol} database has no ordered candle timestamps")
-        base = mode(deltas)
-        if base is None or base <= 0:
-            raise MarketDataError(f"Cannot detect base timeframe for {symbol}")
-        res = int(base)
-        with self._cache_lock:
-            self._base_seconds_cache[sym_key] = res
-        return res
+        return self._base_seconds_from_rows(symbol, rows)
 
     def available_timeframes(self, symbol: str) -> tuple[str, ...]:
         """Producible timeframes for `symbol` (kernel ladder, never invented)."""
@@ -617,7 +835,14 @@ class MarketDataService:
 
     def date_range(self, symbol: str) -> tuple[str, str]:
         """Actual ``(first_date, last_date)`` history bounds for `symbol`."""
+        sym_key = symbol.upper()
         path = self._db_path(symbol)
+        rev = _file_rev(path)
+        if rev[0] >= 0:
+            with self._cache_lock:
+                hit = self._date_range_cache.get(sym_key)
+                if hit is not None and hit[0] == rev:
+                    return hit[1]
         if not path.is_file():
             raise MarketDataError(f"No database found for symbol {symbol}")
         try:
@@ -642,7 +867,11 @@ class MarketDataService:
             con.close()
         if first is None or last is None:
             raise MarketDataError(f"{symbol} database has no ordered candle timestamps")
-        return first.strftime("%Y-%m-%d"), last.strftime("%Y-%m-%d")
+        result = (first.strftime("%Y-%m-%d"), last.strftime("%Y-%m-%d"))
+        if rev[0] >= 0:
+            with self._cache_lock:
+                self._date_range_cache[sym_key] = (rev, result)
+        return result
 
     def _read_rows_before(
         self,
@@ -1001,88 +1230,156 @@ class MarketDataService:
 
         if start is not None and end is not None and start > end:
             raise MarketDataError(f"Invalid date range for {symbol}: {start} is after {end}")
-        base = self._base_seconds(symbol)
-        base_label = native_timeframe.name_of(base) or f"{base}s"
-        wanted = (timeframe or "").strip() or base_label
-        # Identical re-RUN fast path: the Lab re-runs the same window while
-        # tweaking strategy/params, and Bars are immutable — so a byte-stable
-        # mtime lets us return the exact same tuple with one dict lookup
-        # instead of re-reading SQLite. A changed DB (new mtime) misses and
-        # re-reads, exactly like a cold run.
         sym = sys.intern(symbol.upper())
         db_path = self._db_path(symbol)
         rev = _file_rev(db_path)
-        cache_key: tuple | None = (sym, wanted, limit, start, end, rev) if rev[0] >= 0 else None
-        if cache_key is not None:
-            with self._cache_lock:
-                hit = self._bars_cache.get(cache_key)
-                if hit is not None:
-                    # LRU refresh: a repeated universe scan must not evict the
-                    # rows it is about to ask for again.
-                    del self._bars_cache[cache_key]
-                    self._bars_cache[cache_key] = hit
-                    return hit
-            disk_hit = self._load_disk_bars(cache_key)
-            if disk_hit is not None:
-                self._remember_bars(cache_key, disk_hit)
-                return disk_hit
-        try:
+        wanted = (timeframe or "").strip()
+        # Check memory + disk cache BEFORE opening SQLite for `_base_seconds`
+        # so a cache hit pays zero SQLite opens. Invalid timeframes never land
+        # in the cache, so misses fall through to the exact ladder check below.
+        if wanted:
+            cache_key: tuple | None = (sym, wanted, limit, start, end, rev) if rev[0] >= 0 else None
+            if cache_key is not None:
+                with self._cache_lock:
+                    hit = self._bars_cache.get(cache_key)
+                    if hit is not None:
+                        del self._bars_cache[cache_key]
+                        self._bars_cache[cache_key] = hit
+                        return hit
+                disk_hit = self._load_disk_bars(cache_key)
+                if disk_hit is not None:
+                    self._remember_bars(cache_key, disk_hit)
+                    return disk_hit
+            try:
+                seconds = native_timeframe.seconds_of(wanted)
+            except Exception as exc:
+                raise MarketDataError(
+                    f"Unsupported timeframe {wanted!r} for {symbol}: {exc}"
+                ) from exc
+            if seconds is None:
+                base = self._base_seconds(symbol)
+                base_label = native_timeframe.name_of(base) or f"{base}s"
+                valid = ", ".join(native_timeframe.available_timeframes(base))
+                raise MarketDataError(
+                    f"Unsupported timeframe {wanted!r} for {symbol} "
+                    f"(available: {valid or base_label})"
+                )
+        else:
+            base = self._base_seconds(symbol)
+            base_label = native_timeframe.name_of(base) or f"{base}s"
+            wanted = base_label
+            cache_key = (sym, wanted, limit, start, end, rev) if rev[0] >= 0 else None
+            if cache_key is not None:
+                with self._cache_lock:
+                    hit = self._bars_cache.get(cache_key)
+                    if hit is not None:
+                        del self._bars_cache[cache_key]
+                        self._bars_cache[cache_key] = hit
+                        return hit
+                disk_hit = self._load_disk_bars(cache_key)
+                if disk_hit is not None:
+                    self._remember_bars(cache_key, disk_hit)
+                    return disk_hit
             seconds = native_timeframe.seconds_of(wanted)
-        except Exception as exc:
-            raise MarketDataError(f"Unsupported timeframe {wanted!r} for {symbol}: {exc}") from exc
+
+        # Single-open cache miss: fetch window rows once and derive base_seconds
+        # directly from them when uncached, avoiding a second SQLite open.
+        prefetched_rows: list[tuple[str, float, float, float, float, int]] | None = None
+        with self._cache_lock:
+            base_cached = self._base_seconds_cache.get(sym)
+        if base_cached is not None:
+            base = base_cached
+        elif start is not None or end is not None:
+            prefetched_rows = self._read_rows(symbol, start, end)
+            if len(prefetched_rows) >= 2:
+                base = self._base_seconds_from_rows(symbol, prefetched_rows)
+            else:
+                base = self._base_seconds(symbol)
+        elif limit is None:
+            prefetched_rows = self._read_rows(symbol, None, None)
+            if len(prefetched_rows) >= 2:
+                base = self._base_seconds_from_rows(symbol, prefetched_rows)
+            else:
+                base = self._base_seconds(symbol)
+        else:
+            base = self._base_seconds(symbol)
+        base_label = native_timeframe.name_of(base) or f"{base}s"
         frames = native_timeframe.available_timeframes(base)
         if seconds is None or seconds not in {
             native_timeframe.seconds_of(frame) for frame in frames
         }:
-            # Ladder authority (Rust): only the base duration and its whole
-            # multiples produce honest bars. Without this gate a finer request
-            # (e.g. "3m" against 30m stores — the 2026-10-18 drift) read base
-            # rows under the requested label, and a non-aligned multiple would
-            # be bucket-approximated.
             valid = ", ".join(frames)
             raise MarketDataError(
                 f"Unsupported timeframe {wanted!r} for {symbol} (available: {valid or base_label})"
             )
         plan = native_timeframe.fetch_plan(wanted, base, limit)
+        _new = object.__new__
+        _set = object.__setattr__
         if plan.plain:
-            rows = self._read_rows(symbol, start, end, limit)
+            rows = (
+                prefetched_rows
+                if prefetched_rows is not None
+                else self._read_rows(symbol, start, end, limit)
+            )
             if limit is not None:
                 rows = rows[-limit:]
-            bars = tuple(
-                Bar.from_trusted(
-                    symbol=sym,
-                    open=o,
-                    high=h,
-                    low=lo,
-                    close=c,
-                    volume=v,
-                    timestamp=stamp,
-                    bar_size=wanted,
-                    source="zerodha-sqlite",
-                )
-                for stamp, o, h, lo, c, v in rows
-            )
+            bars_out: list[Any] = [None] * len(rows)
+            for i, (stamp, o, h, lo, c, v) in enumerate(rows):
+                bar = _new(Bar)
+                _set(bar, "symbol", sym)
+                _set(bar, "open", o)
+                _set(bar, "high", h)
+                _set(bar, "low", lo)
+                _set(bar, "close", c)
+                _set(bar, "volume", v)
+                _set(bar, "timestamp", stamp)
+                _set(bar, "bar_size", wanted)
+                _set(bar, "vwap", None)
+                _set(bar, "trades", None)
+                _set(bar, "source", "zerodha-sqlite")
+                bars_out[i] = bar
+            bars = tuple(bars_out)
             self._store_bars_cache(cache_key, bars)
             return bars
         if start is not None or end is not None:
-            rows = self._read_rows(symbol, start, end)
+            rows = (
+                prefetched_rows
+                if prefetched_rows is not None
+                else self._read_rows(symbol, start, end)
+            )
         else:
-            rows = self._read_rows(symbol, None, None, plan.row_budget)
+            rows = (
+                prefetched_rows
+                if prefetched_rows is not None
+                else self._read_rows(symbol, None, None, plan.row_budget)
+            )
             if plan.row_budget is not None:
                 rows = rows[-plan.row_budget :]
         if not rows:
             raise MarketDataError(f"No candle data for {symbol} on {wanted} timeframe")
         anchor = native_aggregate.session_anchor_seconds(_SESSION_ANCHOR)
-        days: list[int] = []
-        secs: list[int] = []
-        opens: list[float] = []
-        highs: list[float] = []
-        lows: list[float] = []
-        closes: list[float] = []
-        volumes: list[float] = []
+        days = array.array("i")
+        secs = array.array("i")
+        opens = array.array("d")
+        highs = array.array("d")
+        lows = array.array("d")
+        closes = array.array("d")
+        volumes = array.array("d")
+        last_day_key = ""
+        last_day_ord = 0
+        clock_secs: dict[str, int] = {}
         for stamp, o, h, lo, c, v in rows:
-            days.append(date(int(stamp[0:4]), int(stamp[5:7]), int(stamp[8:10])).toordinal())
-            secs.append(int(stamp[11:13]) * 3600 + int(stamp[14:16]) * 60 + int(stamp[17:19]))
+            dk = stamp[:10]
+            if dk != last_day_key:
+                last_day_key = dk
+                last_day_ord = date(int(dk[0:4]), int(dk[5:7]), int(dk[8:10])).toordinal()
+            clk = stamp[11:19]
+            sod = clock_secs.get(clk)
+            if sod is None:
+                sod = int(clk[0:2]) * 3600 + int(clk[3:5]) * 60 + int(clk[6:8])
+                clock_secs[clk] = sod
+            days.append(last_day_ord)
+            secs.append(sod)
             opens.append(o)
             highs.append(h)
             lows.append(lo)
@@ -1099,15 +1396,42 @@ class MarketDataService:
             plan.seconds,
             anchor,
         )
-        bars = [self._bucket_bar(sym, wanted, plan.seconds, anchor, b) for b in buckets]
-        bars.sort(key=lambda bar: bar.timestamp)
+        tf = plan.seconds
+        intraday = tf < 86_400
+        bars_list: list[Any] = [None] * len(buckets)
+        prev_ts = ""
+        ordered = True
+        for i, (day, idx, o, h, lo, c, v) in enumerate(buckets):
+            day_text = _day_str(day)
+            if intraday:
+                text = f"{day_text} {_time_str(anchor + idx * tf)}"
+            else:
+                text = f"{day_text} 00:00:00"
+            if ordered and text < prev_ts:
+                ordered = False
+            prev_ts = text
+            bar = _new(Bar)
+            _set(bar, "symbol", sym)
+            _set(bar, "open", float(o))
+            _set(bar, "high", float(h))
+            _set(bar, "low", float(lo))
+            _set(bar, "close", float(c))
+            _set(bar, "volume", int(v))
+            _set(bar, "timestamp", text)
+            _set(bar, "bar_size", wanted)
+            _set(bar, "vwap", None)
+            _set(bar, "trades", None)
+            _set(bar, "source", "zerodha-sqlite")
+            bars_list[i] = bar
+        if not ordered:
+            bars_list.sort(key=lambda bar: bar.timestamp)
         if plan.keep_last is not None and start is None and end is None:
-            bars = bars[-plan.keep_last :]
+            bars_list = bars_list[-plan.keep_last :]
         if limit is not None:
-            bars = bars[-limit:]
-        if not bars:
+            bars_list = bars_list[-limit:]
+        if not bars_list:
             raise MarketDataError(f"No candle data for {symbol} on {wanted} timeframe")
-        out = tuple(bars)
+        out = tuple(bars_list)
         self._store_bars_cache(cache_key, out)
         return out
 

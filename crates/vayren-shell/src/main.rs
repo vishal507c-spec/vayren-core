@@ -1200,6 +1200,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             vayren_domain::ForensicSliceKey,
             Option<serde_json::Value>,
         ),
+        Portfolio(u64, Option<serde_json::Value>),
+        PortfolioTradeBars(
+            u64,
+            vayren_domain::ForensicSliceKey,
+            Option<serde_json::Value>,
+        ),
         /// Result of one stock-universe save: `(strategy_id, saved, error)`.
         /// The domain drops a reply whose strategy is no longer selected.
         LabUniverse(String, bool, String, Option<u64>, Vec<String>),
@@ -1231,6 +1237,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let live_seq = Arc::new(AtomicU64::new(0));
     let lab_coverage_seq = Arc::new(AtomicU64::new(0));
     let lab_trade_bars_seq = Arc::new(AtomicU64::new(0));
+    let portfolio_seq = Arc::new(AtomicU64::new(0));
+    let portfolio_trade_bars_seq = Arc::new(AtomicU64::new(0));
     let lab_select_seq = Arc::new(AtomicU64::new(0));
     let lab_run_seq = Arc::new(AtomicU64::new(0));
     fn spawn_fetch(
@@ -1413,6 +1421,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     });
+    let fetch_portfolio_refresh: Rc<dyn Fn()> = Rc::new({
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&portfolio_seq);
+        move || {
+            let id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::GetPortfolioSnapshot,
+                move |data| FetchResult::Portfolio(id, data),
+            );
+        }
+    });
+    let fetch_portfolio_trade_bars: Rc<
+        dyn Fn(vayren_domain::portfolio_afml::AfmlForensicRequest),
+    > = Rc::new({
+        let backend = Arc::clone(&backend);
+        let tx = fetch_tx.clone();
+        let seq = Arc::clone(&portfolio_trade_bars_seq);
+        move |request: vayren_domain::portfolio_afml::AfmlForensicRequest| {
+            let req_id = request.request_id;
+            let key = request.key;
+            seq.store(req_id, Ordering::SeqCst);
+            let strategy = (!request.strategy.trim().is_empty()).then_some(request.strategy);
+            let mode = (!request.mode.trim().is_empty()).then_some(request.mode);
+            spawn_fetch(
+                &backend,
+                &tx,
+                BackendCommand::LoadTradeBars {
+                    symbol: request.symbol,
+                    timeframe: request.timeframe,
+                    entry_ts: request.entry_ts,
+                    exit_ts: request.exit_ts,
+                    strategy,
+                    mode,
+                    parameters: None,
+                    pre_bars: request.pre_bars,
+                    post_bars: request.post_bars,
+                    request_id: req_id,
+                },
+                move |data| FetchResult::PortfolioTradeBars(req_id, key, data),
+            );
+        }
+    });
     let fetch_lab_coverage: Rc<dyn Fn(shell::LabCoverageRequest)> = Rc::new({
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
@@ -1532,7 +1585,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vayren_shell::remote_live::BrokerSessionVersionGuard::default(),
     ));
     let last_synced_broker_key: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
-    shell::wire_with_settings(&ui, settings_writer.clone());
+    {
+        let on_portfolio_enter = fetch_portfolio_refresh.clone();
+        shell::wire_with_settings_and_hook(&ui, settings_writer.clone(), move |screen| {
+            if screen == ShellScreen::Portfolio {
+                on_portfolio_enter();
+            }
+        });
+    }
     shell::wire_zoom(&ui, zoom.clone());
     shell::wire_lab_with_forensic(
         &ui,
@@ -1947,6 +2007,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dispatch_viewport,
         settings_writer.clone(),
     );
+    {
+        let ui_open = ui.as_weak();
+        let market_open = fetch_market.clone();
+        shell::wire_portfolio_afml(
+            &ui,
+            portfolio_state.clone(),
+            fetch_portfolio_refresh.clone(),
+            fetch_portfolio_trade_bars,
+            Rc::new(move |symbol: String| {
+                if let Some(ui) = ui_open.upgrade() {
+                    shell::select(&ui, ShellScreen::Chart);
+                }
+                market_open(Some(symbol), None);
+            }),
+        );
+    }
     let fetch_recovery_health: Rc<dyn Fn(String)> = Rc::new({
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();
@@ -2883,6 +2959,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     vayren_domain::ForensicSliceKey,
                     Option<serde_json::Value>,
                 )> = None;
+                let mut latest_portfolio: Option<(u64, Option<serde_json::Value>)> = None;
+                let mut latest_portfolio_trade_bars: Option<(
+                    u64,
+                    vayren_domain::ForensicSliceKey,
+                    Option<serde_json::Value>,
+                )> = None;
                 // Every universe reply applies (none may be coalesced away: each
                 // one is a distinct save outcome for its own strategy).
                 let mut lab_universe_results: Vec<(String, bool, String, Option<u64>, Vec<String>)> =
@@ -3004,7 +3086,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         FetchResult::StartupPortfolio(gen, data) => {
                             if gen == startup_gen_timer.load(Ordering::SeqCst) {
                                 let snapshot = portfolio::PortfolioSnapshot::from_json(&data);
-                                portfolio_state.borrow_mut().snapshot = snapshot;
+                                {
+                                    let mut ps = portfolio_state.borrow_mut();
+                                    ps.snapshot = snapshot;
+                                    if let Some(afml) = data.get("afml") {
+                                        ps.afml.apply_json(afml);
+                                    }
+                                }
                                 shell::apply_portfolio(&ui, &portfolio_state.borrow());
                             }
                         }
@@ -3275,6 +3363,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .map_or(true, |(prev_id, _, _)| id >= *prev_id)
                             {
                                 latest_lab_trade_bars = Some((id, key, data));
+                            }
+                        }
+                        FetchResult::Portfolio(id, data) => {
+                            if id == portfolio_seq.load(Ordering::SeqCst)
+                                && latest_portfolio
+                                    .as_ref()
+                                    .map_or(true, |(prev_id, _)| id >= *prev_id)
+                            {
+                                latest_portfolio = Some((id, data));
+                            }
+                        }
+                        FetchResult::PortfolioTradeBars(id, key, data) => {
+                            if id == portfolio_trade_bars_seq.load(Ordering::SeqCst)
+                                && latest_portfolio_trade_bars
+                                    .as_ref()
+                                    .map_or(true, |(prev_id, _, _)| id >= *prev_id)
+                            {
+                                latest_portfolio_trade_bars = Some((id, key, data));
                             }
                         }
                         FetchResult::LabCoverage(id, req_key, data) => {
@@ -3900,191 +4006,228 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         next_live_poll = std::time::Instant::now() + std::time::Duration::from_secs(1);
                     }
                 }
-                if let Some((id, key, data)) = latest_lab_trade_bars {
-                    let (bars, overlays, err) = match data {
-                        Some(payload) if !payload.is_null() => {
-                            let err_msg = payload
-                                .get("error")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                            let parsed: Vec<vayren_domain::ForensicBar> = payload
-                                .get("bars")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|b| {
-                                            let ts = b
-                                                .get("time")
-                                                .or_else(|| b.get("timestamp"))
-                                                .and_then(|v| v.as_str())?;
-                                            Some(vayren_domain::ForensicBar {
-                                                ts: ts.to_string(),
-                                                open: b.get("open").and_then(|v| v.as_f64())?,
-                                                high: b.get("high").and_then(|v| v.as_f64())?,
-                                                low: b.get("low").and_then(|v| v.as_f64())?,
-                                                close: b.get("close").and_then(|v| v.as_f64())?,
-                                                volume: b
-                                                    .get("volume")
-                                                    .and_then(|v| v.as_f64())
-                                                    .unwrap_or(0.0),
-                                            })
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let ts_to_idx: std::collections::HashMap<String, i32> = parsed
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, b)| {
-                                    (vayren_domain::trade_forensic::normalize_ts_key(&b.ts), idx as i32)
-                                })
-                                .collect();
-                            let resolve_idx = |row: &serde_json::Value, ts_k: &str, idx_k: &str| -> Option<i32> {
-                                if let Some(raw_ts) = row.get(ts_k).and_then(|v| v.as_str()) {
-                                    let nk = vayren_domain::trade_forensic::normalize_ts_key(raw_ts);
-                                    if !nk.is_empty() {
-                                        if let Some(&i) = ts_to_idx.get(&nk) {
-                                            return Some(i);
-                                        }
-                                    }
-                                }
-                                let i = row.get(idx_k).and_then(|v| v.as_i64())? as i32;
-                                (i >= 0 && (i as usize) < parsed.len()).then_some(i)
-                            };
-                            let sem_of = |row: &serde_json::Value| -> String {
-                                let raw = row
-                                    .get("semantic_style")
+                let parse_forensic_bars_response =
+                    |data: Option<serde_json::Value>| -> (
+                        Vec<vayren_domain::ForensicBar>,
+                        vayren_domain::trade_forensic::ForensicOverlayPayload,
+                        Option<String>,
+                    ) {
+                        match data {
+                            Some(payload) if !payload.is_null() => {
+                                let err_msg = payload
+                                    .get("error")
                                     .and_then(|v| v.as_str())
                                     .filter(|s| !s.is_empty())
-                                    .or_else(|| row.get("semantic").and_then(|v| v.as_str()))
-                                    .unwrap_or("");
-                                raw.trim().to_ascii_lowercase()
-                            };
-                            let strategy_markers = payload
-                                .get("strategy_markers")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|r| {
-                                            let bar = resolve_idx(r, "time", "bar")?;
-                                            let price = r.get("price").and_then(|v| v.as_f64())?;
-                                            if !price.is_finite() {
-                                                return None;
-                                            }
-                                            Some(vayren_domain::market::StrategyMarker {
-                                                bar,
-                                                price,
-                                                kind: r.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                                text: r.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                                layer: r.get("layer").and_then(|v| v.as_i64()).unwrap_or(60) as i32,
-                                                order: r.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                                                semantic: sem_of(r),
+                                    .map(str::to_string);
+                                let parsed: Vec<vayren_domain::ForensicBar> = payload
+                                    .get("bars")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|b| {
+                                                let ts = b
+                                                    .get("time")
+                                                    .or_else(|| b.get("timestamp"))
+                                                    .and_then(|v| v.as_str())?;
+                                                Some(vayren_domain::ForensicBar {
+                                                    ts: ts.to_string(),
+                                                    open: b.get("open").and_then(|v| v.as_f64())?,
+                                                    high: b.get("high").and_then(|v| v.as_f64())?,
+                                                    low: b.get("low").and_then(|v| v.as_f64())?,
+                                                    close: b.get("close").and_then(|v| v.as_f64())?,
+                                                    volume: b
+                                                        .get("volume")
+                                                        .and_then(|v| v.as_f64())
+                                                        .unwrap_or(0.0),
+                                                })
                                             })
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let strategy_rays = payload
-                                .get("strategy_rays")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|r| {
-                                            let start = resolve_idx(r, "time", "start")?;
-                                            let price = r.get("price").and_then(|v| v.as_f64())?;
-                                            if !price.is_finite() {
-                                                return None;
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let ts_to_idx: std::collections::HashMap<String, i32> = parsed
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, b)| {
+                                        (
+                                            vayren_domain::trade_forensic::normalize_ts_key(&b.ts),
+                                            idx as i32,
+                                        )
+                                    })
+                                    .collect();
+                                let resolve_idx =
+                                    |row: &serde_json::Value, ts_k: &str, idx_k: &str| -> Option<i32> {
+                                        if let Some(raw_ts) = row.get(ts_k).and_then(|v| v.as_str()) {
+                                            let nk = vayren_domain::trade_forensic::normalize_ts_key(raw_ts);
+                                            if !nk.is_empty() {
+                                                if let Some(&i) = ts_to_idx.get(&nk) {
+                                                    return Some(i);
+                                                }
                                             }
-                                            Some(vayren_domain::market::StrategyRay {
-                                                start,
-                                                price,
-                                                cap: r.get("cap").and_then(|v| v.as_i64()).unwrap_or(-1) as i32,
-                                                layer: r.get("layer").and_then(|v| v.as_i64()).unwrap_or(30) as i32,
-                                                order: r.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                                                semantic: sem_of(r),
+                                        }
+                                        let i = row.get(idx_k).and_then(|v| v.as_i64())? as i32;
+                                        (i >= 0 && (i as usize) < parsed.len()).then_some(i)
+                                    };
+                                let sem_of = |row: &serde_json::Value| -> String {
+                                    let raw = row
+                                        .get("semantic_style")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| row.get("semantic").and_then(|v| v.as_str()))
+                                        .unwrap_or("");
+                                    raw.trim().to_ascii_lowercase()
+                                };
+                                let strategy_markers = payload
+                                    .get("strategy_markers")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|r| {
+                                                let bar = resolve_idx(r, "time", "bar")?;
+                                                let price = r.get("price").and_then(|v| v.as_f64())?;
+                                                if !price.is_finite() {
+                                                    return None;
+                                                }
+                                                Some(vayren_domain::market::StrategyMarker {
+                                                    bar,
+                                                    price,
+                                                    kind: r.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    text: r.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                    layer: r.get("layer").and_then(|v| v.as_i64()).unwrap_or(60) as i32,
+                                                    order: r.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                                    semantic: sem_of(r),
+                                                })
                                             })
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let strategy_lines = payload
-                                .get("strategy_lines")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|r| {
-                                            let start_bar = resolve_idx(r, "start_time", "start_bar")?;
-                                            let end_bar = resolve_idx(r, "end_time", "end_bar")
-                                                .unwrap_or(start_bar)
-                                                .max(start_bar);
-                                            let start_price = r
-                                                .get("start_price")
-                                                .or_else(|| r.get("price"))
-                                                .and_then(|v| v.as_f64())?;
-                                            let end_price = r
-                                                .get("end_price")
-                                                .or_else(|| r.get("price2"))
-                                                .and_then(|v| v.as_f64())
-                                                .unwrap_or(start_price);
-                                            if !start_price.is_finite() || !end_price.is_finite() {
-                                                return None;
-                                            }
-                                            Some(vayren_domain::market::StrategyLine {
-                                                start_bar,
-                                                end_bar,
-                                                start_price,
-                                                end_price,
-                                                layer: r.get("layer").and_then(|v| v.as_i64()).unwrap_or(30) as i32,
-                                                order: r.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                                                color: r.get("color").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                                                wide: r.get("wide").and_then(|v| v.as_bool()).unwrap_or(false),
-                                                owner: r.get("owner").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let strategy_rays = payload
+                                    .get("strategy_rays")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|r| {
+                                                let start = resolve_idx(r, "time", "start")?;
+                                                let price = r.get("price").and_then(|v| v.as_f64())?;
+                                                if !price.is_finite() {
+                                                    return None;
+                                                }
+                                                Some(vayren_domain::market::StrategyRay {
+                                                    start,
+                                                    price,
+                                                    cap: r.get("cap").and_then(|v| v.as_i64()).unwrap_or(-1) as i32,
+                                                    layer: r.get("layer").and_then(|v| v.as_i64()).unwrap_or(30) as i32,
+                                                    order: r.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                                    semantic: sem_of(r),
+                                                })
                                             })
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let strategy_text = payload
-                                .get("strategy_text")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|r| {
-                                            let bar = resolve_idx(r, "time", "bar")?;
-                                            let price = r.get("price").and_then(|v| v.as_f64())?;
-                                            let text = r.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                            if !price.is_finite() || text.is_empty() {
-                                                return None;
-                                            }
-                                            Some(vayren_domain::market::StrategyText {
-                                                bar,
-                                                price,
-                                                text,
-                                                layer: r.get("layer").and_then(|v| v.as_i64()).unwrap_or(70) as i32,
-                                                order: r.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                                                color: r.get("color").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                                                owner: r.get("owner").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let strategy_lines = payload
+                                    .get("strategy_lines")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|r| {
+                                                let start_bar = resolve_idx(r, "start_time", "start_bar")?;
+                                                let end_bar = resolve_idx(r, "end_time", "end_bar")
+                                                    .unwrap_or(start_bar)
+                                                    .max(start_bar);
+                                                let start_price = r
+                                                    .get("start_price")
+                                                    .or_else(|| r.get("price"))
+                                                    .and_then(|v| v.as_f64())?;
+                                                let end_price = r
+                                                    .get("end_price")
+                                                    .or_else(|| r.get("price2"))
+                                                    .and_then(|v| v.as_f64())
+                                                    .unwrap_or(start_price);
+                                                if !start_price.is_finite() || !end_price.is_finite() {
+                                                    return None;
+                                                }
+                                                Some(vayren_domain::market::StrategyLine {
+                                                    start_bar,
+                                                    end_bar,
+                                                    start_price,
+                                                    end_price,
+                                                    layer: r.get("layer").and_then(|v| v.as_i64()).unwrap_or(30) as i32,
+                                                    order: r.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                                    color: r.get("color").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                                    wide: r.get("wide").and_then(|v| v.as_bool()).unwrap_or(false),
+                                                    owner: r.get("owner").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                })
                                             })
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let overlays = vayren_domain::trade_forensic::ForensicOverlayPayload {
-                                strategy_markers,
-                                strategy_rays,
-                                strategy_lines,
-                                strategy_text,
-                            };
-                            (parsed, overlays, err_msg)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let strategy_text = payload
+                                    .get("strategy_text")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|r| {
+                                                let bar = resolve_idx(r, "time", "bar")?;
+                                                let price = r.get("price").and_then(|v| v.as_f64())?;
+                                                let text = r.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                                if !price.is_finite() || text.is_empty() {
+                                                    return None;
+                                                }
+                                                Some(vayren_domain::market::StrategyText {
+                                                    bar,
+                                                    price,
+                                                    text,
+                                                    layer: r.get("layer").and_then(|v| v.as_i64()).unwrap_or(70) as i32,
+                                                    order: r.get("order").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                                    color: r.get("color").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                                                    owner: r.get("owner").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let overlays = vayren_domain::trade_forensic::ForensicOverlayPayload {
+                                    strategy_markers,
+                                    strategy_rays,
+                                    strategy_lines,
+                                    strategy_text,
+                                };
+                                (parsed, overlays, err_msg)
+                            }
+                            _ => (
+                                Vec::new(),
+                                vayren_domain::trade_forensic::ForensicOverlayPayload::default(),
+                                None,
+                            ),
                         }
-                        _ => (Vec::new(), vayren_domain::trade_forensic::ForensicOverlayPayload::default(), None),
                     };
+                if let Some((id, key, data)) = latest_lab_trade_bars {
+                    let (bars, overlays, err) = parse_forensic_bars_response(data);
                     if lab_state
                         .borrow_mut()
                         .apply_trade_bars_response_with_overlays(id, key, bars, overlays, err)
                     {
                         shell::apply_lab(&ui, &lab_state.borrow());
+                    }
+                }
+                if let Some((_id, Some(data))) = latest_portfolio {
+                    let snapshot = portfolio::PortfolioSnapshot::from_json(&data);
+                    {
+                        let mut ps = portfolio_state.borrow_mut();
+                        ps.snapshot = snapshot;
+                        if let Some(afml) = data.get("afml") {
+                            ps.afml.apply_json(afml);
+                        }
+                    }
+                    shell::apply_portfolio(&ui, &portfolio_state.borrow());
+                }
+                if let Some((id, key, data)) = latest_portfolio_trade_bars {
+                    let (bars, overlays, err) = parse_forensic_bars_response(data);
+                    if portfolio_state
+                        .borrow_mut()
+                        .afml
+                        .apply_trade_bars(id, key, bars, overlays, err)
+                    {
+                        shell::apply_portfolio_afml(&ui, &portfolio_state.borrow());
                     }
                 }
                 if let Some((id, req_key, data)) = latest_lab_coverage {

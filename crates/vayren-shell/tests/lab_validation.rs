@@ -110,6 +110,7 @@ fn money_state(net: f64, dd: f64) -> LabState {
         equity_raw: Vec::new(),
         risk_notes: Vec::new(),
         forensic_meta: Default::default(),
+        stock_metrics: Default::default(),
     });
     state
 }
@@ -432,6 +433,25 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
         "Ctrl+\\ re-opens split pane"
     );
 
+    // Sidebar starts hidden and stays hidden until explicitly toggled.
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        0,
+        "sidebar hidden by default at 1600px"
+    );
+    click(&ui, "Toggle sidebar");
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        1,
+        "sidebar toggle button opens sidebar"
+    );
+    click(&ui, "Toggle sidebar");
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        0,
+        "sidebar toggle button hides sidebar"
+    );
+
     // Focus the code editor (real pointer path), then drive shortcuts.
     let editors = ElementHandle::find_by_element_type_name(&ui, "TextEdit").collect::<Vec<_>>();
     assert!(!editors.is_empty(), "code editor TextEdit not found");
@@ -440,8 +460,14 @@ pub fn lab_keyboard_shortcuts_and_chart_axes() {
     // Ctrl+B toggles the sidebar (preference + effective visibility).
     assert_eq!(
         by_label(&ui, "lab-sidebar").len(),
+        0,
+        "sidebar still hidden before Ctrl+B"
+    );
+    press_ctrl(&ui, "b".into());
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
         1,
-        "sidebar shown at 1600px"
+        "Ctrl+B opens sidebar"
     );
     press_ctrl(&ui, "b".into());
     assert_eq!(
@@ -542,6 +568,19 @@ pub fn lab_control_click_paths() {
         );
     }
     click(&ui, "Long");
+
+    // Sidebar starts hidden; open it explicitly before testing filter buttons.
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        0,
+        "sidebar hidden by default before filter test"
+    );
+    click(&ui, "Toggle sidebar");
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        1,
+        "sidebar opened for filter test"
+    );
 
     // Sidebar filter segmented: Favorites must reach the domain filter.
     click(&ui, "Favorites");

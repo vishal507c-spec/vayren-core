@@ -335,6 +335,89 @@ pub struct Kpi {
     pub emphasized: bool,
 }
 
+/// Normalized metrics for one unit mode (`% Normalized`, `Points (Pts)`, `R-Multiples`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UnitMetrics {
+    pub net: Option<f64>,
+    pub gross_profit: f64,
+    pub gross_loss: f64,
+    pub profit_factor: Option<f64>,
+    pub exp_per_trade: Option<f64>,
+    /// Positive magnitude (`0.0..=100.0` for `%`; `>= 0.0` for `pts` / `R`).
+    pub max_dd: Option<f64>,
+    /// Downsampled cumulative curve starting at `0.0` (max ~80 points).
+    pub equity: Vec<f64>,
+}
+
+/// Complete normalized per-stock performance bundle (kept off `RankRow` so
+/// legacy struct literals and virtual-scroll rows stay lean and intact).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StockMetrics {
+    pub direction: String,
+    pub wins: i32,
+    pub losses: i32,
+    pub total_trades: i32,
+    pub win_rate: Option<f64>,
+    pub curr_ls: i32,
+    pub max_ls: i32,
+    pub active_days: i32,
+    pub no_trade_days: i32,
+    pub total_tested_days: i32,
+    pub sharpe_ratio: Option<f64>,
+    pub has_r: bool,
+    pub pct: UnitMetrics,
+    pub pts: UnitMetrics,
+    pub r: UnitMetrics,
+}
+
+impl StockMetrics {
+    pub fn for_unit(&self, unit: i32) -> &UnitMetrics {
+        match unit {
+            1 => &self.pts,
+            2 => &self.r,
+            _ => &self.pct,
+        }
+    }
+}
+
+/// Projected Stock Inspector card view (`STOCK INSPECTOR — <SYMBOL>`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StockInspectorView {
+    pub open: bool,
+    pub symbol: String,
+    pub strategy_name: String,
+    pub direction: String,
+    pub direction_is_long: bool,
+    pub profit: String,
+    pub loss: String,
+    pub wl: String,
+    pub win_pct: String,
+    pub pf: String,
+    pub pf_tone: i32,
+    pub exp: String,
+    pub exp_tone: i32,
+    pub curr_ls: String,
+    pub max_ls: String,
+    pub max_ls_tone: i32,
+    pub meta_line: String,
+    pub total_tested_days: String,
+    pub equity_title: String,
+    pub equity_path: String,
+    pub equity_fill_path: String,
+    pub equity_positive: bool,
+    pub has_equity: bool,
+}
+
+/// Extra institutional columns carried on projected `LabRankRow` items.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RankRowExt {
+    pub wl: String,
+    pub exp: String,
+    pub exp_tone: i32,
+    pub max_ls: String,
+    pub tested_days: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankRow {
     pub rank: String,
@@ -530,6 +613,8 @@ pub struct LabResults {
     /// SL/TARGET/REF overlay levels) keyed by `TradeRow::abs_index`. Kept off
     /// `TradeRow` so 50k-row blotter scrolling stays zero-bloat.
     pub forensic_meta: HashMap<i32, TradeForensicMeta>,
+    /// Normalized multi-unit per-stock metrics keyed by uppercase symbol.
+    pub stock_metrics: HashMap<String, StockMetrics>,
 }
 
 /// Optional raw execution metadata for one trade (populated from any strategy).
@@ -746,6 +831,8 @@ pub struct LabState {
     pub rankby_current: i32,
     pub rank_search: String,
     pub rank_desc: bool,
+    /// Stocks performance unit mode: `0 = % Normalized`, `1 = Points (Pts)`, `2 = R-Multiples`.
+    pub stock_unit: i32,
     /// Virtual window over the ranking rows (index layer + scroll state).
     /// Rebuilt on data/filter/sort changes; the frame path only reads it.
     pub rank: RankWindow,
@@ -1376,25 +1463,112 @@ impl LabState {
         self.queue_action(format!("ranksearch:{text}"));
     }
 
+    pub fn interaction_stock_unit(&mut self, unit: i32) {
+        let clamped = unit.clamp(0, 2);
+        if self.stock_unit == clamped {
+            return;
+        }
+        self.stock_unit = clamped;
+        self.rebuild_rank_view();
+    }
+
+    /// Step Stock Inspector selection up (`-1`) or down (`+1`) through the
+    /// currently filtered & sorted ranking list.
+    pub fn interaction_rank_step(&mut self, delta: i32) {
+        if delta == 0 || self.rank.view.is_empty() {
+            return;
+        }
+        let rows: &[RankRow] = match self.compare.as_ref() {
+            Some(cmp) if !cmp.ranking.is_empty() => &cmp.ranking,
+            _ => match self.results.as_ref() {
+                Some(results) => &results.ranking,
+                None => return,
+            },
+        };
+        let cur_sym = self.detail.as_ref().map(|d| d.symbol.as_str()).unwrap_or("");
+        let cur_pos = self
+            .rank
+            .view
+            .iter()
+            .position(|&idx| rows.get(idx as usize).is_some_and(|r| r.symbol == cur_sym));
+        let next_pos = match cur_pos {
+            Some(p) => (p as i32 + delta).clamp(0, self.rank.view.len() as i32 - 1) as usize,
+            None => 0,
+        };
+        if let Some(sym) = self
+            .rank
+            .view
+            .get(next_pos)
+            .and_then(|&idx| rows.get(idx as usize))
+            .map(|r| r.symbol.clone())
+        {
+            self.interaction_rank_picked(&sym);
+        }
+    }
+
     /// Rebuild the ranking index layer from the current data + filter + sort
     /// (`spec §5`). The only place the index is built — scroll/frame never is.
     pub fn rebuild_rank_view(&mut self) {
         let criterion = rankby_sort_field(self);
         let rows: &[RankRow] = match self.compare.as_ref() {
-            Some(cmp) if cmp.ranking.len() > 0 => &cmp.ranking,
+            Some(cmp) if !cmp.ranking.is_empty() => &cmp.ranking,
             _ => match self.results.as_ref() {
                 Some(results) => &results.ranking,
                 None => &[],
             },
         };
-        self.rank
-            .rebuild(rows, &self.rank_search, criterion, self.rank_desc);
+        let metrics = self
+            .results
+            .as_ref()
+            .map(|r| &r.stock_metrics)
+            .filter(|m| !m.is_empty());
+        if let Some(map) = metrics {
+            let unit = self.stock_unit;
+            let adapted: Vec<RankRow> = rows
+                .iter()
+                .map(|r| {
+                    let mut copy = r.clone();
+                    if let Some(sm) = map.get(&r.symbol.to_ascii_uppercase()) {
+                        let um = sm.for_unit(unit);
+                        copy.sort = [
+                            um.net.unwrap_or(f64::NAN),
+                            sm.total_trades as f64,
+                            sm.win_rate.unwrap_or(f64::NAN),
+                            um.profit_factor.unwrap_or(f64::NAN),
+                            um.exp_per_trade.unwrap_or(f64::NAN),
+                            um.max_dd.unwrap_or(f64::NAN),
+                            sm.max_ls as f64,
+                        ];
+                    }
+                    copy
+                })
+                .collect();
+            self.rank
+                .rebuild(&adapted, &self.rank_search, criterion, self.rank_desc);
+        } else {
+            self.rank
+                .rebuild(rows, &self.rank_search, criterion, self.rank_desc);
+        }
     }
 
     pub fn interaction_rankby(&mut self, label: &str) {
-        // The Slint ComboBox reports the selected label (legacy box order is
-        // echoed verbatim, so the position is the legacy box index).
-        if let Some(index) = self.rankby_labels.iter().position(|l| l == label) {
+        // The Slint ComboBox reports the selected label; match the active
+        // institutional unit labels when normalized stock metrics exist,
+        // falling back to legacy backend labels.
+        let has_metrics = self
+            .results
+            .as_ref()
+            .is_some_and(|r| !r.stock_metrics.is_empty())
+            && self.mode != LabMode::Compare;
+        let index = if has_metrics {
+            institutional_rankby_labels(self.stock_unit)
+                .iter()
+                .position(|l| l == label)
+                .or_else(|| self.rankby_labels.iter().position(|l| l == label))
+        } else {
+            self.rankby_labels.iter().position(|l| l == label)
+        };
+        if let Some(index) = index {
             // Optimistic echo (documented LabState pattern): the sort control
             // drives the index layer locally, so the label must land now —
             // the queued backend action is future sync, not the render path.
@@ -1730,7 +1904,15 @@ impl LabState {
                 metric("P&L", row.pnl.clone(), row.pnl_tone),
                 metric("R", row.r.clone(), row.pnl_tone),
                 metric("BARS HELD", row.bars.clone(), Tone::Neutral),
-                metric("REASON", row.reason.clone(), Tone::Neutral),
+                metric(
+                    "REASON",
+                    row.reason.clone(),
+                    match row.reason.to_ascii_uppercase().as_str() {
+                        "SL" | "STOP" | "STOP_LOSS" => Tone::Negative,
+                        "SIGNAL" | "TARGET" | "TP" => Tone::Positive,
+                        _ => Tone::Neutral,
+                    },
+                ),
             ],
         })
     }
@@ -2457,6 +2639,30 @@ impl LabState {
         // New data invalidates the index layer (same contract as a snapshot).
         self.rebuild_rank_view();
         self.rebuild_trade_view();
+        // Auto-select row #1 in the Stock Inspector when normalized stock
+        // metrics are available and no valid symbol is currently inspected.
+        if self
+            .results
+            .as_ref()
+            .is_some_and(|r| !r.stock_metrics.is_empty())
+        {
+            let keep = self.detail.as_ref().is_some_and(|d| {
+                self.results
+                    .as_ref()
+                    .is_some_and(|r| r.ranking.iter().any(|row| row.symbol == d.symbol))
+            });
+            if !keep {
+                if let Some(first_sym) = self
+                    .rank
+                    .view
+                    .first()
+                    .and_then(|&idx| self.results.as_ref()?.ranking.get(idx as usize))
+                    .map(|row| row.symbol.clone())
+                {
+                    self.interaction_rank_picked(&first_sym);
+                }
+            }
+        }
         self.stash_into_cache();
     }
 
@@ -2765,6 +2971,9 @@ pub struct LabView {
     pub kpis: Vec<KpiView>,
     /// The virtual window — the ONLY ranking rows the UI receives.
     pub ranking: Vec<RankRow>,
+    pub ranking_ext: Vec<RankRowExt>,
+    pub stock_unit: i32,
+    pub stock_inspector: StockInspectorView,
     pub rank_window: RankWindowView,
     /// Trade blotter window: geometry, scrollbar and the band signature.
     pub trade_window: VirtualWindowView,
@@ -4004,6 +4213,23 @@ fn ranking_signature(rows: &[RankRow], total: usize, scroll_px: f32) -> (i32, i3
 /// criterion box to its `RANK_HEADERS` column, and the two leading columns
 /// ("#", "SYMBOL") are not sortable metrics, so the mapping is derived instead
 /// of duplicated. `None` = an out-of-range box (honest no-sort, never a panic).
+fn institutional_rankby_labels(unit: i32) -> Vec<String> {
+    let (net_l, exp_l, dd_l) = match unit {
+        1 => ("Net Pts", "Exp / Trade (pts)", "Max DD (pts)"),
+        2 => ("Net R", "Exp / Trade (R)", "Max DD (R)"),
+        _ => ("Net Return %", "Exp / Trade (%)", "Max DD %"),
+    };
+    vec![
+        net_l.to_string(),
+        "Trades".to_string(),
+        "Win %".to_string(),
+        "Profit Factor".to_string(),
+        exp_l.to_string(),
+        dd_l.to_string(),
+        "Max LS".to_string(),
+    ]
+}
+
 fn rankby_sort_field(state: &LabState) -> Option<usize> {
     if state.rankby_current < 0 {
         return None;
@@ -4191,18 +4417,114 @@ pub fn project(state: &LabState) -> LabView {
     };
     // Re-number inside the window so the "#" column is continuous from the top
     // of the current view, exactly like the reference table.
-    let shown_ranking: Vec<RankRow> = window
+    let stock_metrics_map = (!is_compare)
+        .then_some(&results.stock_metrics)
+        .filter(|m| !m.is_empty());
+    let has_stock_metrics = stock_metrics_map.is_some();
+    let unit = state.stock_unit.clamp(0, 2);
+    let mut shown_ranking: Vec<RankRow> = Vec::with_capacity(visible_count);
+    let mut shown_ranking_ext: Vec<RankRowExt> = Vec::with_capacity(visible_count);
+    for (offset, index) in window
         .view
         .iter()
         .skip(visible_first)
         .take(visible_count)
         .enumerate()
-        .filter_map(|(offset, index)| {
-            let mut row = rank_source.get(*index as usize)?.clone();
-            row.rank = (visible_first + offset + 1).to_string();
-            Some(row)
-        })
-        .collect();
+    {
+        let Some(base_row) = rank_source.get(*index as usize) else {
+            continue;
+        };
+        let mut row = base_row.clone();
+        row.rank = (visible_first + offset + 1).to_string();
+        let ext = if let Some(sm) =
+            stock_metrics_map.and_then(|m| m.get(&row.symbol.to_ascii_uppercase()))
+        {
+            let um = sm.for_unit(unit);
+            let fmt_unit_val = |v: f64, signed: bool| -> String {
+                match unit {
+                    0 => {
+                        if signed {
+                            format!("{v:+.2}%")
+                        } else {
+                            format!("{v:.2}%")
+                        }
+                    }
+                    2 => {
+                        if signed {
+                            format!("{v:+.2} R")
+                        } else {
+                            format!("{v:.2} R")
+                        }
+                    }
+                    _ => {
+                        if signed {
+                            format!("{v:+.2}")
+                        } else {
+                            format!("{v:.2}")
+                        }
+                    }
+                }
+            };
+            row.ret = match um.net {
+                Some(v) => fmt_unit_val(v, true),
+                None => "—".to_string(),
+            };
+            row.pnl = row.ret.clone();
+            row.pnl_tone = semantic_tone(um.net);
+            row.trades = sm.total_trades.to_string();
+            row.win = match sm.win_rate {
+                Some(v) => format!("{v:.1}%"),
+                None => "—".to_string(),
+            };
+            row.pf = match um.profit_factor {
+                Some(v) => format!("{v:.2}"),
+                None => "—".to_string(),
+            };
+            row.pf_tone = match um.profit_factor {
+                None => Tone::Muted,
+                Some(v) if v > 1.0 => Tone::Positive,
+                Some(v) if v < 1.0 => Tone::Negative,
+                Some(_) => Tone::Neutral,
+            };
+            row.dd = match um.max_dd {
+                Some(v) if v > 0.0 => match unit {
+                    0 => format!("-{v:.2}%"),
+                    2 => format!("-{v:.2} R"),
+                    _ => format!("-{v:.2}"),
+                },
+                Some(_) => match unit {
+                    0 => "0.00%".to_string(),
+                    2 => "0.00 R".to_string(),
+                    _ => "0.00".to_string(),
+                },
+                None => "—".to_string(),
+            };
+            row.sharpe = match sm.sharpe_ratio {
+                Some(v) => format!("{v:.2}"),
+                None => "—".to_string(),
+            };
+            RankRowExt {
+                wl: format!("{} / {}", sm.wins, sm.losses),
+                exp: match um.exp_per_trade {
+                    Some(v) => fmt_unit_val(v, true),
+                    None => "—".to_string(),
+                },
+                exp_tone: semantic_tone(um.exp_per_trade).cell(),
+                max_ls: sm.max_ls.to_string(),
+                tested_days: fmt_commas_i32(sm.total_tested_days),
+            }
+        } else {
+            RankRowExt {
+                wl: "—".to_string(),
+                exp: "—".to_string(),
+                exp_tone: 0,
+                max_ls: "—".to_string(),
+                tested_days: "—".to_string(),
+            }
+        };
+        shown_ranking.push(row);
+        shown_ranking_ext.push(ext);
+    }
     // Scope line counts ACTUAL result rows, never the configured
     // selection: "523 stocks analyzed" over 53 genuine rows was the
     // screenshot defect. When rows < selected, both numbers show.
@@ -4238,7 +4560,27 @@ pub fn project(state: &LabState) -> LabView {
         ranking_signature(rows, total_rows, window.scroll_px)
     });
     // column; box order == RANKBY_HEADER order).
-    let mut rank_heads: Vec<String> = RANK_HEADERS.iter().map(|s| s.to_string()).collect();
+    let mut rank_heads: Vec<String> = if has_stock_metrics {
+        let (net_h, exp_h, dd_h) = match unit {
+            1 => ("NET PTS", "EXP / TRADE (pts)", "MAX DD (pts)"),
+            2 => ("NET R", "EXP / TRADE (R)", "MAX DD (R)"),
+            _ => ("NET RETURN %", "EXP / TRADE (%)", "MAX DD %"),
+        };
+        vec![
+            "#".to_string(),
+            "SYMBOL".to_string(),
+            net_h.to_string(),
+            "W / L".to_string(),
+            "WIN %".to_string(),
+            "PROFIT FACTOR".to_string(),
+            exp_h.to_string(),
+            dd_h.to_string(),
+            "MAX LS".to_string(),
+            "TESTED DAYS".to_string(),
+        ]
+    } else {
+        RANK_HEADERS.iter().map(|s| s.to_string()).collect()
+    };
     if show_results
         && state.rankby_current >= 0
         && (state.rankby_current as usize) < RANKBY_HEADER.len()
@@ -4248,6 +4590,7 @@ pub fn project(state: &LabState) -> LabView {
             rank_heads[head] += if state.rank_desc { " ▼" } else { " ▲" };
         }
     }
+    let stock_inspector = build_stock_inspector(state, stock_metrics_map, unit, show_results);
 
     // Trade blotter (`spec §1/§3/§4`): the UI receives ONLY the virtual window —
     // the full trade list stays in the data layer, and this line no longer
@@ -5117,6 +5460,9 @@ pub fn project(state: &LabState) -> LabView {
         tab: state.tab,
         kpis,
         ranking: shown_ranking,
+        ranking_ext: shown_ranking_ext,
+        stock_unit: unit,
+        stock_inspector,
         rank_window,
         trades: shown_trades,
         trade_window,
@@ -5223,7 +5569,11 @@ pub fn project(state: &LabState) -> LabView {
         cfg_dates_end: state.cfg_dates_end.clone(),
         cfg_capital: state.cfg_capital.clone(),
         config_error: state.config_error.clone(),
-        rankby_labels: state.rankby_labels.clone(),
+        rankby_labels: if has_stock_metrics {
+            institutional_rankby_labels(unit)
+        } else {
+            state.rankby_labels.clone()
+        },
         rankby_current: state.rankby_current,
         rank_search: state.rank_search.clone(),
         rank_desc: state.rank_desc,
@@ -5927,6 +6277,7 @@ mod tests {
             equity_raw: Vec::new(),
             risk_notes: vec!["Max DD -8.3% over 1000 rolling days".into()],
             forensic_meta: HashMap::new(),
+            stock_metrics: HashMap::new(),
         }
     }
 
@@ -8982,6 +9333,233 @@ mod tests {
         assert!(st.start_run());
         assert!(!st.start_run());
     }
+
+    #[test]
+    fn institutional_stock_metrics_unit_switch_sort_step_and_inspector() {
+        let mut st = LabState::default();
+        st.strategies.push(LabStrategy {
+            name: "StratAlpha".into(),
+            description: String::new(),
+            tags: vec![],
+            version: "1.0".into(),
+            modified: String::new(),
+            favorite: false,
+            last_backtest: String::new(),
+            stocks: vec![],
+            stock_source: "none".into(),
+        });
+        st.selected = Some(0);
+        st.mode = LabMode::Short;
+        st.cfg_universe_csv = "AAA,BBB".into();
+        st.cfg_universe_count = 2;
+
+        let mk_row = |sym: &str, rank: &str, ret: f64| RankRow {
+            rank: rank.into(),
+            symbol: sym.into(),
+            pnl: format!("{ret:+.2}%"),
+            ret: format!("{ret:+.2}%"),
+            trades: "10".into(),
+            win: "60.0%".into(),
+            pf: "1.50".into(),
+            dd: "-8.00%".into(),
+            sharpe: "1.20".into(),
+            pnl_tone: Tone::Positive,
+            pf_tone: Tone::Positive,
+            unranked: false,
+            sort: [ret, 10.0, 60.0, 1.5, 0.2, 8.0, 3.0],
+        };
+        let mut metrics = HashMap::new();
+        metrics.insert(
+            "AAA".into(),
+            StockMetrics {
+                direction: "SELL".into(),
+                wins: 6,
+                losses: 4,
+                total_trades: 10,
+                win_rate: Some(60.0),
+                curr_ls: 1,
+                max_ls: 3,
+                active_days: 9,
+                no_trade_days: 11,
+                total_tested_days: 20,
+                sharpe_ratio: Some(1.4),
+                has_r: true,
+                pct: UnitMetrics {
+                    net: Some(12.5),
+                    gross_profit: 20.0,
+                    gross_loss: 7.5,
+                    profit_factor: Some(2.67),
+                    exp_per_trade: Some(1.25),
+                    max_dd: Some(4.2),
+                    equity: vec![0.0, 5.0, 3.0, 12.5],
+                },
+                pts: UnitMetrics {
+                    net: Some(40.0),
+                    gross_profit: 70.0,
+                    gross_loss: 30.0,
+                    profit_factor: Some(2.33),
+                    exp_per_trade: Some(4.0),
+                    max_dd: Some(15.0),
+                    equity: vec![0.0, 20.0, 10.0, 40.0],
+                },
+                r: UnitMetrics {
+                    net: Some(1.5),
+                    gross_profit: 4.5,
+                    gross_loss: 3.0,
+                    profit_factor: Some(1.5),
+                    exp_per_trade: Some(0.15),
+                    max_dd: Some(1.0),
+                    equity: vec![0.0, 1.0, 0.5, 1.5],
+                },
+            },
+        );
+        metrics.insert(
+            "BBB".into(),
+            StockMetrics {
+                direction: "SELL".into(),
+                wins: 7,
+                losses: 3,
+                total_trades: 10,
+                win_rate: Some(70.0),
+                curr_ls: 0,
+                max_ls: 2,
+                active_days: 8,
+                no_trade_days: 12,
+                total_tested_days: 20,
+                sharpe_ratio: Some(2.1),
+                has_r: true,
+                pct: UnitMetrics {
+                    net: Some(6.0),
+                    gross_profit: 10.0,
+                    gross_loss: 4.0,
+                    profit_factor: Some(2.5),
+                    exp_per_trade: Some(0.6),
+                    max_dd: Some(2.0),
+                    equity: vec![0.0, 2.0, 6.0],
+                },
+                pts: UnitMetrics {
+                    net: Some(120.0),
+                    gross_profit: 150.0,
+                    gross_loss: 30.0,
+                    profit_factor: Some(5.0),
+                    exp_per_trade: Some(12.0),
+                    max_dd: Some(10.0),
+                    equity: vec![0.0, 50.0, 120.0],
+                },
+                r: UnitMetrics {
+                    net: Some(5.2),
+                    gross_profit: 7.2,
+                    gross_loss: 2.0,
+                    profit_factor: Some(3.6),
+                    exp_per_trade: Some(0.52),
+                    max_dd: Some(0.8),
+                    equity: vec![0.0, 2.0, 5.2],
+                },
+            },
+        );
+        st.rankby_current = 0;
+        st.rank_desc = true;
+        st.apply_result(LabResults {
+            ranking: vec![mk_row("AAA", "1", 12.5), mk_row("BBB", "2", 6.0)],
+            stock_metrics: metrics,
+            net_pnl: Some(1250.0),
+            max_drawdown_pct: Some(4.2),
+            ..LabResults::default()
+        });
+        st.rebuild_rank_view();
+
+        // Auto-select row #1 and show % Normalized by default.
+        let v0 = project(&st);
+        assert_eq!(v0.stock_unit, 0);
+        assert_eq!(v0.rank_heads.len(), 10);
+        assert!(v0.rank_heads[2].starts_with("NET RETURN %"));
+        assert_eq!(v0.ranking[0].symbol, "AAA");
+        assert_eq!(v0.ranking_ext[0].wl, "6 / 4");
+        assert_eq!(v0.ranking_ext[0].tested_days, "20");
+        assert!(v0.stock_inspector.open);
+        assert_eq!(v0.stock_inspector.symbol, "AAA");
+        assert!(v0.stock_inspector.has_equity);
+
+        // Switch to Points (Pts): BBB overtakes AAA under unit-aware sorting!
+        st.interaction_stock_unit(1);
+        let v1 = project(&st);
+        assert_eq!(v1.stock_unit, 1);
+        assert!(v1.rank_heads[2].starts_with("NET PTS"));
+        assert_eq!(v1.ranking[0].symbol, "BBB");
+        assert_eq!(v1.ranking[0].ret, "+120.00");
+
+        // Switch to R-Multiples and step up (ArrowUp) from AAA (row 1) to BBB (row 0).
+        st.interaction_stock_unit(2);
+        st.interaction_rank_step(-1);
+        let v2 = project(&st);
+        assert_eq!(v2.stock_unit, 2);
+        assert!(v2.rank_heads[2].starts_with("NET R"));
+        assert_eq!(v2.ranking[0].symbol, "BBB");
+        assert_eq!(v2.ranking[0].ret, "+5.20 R");
+        assert_eq!(v2.stock_inspector.symbol, "BBB");
+
+        // Step down (ArrowDown) back to AAA.
+        st.interaction_rank_step(1);
+        assert_eq!(project(&st).stock_inspector.symbol, "AAA");
+
+        // Close inspector.
+        st.interaction_detail_close();
+        let v3 = project(&st);
+        assert!(!v3.stock_inspector.open);
+    }
+
+    #[test]
+    fn parse_kpis_assigns_semantic_tones() {
+        let pos = parse_kpis(&serde_json::json!({
+            "total_trades": 10,
+            "net_profit": 2500.0,
+            "win_rate": 60.0,
+            "profit_factor": 1.45,
+            "expectancy": 250.0,
+            "max_drawdown_pct": 8.5,
+            "sharpe_ratio": 1.2,
+            "avg_trade": 250.0,
+        }));
+        let tone_of = |kpis: &[Kpi], label: &str| {
+            kpis.iter().find(|k| k.label == label).unwrap().tone
+        };
+        assert_eq!(tone_of(&pos, "NET P&L"), Tone::Positive);
+        assert_eq!(tone_of(&pos, "PROFIT FACTOR"), Tone::Positive);
+        assert_eq!(tone_of(&pos, "EXPECTANCY"), Tone::Positive);
+        assert_eq!(tone_of(&pos, "MAX DRAWDOWN"), Tone::Negative);
+        assert_eq!(tone_of(&pos, "SHARPE"), Tone::Positive);
+        assert_eq!(tone_of(&pos, "AVG TRADE"), Tone::Positive);
+
+        let neg = parse_kpis(&serde_json::json!({
+            "total_trades": 10,
+            "net_profit": -500.0,
+            "profit_factor": 0.80,
+            "expectancy": -50.0,
+            "max_drawdown_pct": 0.0,
+            "sharpe_ratio": -0.4,
+            "avg_trade": -50.0,
+        }));
+        assert_eq!(tone_of(&neg, "NET P&L"), Tone::Negative);
+        assert_eq!(tone_of(&neg, "PROFIT FACTOR"), Tone::Negative);
+        assert_eq!(tone_of(&neg, "EXPECTANCY"), Tone::Negative);
+        assert_eq!(tone_of(&neg, "MAX DRAWDOWN"), Tone::Muted);
+        assert_eq!(tone_of(&neg, "SHARPE"), Tone::Negative);
+        assert_eq!(tone_of(&neg, "AVG TRADE"), Tone::Negative);
+
+        let flat = parse_kpis(&serde_json::json!({
+            "total_trades": 2,
+            "net_profit": 0.0,
+            "profit_factor": 1.0,
+            "expectancy": 0.0,
+            "sharpe_ratio": 0.0,
+            "avg_trade": 0.0,
+        }));
+        assert_eq!(tone_of(&flat, "NET P&L"), Tone::Neutral);
+        assert_eq!(tone_of(&flat, "PROFIT FACTOR"), Tone::Neutral);
+        assert_eq!(tone_of(&flat, "EXPECTANCY"), Tone::Neutral);
+        assert_eq!(tone_of(&flat, "SHARPE"), Tone::Neutral);
+        assert_eq!(tone_of(&flat, "AVG TRADE"), Tone::Neutral);
+    }
 }
 
 // ── bridge: Python backend snapshot -> canonical state (embedded view) ────
@@ -9474,10 +10052,10 @@ fn parse_kpis(metrics: &serde_json::Value) -> Vec<Kpi> {
         } else {
             inr_signed(net_raw)
         },
-        if net_raw.unwrap_or(0.0) >= 0.0 {
-            Tone::Positive
+        if total_trades.unwrap_or(0) == 0 {
+            Tone::Muted
         } else {
-            Tone::Negative
+            semantic_tone(net_raw)
         },
         true,
     );
@@ -9500,14 +10078,21 @@ fn parse_kpis(metrics: &serde_json::Value) -> Vec<Kpi> {
         Tone::Neutral,
         false,
     );
-    let (pf, _) = plain(opt_f64(metrics, "profit_factor"));
-    push("PROFIT FACTOR", pf, Tone::Neutral, false);
+    let pf_raw = opt_f64(metrics, "profit_factor");
+    let (pf, _) = plain(pf_raw);
     push(
-        "EXPECTANCY",
-        inr_signed(opt_f64(metrics, "expectancy")),
-        Tone::Neutral,
+        "PROFIT FACTOR",
+        pf,
+        match pf_raw {
+            None => Tone::Muted,
+            Some(v) if v > 1.0 => Tone::Positive,
+            Some(v) if v < 1.0 => Tone::Negative,
+            Some(_) => Tone::Neutral,
+        },
         false,
     );
+    let exp_raw = opt_f64(metrics, "expectancy");
+    push("EXPECTANCY", inr_signed(exp_raw), semantic_tone(exp_raw), false);
     push(
         "MAX DRAWDOWN",
         match opt_f64(metrics, "max_drawdown_pct") {
@@ -9525,15 +10110,262 @@ fn parse_kpis(metrics: &serde_json::Value) -> Vec<Kpi> {
         },
         false,
     );
-    let (sh, _) = plain(opt_f64(metrics, "sharpe_ratio"));
-    push("SHARPE", sh, Tone::Neutral, false);
-    push(
-        "AVG TRADE",
-        inr_signed(opt_f64(metrics, "avg_trade")),
-        Tone::Neutral,
-        false,
-    );
+    let sh_raw = opt_f64(metrics, "sharpe_ratio");
+    let (sh, _) = plain(sh_raw);
+    push("SHARPE", sh, semantic_tone(sh_raw), false);
+    let avg_raw = opt_f64(metrics, "avg_trade");
+    push("AVG TRADE", inr_signed(avg_raw), semantic_tone(avg_raw), false);
     kpis
+}
+
+fn fmt_commas_i32(v: i32) -> String {
+    let s = v.abs().to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if v < 0 {
+        out.push('-');
+    }
+    out.chars().rev().collect()
+}
+
+fn build_mini_equity_paths(values: &[f64]) -> (String, String, bool, bool) {
+    if values.len() < 2 {
+        return (String::new(), String::new(), true, false);
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &v in values {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return (String::new(), String::new(), true, false);
+    }
+    let span = (hi - lo).max(1e-6);
+    let pad = span * 0.08;
+    let y_lo = lo - pad;
+    let y_span = (hi + pad - y_lo).max(1e-6);
+    let denom = (values.len() - 1) as f64;
+    use std::fmt::Write;
+    let mut line = String::with_capacity(values.len() * 18);
+    let mut fill = String::with_capacity(values.len() * 18 + 32);
+    for (i, &v) in values.iter().enumerate() {
+        let sx = (i as f64 / denom) * 1000.0;
+        let clamped = if v.is_finite() { v } else { y_lo };
+        let sy = (1.0 - ((clamped - y_lo) / y_span).clamp(0.0, 1.0)) * 96.0 + 2.0;
+        if i == 0 {
+            let _ = write!(line, "M {sx:.1} {sy:.1}");
+            let _ = write!(fill, "M {sx:.1} 100.0 L {sx:.1} {sy:.1}");
+        } else {
+            let _ = write!(line, " L {sx:.1} {sy:.1}");
+            let _ = write!(fill, " L {sx:.1} {sy:.1}");
+        }
+    }
+    let _ = write!(fill, " L 1000.0 100.0 Z");
+    let positive = values.last().copied().unwrap_or(0.0) >= values.first().copied().unwrap_or(0.0);
+    (line, fill, positive, true)
+}
+
+fn build_stock_inspector(
+    state: &LabState,
+    metrics_map: Option<&HashMap<String, StockMetrics>>,
+    unit: i32,
+    show_results: bool,
+) -> StockInspectorView {
+    if !show_results {
+        return StockInspectorView::default();
+    }
+    let Some(detail) = state.detail.as_ref() else {
+        return StockInspectorView::default();
+    };
+    if detail.symbol.is_empty() {
+        return StockInspectorView::default();
+    }
+    let strategy_name = state
+        .selected_strategy()
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| "Strategy".to_string());
+    let (unit_short, unit_fmt_suffix) = match unit {
+        1 => ("pts", ""),
+        2 => ("R", " R"),
+        _ => ("%", "%"),
+    };
+    if let Some(sm) = metrics_map.and_then(|m| m.get(&detail.symbol.to_ascii_uppercase())) {
+        let um = sm.for_unit(unit);
+        let fmt_s = |v: f64| format!("{v:+.2}{unit_fmt_suffix}");
+        let (equity_path, equity_fill_path, equity_positive, has_equity) =
+            build_mini_equity_paths(&um.equity);
+        let dir = if !sm.direction.is_empty() {
+            sm.direction.clone()
+        } else if matches!(state.mode, LabMode::Short) {
+            "SELL".to_string()
+        } else {
+            "BUY".to_string()
+        };
+        let direction_is_long = dir != "SELL";
+        return StockInspectorView {
+            open: true,
+            symbol: detail.symbol.clone(),
+            strategy_name,
+            direction: dir,
+            direction_is_long,
+            profit: format!("+{:.2}{unit_fmt_suffix}", um.gross_profit),
+            loss: if um.gross_loss < 0.0 {
+                format!("-{:.2}{unit_fmt_suffix}", um.gross_loss.abs())
+            } else {
+                format!("0.00{unit_fmt_suffix}")
+            },
+            wl: format!("{} / {}", sm.wins, sm.losses),
+            win_pct: match sm.win_rate {
+                Some(v) => format!("{v:.0}%"),
+                None => "—".to_string(),
+            },
+            pf: match um.profit_factor {
+                Some(v) => format!("{v:.2}"),
+                None => "—".to_string(),
+            },
+            pf_tone: match um.profit_factor {
+                None => 0,
+                Some(v) if v > 1.0 => 2,
+                Some(v) if v < 1.0 => 3,
+                Some(_) => 1,
+            },
+            exp: match um.exp_per_trade {
+                Some(v) => fmt_s(v),
+                None => "—".to_string(),
+            },
+            exp_tone: semantic_tone(um.exp_per_trade).cell(),
+            curr_ls: sm.curr_ls.to_string(),
+            max_ls: sm.max_ls.to_string(),
+            max_ls_tone: if sm.max_ls > 0 { 3 } else { 0 },
+            meta_line: format!(
+                "{} Days · {} NT · {unit_short}",
+                sm.active_days, sm.no_trade_days
+            ),
+            total_tested_days: fmt_commas_i32(sm.total_tested_days),
+            equity_title: format!("{} Cumulative Equity ({unit_short})", detail.symbol),
+            equity_path,
+            equity_fill_path,
+            equity_positive,
+            has_equity,
+        };
+    }
+    StockInspectorView {
+        open: true,
+        symbol: detail.symbol.clone(),
+        strategy_name,
+        direction: if matches!(state.mode, LabMode::Short) {
+            "SELL".to_string()
+        } else {
+            "BUY".to_string()
+        },
+        direction_is_long: !matches!(state.mode, LabMode::Short),
+        profit: detail.stats.clone(),
+        loss: "—".to_string(),
+        wl: "—".to_string(),
+        win_pct: "—".to_string(),
+        pf: "—".to_string(),
+        exp: "—".to_string(),
+        curr_ls: "—".to_string(),
+        max_ls: "—".to_string(),
+        meta_line: detail.caption.clone(),
+        total_tested_days: "—".to_string(),
+        equity_title: format!("{} Cumulative Equity ({unit_short})", detail.symbol),
+        equity_positive: true,
+        has_equity: false,
+        ..StockInspectorView::default()
+    }
+}
+
+fn parse_f64_vec(r: &serde_json::Value, key: &str) -> Vec<f64> {
+    r.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_f64().filter(|f| f.is_finite()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_stock_metrics(r: &serde_json::Value) -> Option<(String, StockMetrics)> {
+    let symbol = opt_str(r, "symbol").trim().to_ascii_uppercase();
+    if symbol.is_empty() {
+        return None;
+    }
+    if r.get("net_pct").is_none() && r.get("net_pts").is_none() {
+        return None;
+    }
+    let pf_pct = opt_f64(r, "pf_pct").or_else(|| opt_f64(r, "profit_factor"));
+    let pf_pts = opt_f64(r, "pf_pts");
+    let pf_r = opt_f64(r, "pf_r");
+    let has_r = r.get("has_r").and_then(|v| v.as_bool()).unwrap_or(false);
+    let sm = StockMetrics {
+        direction: opt_str(r, "direction").to_ascii_uppercase(),
+        wins: opt_i64(r, "winning_trades").unwrap_or(0) as i32,
+        losses: opt_i64(r, "losing_trades").unwrap_or(0) as i32,
+        total_trades: opt_i64(r, "total_trades").unwrap_or(0) as i32,
+        win_rate: opt_f64(r, "win_rate"),
+        curr_ls: opt_i64(r, "curr_ls").unwrap_or(0) as i32,
+        max_ls: opt_i64(r, "max_ls").unwrap_or(0) as i32,
+        active_days: opt_i64(r, "active_days").unwrap_or(0) as i32,
+        no_trade_days: opt_i64(r, "no_trade_days").unwrap_or(0) as i32,
+        total_tested_days: opt_i64(r, "total_tested_days").unwrap_or(0) as i32,
+        sharpe_ratio: opt_f64(r, "sharpe_ratio"),
+        has_r,
+        pct: UnitMetrics {
+            net: opt_f64(r, "net_pct").or_else(|| opt_f64(r, "return_pct")),
+            gross_profit: opt_f64(r, "gross_profit_pct").unwrap_or(0.0),
+            gross_loss: opt_f64(r, "gross_loss_pct").unwrap_or(0.0),
+            profit_factor: pf_pct,
+            exp_per_trade: opt_f64(r, "exp_pct"),
+            max_dd: opt_f64(r, "max_dd_pct_norm")
+                .or_else(|| opt_f64(r, "max_drawdown_pct"))
+                .map(|v| v.clamp(0.0, 100.0)),
+            equity: parse_f64_vec(r, "equity_pct"),
+        },
+        pts: UnitMetrics {
+            net: opt_f64(r, "net_pts"),
+            gross_profit: opt_f64(r, "gross_profit_pts").unwrap_or(0.0),
+            gross_loss: opt_f64(r, "gross_loss_pts").unwrap_or(0.0),
+            profit_factor: pf_pts,
+            exp_per_trade: opt_f64(r, "exp_pts"),
+            max_dd: opt_f64(r, "max_dd_pts").map(|v| v.max(0.0)),
+            equity: parse_f64_vec(r, "equity_pts"),
+        },
+        r: UnitMetrics {
+            net: has_r.then(|| opt_f64(r, "net_r")).flatten(),
+            gross_profit: if has_r {
+                opt_f64(r, "gross_profit_r").unwrap_or(0.0)
+            } else {
+                0.0
+            },
+            gross_loss: if has_r {
+                opt_f64(r, "gross_loss_r").unwrap_or(0.0)
+            } else {
+                0.0
+            },
+            profit_factor: if has_r { pf_r } else { None },
+            exp_per_trade: has_r.then(|| opt_f64(r, "exp_r")).flatten(),
+            max_dd: has_r
+                .then(|| opt_f64(r, "max_dd_r"))
+                .flatten()
+                .map(|v| v.max(0.0)),
+            equity: if has_r {
+                parse_f64_vec(r, "equity_r")
+            } else {
+                Vec::new()
+            },
+        },
+    };
+    Some((symbol, sm))
 }
 
 /// legacy `_fill_row` formats (table missing glyph is the em-dash here).
@@ -9697,10 +10529,20 @@ fn block_to_results(block: &serde_json::Value) -> LabResults {
         .get("metrics")
         .cloned()
         .unwrap_or(serde_json::json!({}));
+    let mut stock_metrics: HashMap<String, StockMetrics> = HashMap::new();
     let ranking = block
         .get("ranking")
         .and_then(|v| v.as_array())
-        .map(|rows| rows.iter().map(parse_rank_row).collect())
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    if let Some((sym, sm)) = parse_stock_metrics(row) {
+                        stock_metrics.insert(sym, sm);
+                    }
+                    parse_rank_row(row)
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let mut forensic_meta: HashMap<i32, TradeForensicMeta> = HashMap::new();
     let trades: Vec<TradeRow> = block
@@ -9813,6 +10655,7 @@ fn block_to_results(block: &serde_json::Value) -> LabResults {
         equity_raw,
         risk_notes,
         forensic_meta,
+        stock_metrics,
     }
 }
 

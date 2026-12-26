@@ -130,6 +130,7 @@ fn big_state(rows: usize) -> LabState {
         equity_raw: Vec::new(),
         risk_notes: Vec::new(),
         forensic_meta: Default::default(),
+        stock_metrics: Default::default(),
     });
     state
 }

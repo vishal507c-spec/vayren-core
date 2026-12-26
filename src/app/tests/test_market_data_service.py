@@ -224,7 +224,7 @@ def test_disk_bars_cache_survives_new_instance(store: Path) -> None:
     """A fresh service instance serves the persisted window without re-reading SQL."""
     first = MarketDataService(store).get_bars("AAA", "15m")
     assert len(first) == 4
-    assert list((store / ".bars_cache").glob("*.pkl"))
+    assert list((store / ".bars_cache").glob("*.vbc"))
 
     second = MarketDataService(store).get_bars("AAA", "15m")
     assert second == first
