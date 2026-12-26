@@ -884,3 +884,62 @@ def test_doctor_report_bottlenecks_recovery_and_escalation(
     scoped = benchmark._doctor_report(["README.md"])
     assert scoped["escalation"]["full_gate_required"] is False  # type: ignore[index]
     assert scoped["escalation"]["recommended_cmd"] == "python tools/benchmark.py impact --run"  # type: ignore[index]
+
+
+def test_doctor_extended_diagnostics_and_safe_prune(tmp_path: Path) -> None:
+    import json as _json
+
+    # Build isolated fake target incremental dirs + repeated-failure gate timings.
+    fake_dbg = tmp_path / "target" / "debug" / "incremental" / "crate_a-1"
+    fake_dbg.mkdir(parents=True)
+    (fake_dbg / "blob.bin").write_bytes(b"x" * 1024)
+    for idx in (2, 3):
+        (tmp_path / "target" / "debug" / "incremental" / f"crate_a-{idx}").mkdir(parents=True)
+    assert benchmark._stale_incremental_groups(tmp_path / "target" / "debug" / "incremental") == 1
+    freed = benchmark._prune_incremental_caches(tmp_path)
+    assert "debug_freed_mb" in freed
+    assert not (tmp_path / "target" / "debug" / "incremental").exists()
+
+    _init_git_repo(tmp_path)
+    timings = tmp_path / ".git" / gate_guard.TIMINGS_FILENAME
+    rows = [
+        {"status": "pass", "duration_s": 10.0, "fingerprint": "aaa"},
+        {"status": "pass", "duration_s": 10.0, "fingerprint": "aaa"},
+        {"status": "pass", "duration_s": 20.0, "fingerprint": "bbb"},
+        {"status": "fail", "duration_s": 5.0, "failed_stage": "pytest", "fingerprint": "ccc"},
+        {"status": "fail", "duration_s": 5.0, "failed_stage": "pytest", "fingerprint": "ddd"},
+    ]
+    timings.write_text("\n".join(_json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    hist = benchmark._analyze_gate_history(tmp_path)
+    assert hist["duplicate_runs"] == 1
+    assert hist["repeated_failed_stages"] == ["pytest"]
+    assert hist["regression"] is True
+
+    rep = benchmark._doctor_report(["README.md"])
+    assert "rust_lld" in rep and "sccache" in rep and "ram_total_gb" in rep
+
+
+def test_preflight_missing_tools_and_ci_app_shard_2(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_which = benchmark.shutil.which
+    monkeypatch.setattr(
+        benchmark.shutil, "which", lambda name: None if name == "ruff" else orig_which(name)
+    )
+    missing = benchmark._preflight_missing_tools({"pyright": "none"}, ["tools/benchmark.py"])
+    assert any("ruff" in m and "recovery:" in m for m in missing)
+
+    full = benchmark.ci_plan(event_name="push", ref="refs/heads/main", force_full=True)
+    assert full["run_app_shard_2"] == "true"
+    scoped_app = benchmark.ci_plan(
+        event_name="push",
+        ref="refs/heads/hypervelocity/test",
+        before_green=True,
+        files_override=["src/app/headless.py"],
+    )
+    assert scoped_app["run_app_shard_2"] == "true"
+    scoped_docs = benchmark.ci_plan(
+        event_name="push",
+        ref="refs/heads/hypervelocity/test",
+        before_green=True,
+        files_override=["README.md"],
+    )
+    assert scoped_docs["run_app_shard_2"] == "false"

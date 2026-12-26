@@ -1225,11 +1225,68 @@ def _ensure_native_core_for_pytest(files: list[str], plan: dict) -> tuple[bool, 
     return False, el
 
 
-def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) -> int:
+def _preflight_missing_tools(plan: dict, files: list[str]) -> list[str]:
+    """Detect missing CLI tools before running impact steps; returns actionable hints."""
+    needed: list[str] = []
+    if any(f.endswith(".py") and (ROOT / f).is_file() for f in files):
+        needed.append("ruff")
+    if plan.get("pyright", "none") in ("full", "files") and any(
+        f.endswith(".py") and (ROOT / f).is_file() for f in files
+    ):
+        needed.append("pyright")
+    if plan.get("cargo_checks") or plan.get("cargo"):
+        needed.append("cargo")
+    missing: list[str] = []
+    for tool in dict.fromkeys(needed):
+        if shutil.which(tool) is None:
+            hint = _TOOL_RECOVERY_HINTS.get(tool, f"install {tool}")
+            missing.append(f"{tool} (recovery: {hint})")
+    return missing
+
+
+def _auto_format_changed(files: list[str]) -> tuple[bool, float]:
+    """Auto-format changed `.py` and `.rs` files only (never touches unrelated files)."""
+    t0 = time.perf_counter()
+    ok = True
+    py_files = [f for f in files if f.endswith(".py") and (ROOT / f).is_file()]
+    rs_files = [f for f in files if f.endswith(".rs") and (ROOT / f).is_file()]
+    if py_files and shutil.which("ruff") is not None:
+        _, rc, out = _run_step(["ruff", "format", "--force-exclude", *py_files])
+        if rc != 0:
+            print(f"  * auto-format ruff failed: {out[-400:]}")
+            ok = False
+    if rs_files and shutil.which("rustfmt") is not None:
+        _, rc, out = _run_step(["rustfmt", "--edition", "2021", *rs_files])
+        if rc != 0:
+            print(f"  * auto-format rustfmt failed: {out[-400:]}")
+            ok = False
+    return ok, time.perf_counter() - t0
+
+
+def run_impact_plan(
+    plan: dict,
+    files: list[str],
+    *,
+    fail_fast: bool = False,
+    auto_format: bool = False,
+) -> int:
     """Execute the computed impact validation plan failure-first (fast inner loop)."""
     if plan["level"] == 0 and not files:
         print("\n[OK] No changed files. Nothing to validate.")
         return 0
+
+    missing_tools = _preflight_missing_tools(plan, files)
+    if missing_tools:
+        print("\n[ERROR] Missing required tool(s):")
+        for item in missing_tools:
+            print(f"  - {item}")
+        return 2
+
+    if auto_format:
+        fmt_ok, fmt_s = _auto_format_changed(files)
+        print(f"  * auto-format changed files... {'PASS' if fmt_ok else 'FAIL'} ({fmt_s:.2f}s)")
+        if not fmt_ok and fail_fast:
+            return 1
 
     reason = plan["reason"]
     print(f"\n[IMPACT] Executing Validation (Level {plan['level']}: {reason})...")
@@ -1261,6 +1318,7 @@ def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) ->
             pre_snapshot=pre_snapshot,
             overall_ok=overall_ok,
             watcher=watcher,
+            auto_format=auto_format,
         )
     except KeyboardInterrupt:
         total_s = time.perf_counter() - start
@@ -1269,6 +1327,71 @@ def run_impact_plan(plan: dict, files: list[str], *, fail_fast: bool = False) ->
     finally:
         if watcher is not None:
             watcher.stop()
+
+
+def _auto_session_log_path() -> Path:
+    return ROOT / ".context_cache" / "ai_sessions_auto.jsonl"
+
+
+def _record_auto_session_event(
+    *,
+    plan: dict,
+    files: list[str],
+    validation_s: float,
+    status: str,
+    auto_format: bool,
+) -> None:
+    """Append one lightweight real validation-session record (gitignored)."""
+    if os.environ.get("VAYREN_DISABLE_AUTO_SESSION_LOG") == "1":
+        return
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        ).stdout.strip()
+        target = _auto_session_log_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": _now_iso(),
+                        "head": head,
+                        "level": plan.get("level"),
+                        "files_count": len(files),
+                        "validation_s": round(validation_s, 3),
+                        "status": status,
+                        "safety_escalated": bool(plan.get("safety_escalated", False)),
+                        "auto_format": auto_format,
+                    }
+                )
+                + "\n"
+            )
+    except OSError:
+        return
+
+
+def _certification_progress(target: int = 30) -> dict[str, object]:
+    """Summarize genuine recorded AI coding sessions without fabricating entries."""
+    log_path = _auto_session_log_path()
+    recorded = 0
+    if log_path.is_file():
+        try:
+            recorded = sum(
+                1 for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()
+            )
+        except OSError:
+            recorded = 0
+    return {
+        "recorded": recorded,
+        "target": target,
+        "status": "CERTIFIED" if recorded >= target else "PENDING",
+        "log_path": ".context_cache/ai_sessions_auto.jsonl",
+    }
 
 
 def _execute_impact_body(
@@ -1281,6 +1404,7 @@ def _execute_impact_body(
     pre_snapshot: tuple[tuple[str, str, int, int], ...],
     overall_ok: bool,
     watcher: _MutationWatcherProto | None = None,
+    auto_format: bool = False,
 ) -> int:
     import importlib.util
 
@@ -1550,6 +1674,13 @@ def _execute_impact_body(
         return 1
 
     total_s = time.perf_counter() - start
+    _record_auto_session_event(
+        plan=plan,
+        files=files,
+        validation_s=total_s,
+        status="pass" if overall_ok else "fail",
+        auto_format=auto_format,
+    )
     if overall_ok:
         print(f"[OK] Impact validation PASSED in {total_s:.2f}s total!\n")
         return 0
@@ -1592,7 +1723,12 @@ def cmd_impact(args: argparse.Namespace) -> int:
     print(f"safety escalated: {plan.get('safety_escalated', False)}")
     print(f"full gate required: {plan['full_gate']}")
     if getattr(args, "run", False):
-        return run_impact_plan(plan, files, fail_fast=getattr(args, "fail_fast", False))
+        return run_impact_plan(
+            plan,
+            files,
+            fail_fast=getattr(args, "fail_fast", False),
+            auto_format=getattr(args, "format", False),
+        )
     return 0
 
 
@@ -2324,6 +2460,7 @@ def ci_plan(
             "rust_shell_mode": "all",
             "run_desktop_test": "true",
             "run_build_test": "true",
+            "run_app_shard_2": "true",
             "build_test_only": "src/app/tests tools/forensics/tests",
             "build_test_pytest": "",
             "run_py_strategy": "true",
@@ -2413,6 +2550,7 @@ def ci_plan(
         "run_rust_shell",
         "run_desktop_test",
         "run_build_test",
+        "run_app_shard_2",
         "run_py_strategy",
         "run_py_execution",
         "run_py_broker_remote",
@@ -2559,6 +2697,8 @@ def ci_plan(
             out[pytest_key] = _safe_arg_join(uniq)
 
     _assign_shard(app_list, "run_build_test", "build_test_only", "build_test_pytest")
+    if "src/app/tests" in (out.get("build_test_only") or "").split():
+        out["run_app_shard_2"] = "true"
     _assign_shard(strat_list, "run_py_strategy", "py_strategy_only", "py_strategy_pytest")
     _assign_shard(exec_list, "run_py_execution", "py_execution_only", "py_execution_pytest")
     _assign_shard(
@@ -2665,7 +2805,210 @@ def _dir_size_mb(path: Path) -> float:
     return round(total / (1024 * 1024), 1)
 
 
-def _doctor_report(files: list[str] | None = None) -> dict[str, object]:
+def _rust_sysroot_lld() -> tuple[bool, str]:
+    """Check whether `rust-lld` exists inside the active rustc sysroot."""
+    rustc = shutil.which("rustc")
+    if rustc is None:
+        return False, ""
+    try:
+        sr = subprocess.run(
+            [rustc, "--print", "sysroot"], capture_output=True, text=True, timeout=5, check=False
+        ).stdout.strip()
+        if not sr:
+            return False, ""
+        base = Path(sr) / "lib" / "rustlib"
+        if not base.is_dir():
+            return False, ""
+        name = "rust-lld.exe" if sys.platform == "win32" else "rust-lld"
+        for hit in base.glob(f"*/bin/{name}"):
+            if hit.is_file():
+                return True, str(hit)
+    except (OSError, subprocess.SubprocessError):
+        return False, ""
+    return False, ""
+
+
+def _sccache_stats() -> dict[str, object]:
+    """Parse lightweight `sccache --show-stats` counters without touching cache state."""
+    if shutil.which("sccache") is None:
+        return {"installed": False}
+    try:
+        proc = subprocess.run(
+            ["sccache", "--show-stats"], capture_output=True, text=True, timeout=5, check=False
+        )
+        text = proc.stdout or proc.stderr
+    except (OSError, subprocess.SubprocessError):
+        return {"installed": True, "error": "unavailable"}
+
+    def _grab_int(label: str) -> int:
+        m = re.search(rf"^{re.escape(label)}\s+(\d+)", text, re.MULTILINE)
+        return int(m.group(1)) if m else 0
+
+    def _grab_str(label: str) -> str:
+        m = re.search(rf"^{re.escape(label)}\s+(.+)$", text, re.MULTILINE)
+        return m.group(1).strip() if m else ""
+
+    return {
+        "installed": True,
+        "requests": _grab_int("Compile requests"),
+        "hits": _grab_int("Cache hits"),
+        "misses": _grab_int("Cache misses"),
+        "non_cacheable": _grab_int("Non-cacheable calls"),
+        "hit_rate": _grab_str("Cache hits rate"),
+    }
+
+
+def _ram_status_gb() -> tuple[float | None, float | None]:
+    """Return `(total_gb, avail_gb)` using stdlib only, or `(None, None)`."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _MemStat(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemStat()
+            stat.dwLength = ctypes.sizeof(_MemStat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return (
+                    round(float(stat.ullTotalPhys) / (1024.0**3), 1),
+                    round(float(stat.ullAvailPhys) / (1024.0**3), 1),
+                )
+        except Exception:
+            return None, None
+    elif Path("/proc/meminfo").is_file():
+        try:
+            vals: dict[str, float] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                for key in ("MemTotal:", "MemAvailable:"):
+                    if line.startswith(key):
+                        vals[key] = float(line.split()[1]) / (1024.0**2)
+            return (
+                round(vals["MemTotal:"], 1) if "MemTotal:" in vals else None,
+                round(vals["MemAvailable:"], 1) if "MemAvailable:" in vals else None,
+            )
+        except (OSError, ValueError, IndexError):
+            return None, None
+    return None, None
+
+
+def _stale_incremental_groups(path: Path) -> int:
+    """Count crates with >2 incremental session directories (stale buildup)."""
+    if not path.is_dir():
+        return 0
+    counts: dict[str, int] = {}
+    for entry in path.iterdir():
+        if not entry.is_dir():
+            continue
+        prefix = entry.name.rsplit("-", 1)[0]
+        counts[prefix] = counts.get(prefix, 0) + 1
+    return sum(1 for n in counts.values() if n > 2)
+
+
+def _analyze_gate_history(root: Path = ROOT) -> dict[str, object]:
+    """Summarize recent gate attempts: repeated failures, regressions, duplicate runs."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-path", "vayren_gate_timings.jsonl"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        rel = proc.stdout.strip()
+        path = (
+            (Path(rel) if Path(rel).is_absolute() else root / rel)
+            if rel
+            else (root / ".git" / "vayren_gate_timings.jsonl")
+        )
+        if not path.is_file():
+            return {
+                "samples": 0,
+                "repeated_failed_stages": [],
+                "duplicate_runs": 0,
+                "regression": False,
+            }
+        rows = []
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rows.append(json.loads(raw))
+            except ValueError:
+                continue
+    except OSError:
+        return {
+            "samples": 0,
+            "repeated_failed_stages": [],
+            "duplicate_runs": 0,
+            "regression": False,
+        }
+
+    recent = rows[-10:]
+    fail_counts: dict[str, int] = {}
+    for r in recent:
+        if r.get("status") == "fail" and r.get("failed_stage"):
+            st = str(r["failed_stage"])
+            fail_counts[st] = fail_counts.get(st, 0) + 1
+    repeated = sorted(k for k, v in fail_counts.items() if v >= 2)
+    dup_runs = sum(
+        1
+        for a, b in zip(recent, recent[1:], strict=False)
+        if a.get("status") == "pass"
+        and b.get("status") == "pass"
+        and a.get("fingerprint")
+        and a.get("fingerprint") == b.get("fingerprint")
+    )
+    passes = [
+        float(r["duration_s"]) for r in rows if r.get("status") == "pass" and r.get("duration_s")
+    ]
+    regression = False
+    median_s: float | None = None
+    latest_s: float | None = None
+    if len(passes) >= 3:
+        baseline = statistics.median(passes[:-1][-5:])
+        median_s = round(baseline, 2)
+        latest_s = round(passes[-1], 2)
+        regression = baseline > 0 and passes[-1] > baseline * 1.3
+    return {
+        "samples": len(rows),
+        "repeated_failed_stages": repeated,
+        "duplicate_runs": dup_runs,
+        "regression": regression,
+        "latest_pass_s": latest_s,
+        "baseline_median_s": median_s,
+    }
+
+
+def _prune_incremental_caches(root: Path = ROOT) -> dict[str, float]:
+    """Bounded, reversible cleanup of `target/{debug,release}/incremental` only."""
+    freed: dict[str, float] = {}
+    for profile in ("debug", "release"):
+        inc_dir = root / "target" / profile / "incremental"
+        mb = _dir_size_mb(inc_dir)
+        if inc_dir.is_dir():
+            shutil.rmtree(inc_dir, ignore_errors=True)
+        freed[f"{profile}_freed_mb"] = mb
+    return freed
+
+
+def _doctor_report(
+    files: list[str] | None = None,
+    *,
+    prune_incremental: bool = False,
+    record_history: bool = False,
+) -> dict[str, object]:
     """Build self-aware environment, cache, bottleneck, recovery, and escalation diagnostics."""
     import shutil as _shutil
 
@@ -2673,6 +3016,10 @@ def _doctor_report(files: list[str] | None = None) -> dict[str, object]:
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     import run_tests
+
+    pruned: dict[str, float] | None = None
+    if prune_incremental:
+        pruned = _prune_incremental_caches(ROOT)
 
     tool_status: dict[str, dict[str, str | bool]] = {}
     missing_recovery: dict[str, str] = {}
@@ -2740,20 +3087,52 @@ def _doctor_report(files: list[str] | None = None) -> dict[str, object]:
     caches = {
         "debug_incremental_mb": _dir_size_mb(ROOT / "target" / "debug" / "incremental"),
         "release_incremental_mb": _dir_size_mb(ROOT / "target" / "release" / "incremental"),
+        "debug_stale_groups": _stale_incremental_groups(ROOT / "target" / "debug" / "incremental"),
+        "release_stale_groups": _stale_incremental_groups(
+            ROOT / "target" / "release" / "incremental"
+        ),
         "pytest_cache_present": (ROOT / ".pytest_cache").is_dir(),
         "ruff_cache_present": (ROOT / ".ruff_cache").is_dir(),
+        "context_cache_entries": (
+            sum(1 for _ in (ROOT / ".context_cache").glob("*.json"))
+            if (ROOT / ".context_cache").is_dir()
+            else 0
+        ),
     }
+
+    ram_total_gb, ram_avail_gb = _ram_status_gb()
+    lld_ok, lld_path = _rust_sysroot_lld()
+    sccache_info = _sccache_stats()
+    gate_hist = _analyze_gate_history(ROOT)
 
     bottlenecks: list[str] = []
     if caches["release_incremental_mb"] > 1000.0:
         bottlenecks.append(
             f"target/release/incremental is {caches['release_incremental_mb']} MB (>1 GB); "
-            "safe to prune"
+            "run `doctor --prune-incremental` (reversible)"
         )
     if caches["debug_incremental_mb"] > 1000.0:
         bottlenecks.append(
             f"target/debug/incremental is {caches['debug_incremental_mb']} MB (>1 GB); "
-            "safe to prune"
+            "run `doctor --prune-incremental` (reversible)"
+        )
+    if ram_avail_gb is not None and ram_avail_gb < 2.0:
+        bottlenecks.append(f"RAM pressure: only {ram_avail_gb} GB available (<2.0 GB)")
+    if not lld_ok:
+        bottlenecks.append(
+            "rust-lld not found in active rustc sysroot; linker may fall back slowly"
+        )
+    if gate_hist.get("regression"):
+        bottlenecks.append(
+            f"gate duration regression: {gate_hist.get('latest_pass_s')}s vs median "
+            f"{gate_hist.get('baseline_median_s')}s"
+        )
+    for st in gate_hist.get("repeated_failed_stages", []):  # type: ignore[union-attr]
+        bottlenecks.append(f"repeated gate failure on stage: {st}")
+    dup_runs = gate_hist.get("duplicate_runs")
+    if isinstance(dup_runs, int) and dup_runs > 0:
+        bottlenecks.append(
+            f"duplicate consecutive identical-fingerprint gate runs detected: {dup_runs}"
         )
     if disk_free_gb < 10.0:
         bottlenecks.append(f"low disk free space: {disk_free_gb} GB (<10 GB)")
@@ -2815,9 +3194,15 @@ def _doctor_report(files: list[str] | None = None) -> dict[str, object]:
         escalation["recommended_cmd"] = "python tools/gate_guard.py --run-check"
         escalation["reason"] = "repo_graph unavailable — fail closed to full validation"
 
-    return {
+    report: dict[str, object] = {
         "cpu_logical": os.cpu_count() or 1,
+        "ram_total_gb": ram_total_gb,
+        "ram_avail_gb": ram_avail_gb,
         "disk_free_gb": disk_free_gb,
+        "rust_lld": {"available": lld_ok, "path": lld_path},
+        "sccache": sccache_info,
+        "gate_history": gate_hist,
+        "ai_session_certification": _certification_progress(30),
         "git": {"branch": git_branch, "head": git_head, "dirty_files": len(git_dirty_lines)},
         "repo_graph": graph_info,
         "core_dll_fresh": core_fresh,
@@ -2834,12 +3219,37 @@ def _doctor_report(files: list[str] | None = None) -> dict[str, object]:
         "escalation": escalation,
         "tools": tool_status,
     }
+    if pruned is not None:
+        report["pruned_incremental"] = pruned
+    if record_history:
+        hist_file = ROOT / ".context_cache" / "doctor_history.jsonl"
+        try:
+            hist_file.parent.mkdir(parents=True, exist_ok=True)
+            with hist_file.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": _now_iso(),
+                            "disk_free_gb": disk_free_gb,
+                            "ram_avail_gb": ram_avail_gb,
+                            "debug_inc_mb": caches["debug_incremental_mb"],
+                            "release_inc_mb": caches["release_incremental_mb"],
+                            "bottleneck_count": len(bottlenecks),
+                        }
+                    )
+                    + "\n"
+                )
+        except OSError:
+            pass
+    return report
 
 
 def cmd_doctor(args: argparse.Namespace | None = None) -> int:
     """Report self-aware environment, tool, cache, bottleneck, and escalation health."""
     files = getattr(args, "files", None) if args is not None else None
-    report = _doctor_report(files)
+    prune = bool(getattr(args, "prune_incremental", False)) if args is not None else False
+    rec = bool(getattr(args, "record_history", False)) if args is not None else False
+    report = _doctor_report(files, prune_incremental=prune, record_history=rec)
     print(json.dumps(report, indent=2, sort_keys=True))
     shell_suite = report["shell_suite"]
     assert isinstance(shell_suite, dict)
@@ -2885,6 +3295,11 @@ def main() -> int:
         help="stop immediately on first lint/type/check/test failure",
     )
     p_impact.add_argument(
+        "--format",
+        action="store_true",
+        help="auto-format changed Python/Rust files before checking",
+    )
+    p_impact.add_argument(
         "--no-sync",
         action="store_true",
         help="skip automatic `docs/repo_graph.json` rebuild before executing impact plan",
@@ -2911,6 +3326,16 @@ def main() -> int:
         "doctor", help="report environment, toolchain, cache, bottleneck, and escalation health"
     )
     p_doc.add_argument("--files", nargs="*", default=None)
+    p_doc.add_argument(
+        "--prune-incremental",
+        action="store_true",
+        help="safely remove bloated target/{debug,release}/incremental caches (reversible)",
+    )
+    p_doc.add_argument(
+        "--record-history",
+        action="store_true",
+        help="append snapshot to .context_cache/doctor_history.jsonl",
+    )
     p_ci = sub.add_parser("ci-plan", help="compute GitHub Actions dependency-aware job plan")
     p_ci.add_argument("--event-name", default="push")
     p_ci.add_argument("--ref", default="")

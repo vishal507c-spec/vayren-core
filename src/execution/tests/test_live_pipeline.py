@@ -591,3 +591,62 @@ def test_journal_covers_lifecycle_and_state_exposes_pipeline() -> None:
     assert view["order_stream"]["supported"] is True
     assert view["reconciliation"]["blocks_live"] is False
     assert "stop_protection" in view and "sl_attention" in view
+
+
+def test_session_calendar_scenarios_weekday_weekend_holiday_rollover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate weekday, Saturday, Sunday, holiday, and midnight rollover handling.
+
+    Exercises real production ``LiveSession`` session gating with zero bypass:
+    in-session weekday candles process normally, while off-session candles across
+    Saturday, Sunday, NSE holiday, and midnight rollover emit
+    ``CANDLE_WRONG_SESSION_SKIPPED`` instead of executing on stale session state.
+    """
+    # 1. Weekday (Thursday 2026-12-24) -> accepts matching session bar.
+    monkeypatch.setattr(_session_mod, "ist_session_date", lambda: "2026-12-24")
+    weekday_venue, weekday_provider = _Venue(), _Provider()
+    weekday_session = _session(weekday_venue, weekday_provider)
+    weekday_provider.feed(_candle(1))
+    weekday_session.step(_session_bar_epoch(1))
+    assert "SIGNAL_GENERATED" in _kinds(weekday_session)
+    assert "CANDLE_WRONG_SESSION_SKIPPED" not in _kinds(weekday_session)
+
+    # 2. Saturday (2026-12-26), Sunday (2026-12-27), and Holiday (2026-12-25)
+    #    must skip a stale 2026-12-24 candle instead of executing.
+    for off_day in ("2026-12-26", "2026-12-27", "2026-12-25"):
+        monkeypatch.setattr(_session_mod, "ist_session_date", lambda d=off_day: d)
+        off_venue, off_provider = _Venue(), _Provider()
+        off_session = _session(off_venue, off_provider)
+        off_provider.feed(_candle(1))  # 2026-12-24 candle
+        off_session.step(_session_bar_epoch(1))
+        assert "CANDLE_WRONG_SESSION_SKIPPED" in _kinds(off_session), off_day
+        assert "SIGNAL_GENERATED" not in _kinds(off_session), off_day
+        assert off_venue.placed == [], off_day
+
+    # 3. Midnight rollover: 2026-12-24 -> 2026-12-25 00:00:30 IST
+    #    Session initialized on 2026-12-24 rejects a next-day candle stamped after
+    #    midnight IST without generating a duplicate signal or order.
+    monkeypatch.setattr(_session_mod, "ist_session_date", lambda: "2026-12-24")
+    roll_venue, roll_provider = _Venue(), _Provider()
+    roll_session = _session(roll_venue, roll_provider)
+    next_day_ts = datetime.datetime(2026, 12, 25, 0, 0, 30, tzinfo=IST).isoformat()
+    roll_provider.feed(
+        CandleEvent(
+            symbol=SYMBOL,
+            timestamp=next_day_ts,
+            seq=1,
+            source="test",
+            open=ENTRY,
+            high=ENTRY + 2.0,
+            low=ENTRY - 1.0,
+            close=ENTRY + 1.0,
+            volume=100,
+            timeframe="30m",
+            is_closed=True,
+        )
+    )
+    roll_session.step(datetime.datetime(2026, 12, 25, 0, 0, 30, tzinfo=IST).timestamp())
+    assert "CANDLE_WRONG_SESSION_SKIPPED" in _kinds(roll_session)
+    assert "SIGNAL_GENERATED" not in _kinds(roll_session)
+    assert roll_venue.placed == []

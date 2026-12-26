@@ -118,6 +118,7 @@ class WsClient:
         while b"\r\n\r\n" not in response:
             chunk = self.sock.recv(4096)
             if not chunk:
+                self.sock.close()
                 raise ConnectionError("handshake failed")
             response += chunk
         status = response.split(b"\r\n", 1)[0]
