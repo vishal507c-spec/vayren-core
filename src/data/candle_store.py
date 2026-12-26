@@ -737,6 +737,36 @@ def _fold_ambiguity_stem(stem: str) -> str:
     return re.sub(r"[^A-Z0-9_]", "", clean)
 
 
+_SYMBOL_DIR_INDEX_CACHE: dict[str, tuple[int, dict[str, Path], dict[str, list[Path]]]] = {}
+_SYMBOL_DIR_INDEX_LOCK = threading.Lock()
+
+
+def _dir_db_stem_index(root: Path) -> tuple[dict[str, Path], dict[str, list[Path]]]:
+    """Cached ``(by_stem, by_fold)`` index for ``root/*.db``, keyed by dir mtime_ns."""
+    key = str(root.resolve())
+    try:
+        dir_mtime_ns = root.stat().st_mtime_ns
+    except OSError:
+        dir_mtime_ns = -1
+    if dir_mtime_ns >= 0:
+        with _SYMBOL_DIR_INDEX_LOCK:
+            hit = _SYMBOL_DIR_INDEX_CACHE.get(key)
+            if hit is not None and hit[0] == dir_mtime_ns:
+                return hit[1], hit[2]
+    by_stem: dict[str, Path] = {}
+    by_fold: dict[str, list[Path]] = {}
+    for cand in sorted(root.glob("*.db")):
+        stem = cand.stem.upper()
+        by_stem[stem] = cand
+        by_fold.setdefault(_fold_ambiguity_stem(stem), []).append(cand)
+    if dir_mtime_ns >= 0:
+        with _SYMBOL_DIR_INDEX_LOCK:
+            _SYMBOL_DIR_INDEX_CACHE[key] = (dir_mtime_ns, by_stem, by_fold)
+            if len(_SYMBOL_DIR_INDEX_CACHE) > 32:
+                _SYMBOL_DIR_INDEX_CACHE.pop(next(iter(_SYMBOL_DIR_INDEX_CACHE)))
+    return by_stem, by_fold
+
+
 def detect_symbol_ambiguity(data_dir: str | Path, symbol: str) -> AmbiguityIssue | None:
     """Detect conflicting or hyphen-stripped DB files for one NSE Equity symbol."""
     canonical = normalize_store_symbol(symbol)
@@ -749,25 +779,36 @@ def detect_symbol_ambiguity(data_dir: str | Path, symbol: str) -> AmbiguityIssue
     stripped = re.sub(r"[^A-Z0-9_]", "", bare)
     conflicts: list[Path] = []
     # Exact -EQ vs bare collision when both exist on disk
-    if (root / f"{bare}.db").is_file() and (root / f"{eq_name}.db").is_file():
-        conflicts.extend([root / f"{bare}.db", root / f"{eq_name}.db"])
+    by_stem, by_fold = _dir_db_stem_index(root)
+    if bare in by_stem and eq_name in by_stem:
+        conflicts.extend([by_stem[bare], by_stem[eq_name]])
     # Hyphen/punctuation-stripped legacy file (e.g. BAJAJAUTO.db for BAJAJ-AUTO)
-    if stripped and stripped != bare:
-        stripped_db = root / f"{stripped}.db"
-        if stripped_db.is_file():
-            if canonical_db.is_file() and canonical_db not in conflicts:
-                conflicts.append(canonical_db)
-            if stripped_db not in conflicts:
-                conflicts.append(stripped_db)
+    if stripped and stripped != bare and stripped in by_stem:
+        stripped_db = by_stem[stripped]
+        if canonical in by_stem and canonical_db not in conflicts:
+            conflicts.append(canonical_db)
+        if stripped_db not in conflicts:
+            conflicts.append(stripped_db)
     # Reverse case or sibling DBs folding to the same stem (e.g. BAJAJ-AUTO.db when BAJAJAUTO asked)
-    for cand in sorted(root.glob("*.db")):
+    cands: list[Path] = []
+    seen_cands: set[Path] = set()
+    for group in (
+        by_fold.get(stripped, ()),
+        (by_stem[f"NSE{bare}"],) if f"NSE{bare}" in by_stem else (),
+        (by_stem[f"NSE{stripped}"],) if f"NSE{stripped}" in by_stem else (),
+    ):
+        for cand in group:
+            if cand not in seen_cands:
+                seen_cands.add(cand)
+                cands.append(cand)
+    for cand in cands:
         cand_stem = cand.stem.upper()
         if cand_stem in (bare, eq_name):
             continue
         if cand_stem in (f"NSE{bare}", f"NSE{stripped}") or (
             _fold_ambiguity_stem(cand_stem) == stripped and cand_stem != canonical
         ):
-            if canonical_db.is_file() and canonical_db not in conflicts:
+            if canonical in by_stem and canonical_db not in conflicts:
                 conflicts.append(canonical_db)
             if cand not in conflicts:
                 conflicts.append(cand)

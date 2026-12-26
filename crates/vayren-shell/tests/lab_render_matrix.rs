@@ -183,8 +183,11 @@ fn distinct_colors(buffer: &SharedPixelBuffer<Rgb8Pixel>) -> usize {
 }
 
 fn configured() -> vayren_shell::lab::LabState {
+    use vayren_domain::lab::{CoverageMeasurement, RankRow, StockMetrics, Tone, UnitMetrics};
+
     let mut state = shell::visual_fixture("complete");
     state.cfg_capital = "10000".into();
+    state.mode = vayren_domain::lab::LabMode::Short;
     state.timeframes = vec![
         "15m".into(),
         "30m".into(),
@@ -193,10 +196,129 @@ fn configured() -> vayren_shell::lab::LabState {
         "1D".into(),
     ];
     state.timeframe_index = 1;
-    state.universe_symbols = vec!["RELIANCE".into(), "TCS".into()];
-    state.universe_selected = vec!["RELIANCE".into(), "TCS".into()];
-    state.cfg_dates_start = "2019-09-19".into();
-    state.cfg_dates_end = "2026-08-18".into();
+    let demo_rows: [(&str, f64, i32, i32, f64, f64, f64, i32, i32, i32); 10] = [
+        ("MOIL", 38.32, 373, 301, 1.52, 0.08, 14.20, 0, 7, 2613),
+        ("VIKRAN", 28.20, 48, 36, 1.45, 0.14, 8.15, 1, 4, 1480),
+        ("NETWEB", 24.50, 146, 124, 1.37, 0.07, 12.40, 0, 6, 1120),
+        ("TEXRAIL", 18.40, 419, 401, 1.29, 0.04, 18.90, 2, 9, 2613),
+        ("ZEEL", 14.20, 373, 339, 1.35, 0.05, 21.40, 1, 8, 2613),
+        ("IFCI", 11.10, 459, 489, 1.15, 0.02, 24.80, 0, 11, 2613),
+        ("NOCIL", 9.80, 432, 363, 1.31, 0.03, 16.50, 1, 8, 2613),
+        ("LXCHEM", 6.40, 233, 200, 1.19, 0.02, 15.10, 0, 9, 1840),
+        ("DCW", 3.20, 38, 33, 1.06, 0.01, 19.60, 2, 10, 2613),
+        ("SAGILITY", 1.40, 74, 78, 1.06, 0.01, 9.80, 3, 12, 680),
+    ];
+    let syms: Vec<String> = demo_rows.iter().map(|r| r.0.to_string()).collect();
+    state.universe_symbols = syms.clone();
+    state.universe_selected = syms;
+    state.cfg_universe_csv = state.universe_selected.join(",");
+    state.cfg_universe_count = state.universe_selected.len();
+    state.cfg_dates_start = "2016-06-09".into();
+    state.cfg_dates_end = "2026-12-24".into();
+    state.apply_coverage(CoverageMeasurement {
+        symbols_total: 10,
+        symbols_covering: 10,
+        symbols_probed: 10,
+        bars_present: 32_846,
+        gaps: 0,
+        start_days: 16_961,
+        end_days: 20_811,
+        tf_secs: 1800,
+        sampled: false,
+        anchor: "MOIL".into(),
+        resolution_errors: 0,
+        read_errors: 0,
+    });
+    if let Some(res) = state.results.as_mut() {
+        res.ranking.clear();
+        res.stock_metrics.clear();
+        for (i, &(sym, net_pct, w, l, pf, exp_r, dd_pct, curr_ls, max_ls, days)) in
+            demo_rows.iter().enumerate()
+        {
+            let trades = w + l;
+            let win_rate = (w as f64 / trades as f64) * 100.0;
+            let curve_pct: Vec<f64> = (0..28)
+                .map(|k| {
+                    let t = k as f64 / 27.0;
+                    let wobble = ((k as f64) * 0.85).sin() * 2.1 - ((k as f64) * 0.35).cos() * 0.9;
+                    (net_pct * t + wobble * t * (1.0 - 0.15 * t)).max(-2.0)
+                })
+                .collect();
+            let curve_pts: Vec<f64> = curve_pct.iter().map(|v| v * 12.9).collect();
+            let curve_r: Vec<f64> = curve_pct.iter().map(|v| v * 0.55).collect();
+            res.ranking.push(RankRow {
+                rank: (i + 1).to_string(),
+                symbol: sym.into(),
+                pnl: format!("{net_pct:+.2}%"),
+                ret: format!("{net_pct:+.2}%"),
+                trades: trades.to_string(),
+                win: format!("{win_rate:.1}%"),
+                pf: format!("{pf:.2}"),
+                dd: format!("-{dd_pct:.2}%"),
+                sharpe: "1.32".into(),
+                pnl_tone: Tone::Positive,
+                pf_tone: Tone::Positive,
+                unranked: false,
+                sort: [
+                    net_pct,
+                    trades as f64,
+                    win_rate,
+                    pf,
+                    exp_r,
+                    dd_pct,
+                    max_ls as f64,
+                ],
+            });
+            res.stock_metrics.insert(
+                sym.into(),
+                StockMetrics {
+                    direction: "SELL".into(),
+                    wins: w,
+                    losses: l,
+                    total_trades: trades,
+                    win_rate: Some(win_rate),
+                    curr_ls,
+                    max_ls,
+                    active_days: (days as f64 * 0.45) as i32,
+                    no_trade_days: (days as f64 * 0.11) as i32,
+                    total_tested_days: days,
+                    sharpe_ratio: Some(1.32),
+                    has_r: true,
+                    pct: UnitMetrics {
+                        net: Some(net_pct),
+                        gross_profit: 148.08,
+                        gross_loss: -116.86,
+                        profit_factor: Some(pf),
+                        exp_per_trade: Some(net_pct / trades as f64),
+                        max_dd: Some(dd_pct),
+                        equity: curve_pct,
+                    },
+                    pts: UnitMetrics {
+                        net: Some(net_pct * 12.9),
+                        gross_profit: 961.66,
+                        gross_loss: -465.02,
+                        profit_factor: Some(pf),
+                        exp_per_trade: Some((net_pct * 12.9) / trades as f64),
+                        max_dd: Some(dd_pct * 2.4),
+                        equity: curve_pts,
+                    },
+                    r: UnitMetrics {
+                        net: Some(exp_r * trades as f64),
+                        gross_profit: 62.4,
+                        gross_loss: -41.0,
+                        profit_factor: Some(pf),
+                        exp_per_trade: Some(exp_r),
+                        max_dd: Some(dd_pct * 0.35),
+                        equity: curve_r,
+                    },
+                },
+            );
+        }
+    }
+    state.rankby_current = 0;
+    state.rank_desc = true;
+    state.rebuild_rank_view();
+    state.interaction_rank_picked("MOIL");
     state
 }
 
@@ -228,11 +350,9 @@ fn lab_render_matrix_16_cases() {
             save_png(&dir, &name, &frame);
 
             let colors = distinct_colors(&frame);
-            // Split Code is hidden by default: only the compact tier (<1220)
-            // hides the sidebar. Detect it from the deterministic left-edge
-            // surface (sidebar panel #0f151d when shown, workspace base #090d12
-            // when hidden).
-            let sidebar_expected = w >= 1220;
+            // Left sidebar is hidden by default across every view and width
+            // until explicitly toggled via `|||` or Ctrl+B.
+            let sidebar_expected = false;
             let edge = px(&frame, 6, 320);
             let sidebar_found =
                 edge[0].abs_diff(15) <= 4 && edge[1].abs_diff(21) <= 4 && edge[2].abs_diff(29) <= 4;
@@ -378,6 +498,25 @@ fn lab_responsive_breakpoints_both_directions() {
     shell::apply_lab(&ui, &configured());
     shell::select(&ui, ShellScreen::Lab);
     ui.set_lab_ws_tab(0);
+
+    // Default state: left sidebar starts hidden even at 1600px.
+    let _ = render(&ui, &win, 1600, 720);
+    let initial = render(&ui, &win, 1600, 720);
+    let initial_edge = px(&initial, 6, 320);
+    let initial_found = initial_edge[0].abs_diff(15) <= 4
+        && initial_edge[1].abs_diff(21) <= 4
+        && initial_edge[2].abs_diff(29) <= 4;
+    assert!(
+        !initial_found,
+        "sidebar must be hidden by default at 1600px"
+    );
+
+    // Toggle sidebar open via Ctrl+B, then verify responsive breakpoints.
+    let ctrl: slint::SharedString = slint::platform::Key::Control.into();
+    let _ = win.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: ctrl.clone() });
+    let _ = win.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "b".into() });
+    let _ = win.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "b".into() });
+    let _ = win.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: ctrl });
 
     let widths = [1219u32, 1220, 1279, 1280, 1281, 1600, 1601];
     let expected = [false, true, true, true, true, true, true];
@@ -667,4 +806,217 @@ fn lab_forensic_3dpi_matrix() {
         );
     }
     eprintln!("FORENSIC evidence dir: {}", dir.display());
+}
+
+#[test]
+fn portfolio_afml_render_matrix() {
+    use vayren_domain::trade_forensic::{ForensicBar, ForensicOverlayPayload};
+    use vayren_shell::portfolio;
+
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+    let _ = slint::platform::set_platform(Box::new(MiniPlatform {
+        window: win.clone(),
+    }));
+    let out_dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("portfolio-matrix");
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    let ui = vayren_shell::AppWindow::new().expect("create AppWindow");
+    shell::select(&ui, ShellScreen::Portfolio);
+
+    // 1. Empty honest N/A state (default runtime state when no journals exist)
+    let mut state = portfolio::PortfolioState::default();
+    shell::apply_portfolio(&ui, &state);
+    assert!(!ui.get_portfolio_afml().has_data);
+    let empty_buf = render(&ui, &win, 1280, 720);
+    save_png(&out_dir, "portfolio_empty_1280x720", &empty_buf);
+    assert!(distinct_colors(&empty_buf) > 10);
+
+    // 2. Populated synthetic fixture (test-only, never used at runtime) across 3 DPIs
+    let fixture = serde_json::json!({
+        "has_data": true,
+        "starting_capital": 250000.0,
+        "date_from": "2026-11-01",
+        "date_to": "2026-12-24",
+        "total_trades": 6,
+        "total_fills": 12,
+        "symbols_tracked": 4,
+        "summary": {
+            "net_realized_pnl": 18420.50,
+            "impl_shortfall_bps": -1.82,
+            "impl_shortfall_inr": -1845.30,
+            "psr_sharpe": 1.62,
+            "psr_confidence": 0.943,
+            "dsr_confidence": 0.815,
+            "information_ratio": 1.18,
+            "avg_risk_1r_inr": 2500.0,
+            "post_fill_drift_bps": 3.42,
+            "execution_efficiency_pct": 98.1,
+            "max_drawdown_pct": 2.45,
+            "max_tuw_trades": 2,
+            "avg_delay_ms": 420.0,
+            "total_commission": 612.40,
+            "wins": 4,
+            "losses": 2,
+            "win_rate_pct": 66.7,
+            "slippage_trades": 6,
+            "drift_labels": ["+1b", "+2b", "+4b", "+8b"],
+            "drift_curve": [0.8, 1.9, 2.7, 3.42]
+        },
+        "stocks": [
+            {
+                "symbol": "NSE:MOIL",
+                "trades": 2, "wins": 2, "losses": 0, "win_rate_pct": 100.0,
+                "avg_risk_1r_inr": 2500.0, "avg_qty": 120.0,
+                "sigma_vol_pct": 28.4, "inv_vol_weight_pct": 31.2,
+                "slippage_pts": -0.15, "slippage_bps": -1.10, "slippage_inr": -360.0,
+                "avg_delay_ms": 380.0, "commission_inr": 152.0, "drift_bps": 4.10,
+                "drift_map": { "+1b": 1.1, "+2b": 2.4, "+4b": 3.2, "+8b": 4.1 },
+                "sharpe": 2.15, "psr_prob": 0.964, "information_ratio": 1.84,
+                "exec_efficiency_pct": 98.9, "max_drawdown_pct": 0.40, "max_tuw_trades": 0,
+                "net_realized_pnl": 9850.00, "equity_curve": [0.0, 4200.0, 9850.0]
+            },
+            {
+                "symbol": "NSE:ROUTE",
+                "trades": 2, "wins": 1, "losses": 1, "win_rate_pct": 50.0,
+                "avg_risk_1r_inr": 2400.0, "avg_qty": 65.0,
+                "sigma_vol_pct": 34.1, "inv_vol_weight_pct": 26.0,
+                "slippage_pts": -0.42, "slippage_bps": -2.35, "slippage_inr": -785.30,
+                "avg_delay_ms": 490.0, "commission_inr": 190.40, "drift_bps": 1.85,
+                "drift_map": { "+1b": -0.4, "+2b": 0.6, "+4b": 1.1, "+8b": 1.85 },
+                "sharpe": 1.24, "psr_prob": null, "information_ratio": 0.92,
+                "exec_efficiency_pct": 97.6, "max_drawdown_pct": 1.12, "max_tuw_trades": 1,
+                "net_realized_pnl": 5920.50, "equity_curve": [0.0, -900.0, 5920.50]
+            },
+            {
+                "symbol": "NSE:SCI",
+                "trades": 1, "wins": 1, "losses": 0, "win_rate_pct": 100.0,
+                "avg_risk_1r_inr": 2600.0, "avg_qty": 200.0,
+                "sigma_vol_pct": 38.9, "inv_vol_weight_pct": 22.8,
+                "slippage_pts": 0.05, "slippage_bps": 0.38, "slippage_inr": 120.0,
+                "avg_delay_ms": 340.0, "commission_inr": 130.0, "drift_bps": 2.90,
+                "drift_map": { "+1b": 0.9, "+2b": 1.5, "+4b": 2.2, "+8b": 2.9 },
+                "sharpe": null, "psr_prob": null, "information_ratio": null,
+                "exec_efficiency_pct": 99.6, "max_drawdown_pct": 0.0, "max_tuw_trades": 0,
+                "net_realized_pnl": 4100.00, "equity_curve": [0.0, 4100.0]
+            },
+            {
+                "symbol": "NSE:DCW",
+                "trades": 1, "wins": 0, "losses": 1, "win_rate_pct": 0.0,
+                "avg_risk_1r_inr": 2200.0, "avg_qty": 500.0,
+                "sigma_vol_pct": 44.2, "inv_vol_weight_pct": 20.0,
+                "slippage_pts": -0.30, "slippage_bps": -3.10, "slippage_inr": -820.0,
+                "avg_delay_ms": 510.0, "commission_inr": 140.0, "drift_bps": -1.45,
+                "drift_map": { "+1b": -0.5, "+2b": -0.9, "+4b": -1.2, "+8b": -1.45 },
+                "sharpe": null, "psr_prob": null, "information_ratio": null,
+                "exec_efficiency_pct": 96.2, "max_drawdown_pct": 2.45, "max_tuw_trades": 2,
+                "net_realized_pnl": -1450.00, "equity_curve": [0.0, -1450.0]
+            }
+        ],
+        "trades": [
+            {
+                "trade_id": 101, "symbol": "NSE:MOIL", "side": "SHORT", "qty": 120.0,
+                "entry_ts": "2026-12-22 11:15", "exit_ts": "2026-12-22 14:15",
+                "entry_px": 342.50, "exit_px": 334.20, "planned_entry_px": 342.65,
+                "expected_sl": 348.00, "entry_slippage_pts": -0.15,
+                "entry_slippage_bps": -1.10, "entry_slippage_inr": -180.0,
+                "entry_delay_ms": 380.0, "commission": 76.0, "net_pnl": 4925.00,
+                "risk_1r_inr": 2500.0, "r_multiple": 1.97, "reason": "SIGNAL",
+                "strategy": "OBR C1C4"
+            },
+            {
+                "trade_id": 102, "symbol": "NSE:DCW", "side": "SHORT", "qty": 500.0,
+                "entry_ts": "2026-12-24 11:15", "exit_ts": "2026-12-24 12:45",
+                "entry_px": 46.10, "exit_px": 49.00, "planned_entry_px": 46.25,
+                "expected_sl": 49.00, "entry_slippage_pts": -0.15,
+                "entry_slippage_bps": -3.10, "entry_slippage_inr": -820.0,
+                "entry_delay_ms": 510.0, "commission": 140.0, "net_pnl": -1450.00,
+                "risk_1r_inr": 2200.0, "r_multiple": -0.66, "reason": "SL",
+                "strategy": "OBR C1C4"
+            }
+        ],
+        "sizing_rows": [
+            { "symbol": "NSE:MOIL", "sigma_vol_pct": 28.4, "inv_vol_weight_pct": 31.2, "avg_risk_1r_inr": 2500.0, "avg_qty": 120.0, "max_drawdown_pct": 0.40, "max_tuw_trades": 0, "net_realized_pnl": 9850.00 },
+            { "symbol": "NSE:ROUTE", "sigma_vol_pct": 34.1, "inv_vol_weight_pct": 26.0, "avg_risk_1r_inr": 2400.0, "avg_qty": 65.0, "max_drawdown_pct": 1.12, "max_tuw_trades": 1, "net_realized_pnl": 5920.50 },
+            { "symbol": "NSE:SCI", "sigma_vol_pct": 38.9, "inv_vol_weight_pct": 22.8, "avg_risk_1r_inr": 2600.0, "avg_qty": 200.0, "max_drawdown_pct": 0.0, "max_tuw_trades": 0, "net_realized_pnl": 4100.00 },
+            { "symbol": "NSE:DCW", "sigma_vol_pct": 44.2, "inv_vol_weight_pct": 20.0, "avg_risk_1r_inr": 2200.0, "avg_qty": 500.0, "max_drawdown_pct": 2.45, "max_tuw_trades": 2, "net_realized_pnl": -1450.00 }
+        ],
+        "notes": ["SYNTHETIC TEST FIXTURE — runtime reads real execution journals only."]
+    });
+    state.afml.apply_json(&fixture);
+    shell::apply_portfolio_afml(&ui, &state);
+    assert!(ui.get_portfolio_afml().has_data);
+    for (w, h, name) in [
+        (1280u32, 720u32, "portfolio_alpha_1280x720"),
+        (1536u32, 864u32, "portfolio_alpha_1536x864"),
+        (1920u32, 1080u32, "portfolio_alpha_1920x1080"),
+    ] {
+        let buf = render(&ui, &win, w, h);
+        save_png(&out_dir, name, &buf);
+        let c = distinct_colors(&buf);
+        assert!(c > 30, "{name}: expected rich portfolio UI ({c} colors)");
+        eprintln!("PORTFOLIO {name} colors={c}");
+    }
+
+    // 3. Tab 1: Executed Trades + reused TradeForensicPanel (with sky-blue band)
+    let bars: Vec<ForensicBar> = [
+        ("2026-12-22 09:15", 344.0, 346.2, 343.1, 345.0, 12000.0),
+        ("2026-12-22 09:45", 345.0, 347.1, 344.5, 346.8, 9500.0),
+        ("2026-12-22 10:15", 346.8, 348.0, 343.8, 344.2, 15000.0),
+        ("2026-12-22 10:45", 344.2, 345.1, 342.4, 342.8, 18500.0),
+        ("2026-12-22 11:15", 342.8, 343.6, 340.9, 341.2, 22000.0),
+        ("2026-12-22 11:45", 341.2, 342.0, 339.4, 339.9, 17400.0),
+        ("2026-12-22 12:15", 339.9, 340.8, 338.2, 338.8, 14100.0),
+        ("2026-12-22 12:45", 338.8, 339.5, 336.9, 337.4, 16300.0),
+        ("2026-12-22 13:15", 337.4, 338.1, 335.6, 336.1, 13200.0),
+        ("2026-12-22 13:45", 336.1, 336.8, 334.4, 335.2, 12800.0),
+        ("2026-12-22 14:15", 335.2, 335.9, 333.5, 334.2, 19800.0),
+        ("2026-12-22 14:45", 334.2, 335.4, 333.8, 335.0, 10200.0),
+        ("2026-12-22 15:15", 335.0, 336.2, 334.7, 335.8, 11400.0),
+    ]
+    .into_iter()
+    .map(|(ts, o, h, l, c, v)| ForensicBar {
+        ts: ts.into(),
+        open: o,
+        high: h,
+        low: l,
+        close: c,
+        volume: v,
+    })
+    .collect();
+    state.afml.set_tab(1);
+    if let Some(req) = state.afml.pick_trade(101) {
+        state.afml.apply_trade_bars(
+            req.request_id,
+            req.key,
+            bars,
+            ForensicOverlayPayload::default(),
+            None,
+        );
+    }
+    shell::apply_portfolio_afml(&ui, &state);
+    assert!(ui.get_portfolio_afml().forensic.open);
+    let tr_buf = render(&ui, &win, 1280, 720);
+    save_png(&out_dir, "portfolio_trades_forensic_1280x720", &tr_buf);
+    assert!(distinct_colors(&tr_buf) > 50);
+
+    // 4. Tab 2: Slippage & Timing
+    state.afml.set_tab(2);
+    shell::apply_portfolio_afml(&ui, &state);
+    save_png(
+        &out_dir,
+        "portfolio_slippage_1280x720",
+        &render(&ui, &win, 1280, 720),
+    );
+
+    // 5. Tab 3: Sizing & Risk
+    state.afml.set_tab(3);
+    shell::apply_portfolio_afml(&ui, &state);
+    save_png(
+        &out_dir,
+        "portfolio_sizing_1280x720",
+        &render(&ui, &win, 1280, 720),
+    );
+
+    eprintln!("PORTFOLIO MATRIX SAVED TO: {}", out_dir.display());
 }

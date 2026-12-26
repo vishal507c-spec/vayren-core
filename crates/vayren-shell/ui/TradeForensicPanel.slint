@@ -351,6 +351,24 @@ export component TradeForensicPanel inherits Rectangle {
                 height: 100%;
                 background: transparent;
 
+                // Full-height borderless sky-blue trade-duration band (behind
+                // gridlines, candlesticks, volume bars, and strategy overlays).
+                if root.data.entry-bar-idx >= 0 && root.data.exit-bar-idx >= 0: Rectangle {
+                    property <int> lo-bar: Math.min(root.data.entry-bar-idx, root.data.exit-bar-idx);
+                    property <int> hi-bar: Math.max(root.data.entry-bar-idx, root.data.exit-bar-idx);
+                    property <length> raw-x1: ((lo-bar - root.vis-start) / Math.max(1.0, root.vis-n)) * chart-box.pw-f * 1px;
+                    property <length> raw-x2: ((hi-bar + 1 - root.vis-start) / Math.max(1.0, root.vis-n)) * chart-box.pw-f * 1px;
+                    property <length> band-x1: Math.max(0px, Math.min(chart-box.plot-w, raw-x1));
+                    property <length> band-x2: Math.max(0px, Math.min(chart-box.plot-w, raw-x2));
+                    visible: band-x2 > band-x1;
+                    x: band-x1;
+                    y: 0px;
+                    width: Math.max(0px, band-x2 - band-x1);
+                    height: chart-box.full-plot-h;
+                    background: LabPalette.forensic-span-sky;
+                    border-width: 0px;
+                }
+
                 // Horizontal gridlines & right-axis price ticks (5 levels).
                 for frac in [0.10, 0.30, 0.50, 0.70, 0.90]: Rectangle {
                     x: 0; y: frac * chart-box.price-h;

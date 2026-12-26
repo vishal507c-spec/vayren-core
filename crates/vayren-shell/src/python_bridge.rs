@@ -393,6 +393,27 @@ fn splice_req_id(json: &str, req_id: u64) -> String {
     }
 }
 
+fn is_msg_type(line: &str, msg_type: &str) -> bool {
+    let trimmed = line.trim_start();
+    let compact = format!(r#"{{"type":"{msg_type}""#);
+    let spaced = format!(r#"{{"type": "{msg_type}""#);
+    if let Some(rest) = trimmed
+        .strip_prefix(&compact)
+        .or_else(|| trimmed.strip_prefix(&spaced))
+    {
+        return matches!(
+            rest.as_bytes().first(),
+            Some(b',') | Some(b'}') | Some(b' ')
+        );
+    }
+    if trimmed.len() < 32_768 && line.contains(msg_type) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return value.get("type").and_then(|v| v.as_str()) == Some(msg_type);
+        }
+    }
+    false
+}
+
 fn extract_req_id(line: &str) -> Option<u64> {
     let idx = line.rfind("\"req_id\"")?;
     let after_key = line.get(idx + "\"req_id\"".len()..)?;
@@ -734,8 +755,8 @@ impl PythonBackend {
                                 }
                                 Ok(_) => {
                                     let line = std::mem::take(&mut buf);
-                                    let is_progress = line.contains("\"lab_progress\"");
-                                    let is_delta_push = line.contains("\"market_delta_push\"");
+                                    let is_progress = is_msg_type(&line, "lab_progress");
+                                    let is_delta_push = is_msg_type(&line, "market_delta_push");
                                     let req_id = extract_req_id(&line);
                                     if let Some(id) = req_id {
                                         if let Ok(mut map) = r_waiters.lock() {
@@ -936,7 +957,7 @@ impl PythonBackend {
                     break Err(bridge_error("backend stream disconnected"));
                 }
             };
-            if line.contains("\"lab_progress\"") {
+            if is_msg_type(&line, "lab_progress") {
                 let value: serde_json::Value = serde_json::from_str(&line)
                     .map_err(|e| bridge_error(format!("decode: {e}")))?;
                 match value.get("data") {
@@ -1360,6 +1381,22 @@ mod tests {
         let parsed: BackendResponse =
             serde_json::from_str(r#"{"type":"lab_coverage","data":{"bars_present":10}}"#).unwrap();
         assert!(matches!(parsed, BackendResponse::LabCoverage { .. }));
+    }
+
+    #[test]
+    fn test_is_msg_type_ignores_payload_text_matches() {
+        assert!(is_msg_type(
+            r#"{"type":"lab_progress","data":{"completed":1},"req_id":7}"#,
+            "lab_progress"
+        ));
+        assert!(is_msg_type(
+            r#"{"data":{"completed":1},"type":"lab_progress","req_id":7}"#,
+            "lab_progress"
+        ));
+        assert!(!is_msg_type(
+            r##"{"type":"lab_snapshot","data":{"code":"# my note says \"lab_progress\""},"req_id":7}"##,
+            "lab_progress"
+        ));
     }
 
     #[test]

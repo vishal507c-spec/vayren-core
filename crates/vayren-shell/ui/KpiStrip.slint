@@ -1,7 +1,7 @@
-// Strategy Lab KPI strip: NET P&L first (strongest), right-aligned
-// monospace values. Standard/wide widths use one row of tiles; the compact
-// tier switches to a 2x4 grid so financial values never elide. Tone comes
-// from the Rust projection (2 positive, 3 negative, 4 warning).
+// Strategy Lab 2026 bento KPI strip: 8 rounded dark-slate cards with tabular
+// monospace values. Standard/wide widths use one row of 8 tiles; compact tier
+// switches to a 2x4 grid so values never elide. Tone comes from Rust projection
+// (2 positive, 3 negative, 4 warning).
 
 import { LabPalette } from "palette.slint";
 import { LabKpi } from "lab_types.slint";
@@ -11,37 +11,49 @@ export component KpiStrip inherits Rectangle {
     in property <bool> two-row: false;
 
     property <int> cols: root.two-row ? 4 : Math.max(1, Math.min(8, root.kpis.length));
-    property <length> cell-h: root.two-row ? 52px : 62px;
+    property <length> gap: 7px;
+    property <length> pad-x: 12px;
+    property <length> pad-y: 8px;
+    property <length> card-h: root.two-row ? 50px : 62px;
+    property <length> card-w: (root.width - root.pad-x * 2 - root.gap * (root.cols - 1)) / root.cols;
 
-    height: root.two-row ? 104px : 62px;
-    background: LabPalette.lab-panel;
+    height: root.two-row ? (root.card-h * 2 + root.gap + root.pad-y * 2) : (root.card-h + root.pad-y * 2);
+    background: LabPalette.lab-base;
     clip: true;
 
     for k[idx] in root.kpis: Rectangle {
-        x: Math.mod(idx, root.cols) * (parent.width / root.cols);
-        y: Math.floor(idx / root.cols) * root.cell-h;
-        width: parent.width / root.cols;
-        height: root.cell-h;
+        property <bool> is-dd: k.label == "MAX DRAWDOWN";
+        x: root.pad-x + Math.mod(idx, root.cols) * (root.card-w + root.gap);
+        y: root.pad-y + Math.floor(idx / root.cols) * (root.card-h + root.gap);
+        width: root.card-w;
+        height: root.card-h;
+        border-radius: 9px;
+        background: LabPalette.bento-bg;
+        border-width: 1px;
+        border-color: k.emphasized && k.tone == 2 ? LabPalette.bento-blue-border
+            : k.emphasized && k.tone == 3 ? LabPalette.bento-dd-border
+            : is-dd && k.tone == 3 ? LabPalette.bento-dd-border
+            : LabPalette.bento-border;
+        clip: true;
 
-        // Emphasis tint follows the VALUE's tone, never a fixed success
-        // wash: a losing NET P&L must not sit on a green panel.
+        // Subtle bottom accent bar on emphasized NET P&L card.
         if k.emphasized && k.tone == 2: Rectangle {
-            width: 100%;
-            height: 100%;
-            background: LabPalette.lab-profit-tint;
+            x: 10px;
+            y: parent.height - 2px;
+            width: Math.max(0px, parent.width - 20px);
+            height: 2px;
+            border-radius: 1px;
+            background: LabPalette.lab-pos-blue;
+            opacity: 0.75;
         }
         if k.emphasized && k.tone == 3: Rectangle {
-            width: 100%;
-            height: 100%;
-            background: LabPalette.lab-loss-tint;
-        }
-        if idx > 0 && Math.mod(idx, root.cols) != 0: Rectangle {
-            x: 0; y: 0; width: 1px; height: 100%;
-            background: LabPalette.line2;
-        }
-        if idx >= root.cols: Rectangle {
-            x: 0; y: 0; width: 100%; height: 1px;
-            background: LabPalette.line2;
+            x: 10px;
+            y: parent.height - 2px;
+            width: Math.max(0px, parent.width - 20px);
+            height: 2px;
+            border-radius: 1px;
+            background: LabPalette.lab-red;
+            opacity: 0.7;
         }
 
         Text {
@@ -49,10 +61,10 @@ export component KpiStrip inherits Rectangle {
             accessible-label: k.label + ": " + k.value;
             accessible-role: text;
             x: 12px;
-            y: 8px;
-            width: parent.width - 24px;
-            font-size: 9.5px;
-            letter-spacing: 1.1px;
+            y: root.two-row ? 7px : 9px;
+            width: Math.max(0px, parent.width - 24px);
+            font-size: 9px;
+            letter-spacing: 0.9px;
             font-weight: 600;
             color: LabPalette.dim;
             overflow: elide;
@@ -60,27 +72,19 @@ export component KpiStrip inherits Rectangle {
         Text {
             text: k.value;
             x: 12px;
-            y: root.cell-h == 52px ? 20px : 24px;
-            width: parent.width - 24px;
-            height: 28px;
+            y: root.two-row ? 21px : 26px;
+            width: Math.max(0px, parent.width - 24px);
+            height: 26px;
             font-family: "monospace";
-            font-size: k.emphasized ? 19px : 14.5px;
-            font-weight: k.emphasized ? 650 : 500;
-            color: k.tone == 2 ? LabPalette.lab-profit
+            font-size: k.emphasized ? 16.5px : 15px;
+            font-weight: 700;
+            color: k.tone == 2 ? LabPalette.lab-pos-blue
                 : k.tone == 3 ? LabPalette.lab-loss
                 : k.tone == 4 ? LabPalette.lab-amber
                 : LabPalette.lab-text;
-            horizontal-alignment: right;
+            horizontal-alignment: left;
             vertical-alignment: center;
             overflow: elide;
-        }
-        if k.emphasized && k.tone == 2: Rectangle {
-            x: 0; y: parent.height - 2px; width: 100%; height: 2px;
-            background: LabPalette.lab-profit;
-        }
-        if k.emphasized && k.tone == 3: Rectangle {
-            x: 0; y: parent.height - 2px; width: 100%; height: 2px;
-            background: LabPalette.lab-loss;
         }
     }
 

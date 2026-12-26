@@ -15,7 +15,7 @@ import { LabCtlButton, LabCtlInput, LabSegmented } from "lab_controls.slint";
 export component CommandBar inherits Rectangle {
     in property <LabHeader> lab;
     in property <bool> split-open: false;
-    in property <bool> sidebar-open: true;
+    in property <bool> sidebar-open: false;
     // 0 compact (<1220), 1 standard (1220..1600), 2 wide (>1600).
     in property <int> tier: 1;
     in property <[string]> tf-short;
@@ -65,17 +65,19 @@ export component CommandBar inherits Rectangle {
                     width: 30px;
                     height: 30px;
                     border-radius: 7px;
-                    background: root.sidebar-open ? LabPalette.lab-elevated : transparent;
+                    background: root.sidebar-open ? LabPalette.pill-teal-bg : sbta.has-hover ? LabPalette.white-04 : transparent;
                     border-width: 1px;
-                    border-color: LabPalette.line;
+                    border-color: root.sidebar-open ? LabPalette.pill-teal-border : sbta.has-hover ? LabPalette.white-16 : LabPalette.line;
                     sbta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.sidebar-toggled(); }
                     }
                     Text {
                         text: "|||";
+                        accessible-label: "Toggle sidebar";
+                        accessible-role: text;
                         font-size: 10px;
-                        color: LabPalette.soft;
+                        color: root.sidebar-open ? LabPalette.lab-active-tab : sbta.has-hover ? LabPalette.lab-text : LabPalette.soft;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }

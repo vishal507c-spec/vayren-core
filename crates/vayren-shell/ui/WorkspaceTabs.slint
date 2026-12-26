@@ -1,6 +1,6 @@
-// Strategy Lab workspace tabs: Overview / Stocks / Trades / Analytics.
-// Selection is owned by StrategyLabScreen (which maps each tab onto the
-// existing lens + legacy-tab callbacks); this strip only paints state.
+// Strategy Lab workspace tabs: Overview / Stocks / Trades / Analytics with a
+// right-aligned compact inline verification pill (0px extra vertical height).
+// Selection is owned by StrategyLabScreen; this strip only paints state.
 
 import { LabPalette } from "palette.slint";
 
@@ -9,22 +9,33 @@ export component WorkspaceTabs inherits Rectangle {
     in property <int> active-tab: 0;
     in property <int> lens: 0;
     in property <int> tab: 0;
+    // Inline data-verification pill (reuses existing cov-* header fields).
+    in property <bool> cov-on: false;
+    in property <int> cov-pct: 0;
+    in property <int> cov-kind: 0;
+    in property <string> cov-caption: "";
+    in property <string> cov-note: "";
     callback picked(int);
 
-    height: 36px;
+    height: 38px;
     background: LabPalette.lab-panel;
     clip: true;
 
     HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        spacing: 4px;
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 5px;
+        padding-bottom: 5px;
+        spacing: 6px;
         alignment: start;
 
         for wlabel[widx] in ["Overview", "Stocks", "Trades", "Analytics"]: Rectangle {
-            width: wtx.width + 26px;
-            height: 100%;
-            background: root.active-tab == widx ? LabPalette.lab-active-tint : wta.has-hover ? LabPalette.white-04 : transparent;
+            width: wtx.width + 24px;
+            height: 28px;
+            border-radius: 6px;
+            background: root.active-tab == widx ? LabPalette.pill-teal-bg : wta.has-hover ? LabPalette.white-04 : transparent;
+            border-width: root.active-tab == widx ? 1px : 0px;
+            border-color: root.active-tab == widx ? LabPalette.pill-teal-border : transparent;
             wta := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { root.picked(widx); }
@@ -33,22 +44,67 @@ export component WorkspaceTabs inherits Rectangle {
                 text: wlabel;
                 accessible-label: wlabel;
                 accessible-role: text;
-                x: 13px;
+                x: 12px;
                 font-size: 12px;
                 font-weight: root.active-tab == widx ? 650 : 400;
-                color: root.active-tab == widx ? LabPalette.lab-active-tab
-                    : wta.has-hover ? LabPalette.soft : LabPalette.dim;
+                color: root.active-tab == widx ? LabPalette.lab-text
+                    : wta.has-hover ? LabPalette.soft : LabPalette.lab-muted;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 overflow: elide;
             }
             if root.active-tab == widx: Rectangle {
-                x: 0; y: parent.height - 2px; width: 100%; height: 2px;
-                background: LabPalette.lab-active-tab;
+                x: 8px;
+                y: parent.height - 2px;
+                width: Math.max(0px, parent.width - 16px);
+                height: 2px;
+                border-radius: 1px;
+                background: LabPalette.lab-teal;
             }
         }
 
         Rectangle { horizontal-stretch: 1; background: transparent; }
+
+        if root.cov-on: Rectangle {
+            height: 24px;
+            y: 2px;
+            width: Math.min(360px, cov-inner.preferred-width + 20px);
+            border-radius: 12px;
+            background: LabPalette.pill-teal-bg;
+            border-width: 1px;
+            border-color: root.cov-kind == 2 ? LabPalette.bento-dd-border
+                : root.cov-kind == 1 ? LabPalette.amber-30
+                : LabPalette.pill-teal-border;
+            clip: true;
+
+            cov-inner := HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 6px;
+                alignment: center;
+
+                Rectangle {
+                    y: 9px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: root.cov-kind == 2 ? LabPalette.lab-loss
+                        : root.cov-kind == 1 ? LabPalette.lab-amber
+                        : LabPalette.lab-teal;
+                }
+                Text {
+                    text: root.cov-pct + "% " + root.cov-caption + (root.cov-note != "" ? " · " + root.cov-note : "");
+                    font-family: "monospace";
+                    font-size: 9.5px;
+                    font-weight: 600;
+                    color: root.cov-kind == 2 ? LabPalette.lab-loss
+                        : root.cov-kind == 1 ? LabPalette.lab-amber
+                        : LabPalette.lab-teal;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
     }
 
     Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }

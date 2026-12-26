@@ -117,7 +117,7 @@ def run_backtest(
     cost_pct: float | None = None,
     progress=None,
     should_cancel=None,
-    load_workers: int | None = None,
+    load_workers: int | None = None,  # noqa: ARG001 - kept for API compatibility
     exec_workers: int | None = None,
     parameters: dict | None = None,
 ) -> dict:
@@ -250,45 +250,46 @@ def run_backtest(
             native_positions=native_positions,
         )
 
+    sub_workers = _resolve_subprocess_workers(exec_workers, len(symbols), market)
+    if sub_workers > 1:
+        return _run_backtest_subprocess_pool(
+            symbols=symbols,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            capital=capital,
+            want_long=want_long,
+            commission_pct=commission_pct,
+            data_dir=_worker_data_dir(market, data_dir),
+            code=_code,
+            compiled=_compiled,
+            params=_params,
+            strategy_name=strategy_name,
+            warmup=warmup,
+            workers=sub_workers,
+            run=run,
+            market=market,
+            native_metrics=native_metrics,
+            native_positions=native_positions,
+        )
+
     all_trades: list[dict] = []
     ranking: list[dict] = []
     # Running realised P&L. Identical float accumulation order to the old
     # `sum(t["pnl"] for t in all_trades)`, but O(1) per symbol instead of O(trades).
     realised_total = 0.0
 
-    # ── bounded parallel LOAD stage ──
-    # Bar loading is independent per symbol and feeds nothing but the loop
-    # below, so overlapping it cannot change a single result. Bounded by
-    # machine size, never by the universe size.
-    loaded, load_errors = _prefetch_bars(
-        market,
-        symbols,
-        timeframe,
-        start,
-        end,
-        workers=load_workers,
-        should_cancel=should_cancel,
-        run=run,
-    )
-
-    # A thin symbol that cannot run must not abort the whole universe: it is
-    # recorded as failed and the loop continues in universe order, so the
-    # equity chain (capital + realised_total) keeps its deterministic order.
-    # Fail-closed for an EMPTY outcome stays: when no symbol produced a row,
-    # the first recorded reason is raised instead of returning hollow results.
+    # ── streaming load → execute → discard (bounded RAM) ──
+    # Avoid holding 500+ symbols (~5.8 GB of Bar objects) in memory at once.
+    # Each symbol loads, runs in universe order, records its trades + rank
+    # row, and releases its bars immediately.
     empty_reasons: list[str] = []
     for symbol in symbols:
         if run.cancel_requested():
             break
         run.symbol_started(symbol)
-        # Fail-closed stays the contract: a partial universe is NEVER returned
-        # as a complete run. The progress event carries exactly how far the run
-        # got and which symbol stopped it, so the screen can say so instead of
-        # silently showing a short result list.
         try:
-            bars = loaded.get(symbol)
-            if bars is None:
-                raise MarketDataError(load_errors.get(symbol, f"No data for {symbol}"))
+            bars = market.get_bars(symbol, timeframe, None, start, end)
         except Exception as exc:
             run.symbol_failed(symbol)
             empty_reasons.append(str(exc))
@@ -325,12 +326,20 @@ def run_backtest(
             continue
         run.symbol_progress("trades", 60.0)
         all_trades.extend(trades)
-        # One pass: the same total feeds the equity chain and the progress
-        # event (the old code summed the identical list twice per symbol).
         symbol_pnl = sum(t["pnl"] for t in trades)
         realised_total += symbol_pnl
-        ranking.append(_rank_row(symbol, trades, capital))
+        ranking.append(
+            _rank_row(
+                symbol,
+                trades,
+                capital,
+                commission_pct=commission_pct,
+                bars=bars,
+                logic=logic,
+            )
+        )
         run.symbol_done(trades, len(bars), symbol_pnl)
+        del bars
 
     if not ranking:
         run.set_stage("failed", 0.0)
@@ -523,6 +532,159 @@ def _resolve_exec_workers(requested: int | None, total: int, market) -> int:
     return max(1, min(8, os.cpu_count() or 1))
 
 
+def _resolve_subprocess_workers(requested: int | None, total: int, market) -> int:
+    """Windows-safe isolated Popen pool size (no multiprocessing.spawn)."""
+    from app.services.market_data_service import MarketDataService
+
+    if requested is not None or sys.platform != "win32":
+        return 1
+    if total < 16 or not isinstance(market, MarketDataService):
+        return 1
+    return max(1, min(10, (os.cpu_count() or 4) - 2))
+
+
+def _run_backtest_subprocess_pool(
+    *,
+    symbols,
+    timeframe,
+    start,
+    end,
+    capital,
+    want_long,
+    commission_pct,
+    data_dir,
+    code,
+    compiled,
+    params,
+    strategy_name,
+    warmup,
+    workers,
+    run,
+    market,
+    native_metrics,
+    native_positions,
+) -> dict:
+    """Pipelined Windows-safe worker pool: load+execute+rank per worker, rescale in order."""
+    from app.services._backtest_pool import run_subprocess_pool
+    from app.services.market_data_service import MarketDataError
+
+    results: dict[str, tuple[list[dict] | None, int, str | None, int, int, dict | None]] = {}
+    run.set_stage("bars", 0.0)
+    try:
+        results = run_subprocess_pool(
+            symbols=symbols,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            capital=capital,
+            want_long=want_long,
+            commission_pct=commission_pct,
+            data_dir=data_dir,
+            code=code,
+            params_dict=dict(params),
+            strategy_name=strategy_name,
+            warmup=warmup,
+            workers=workers,
+            run=run,
+        )
+    except Exception as exc:  # noqa: BLE001 - safe sequential fallback
+        logger.warning("Subprocess backtest pool failed (%s); sequential fallback", exc)
+
+    all_trades: list[dict] = []
+    ranking: list[dict] = []
+    realised_total = 0.0
+    empty_reasons: list[str] = []
+    for symbol in symbols:
+        if symbol not in results and run.cancelled:
+            break
+        entry = results.get(symbol)
+        equity = capital + realised_total
+        trades: list[dict] | None = None
+        err: str | None = None
+        rank_row: dict | None = None
+        if entry is not None and entry[2] is not None:
+            err = entry[2]
+        elif entry is not None and entry[0] is not None and equity > 0:
+            scale = equity / capital
+            base_trades = entry[0]
+            if scale == 1.0:
+                trades = base_trades
+            else:
+                trades = [{**t, "pnl": t["pnl"] * scale} for t in base_trades]
+                run.net_pnl += sum(t["pnl"] for t in trades) - sum(t["pnl"] for t in base_trades)
+            if entry[5] is not None:
+                rank_row = dict(entry[5])
+                rank_row["net_profit"] = sum(t["pnl"] for t in trades)
+            else:
+                rank_row = _rank_row(
+                    symbol,
+                    trades,
+                    capital,
+                    commission_pct=commission_pct,
+                    total_tested_days=entry[3],
+                    no_trade_days=entry[4],
+                )
+        else:
+            try:
+                bars = market.get_bars(symbol, timeframe, None, start, end)
+            except MarketDataError as exc:
+                err = str(exc)
+                bars = ()
+            except Exception as exc:  # noqa: BLE001
+                err = str(exc)
+                bars = ()
+            tested_days_val = _count_tested_days(bars)
+            if err is None and len(bars) < warmup + 2:
+                err = (
+                    f"Insufficient data for {symbol}: {len(bars)} bars "
+                    f"(strategy needs more than {warmup} warmup bars)"
+                )
+            if err is None:
+                try:
+                    logic = compiled.create_logic(params, owner_id=strategy_name)
+                    trades = _run_symbol(
+                        logic,
+                        bars,
+                        symbol,
+                        equity,
+                        warmup,
+                        want_long,
+                        native_positions,
+                        commission_pct,
+                    )
+                    nt_days_val = _extract_no_trade_days(logic)
+                    rank_row = _rank_row(
+                        symbol,
+                        trades,
+                        capital,
+                        commission_pct=commission_pct,
+                        total_tested_days=tested_days_val,
+                        no_trade_days=nt_days_val,
+                    )
+                except BacktestError as exc:
+                    err = str(exc)
+                except Exception as exc:  # noqa: BLE001
+                    err = f"Strategy failed: {exc}"
+            if entry is None:
+                if err is not None:
+                    run.symbol_failed(symbol)
+                elif trades is not None:
+                    run.symbol_done(trades, len(bars), sum(t["pnl"] for t in trades))
+        if err is not None:
+            empty_reasons.append(err)
+            logger.warning("Backtest skipped symbol %s: %s", symbol, err)
+            continue
+        assert trades is not None and rank_row is not None
+        all_trades.extend(trades)
+        realised_total += sum(t["pnl"] for t in trades)
+        ranking.append(rank_row)
+
+    if not ranking:
+        run.set_stage("failed", 0.0)
+        raise BacktestError(empty_reasons[0] if empty_reasons else "No symbols produced results")
+    return _finalize_backtest(ranking, all_trades, capital, run, native_metrics)
+
+
 def _worker_data_dir(market, data_dir):
     from app.services.market_data_service import MarketDataService
 
@@ -544,15 +706,21 @@ def _init_backtest_worker(data_dir, code: str, params_dict: dict) -> None:
     _WORKER_PARAMS = StrategyParameters(params_dict).validated(_WORKER_COMPILED.param_specs)
 
 
-def _backtest_worker_task(payload: dict) -> tuple[str, list[dict] | None, int, str | None]:
-    """Load + execute one symbol at base capital. Returns (symbol, trades, bars, err)."""
+def _backtest_worker_task(
+    payload: dict,
+) -> tuple[str, list[dict] | None, int, str | None, int, int]:
+    """Load + execute one symbol at base capital.
+
+    Returns (symbol, trades, bars_len, err, total_tested_days, no_trade_days).
+    """
     symbol = payload["symbol"]
     try:
         bars = _WORKER_MARKET.get_bars(
             symbol, payload["timeframe"], None, payload["start"], payload["end"]
         )
     except Exception as exc:  # noqa: BLE001 - message parity with sequential path
-        return symbol, None, 0, str(exc)
+        return symbol, None, 0, str(exc), 0, 0
+    tested_days = _count_tested_days(bars)
     warmup = payload["warmup"]
     if len(bars) < warmup + 2:
         return (
@@ -561,11 +729,20 @@ def _backtest_worker_task(payload: dict) -> tuple[str, list[dict] | None, int, s
             len(bars),
             f"Insufficient data for {symbol}: {len(bars)} bars "
             f"(strategy needs more than {warmup} warmup bars)",
+            tested_days,
+            0,
         )
     try:
         logic = _WORKER_COMPILED.create_logic(_WORKER_PARAMS, owner_id=payload["strategy_name"])
     except Exception as exc:  # noqa: BLE001
-        return symbol, None, len(bars), f"Strategy failed: {payload['strategy_name']}: {exc}"
+        return (
+            symbol,
+            None,
+            len(bars),
+            f"Strategy failed: {payload['strategy_name']}: {exc}",
+            tested_days,
+            0,
+        )
     try:
         from backtest import native_positions
 
@@ -580,10 +757,11 @@ def _backtest_worker_task(payload: dict) -> tuple[str, list[dict] | None, int, s
             payload["commission_pct"],
         )
     except BacktestError as exc:
-        return symbol, None, len(bars), str(exc)
+        return symbol, None, len(bars), str(exc), tested_days, 0
     except Exception as exc:  # noqa: BLE001
-        return symbol, None, len(bars), f"Strategy failed: {exc}"
-    return symbol, trades, len(bars), None
+        return symbol, None, len(bars), f"Strategy failed: {exc}", tested_days, 0
+    nt_days = _extract_no_trade_days(logic)
+    return symbol, trades, len(bars), None, tested_days, nt_days
 
 
 def _run_backtest_parallel(
@@ -623,7 +801,7 @@ def _run_backtest_parallel(
             "strategy_name": strategy_name,
         }
 
-    results: dict[str, tuple[list[dict] | None, int, str | None]] = {}
+    results: dict[str, tuple[list[dict] | None, int, str | None, int, int]] = {}
     started = time.monotonic()
     completed = 0
     try:
@@ -640,10 +818,16 @@ def _run_backtest_parallel(
                     break
                 symbol = futures[future]
                 try:
-                    _, trades, nbars, err = future.result()
+                    _, trades, nbars, err, tested_days, nt_days = future.result()
                 except Exception as exc:  # noqa: BLE001 - sequential fallback below
-                    trades, nbars, err = None, 0, f"Strategy failed: {exc}"
-                results[symbol] = (trades, nbars, err)
+                    trades, nbars, err, tested_days, nt_days = (
+                        None,
+                        0,
+                        f"Strategy failed: {exc}",
+                        0,
+                        0,
+                    )
+                results[symbol] = (trades, nbars, err, tested_days, nt_days)
                 completed += 1
                 if trades is not None:
                     run.symbol_done(trades, nbars, sum(t["pnl"] for t in trades))
@@ -671,11 +855,15 @@ def _run_backtest_parallel(
         equity = capital + realised_total
         trades: list[dict] | None = None
         err: str | None = None
+        tested_days_val = 0
+        nt_days_val: int | None = None
         if entry is not None and entry[2] is not None:
             err = entry[2]
         elif entry is not None and entry[0] is not None and equity > 0:
             scale = equity / capital
             trades = [{**t, "pnl": t["pnl"] * scale} for t in entry[0]]
+            tested_days_val = entry[3]
+            nt_days_val = entry[4]
             if scale != 1.0:
                 # Progress net_pnl was accumulated at base capital during
                 # collection; correct it to the scaled (sequential) figure.
@@ -693,6 +881,7 @@ def _run_backtest_parallel(
             except Exception as exc:  # noqa: BLE001
                 err = str(exc)
                 bars = ()
+            tested_days_val = _count_tested_days(bars)
             if err is None and len(bars) < warmup + 2:
                 err = (
                     f"Insufficient data for {symbol}: {len(bars)} bars "
@@ -711,6 +900,7 @@ def _run_backtest_parallel(
                         native_positions,
                         commission_pct,
                     )
+                    nt_days_val = _extract_no_trade_days(logic)
                 except BacktestError as exc:
                     err = str(exc)
                 except Exception as exc:  # noqa: BLE001
@@ -723,7 +913,16 @@ def _run_backtest_parallel(
         assert trades is not None
         all_trades.extend(trades)
         realised_total += sum(t["pnl"] for t in trades)
-        ranking.append(_rank_row(symbol, trades, capital))
+        ranking.append(
+            _rank_row(
+                symbol,
+                trades,
+                capital,
+                commission_pct=commission_pct,
+                total_tested_days=tested_days_val,
+                no_trade_days=nt_days_val,
+            )
+        )
 
     if not ranking:
         run.set_stage("failed", 0.0)
@@ -749,9 +948,18 @@ def _run_symbol(
 
     params = StrategyParameters(getattr(logic, "params", {}) or {})
     flat_state = StrategyState()
-    for index in range(min(warmup, len(bars))):
+    _new = object.__new__
+    _set = object.__setattr__
+    _view_cls = BarView
+    n_bars = len(bars)
+    for index in range(min(warmup, n_bars)):
         try:
-            logic.on_bar(BarView(bars=bars, index=index, params=params, state=flat_state))
+            view = _new(_view_cls)
+            _set(view, "bars", bars)
+            _set(view, "index", index)
+            _set(view, "params", params)
+            _set(view, "state", flat_state)
+            logic.on_bar(view)
         except Exception as exc:
             raise BacktestError(f"Strategy failed: {exc}") from exc
     trades: list[dict] = []
@@ -764,7 +972,8 @@ def _run_symbol(
     commission_entry = 0.0
     stop_loss: float | None = None
     take_profit: float | None = None
-    for index in range(warmup, len(bars)):
+    state = flat_state
+    for index in range(warmup, n_bars):
         bar = bars[index]
         if side is not None:
             try:
@@ -795,15 +1004,19 @@ def _run_symbol(
                         index,
                         bar.timestamp,
                         closed,
+                        initial_sl=stop_loss,
                     )
                 )
                 side = None
+                state = flat_state
                 continue
-            state = StrategyState.open(side, entry_price, entry_index)
-        else:
-            state = flat_state
         try:
-            signal = logic.on_bar(BarView(bars=bars, index=index, params=params, state=state))
+            view = _new(_view_cls)
+            _set(view, "bars", bars)
+            _set(view, "index", index)
+            _set(view, "params", params)
+            _set(view, "state", state)
+            signal = logic.on_bar(view)
         except Exception as exc:
             raise BacktestError(f"Strategy failed: {exc}") from exc
         if signal is None:
@@ -833,6 +1046,7 @@ def _run_symbol(
             commission_entry = filled.commission
             stop_loss = signal.stop_loss
             take_profit = signal.take_profit
+            state = StrategyState.open(filled.side, entry_price, entry_index)
         else:
             try:
                 exit_px = native_positions.signal_exit(
@@ -866,9 +1080,11 @@ def _run_symbol(
                     index,
                     bar.timestamp,
                     closed,
+                    initial_sl=stop_loss,
                 )
             )
             side = None
+            state = flat_state
     if side is not None and bars:
         last = bars[-1]
         try:
@@ -895,12 +1111,24 @@ def _run_symbol(
                 len(bars) - 1,
                 last.timestamp,
                 closed,
+                initial_sl=stop_loss,
             )
         )
     return trades
 
 
-def _trade(symbol, side, entry_index, entry_time, entry_price, exit_index, exit_time, closed):
+def _trade(
+    symbol,
+    side,
+    entry_index,
+    entry_time,
+    entry_price,
+    exit_index,
+    exit_time,
+    closed,
+    *,
+    initial_sl: float | None = None,
+):
     """One closed trade in the Lab bridge contract."""
     return {
         "symbol": symbol,
@@ -914,33 +1142,342 @@ def _trade(symbol, side, entry_index, entry_time, entry_price, exit_index, exit_
         "bars": exit_index - entry_index,
         "reason": closed.exit_reason,
         "winning": closed.pnl >= 0,
+        "initial_sl": initial_sl,
     }
 
 
-def _rank_row(symbol: str, trades: list[dict], capital: float) -> dict:
-    """Per-symbol ranking row (metrics recomputed on the symbol's trades)."""
-    from backtest import native_metrics
+def _iso_day(raw: Any) -> str:
+    if type(raw) is str:
+        if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+            return raw[:10]
+        raw = raw.strip()
+        if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+            return raw[:10]
+        return ""
+    if raw is None:
+        return ""
+    if hasattr(raw, "date"):
+        try:
+            return str(raw.date().isoformat())
+        except Exception:  # noqa: BLE001
+            pass
+    text = str(raw).strip()
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    return ""
 
-    # No symbol filter: `_run_symbol` appends only its own symbol (see
-    # `_trade`), so every entry here already belongs to it.
-    pnls = [t["pnl"] for t in trades]
-    held = [float(t["bars"]) for t in trades]
-    equities = _running_equities(capital, pnls)
-    report = native_metrics.report(pnls, held, equities, capital)
-    wins = sum(1 for p in pnls if p > 0)
+
+def _count_tested_days(bars: Any) -> int:
+    if not bars:
+        return 0
+    days: set[str] = set()
+    last_day = ""
+    for bar in bars:
+        ts = bar.timestamp
+        if type(ts) is str and len(ts) >= 10 and ts[4] == "-" and ts[7] == "-":
+            day = ts[:10]
+            if day != last_day:
+                last_day = day
+                days.add(day)
+        else:
+            day = _iso_day(ts)
+            if day and day != last_day:
+                last_day = day
+                days.add(day)
+    return len(days)
+
+
+def _extract_no_trade_days(logic: Any) -> int:
+    """Count distinct NT days from a strategy's own engine trade records (MARKET parity)."""
+    engine = getattr(logic, "engine", None)
+    rows = getattr(engine, "trades", None) if engine is not None else None
+    if rows is None:
+        rows = getattr(logic, "trades", None)
+    if not isinstance(rows, (list, tuple)):
+        return 0
+    nt_days: set[str] = set()
+    nt_count = 0
+    for row in rows:
+        raw_dt = getattr(row, "day_type", None)
+        is_nt = (
+            raw_dt < 0
+            if isinstance(raw_dt, int) and not isinstance(raw_dt, bool)
+            else str(raw_dt or "").strip().upper() in ("NO_TRADE", "DAYTYPE_NO_TRADE", "NT")
+        )
+        if not is_nt:
+            continue
+        nt_count += 1
+        for key in ("exit_time", "entry_time", "timestamp"):
+            day = _iso_day(getattr(row, key, None))
+            if day:
+                nt_days.add(day)
+                break
+    return len(nt_days) if nt_days else nt_count
+
+
+def _downsample_curve(values: list[float], max_points: int = 80) -> list[float]:
+    """Downsample a cumulative series while preserving start, peaks/troughs, and end."""
+    n = len(values)
+    if n == 0:
+        return []
+    if n <= max_points:
+        return [round(float(v), 4) for v in values]
+    out: list[float] = [round(float(values[0]), 4)]
+    buckets = max(1, (max_points - 2) // 2)
+    step = (n - 2) / buckets
+    for b in range(buckets):
+        lo = 1 + int(b * step)
+        hi = 1 + int((b + 1) * step) if b + 1 < buckets else n - 1
+        if hi <= lo:
+            continue
+        seg = values[lo:hi]
+        lo_idx = min(range(len(seg)), key=seg.__getitem__)
+        hi_idx = max(range(len(seg)), key=seg.__getitem__)
+        if lo_idx == hi_idx:
+            out.append(round(float(seg[lo_idx]), 4))
+        elif lo_idx < hi_idx:
+            out.append(round(float(seg[lo_idx]), 4))
+            out.append(round(float(seg[hi_idx]), 4))
+        else:
+            out.append(round(float(seg[hi_idx]), 4))
+            out.append(round(float(seg[lo_idx]), 4))
+    out.append(round(float(values[-1]), 4))
+    return out
+
+
+def _unit_summary(values: list[float], *, bounded_pct: bool = False) -> dict[str, Any]:
+    """Compute gross profit/loss, net, PF, expectancy, drawdown & curve for one unit."""
+    if not values:
+        return {
+            "net": 0.0,
+            "gross_profit": 0.0,
+            "gross_loss": 0.0,
+            "pf": None,
+            "exp": 0.0,
+            "max_dd": 0.0,
+            "equity": [],
+        }
+    gross_profit = sum(v for v in values if v > 0.0)
+    gross_loss = sum(v for v in values if v < 0.0)
+    net = sum(values)
+    pf = (gross_profit / abs(gross_loss)) if gross_loss < 0.0 else None
+    exp = net / len(values)
+    curve: list[float] = [0.0]
+    cum = 0.0
+    if bounded_pct:
+        eq = 100.0
+        peak_eq = 100.0
+        max_dd = 0.0
+        for v in values:
+            cum += v
+            curve.append(cum)
+            eq = max(0.0, eq * (1.0 + v / 100.0))
+            if eq > peak_eq:
+                peak_eq = eq
+            if peak_eq > 0.0:
+                dd = (peak_eq - eq) / peak_eq * 100.0
+                if dd > max_dd:
+                    max_dd = dd
+        max_dd = min(100.0, max(0.0, max_dd))
+    else:
+        peak = 0.0
+        max_dd = 0.0
+        for v in values:
+            cum += v
+            curve.append(cum)
+            if cum > peak:
+                peak = cum
+            dd = peak - cum
+            if dd > max_dd:
+                max_dd = dd
+    return {
+        "net": net,
+        "gross_profit": gross_profit,
+        "gross_loss": gross_loss,
+        "pf": pf,
+        "exp": exp,
+        "max_dd": max_dd,
+        "equity": _downsample_curve(curve),
+    }
+
+
+def _normalized_sharpe(returns_pct: list[float], bars_held: list[float]) -> float | None:
+    """Annualized Sharpe from fixed-notional trade % returns (sign-aligned with net %)."""
+    import math
+
+    if len(returns_pct) < 2:
+        return None
+    n = len(returns_pct)
+    mean = sum(returns_pct) / n
+    var = sum((r - mean) * (r - mean) for r in returns_pct) / (n - 1)
+    if not math.isfinite(var) or var <= 0.0:
+        return None
+    std = math.sqrt(var)
+    if std <= 0.0:
+        return None
+    mean_bars = (sum(bars_held) / len(bars_held)) if bars_held else 1.0
+    trades_per_year = (252.0 * 25.0) / max(mean_bars, 1.0)
+    val = (mean / std) * math.sqrt(trades_per_year)
+    return val if math.isfinite(val) else None
+
+
+def _rank_row(
+    symbol: str,
+    trades: list[dict],
+    _capital: float,
+    *,
+    commission_pct: float = 0.0,
+    bars: Any = None,
+    logic: Any = None,
+    total_tested_days: int | None = None,
+    no_trade_days: int | None = None,
+) -> dict:
+    """Per-symbol normalized ranking row (immune to cross-symbol compounding)."""
+    import math
+
+    pts_list: list[float] = []
+    pct_list: list[float] = []
+    raw_r_list: list[float | None] = []
+    held_list: list[float] = []
+    directions: set[str] = set()
+    active_days: set[str] = set()
+    comm_frac = max(0.0, float(commission_pct or 0.0)) / 100.0
+
+    for t in trades:
+        side = str(t.get("side") or "").strip().upper()
+        is_long = side != "SHORT"
+        directions.add("BUY" if is_long else "SELL")
+        dir_sign = 1.0 if is_long else -1.0
+        entry_px = float(t.get("entry_px") or 0.0)
+        exit_px = float(t.get("exit_px") or entry_px)
+        cost_pts = (entry_px + exit_px) * comm_frac
+        net_pts = (exit_px - entry_px) * dir_sign - cost_pts
+        pts_list.append(net_pts)
+        if entry_px > 0.0 and math.isfinite(entry_px):
+            pct_list.append((net_pts / entry_px) * 100.0)
+        held_list.append(float(t.get("bars") or 0.0))
+        day = _iso_day(t.get("exit_time") or t.get("entry_time"))
+        if day:
+            active_days.add(day)
+
+        r_val = t.get("r_multiple")
+        parsed_r: float | None = None
+        if isinstance(r_val, (int, float)) and not isinstance(r_val, bool):
+            fv = float(r_val)
+            if math.isfinite(fv):
+                parsed_r = fv
+        if parsed_r is None:
+            init_sl = t.get("initial_sl")
+            if isinstance(init_sl, (int, float)) and not isinstance(init_sl, bool):
+                sl_f = float(init_sl)
+                risk_pts = abs(entry_px - sl_f)
+                if math.isfinite(risk_pts) and risk_pts > 1e-9:
+                    parsed_r = net_pts / risk_pts
+        raw_r_list.append(parsed_r)
+
+    losses_abs = [abs(p) for p in pts_list if p < 0.0]
+    avg_loss_abs = (sum(losses_abs) / len(losses_abs)) if losses_abs else 0.0
+    used_r_fallback = False
+    r_list: list[float] = []
+    for net_pts, pr in zip(pts_list, raw_r_list, strict=True):
+        if pr is not None:
+            r_list.append(pr)
+        elif avg_loss_abs > 1e-9:
+            r_list.append(net_pts / avg_loss_abs)
+            used_r_fallback = True
+    has_r = len(r_list) == len(pts_list) and len(pts_list) > 0
+
+    pct_sum = _unit_summary(pct_list, bounded_pct=True)
+    pts_sum = _unit_summary(pts_list, bounded_pct=False)
+    r_sum = _unit_summary(r_list if has_r else [], bounded_pct=False)
+
+    wins = sum(1 for p in pts_list if p > 0.0)
+    losses = sum(1 for p in pts_list if p < 0.0)
+    closed = len(pts_list)
+    curr_ls = 0
+    for p in reversed(pts_list):
+        if p < 0.0:
+            curr_ls += 1
+        else:
+            break
+    max_ls = 0
+    streak = 0
+    for p in pts_list:
+        streak = streak + 1 if p < 0.0 else 0
+        if streak > max_ls:
+            max_ls = streak
+
+    tested_days = (
+        int(total_tested_days)
+        if total_tested_days is not None
+        else (_count_tested_days(bars) if bars is not None else len(active_days))
+    )
+    nt_days = (
+        int(no_trade_days)
+        if no_trade_days is not None
+        else (
+            _extract_no_trade_days(logic)
+            if logic is not None
+            else max(0, tested_days - len(active_days))
+        )
+    )
+    if logic is not None and nt_days == 0 and no_trade_days is None:
+        engine = getattr(logic, "engine", None)
+        if engine is None or not hasattr(engine, "trades"):
+            nt_days = max(0, tested_days - len(active_days))
+
+    direction = "BOTH" if len(directions) > 1 else next(iter(directions), "")
+    raw_pnl_inr = sum(float(t.get("pnl") or 0.0) for t in trades)
+    sharpe_val = _normalized_sharpe(pct_list, held_list)
+    win_rate = (wins / closed * 100.0) if closed > 0 else None
+
     return {
         "rank": 0,
         "symbol": symbol,
-        "status": "ranked" if pnls else "no-trades",
-        "net_profit": report.net_profit,
-        "return_pct": report.net_profit / capital * 100.0 if capital else 0.0,
-        "total_trades": report.total_trades,
-        "win_rate": report.win_rate * 100.0 if report.win_rate is not None else None,
-        "profit_factor": report.profit_factor,
-        "max_drawdown_pct": report.max_drawdown_pct,
-        "sharpe_ratio": report.sharpe_ratio,
+        "status": "ranked" if closed > 0 else "no-trades",
+        "direction": direction,
+        # Legacy fields preserved (now normalized — never +356,020% or -1304%).
+        "net_profit": raw_pnl_inr,
+        "return_pct": pct_sum["net"] if closed > 0 else 0.0,
+        "total_trades": closed,
+        "win_rate": win_rate,
+        "profit_factor": pct_sum["pf"],
+        "max_drawdown_pct": pct_sum["max_dd"],
+        "sharpe_ratio": sharpe_val,
         "winning_trades": wins,
-        "losing_trades": len(pnls) - wins,
+        "losing_trades": losses,
+        # Institutional inspector + multi-unit metrics.
+        "curr_ls": curr_ls,
+        "max_ls": max_ls,
+        "active_days": len(active_days),
+        "no_trade_days": nt_days,
+        "total_tested_days": tested_days,
+        # % Normalized (equal 100% notional per trade).
+        "net_pct": pct_sum["net"],
+        "gross_profit_pct": pct_sum["gross_profit"],
+        "gross_loss_pct": pct_sum["gross_loss"],
+        "exp_pct": pct_sum["exp"],
+        "pf_pct": pct_sum["pf"],
+        "max_dd_pct_norm": pct_sum["max_dd"],
+        "equity_pct": pct_sum["equity"],
+        # Points (Pts).
+        "net_pts": pts_sum["net"],
+        "gross_profit_pts": pts_sum["gross_profit"],
+        "gross_loss_pts": pts_sum["gross_loss"],
+        "exp_pts": pts_sum["exp"],
+        "pf_pts": pts_sum["pf"],
+        "max_dd_pts": pts_sum["max_dd"],
+        "equity_pts": pts_sum["equity"],
+        # R-Multiples.
+        "has_r": has_r,
+        "unit_fallback_r": used_r_fallback,
+        "net_r": r_sum["net"] if has_r else None,
+        "gross_profit_r": r_sum["gross_profit"] if has_r else None,
+        "gross_loss_r": r_sum["gross_loss"] if has_r else None,
+        "exp_r": r_sum["exp"] if has_r else None,
+        "pf_r": r_sum["pf"] if has_r else None,
+        "max_dd_r": r_sum["max_dd"] if has_r else None,
+        "equity_r": r_sum["equity"] if has_r else [],
     }
 
 

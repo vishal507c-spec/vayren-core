@@ -50,6 +50,34 @@ use slint::platform::{
 use slint::{ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel, VecModel};
 use vayren_domain::lab::{self, LabState};
 
+fn to_slint_stock_inspector(s: &lab::StockInspectorView) -> LabStockInspector {
+    LabStockInspector {
+        open: s.open,
+        symbol: s.symbol.clone().into(),
+        strategy_name: s.strategy_name.clone().into(),
+        direction: s.direction.clone().into(),
+        direction_is_long: s.direction_is_long,
+        profit: s.profit.clone().into(),
+        loss: s.loss.clone().into(),
+        wl: s.wl.clone().into(),
+        win_pct: s.win_pct.clone().into(),
+        pf: s.pf.clone().into(),
+        pf_tone: s.pf_tone,
+        exp: s.exp.clone().into(),
+        exp_tone: s.exp_tone,
+        curr_ls: s.curr_ls.clone().into(),
+        max_ls: s.max_ls.clone().into(),
+        max_ls_tone: s.max_ls_tone,
+        meta_line: s.meta_line.clone().into(),
+        total_tested_days: s.total_tested_days.clone().into(),
+        equity_title: s.equity_title.clone().into(),
+        equity_path: s.equity_path.clone().into(),
+        equity_fill_path: s.equity_fill_path.clone().into(),
+        equity_positive: s.equity_positive,
+        has_equity: s.has_equity,
+    }
+}
+
 fn to_slint_forensic(f: &vayren_domain::TradeForensicView) -> LabTradeForensic {
     LabTradeForensic {
         open: f.open,
@@ -452,6 +480,8 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         prog_long: view.prog_long,
         prog_watchdog: view.prog_watchdog.into(),
         forensic: to_slint_forensic(&view.forensic),
+        stock_unit: view.stock_unit,
+        stock_inspector: to_slint_stock_inspector(&view.stock_inspector),
     });
     // Ranking virtual-window geometry: the host is a pass-through, so the same
     // Rust-derived window the shell pushes must land here too.
@@ -573,19 +603,31 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
         Rc::new(slint::VecModel::from(
             view.ranking
                 .into_iter()
-                .map(|r| LabRankRow {
-                    rank: r.rank.into(),
-                    symbol: r.symbol.into(),
-                    pnl: r.pnl.into(),
-                    ret: r.ret.into(),
-                    trades: r.trades.into(),
-                    win: r.win.into(),
-                    pf: r.pf.into(),
-                    dd: r.dd.into(),
-                    sharpe: r.sharpe.into(),
-                    pnl_tone: r.pnl_tone.cell(),
-                    pf_tone: r.pf_tone.cell(),
-                    unranked: r.unranked,
+                .enumerate()
+                .map(|(i, r)| {
+                    let ext = view.ranking_ext.get(i);
+                    LabRankRow {
+                        rank: r.rank.into(),
+                        symbol: r.symbol.into(),
+                        pnl: r.pnl.into(),
+                        ret: r.ret.into(),
+                        wl: ext.map(|e| e.wl.clone()).unwrap_or_default().into(),
+                        trades: r.trades.into(),
+                        win: r.win.into(),
+                        pf: r.pf.into(),
+                        exp: ext.map(|e| e.exp.clone()).unwrap_or_default().into(),
+                        exp_tone: ext.map(|e| e.exp_tone).unwrap_or(0),
+                        dd: r.dd.into(),
+                        sharpe: r.sharpe.into(),
+                        max_ls: ext.map(|e| e.max_ls.clone()).unwrap_or_default().into(),
+                        tested_days: ext
+                            .map(|e| e.tested_days.clone())
+                            .unwrap_or_default()
+                            .into(),
+                        pnl_tone: r.pnl_tone.cell(),
+                        pf_tone: r.pf_tone.cell(),
+                        unranked: r.unranked,
+                    }
                 })
                 .collect::<Vec<_>>(),
         ))
@@ -766,11 +808,16 @@ fn apply_state(ui: &LabHostWindow, state: &LabState) {
                     symbol: r.symbol.into(),
                     pnl: r.pnl.into(),
                     ret: r.ret.into(),
+                    wl: slint::SharedString::default(),
                     trades: r.trades.into(),
                     win: r.win.into(),
                     pf: r.pf.into(),
+                    exp: slint::SharedString::default(),
+                    exp_tone: 0,
                     dd: r.dd.into(),
                     sharpe: r.sharpe.into(),
+                    max_ls: slint::SharedString::default(),
+                    tested_days: slint::SharedString::default(),
                     pnl_tone: r.pnl_tone.cell(),
                     pf_tone: r.pf_tone.cell(),
                     unranked: r.unranked,
@@ -903,6 +950,8 @@ fn wire_view(ui: &LabHostWindow, state: Rc<RefCell<LabState>>) {
     ui.on_sym_apply(bind0(ui, &state, |s| s.interaction_symapply()));
     ui.on_sym_all_visible(bind0(ui, &state, |s| s.interaction_symall()));
     ui.on_rank_order_toggled(bind0(ui, &state, |s| s.interaction_ranktoggle()));
+    ui.on_stock_unit_picked(bind(ui, &state, |s, u| s.interaction_stock_unit(u)));
+    ui.on_rank_step(bind(ui, &state, |s, d| s.interaction_rank_step(d)));
     ui.on_lens_picked(bind(ui, &state, |s, i| s.interaction_lens(i)));
     ui.on_equity_select_picked(bind(ui, &state, |s, i| s.interaction_equity_view(i)));
     ui.on_inspector_close(bind0(ui, &state, |s| s.interaction_detail_close()));

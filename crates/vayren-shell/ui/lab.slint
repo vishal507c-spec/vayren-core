@@ -23,8 +23,9 @@ import { WorkspaceTabs } from "WorkspaceTabs.slint";
 import { SplitCodePane } from "SplitCodePane.slint";
 import { StatusBar } from "StatusBar.slint";
 import { TradeForensicPanel } from "TradeForensicPanel.slint";
+import { StockInspectorCard } from "StockInspectorCard.slint";
 
-export { LabPoint, RankWindow, LabTradeMetric, LabCheckData, LabForensicCandle, LabForensicLevel, LabForensicSeg, LabForensicMarker, LabForensicRayLevel, LabTradeForensic, LabHeader, LabPreset, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow } from "lab_types.slint";
+export { LabPoint, RankWindow, LabTradeMetric, LabCheckData, LabForensicCandle, LabForensicLevel, LabForensicSeg, LabForensicMarker, LabForensicRayLevel, LabTradeForensic, LabStockInspector, LabHeader, LabPreset, LabLibraryRow, LabKpi, LabRankRow, LabTradeRow, LabParam, LabDetailMetric, LabBoardCell, LabMatrixRow } from "lab_types.slint";
 
 export component StrategyLabScreen inherits Rectangle {
     // Native std-widgets inside this screen follow the app's dark system.
@@ -77,7 +78,7 @@ export component StrategyLabScreen inherits Rectangle {
     in property <bool> head-roomy: true;
 
     // -- docked-workstation view state (local only, never sent to Rust) -------
-    property <bool> sidebar-open: true;
+    property <bool> sidebar-open: false;
     property <bool> split-open: false;
     // Docked Trade Forensic Chart local presentation state.
     property <bool> forensic-open: root.lab.forensic.open;
@@ -85,6 +86,7 @@ export component StrategyLabScreen inherits Rectangle {
     property <float> forensic-split-pct: 0.45;
     property <bool> forensic-compact: root.width < 1280px || (root.split-open && root.width < 1600px);
     property <bool> trade-search-focused: false;
+    property <bool> rank-search-focused: false;
     property <bool> code-editor-focused: false;
     changed forensic-open => {
         if (!root.forensic-open) { root.forensic-expanded = false; }
@@ -94,12 +96,15 @@ export component StrategyLabScreen inherits Rectangle {
     // 1220..1600 standard, >1600 wide. Split rule: with Split Code open at
     // width <= 1280 (or < 1600 while Trades forensic chart is docked) the
     // sidebar collapses temporarily without overwriting sidebar-open.
+    // On Stocks with the Stock Inspector docked at width <= 1360, collapse
+    // the left sidebar temporarily so all 10 institutional columns fit cleanly.
     property <int> tier: 1;
-    in-out property <bool> sidebar-shown: true;
+    in-out property <bool> sidebar-shown: false;
     function refresh-layout() {
         root.tier = root.width < 1220px ? 0 : root.width <= 1600px ? 1 : 2;
         root.sidebar-shown = root.sidebar-open && root.tier >= 1
-            && !(root.split-open && (root.width <= 1280px || (root.ws-active == 2 && root.forensic-open && root.width < 1600px)));
+            && !(root.split-open && (root.width <= 1280px || (root.ws-active == 2 && root.forensic-open && root.width < 1600px)))
+            && !(root.ws-active == 1 && root.insp-open && root.width <= 1360px);
     }
     changed width => { root.refresh-layout(); }
     changed sidebar-open => { root.refresh-layout(); }
@@ -113,6 +118,8 @@ export component StrategyLabScreen inherits Rectangle {
         : (root.lab.lens == 2 || root.lab.lens == 3 || root.lab.lens == 4 || root.lab.lens == 5) ? 3
         : 0;
     in property <bool> insp-open: root.lab.detail-symbol != "";
+    changed ws-active => { root.refresh-layout(); }
+    changed insp-open => { root.refresh-layout(); }
 
     function pick-tab(idx: int) {
         root.ws-tab = idx;
@@ -211,6 +218,8 @@ export component StrategyLabScreen inherits Rectangle {
     callback rank-search-changed(string);
     callback rankby-picked(string);
     callback rank-order-toggled();
+    callback stock-unit-picked(int);
+    callback rank-step(int);
     callback trade-filter-changed(string);
     callback cmp-side-picked(int);
     callback run-buy-requested();
@@ -266,6 +275,16 @@ export component StrategyLabScreen inherits Rectangle {
             if (event.text == Key.Escape && root.insp-open) {
                 root.inspector-close();
                 return accept;
+            }
+            if (root.ws-active == 1 && !root.rank-search-focused && !root.code-editor-focused && !root.lab.sym-open && root.menu-src < 0 && !root.dates-open) {
+                if (event.text == Key.DownArrow && !event.modifiers.control && !event.modifiers.alt) {
+                    root.rank-step(1);
+                    return accept;
+                }
+                if (event.text == Key.UpArrow && !event.modifiers.control && !event.modifiers.alt) {
+                    root.rank-step(-1);
+                    return accept;
+                }
             }
             if (root.ws-active == 2 && !root.trade-search-focused && !root.code-editor-focused && !root.lab.sym-open && root.menu-src < 0 && !root.dates-open) {
                 if (event.text == Key.Escape && root.forensic-open) {
@@ -409,6 +428,11 @@ export component StrategyLabScreen inherits Rectangle {
                             active-tab: root.ws-active;
                             lens: root.lab.lens;
                             tab: root.lab.tab;
+                            cov-on: root.lab.cov-on;
+                            cov-pct: root.lab.cov-pct;
+                            cov-kind: root.lab.cov-kind;
+                            cov-caption: root.lab.cov-caption;
+                            cov-note: root.lab.cov-note;
                             picked(i) => { root.pick-tab(i); }
                         }
 
@@ -530,7 +554,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                 font-family: "monospace";
                                                 font-size: 13px;
                                                 font-weight: 650;
-                                                color: root.lab.result-pnl-tone == 2 ? LabPalette.lab-profit
+                                                color: root.lab.result-pnl-tone == 2 ? LabPalette.lab-pos-blue
                                                     : root.lab.result-pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.lab-text;
                                                 vertical-alignment: center;
                                             }
@@ -539,7 +563,8 @@ export component StrategyLabScreen inherits Rectangle {
                                                 text: root.lab.result-return + " return";
                                                 font-family: "monospace";
                                                 font-size: 11px;
-                                                color: root.lab.result-pnl-tone == 2 ? LabPalette.lab-profit : LabPalette.lab-loss;
+                                                color: root.lab.result-pnl-tone == 2 ? LabPalette.lab-pos-blue
+                                                    : root.lab.result-pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.lab-text;
                                                 vertical-alignment: center;
                                             }
                                             Text {
@@ -777,7 +802,8 @@ export component StrategyLabScreen inherits Rectangle {
                                                     viewbox-height: 400;
                                                     commands: root.lab.equity-path;
                                                     fill: transparent;
-                                                    stroke: root.lab.result-pnl-tone == 2 ? LabPalette.lab-profit : LabPalette.lab-loss;
+                                                    stroke: root.lab.result-pnl-tone == 2 ? LabPalette.lab-pos-blue
+                                                        : root.lab.result-pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.lab-muted;
                                                     stroke-width: 2px;
                                                 }
                                                 if root.lab.range-from-human != "": Text {
@@ -833,13 +859,14 @@ export component StrategyLabScreen inherits Rectangle {
 
                                     HorizontalLayout {
                                         height: 34px;
-                                        spacing: 9px;
+                                        spacing: 8px;
                                         Text {
                                             text: root.lab.ranking-count;
                                             font-size: 10.5px;
                                             font-family: "monospace";
                                             color: LabPalette.dim;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                         Text {
                                             visible: root.lab-rank-window.total > 0 && root.lab-rank-window.count > 0;
@@ -848,24 +875,64 @@ export component StrategyLabScreen inherits Rectangle {
                                             font-family: "monospace";
                                             color: LabPalette.lab-faint;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
-                                        Rectangle { horizontal-stretch: 1; background: transparent; }
-                                        LabCtlSearch {
-                                            width: 170px;
-                                            ctl-h: 32px;
+                                        Rectangle { horizontal-stretch: 1; background: transparent; min-width: 4px; }
+                                        // 3-way segmented unit toggle (% Normalized | Points (Pts) | R-Multiples)
+                                        if root.rank-heads.length >= 10: Rectangle {
+                                            height: 30px;
+                                            y: 2px;
+                                            width: unit-row.preferred-width + 6px;
+                                            border-radius: 15px;
+                                            background: LabPalette.seg-track-bg;
+                                            border-width: 1px;
+                                            border-color: LabPalette.bento-border;
+                                            clip: true;
+                                            unit-row := HorizontalLayout {
+                                                padding: 3px;
+                                                spacing: 2px;
+                                                for ulbl[uidx] in ["% Normalized", "Points (Pts)", "R-Multiples"]: Rectangle {
+                                                    height: 24px;
+                                                    width: utx.width + 18px;
+                                                    border-radius: 12px;
+                                                    background: root.lab.stock-unit == uidx ? LabPalette.seg-active-bg
+                                                        : uta.has-hover ? LabPalette.white-04 : transparent;
+                                                    border-width: root.lab.stock-unit == uidx ? 1px : 0px;
+                                                    border-color: root.lab.stock-unit == uidx ? LabPalette.pill-teal-border : transparent;
+                                                    uta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.stock-unit-picked(uidx); }
+                                                    }
+                                                    utx := Text {
+                                                        x: 9px;
+                                                        text: ulbl;
+                                                        font-size: 10.5px;
+                                                        font-weight: root.lab.stock-unit == uidx ? 650 : 500;
+                                                        color: root.lab.stock-unit == uidx ? LabPalette.lab-text
+                                                            : uta.has-hover ? LabPalette.soft : LabPalette.lab-muted;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        rank-search-box := LabCtlSearch {
+                                            width: 156px;
+                                            ctl-h: 30px;
                                             ph: "Search stocks…";
                                             val: root.lab.rank-search;
+                                            changed input-focused => { root.rank-search-focused = self.input-focused; }
                                             changed(t) => { root.rank-search-changed(t); }
                                         }
                                         rbocta := LabCtlButton {
-                                            ctl-h: 32px;
-                                            width: 92px;
-                                            ctl-label: root.lab.rank-desc ? "Desc" : "Asc";
+                                            ctl-h: 30px;
+                                            width: 74px;
+                                            ctl-label: root.lab.rank-desc ? "↓ Desc" : "↑ Asc";
                                             clicked => { root.rank-order-toggled(); }
                                         }
                                         rbctl := LabCtlButton {
-                                            ctl-h: 32px;
-                                            width: 170px;
+                                            ctl-h: 30px;
+                                            width: 152px;
                                             ctl-label: root.lab.rankby-current >= 0 && root.lab.rankby-current < root.rankby-labels.length
                                                 ? root.rankby-labels[root.lab.rankby-current] : "Sort by";
                                             clicked => {
@@ -900,15 +967,25 @@ export component StrategyLabScreen inherits Rectangle {
                                                     // Same scrollbar gutter the body rows reserve, so
                                                     // header and cell column boundaries coincide.
                                                     padding-right: root.lab-rank-window.scrollable ? 10px : 0px;
-                                                    LabTh { th: root.rank-heads.length > 0 ? root.rank-heads[0] : "#"; tw: root.lab-rank-window.total >= 100000 ? 66px : root.lab-rank-window.total >= 10000 ? 58px : root.lab-rank-window.total >= 1000 ? 52px : root.lab-rank-window.total >= 100 ? 44px : 34px; }
-                                                    LabTh { th: root.rank-heads.length > 1 ? root.rank-heads[1] : "STOCK"; tw: 110px; ta-left: true; }
-                                                    LabTh { th: root.rank-heads.length > 2 ? root.rank-heads[2] : "NET P&L"; stretch: 1; }
-                                                    LabTh { th: root.rank-heads.length > 3 ? root.rank-heads[3] : "RETURN"; stretch: 1; }
-                                                    LabTh { th: root.rank-heads.length > 4 ? root.rank-heads[4] : "TRADES"; stretch: 1; }
-                                                    LabTh { th: root.rank-heads.length > 5 ? root.rank-heads[5] : "WIN %"; stretch: 1; }
-                                                    LabTh { th: root.rank-heads.length > 6 ? root.rank-heads[6] : "PF"; stretch: 1; }
-                                                    LabTh { th: root.rank-heads.length > 7 ? root.rank-heads[7] : "MAX DD"; stretch: 1; }
-                                                    LabTh { th: root.rank-heads.length > 8 ? root.rank-heads[8] : "SHARPE"; stretch: 1; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[0]; tw: root.lab-rank-window.total >= 100000 ? 66px : root.lab-rank-window.total >= 10000 ? 58px : root.lab-rank-window.total >= 1000 ? 52px : root.lab-rank-window.total >= 100 ? 44px : 34px; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[1]; tw: 94px; ta-left: true; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[2]; tw: 108px; stretch: 1; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[3]; tw: 86px; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[4]; tw: 64px; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[5]; tw: 108px; stretch: 1; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[6]; tw: 112px; stretch: 1; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[7]; tw: 94px; stretch: 1; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[8]; tw: 64px; }
+                                                    if root.rank-heads.length >= 10: LabTh { th: root.rank-heads[9]; tw: 106px; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 0 ? root.rank-heads[0] : "#"; tw: root.lab-rank-window.total >= 100000 ? 66px : root.lab-rank-window.total >= 10000 ? 58px : root.lab-rank-window.total >= 1000 ? 52px : root.lab-rank-window.total >= 100 ? 44px : 34px; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 1 ? root.rank-heads[1] : "STOCK"; tw: 110px; ta-left: true; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 2 ? root.rank-heads[2] : "NET P&L"; stretch: 1; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 3 ? root.rank-heads[3] : "RETURN"; stretch: 1; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 4 ? root.rank-heads[4] : "TRADES"; stretch: 1; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 5 ? root.rank-heads[5] : "WIN %"; stretch: 1; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 6 ? root.rank-heads[6] : "PF"; stretch: 1; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 7 ? root.rank-heads[7] : "MAX DD"; stretch: 1; }
+                                                    if root.rank-heads.length < 10: LabTh { th: root.rank-heads.length > 8 ? root.rank-heads[8] : "SHARPE"; stretch: 1; }
                                                 }
                                                 Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line; }
                                             }
@@ -973,15 +1050,25 @@ export component StrategyLabScreen inherits Rectangle {
                                                 }
                                                 HorizontalLayout {
                                                     spacing: 0;
-                                                    LabTd { td: rrow.rank; tw: root.lab-rank-window.total >= 100000 ? 66px : root.lab-rank-window.total >= 10000 ? 58px : root.lab-rank-window.total >= 1000 ? 52px : root.lab-rank-window.total >= 100 ? 44px : 34px; tc: LabPalette.lab-faint; }
-                                                    LabTd { td: rrow.symbol; tw: 110px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
-                                                    LabTd { td: rrow.pnl; stretch: 1; tc: rrow.pnl-tone == 2 ? LabPalette.lab-profit : rrow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
-                                                    LabTd { td: rrow.ret; stretch: 1; tc: rrow.pnl-tone == 2 ? LabPalette.lab-profit : rrow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
-                                                    LabTd { td: rrow.trades; stretch: 1; }
-                                                    LabTd { td: rrow.win; stretch: 1; }
-                                                    LabTd { td: rrow.pf; stretch: 1; tc: rrow.pf-tone == 2 ? LabPalette.lab-profit : rrow.pf-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
-                                                    LabTd { td: rrow.dd; stretch: 1; }
-                                                    LabTd { td: rrow.sharpe; stretch: 1; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.rank; tw: root.lab-rank-window.total >= 100000 ? 66px : root.lab-rank-window.total >= 10000 ? 58px : root.lab-rank-window.total >= 1000 ? 52px : root.lab-rank-window.total >= 100 ? 44px : 34px; tc: LabPalette.lab-faint; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.symbol; tw: 94px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.ret; tw: 108px; stretch: 1; tc: rrow.pnl-tone == 1 ? LabPalette.lab-pos-blue : rrow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; bold: true; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.wl; tw: 86px; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.win; tw: 64px; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.pf; tw: 108px; stretch: 1; tc: rrow.pf-tone == 1 ? LabPalette.lab-pos-blue : rrow.pf-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.exp; tw: 112px; stretch: 1; tc: rrow.exp-tone == 1 ? LabPalette.lab-pos-blue : rrow.exp-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.dd; tw: 94px; stretch: 1; tc: (rrow.dd != "" && rrow.dd != "—" && rrow.dd != "--" && rrow.dd != "0.00%" && rrow.dd != "0.00" && rrow.dd != "0.00 R") ? LabPalette.lab-loss : LabPalette.soft; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.max-ls; tw: 64px; }
+                                                    if root.rank-heads.length >= 10: LabTd { td: rrow.tested-days; tw: 106px; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.rank; tw: root.lab-rank-window.total >= 100000 ? 66px : root.lab-rank-window.total >= 10000 ? 58px : root.lab-rank-window.total >= 1000 ? 52px : root.lab-rank-window.total >= 100 ? 44px : 34px; tc: LabPalette.lab-faint; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.symbol; tw: 110px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.pnl; stretch: 1; tc: rrow.pnl-tone == 1 ? LabPalette.lab-pos-blue : rrow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.ret; stretch: 1; tc: rrow.pnl-tone == 1 ? LabPalette.lab-pos-blue : rrow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.trades; stretch: 1; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.win; stretch: 1; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.pf; stretch: 1; tc: rrow.pf-tone == 1 ? LabPalette.lab-pos-blue : rrow.pf-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.dd; stretch: 1; tc: (rrow.dd != "" && rrow.dd != "—" && rrow.dd != "--" && rrow.dd != "0.00%" && rrow.dd != "0.00" && rrow.dd != "0.00 R") ? LabPalette.lab-loss : LabPalette.soft; }
+                                                    if root.rank-heads.length < 10: LabTd { td: rrow.sharpe; stretch: 1; }
                                                 }
                                                 Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line2; }
                                             }
@@ -1031,7 +1118,12 @@ export component StrategyLabScreen inherits Rectangle {
                                         }
 
                                         // stock inspector (docked beside the table)
-                                        if root.insp-open && root.width > LabPalette.bp-wide: Rectangle {
+                                        if root.insp-open && root.lab.stock-inspector.open: StockInspectorCard {
+                                            width: root.width <= 1360px ? 296px : 320px;
+                                            data: root.lab.stock-inspector;
+                                            close-clicked => { root.inspector-close(); }
+                                        }
+                                        if root.insp-open && !root.lab.stock-inspector.open && root.width > LabPalette.bp-wide: Rectangle {
                                             width: LabPalette.insp-w;
                                             border-radius: 12px;
                                             background: LabPalette.panel3;
@@ -1318,11 +1410,11 @@ export component StrategyLabScreen inherits Rectangle {
                                                                 spacing: 0;
                                                                 LabTd { td: trow.no; tw: sr-col-w; tc: LabPalette.lab-faint; }
                                                                 LabTd { td: trow.symbol; tw: 114px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
-                                                                LabTd { td: trow.side; tw: 64px; tc: trow.side == "LONG" ? LabPalette.lab-profit : LabPalette.lab-loss; }
+                                                                LabTd { td: trow.side; tw: 64px; tc: trow.side == "LONG" ? LabPalette.lab-pos-blue : trow.side == "SHORT" ? LabPalette.lab-loss : LabPalette.soft; }
                                                                 LabTd { td: trow.entry; stretch: 1; }
-                                                                LabTd { td: trow.pnl; stretch: 1; tc: trow.pnl-tone == 2 ? LabPalette.lab-profit : trow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
-                                                                LabTd { td: trow.r; tw: 50px; }
-                                                                LabTd { td: trow.reason; tw: 70px; ta-left: true; tc: LabPalette.soft; no-mono: true; }
+                                                                LabTd { td: trow.pnl; stretch: 1; tc: trow.pnl-tone == 1 ? LabPalette.lab-pos-blue : trow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                                LabTd { td: trow.r; tw: 50px; tc: trow.pnl-tone == 1 ? LabPalette.lab-pos-blue : trow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                                LabTd { td: trow.reason; tw: 70px; ta-left: true; tc: (trow.reason == "SL" || trow.reason == "STOP" || trow.reason == "STOP_LOSS") ? LabPalette.lab-loss : (trow.reason == "SIGNAL" || trow.reason == "TARGET" || trow.reason == "TP") ? LabPalette.lab-pos-blue : LabPalette.lab-muted; no-mono: true; }
                                                             }
                                                             Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line2; }
                                                         }
@@ -1469,15 +1561,15 @@ export component StrategyLabScreen inherits Rectangle {
                                                 property <bool> tight-v: show-split-v && (root.width < 1400px || root.split-open);
                                                 LabTd { td: trow.no; tw: sr-col-w; tc: LabPalette.lab-faint; }
                                                 LabTd { td: trow.symbol; tw: tight-v ? 114px : 126px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
-                                                LabTd { td: trow.side; tw: 64px; tc: trow.side == "LONG" ? LabPalette.lab-profit : LabPalette.lab-loss; }
+                                                LabTd { td: trow.side; tw: 64px; tc: trow.side == "LONG" ? LabPalette.lab-pos-blue : trow.side == "SHORT" ? LabPalette.lab-loss : LabPalette.soft; }
                                                 LabTd { td: trow.entry; stretch: 1; }
                                                 if !tight-v: LabTd { td: trow.entry-px; stretch: 1; }
                                                 if !tight-v: LabTd { td: trow.exit; stretch: 1; }
                                                 if !tight-v: LabTd { td: trow.exit-px; stretch: 1; }
-                                                LabTd { td: trow.pnl; stretch: 1; tc: trow.pnl-tone == 2 ? LabPalette.lab-profit : trow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
-                                                LabTd { td: trow.r; tw: tight-v ? 52px : 62px; }
+                                                LabTd { td: trow.pnl; stretch: 1; tc: trow.pnl-tone == 1 ? LabPalette.lab-pos-blue : trow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                LabTd { td: trow.r; tw: tight-v ? 52px : 62px; tc: trow.pnl-tone == 1 ? LabPalette.lab-pos-blue : trow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
                                                 LabTd { td: trow.bars; tw: tight-v ? 56px : 60px; }
-                                                LabTd { td: trow.reason; tw: tight-v ? 76px : 104px; ta-left: true; tc: LabPalette.soft; no-mono: true; }
+                                                LabTd { td: trow.reason; tw: tight-v ? 76px : 104px; ta-left: true; tc: (trow.reason == "SL" || trow.reason == "STOP" || trow.reason == "STOP_LOSS") ? LabPalette.lab-loss : (trow.reason == "SIGNAL" || trow.reason == "TARGET" || trow.reason == "TP") ? LabPalette.lab-pos-blue : LabPalette.lab-muted; no-mono: true; }
                                             }
                                             Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: LabPalette.line2; }
                                         }
@@ -1673,7 +1765,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                     width: root.equity.length > 1 ? (parent.width - 114px) / (root.equity.length - 1) + 3px : 0px;
                                                     height: 2px;
                                                     opacity: 0.65;
-                                                    background: root.lab.result-pnl-tone == 2 ? LabPalette.lab-profit : LabPalette.lab-loss;
+                                                    background: root.lab.result-pnl-tone == 2 ? LabPalette.lab-pos-blue : root.lab.result-pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.lab-muted;
                                                 }
                                                 for p[pidx] in root.equity: Rectangle {
                                                     visible: root.lab.lens != 3 && pidx < 300;
@@ -1682,7 +1774,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                     border-radius: 2px;
                                                     x: 100px + (parent.width - 114px) * (p.x / 1px);
                                                     y: 24px + parent.plot-h - parent.plot-h * (p.y / 1px);
-                                                    background: root.lab.result-pnl-tone == 2 ? LabPalette.lab-profit : LabPalette.lab-loss;
+                                                    background: root.lab.result-pnl-tone == 2 ? LabPalette.lab-pos-blue : root.lab.result-pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.lab-muted;
                                                 }
                                                 if root.lab.range-from-human != "": Text {
                                                     text: root.lab.range-from-human;
@@ -1762,7 +1854,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                             mouse-cursor: pointer;
                                                             clicked => { root.run-buy-requested(); }
                                                         }
-                                                        Text { text: "Run buy"; font-size: 11px; color: LabPalette.lab-profit; horizontal-alignment: center; vertical-alignment: center; }
+                                                        Text { text: "Run buy"; font-size: 11px; color: LabPalette.lab-pos-blue; horizontal-alignment: center; vertical-alignment: center; }
                                                     }
                                                     Rectangle {
                                                         width: 92px; height: 28px;
@@ -1793,7 +1885,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                     text: root.lab.cmp-verdict + (root.lab.cmp-reason == "" ? "" : " — " + root.lab.cmp-reason);
                                                     font-size: 11.5px;
                                                     font-weight: 600;
-                                                    color: root.lab.cmp-tone == 2 ? LabPalette.lab-profit : root.lab.cmp-tone == 3 ? LabPalette.lab-loss : LabPalette.lab-text;
+                                                    color: root.lab.cmp-tone == 2 ? LabPalette.lab-pos-blue : root.lab.cmp-tone == 3 ? LabPalette.lab-loss : LabPalette.lab-text;
                                                     overflow: elide;
                                                 }
                                                 if root.lab.cmp-trade-summary != "" || root.lab.cmp-leader != "" || root.lab.cmp-scope != "" || root.lab.cmp-stale != "": Text {
@@ -1813,7 +1905,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                         width: 2px; height: 2px; border-radius: 1px;
                                                         x: 100px + (parent.width - 110px) * (p.x / 1px);
                                                         y: 6px + 18px - 18px * (p.y / 1px);
-                                                        background: LabPalette.lab-profit;
+                                                        background: LabPalette.lab-pos-blue;
                                                     }
                                                 }
                                                 Rectangle {
@@ -1837,7 +1929,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                         width: 2px; height: 2px; border-radius: 1px;
                                                         x: 100px + (parent.width - 110px) * (p.x / 1px);
                                                         y: 24px - 18px * (p.y / 1px);
-                                                        background: LabPalette.lab-profit;
+                                                        background: LabPalette.lab-pos-blue;
                                                     }
                                                 }
                                                 Rectangle {
@@ -1863,12 +1955,12 @@ export component StrategyLabScreen inherits Rectangle {
                                                     HorizontalLayout {
                                                         spacing: 0;
                                                         LabTd { td: crow.symbol; tw: 120px; ta-left: true; tc: LabPalette.lab-text; bold: true; no-mono: true; }
-                                                        LabTd { td: crow.pnl; stretch: 1; tc: crow.pnl-tone == 2 ? LabPalette.lab-profit : crow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
-                                                        LabTd { td: crow.ret; stretch: 1; }
+                                                        LabTd { td: crow.pnl; stretch: 1; tc: crow.pnl-tone == 1 ? LabPalette.lab-pos-blue : crow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                        LabTd { td: crow.ret; stretch: 1; tc: crow.pnl-tone == 1 ? LabPalette.lab-pos-blue : crow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
                                                         LabTd { td: crow.trades; stretch: 1; }
                                                         LabTd { td: crow.win; stretch: 1; }
-                                                        LabTd { td: crow.pf; stretch: 1; tc: crow.pf-tone == 2 ? LabPalette.lab-profit : crow.pf-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
-                                                        LabTd { td: crow.dd; stretch: 1; }
+                                                        LabTd { td: crow.pf; stretch: 1; tc: crow.pf-tone == 1 ? LabPalette.lab-pos-blue : crow.pf-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                                        LabTd { td: crow.dd; stretch: 1; tc: (crow.dd != "" && crow.dd != "—" && crow.dd != "--" && crow.dd != "0.00%" && crow.dd != "0.00" && crow.dd != "0.00 R") ? LabPalette.lab-loss : LabPalette.soft; }
                                                         LabTd { td: crow.sharpe; stretch: 1; }
                                                     }
                                                 }
@@ -1911,9 +2003,9 @@ export component StrategyLabScreen inherits Rectangle {
                                                         width: parent.width / Math.max(1, root.board-cols) - 6px;
                                                         height: 32px;
                                                         border-radius: 7px;
-                                                        background: cell.best ? LabPalette.lab-profit-tint : LabPalette.lab-elevated;
+                                                        background: cell.best ? LabPalette.lab-pos-blue-tint : LabPalette.lab-elevated;
                                                         border-width: 1px;
-                                                        border-color: cell.best ? LabPalette.lab-profit : LabPalette.line;
+                                                        border-color: cell.best ? LabPalette.lab-pos-blue : LabPalette.line;
                                                         VerticalLayout {
                                                             padding-left: 8px;
                                                             padding-right: 8px;
@@ -1930,7 +2022,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                                 text: cell.text;
                                                                 font-family: "monospace";
                                                                 font-size: 9.5px;
-                                                                color: cell.best ? LabPalette.lab-profit : LabPalette.lab-muted;
+                                                                color: cell.best ? LabPalette.lab-pos-blue : LabPalette.lab-muted;
                                                                 overflow: elide;
                                                             }
                                                         }
@@ -1971,7 +2063,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                         horizontal-stretch: 1;
                                                         font-family: "monospace";
                                                         font-size: 11px;
-                                                        color: mrow.winner == 1 ? LabPalette.lab-profit : LabPalette.lab-text;
+                                                        color: mrow.winner == 1 ? LabPalette.lab-pos-blue : LabPalette.lab-text;
                                                         horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
@@ -1989,7 +2081,7 @@ export component StrategyLabScreen inherits Rectangle {
                                                         width: 80px;
                                                         font-size: 10px;
                                                         font-weight: 650;
-                                                        color: mrow.winner == 1 ? LabPalette.lab-profit : mrow.winner == 2 ? LabPalette.lab-loss : LabPalette.dim;
+                                                        color: mrow.winner == 1 ? LabPalette.lab-pos-blue : mrow.winner == 2 ? LabPalette.lab-loss : LabPalette.dim;
                                                         horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
