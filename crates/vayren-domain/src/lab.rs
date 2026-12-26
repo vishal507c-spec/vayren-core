@@ -1485,7 +1485,11 @@ impl LabState {
                 None => return,
             },
         };
-        let cur_sym = self.detail.as_ref().map(|d| d.symbol.as_str()).unwrap_or("");
+        let cur_sym = self
+            .detail
+            .as_ref()
+            .map(|d| d.symbol.as_str())
+            .unwrap_or("");
         let cur_pos = self
             .rank
             .view
@@ -9520,9 +9524,8 @@ mod tests {
             "sharpe_ratio": 1.2,
             "avg_trade": 250.0,
         }));
-        let tone_of = |kpis: &[Kpi], label: &str| {
-            kpis.iter().find(|k| k.label == label).unwrap().tone
-        };
+        let tone_of =
+            |kpis: &[Kpi], label: &str| kpis.iter().find(|k| k.label == label).unwrap().tone;
         assert_eq!(tone_of(&pos, "NET P&L"), Tone::Positive);
         assert_eq!(tone_of(&pos, "PROFIT FACTOR"), Tone::Positive);
         assert_eq!(tone_of(&pos, "EXPECTANCY"), Tone::Positive);
@@ -10092,7 +10095,12 @@ fn parse_kpis(metrics: &serde_json::Value) -> Vec<Kpi> {
         false,
     );
     let exp_raw = opt_f64(metrics, "expectancy");
-    push("EXPECTANCY", inr_signed(exp_raw), semantic_tone(exp_raw), false);
+    push(
+        "EXPECTANCY",
+        inr_signed(exp_raw),
+        semantic_tone(exp_raw),
+        false,
+    );
     push(
         "MAX DRAWDOWN",
         match opt_f64(metrics, "max_drawdown_pct") {
@@ -10114,7 +10122,12 @@ fn parse_kpis(metrics: &serde_json::Value) -> Vec<Kpi> {
     let (sh, _) = plain(sh_raw);
     push("SHARPE", sh, semantic_tone(sh_raw), false);
     let avg_raw = opt_f64(metrics, "avg_trade");
-    push("AVG TRADE", inr_signed(avg_raw), semantic_tone(avg_raw), false);
+    push(
+        "AVG TRADE",
+        inr_signed(avg_raw),
+        semantic_tone(avg_raw),
+        false,
+    );
     kpis
 }
 

@@ -1435,37 +1435,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     });
-    let fetch_portfolio_trade_bars: Rc<
-        dyn Fn(vayren_domain::portfolio_afml::AfmlForensicRequest),
-    > = Rc::new({
-        let backend = Arc::clone(&backend);
-        let tx = fetch_tx.clone();
-        let seq = Arc::clone(&portfolio_trade_bars_seq);
-        move |request: vayren_domain::portfolio_afml::AfmlForensicRequest| {
-            let req_id = request.request_id;
-            let key = request.key;
-            seq.store(req_id, Ordering::SeqCst);
-            let strategy = (!request.strategy.trim().is_empty()).then_some(request.strategy);
-            let mode = (!request.mode.trim().is_empty()).then_some(request.mode);
-            spawn_fetch(
-                &backend,
-                &tx,
-                BackendCommand::LoadTradeBars {
-                    symbol: request.symbol,
-                    timeframe: request.timeframe,
-                    entry_ts: request.entry_ts,
-                    exit_ts: request.exit_ts,
-                    strategy,
-                    mode,
-                    parameters: None,
-                    pre_bars: request.pre_bars,
-                    post_bars: request.post_bars,
-                    request_id: req_id,
-                },
-                move |data| FetchResult::PortfolioTradeBars(req_id, key, data),
-            );
-        }
-    });
+    let fetch_portfolio_trade_bars: Rc<dyn Fn(vayren_domain::portfolio_afml::AfmlForensicRequest)> =
+        Rc::new({
+            let backend = Arc::clone(&backend);
+            let tx = fetch_tx.clone();
+            let seq = Arc::clone(&portfolio_trade_bars_seq);
+            move |request: vayren_domain::portfolio_afml::AfmlForensicRequest| {
+                let req_id = request.request_id;
+                let key = request.key;
+                seq.store(req_id, Ordering::SeqCst);
+                let strategy = (!request.strategy.trim().is_empty()).then_some(request.strategy);
+                let mode = (!request.mode.trim().is_empty()).then_some(request.mode);
+                spawn_fetch(
+                    &backend,
+                    &tx,
+                    BackendCommand::LoadTradeBars {
+                        symbol: request.symbol,
+                        timeframe: request.timeframe,
+                        entry_ts: request.entry_ts,
+                        exit_ts: request.exit_ts,
+                        strategy,
+                        mode,
+                        parameters: None,
+                        pre_bars: request.pre_bars,
+                        post_bars: request.post_bars,
+                        request_id: req_id,
+                    },
+                    move |data| FetchResult::PortfolioTradeBars(req_id, key, data),
+                );
+            }
+        });
     let fetch_lab_coverage: Rc<dyn Fn(shell::LabCoverageRequest)> = Rc::new({
         let backend = Arc::clone(&backend);
         let tx = fetch_tx.clone();

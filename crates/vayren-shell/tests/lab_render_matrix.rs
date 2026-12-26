@@ -259,7 +259,15 @@ fn configured() -> vayren_shell::lab::LabState {
                 pnl_tone: Tone::Positive,
                 pf_tone: Tone::Positive,
                 unranked: false,
-                sort: [net_pct, trades as f64, win_rate, pf, exp_r, dd_pct, max_ls as f64],
+                sort: [
+                    net_pct,
+                    trades as f64,
+                    win_rate,
+                    pf,
+                    exp_r,
+                    dd_pct,
+                    max_ls as f64,
+                ],
             });
             res.stock_metrics.insert(
                 sym.into(),
@@ -498,7 +506,10 @@ fn lab_responsive_breakpoints_both_directions() {
     let initial_found = initial_edge[0].abs_diff(15) <= 4
         && initial_edge[1].abs_diff(21) <= 4
         && initial_edge[2].abs_diff(29) <= 4;
-    assert!(!initial_found, "sidebar must be hidden by default at 1600px");
+    assert!(
+        !initial_found,
+        "sidebar must be hidden by default at 1600px"
+    );
 
     // Toggle sidebar open via Ctrl+B, then verify responsive breakpoints.
     let ctrl: slint::SharedString = slint::platform::Key::Control.into();
@@ -992,12 +1003,20 @@ fn portfolio_afml_render_matrix() {
     // 4. Tab 2: Slippage & Timing
     state.afml.set_tab(2);
     shell::apply_portfolio_afml(&ui, &state);
-    save_png(&out_dir, "portfolio_slippage_1280x720", &render(&ui, &win, 1280, 720));
+    save_png(
+        &out_dir,
+        "portfolio_slippage_1280x720",
+        &render(&ui, &win, 1280, 720),
+    );
 
     // 5. Tab 3: Sizing & Risk
     state.afml.set_tab(3);
     shell::apply_portfolio_afml(&ui, &state);
-    save_png(&out_dir, "portfolio_sizing_1280x720", &render(&ui, &win, 1280, 720));
+    save_png(
+        &out_dir,
+        "portfolio_sizing_1280x720",
+        &render(&ui, &win, 1280, 720),
+    );
 
     eprintln!("PORTFOLIO MATRIX SAVED TO: {}", out_dir.display());
 }

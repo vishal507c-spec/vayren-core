@@ -425,9 +425,10 @@ def _pair_round_trips(fills: list[ExecutedFill]) -> list[RoundTripTrade]:
             slip_inr: float | None = None
             if planned_px is not None and planned_px > 0.0:
                 # Positive = price improvement vs planned/arrival price; negative = adverse cost.
-                slip_pts = (planned_px - entry_px) * dir_sign
-                slip_bps = (slip_pts / planned_px) * 10_000.0
-                slip_inr = slip_pts * matched
+                pts = (float(planned_px) - entry_px) * dir_sign
+                slip_pts = pts
+                slip_bps = (pts / float(planned_px)) * 10_000.0
+                slip_inr = pts * matched
 
             exp_sl: float | None = open_lot["expected_sl"]
             risk_1r: float | None = None
@@ -550,17 +551,22 @@ def _post_fill_drift_for_symbol(
     sym_trades: list[RoundTripTrade],
 ) -> dict[str, float | None]:
     """Compute honest post-entry drift (bps) across available bar offsets (+1..+4 bars)."""
-    horizons = ("+1b", "+2b", "+4b", "+8b")
-    empty = dict.fromkeys(horizons)
+    horizons: tuple[str, ...] = ("+1b", "+2b", "+4b", "+8b")
+    empty: dict[str, float | None] = dict.fromkeys(horizons)
     if not sym_trades:
         return empty
     db = _find_symbol_db(data_dir, symbol)
     if db is None:
         return empty
     min_day = min(t.entry_ts[:10] for t in sym_trades if len(t.entry_ts) >= 10)
-    max_dt = max((_parse_ts(t.exit_ts) or _parse_ts(t.entry_ts)) for t in sym_trades)
-    if max_dt is None:
+    trade_dts = [
+        dt
+        for t in sym_trades
+        if (dt := (_parse_ts(t.exit_ts) or _parse_ts(t.entry_ts))) is not None
+    ]
+    if not trade_dts:
         return empty
+    max_dt = max(trade_dts)
     end_day = (max_dt + timedelta(days=5)).strftime("%Y-%m-%d")
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)

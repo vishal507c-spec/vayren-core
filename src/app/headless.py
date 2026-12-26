@@ -2520,7 +2520,8 @@ def _portfolio_snapshot(
     try:
         from app.services.portfolio_analytics_service import build_portfolio_afml_report
 
-        funds = snap.get("funds") if isinstance(snap.get("funds"), dict) else {}
+        raw_funds = snap.get("funds")
+        funds: dict[str, Any] = raw_funds if isinstance(raw_funds, dict) else {}
         cap_raw = funds.get("equity") or funds.get("available") or 10_000.0
         try:
             starting_capital = float(cap_raw)

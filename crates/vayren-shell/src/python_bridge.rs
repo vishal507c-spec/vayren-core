@@ -401,7 +401,10 @@ fn is_msg_type(line: &str, msg_type: &str) -> bool {
         .strip_prefix(&compact)
         .or_else(|| trimmed.strip_prefix(&spaced))
     {
-        return matches!(rest.as_bytes().first(), Some(b',') | Some(b'}') | Some(b' '));
+        return matches!(
+            rest.as_bytes().first(),
+            Some(b',') | Some(b'}') | Some(b' ')
+        );
     }
     if trimmed.len() < 32_768 && line.contains(msg_type) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {

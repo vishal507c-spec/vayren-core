@@ -1037,7 +1037,10 @@ impl AfmlState {
         let forensic = self.build_forensic(&filtered_t);
 
         let status_pill = if s.has_data {
-            format!("{} trades audited · {} fills", s.total_trades, s.total_fills)
+            format!(
+                "{} trades audited · {} fills",
+                s.total_trades, s.total_fills
+            )
         } else {
             "NO LIVE FILLS YET".to_string()
         };
