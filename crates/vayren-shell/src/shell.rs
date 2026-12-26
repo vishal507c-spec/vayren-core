@@ -18,22 +18,23 @@ use crate::view_model::{BrokerPanel, CapabilityStatus, Environment};
 use crate::viewport::ChartViewportZoom;
 pub use crate::ShellScreen;
 use crate::{
-    ui_settings, AppWindow, BrokerCheckRow, BrokerRowView, CapabilityRowView, CredentialFieldView,
-    DlCalDay, DlPlan, DlSourceItem, DlStatus, DlStock, DlSymbolRow, LabBoardCell, LabCheckData,
-    LabDetailMetric, LabForensicCandle, LabForensicLevel, LabForensicMarker, LabForensicRayLevel,
-    LabForensicSeg, LabHeader, LabKpi, LabLibraryRow, LabMatrixRow, LabParam, LabPoint, LabPreset,
-    LabRankRow, LabTradeForensic, LabTradeMetric, LabTradeRow, LiveActiveStrategy, LiveBar,
-    LiveEligibility, LiveEligibilityRow, LiveEventRow, LiveFill, LiveFooter, LiveGate, LiveKv,
-    LiveMarket, LiveMarketData, LiveOrder, LivePipelineStep, LivePosition, LiveRemoteGateway,
-    LiveSelectedStock, LiveSetup, LiveStat, LiveSymbolRow, LiveWatchlistRow, LiveWebSocket,
-    MarketAddStockRow, MarketCandle, MarketIndicator, MarketLiveLevel, MarketMarker, MarketPerfRow,
-    MarketPlotSeg, MarketPopupRow, MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage,
-    MarketSettingsRow, MarketTick, MarketTimeframe, MarketTradeContext, MarketWatchRow,
-    PortfolioAlloc, PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition,
-    PortfolioRisk, ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup,
-    ResearchEvidenceDim, ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv,
-    ResearchKvGroup, ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow,
-    ResearchTradeRow,
+    ui_settings, AfmlAuditView, AfmlCostBar, AfmlKpi, AfmlKvRow, AfmlSizingItem, AfmlSlippageItem,
+    AfmlStockItem, AfmlTradeItem, AppWindow, BrokerCheckRow, BrokerRowView, CapabilityRowView,
+    CredentialFieldView, DlCalDay, DlPlan, DlSourceItem, DlStatus, DlStock, DlSymbolRow,
+    LabBoardCell, LabCheckData, LabDetailMetric, LabForensicCandle, LabForensicLevel,
+    LabForensicMarker, LabForensicRayLevel, LabForensicSeg, LabHeader, LabKpi, LabLibraryRow,
+    LabMatrixRow, LabParam, LabPoint, LabPreset, LabRankRow, LabStockInspector, LabTradeForensic,
+    LabTradeMetric, LabTradeRow, LiveActiveStrategy, LiveBar, LiveEligibility, LiveEligibilityRow,
+    LiveEventRow, LiveFill, LiveFooter, LiveGate, LiveKv, LiveMarket, LiveMarketData, LiveOrder,
+    LivePipelineStep, LivePosition, LiveRemoteGateway, LiveSelectedStock, LiveSetup, LiveStat,
+    LiveSymbolRow, LiveWatchlistRow, LiveWebSocket, MarketAddStockRow, MarketCandle,
+    MarketIndicator, MarketLiveLevel, MarketMarker, MarketPerfRow, MarketPlotSeg, MarketPopupRow,
+    MarketRayLevel, MarketRecoveryHealth, MarketRecoveryStage, MarketSettingsRow, MarketTick,
+    MarketTimeframe, MarketTradeContext, MarketWatchRow, PortfolioAfmlData, PortfolioAlloc,
+    PortfolioFill, PortfolioGate, PortfolioKpi, PortfolioOrder, PortfolioPosition, PortfolioRisk,
+    ProgressStepView, RankWindow, ResearchCompareRow, ResearchConfigGroup, ResearchEvidenceDim,
+    ResearchEvidenceWhy, ResearchExperimentRow, ResearchField, ResearchKv, ResearchKvGroup,
+    ResearchMetric, ResearchRobustRow, ResearchSignalRow, ResearchStrategyRow, ResearchTradeRow,
 };
 use slint::ComponentHandle;
 use slint::Model;
@@ -3427,6 +3428,17 @@ pub fn wire(ui: &AppWindow) {
 /// Navigation handler that also persists the last screen through the debounced
 /// settings writer (reopening the app returns to the same surface).
 pub fn wire_with_settings(ui: &AppWindow, writer: ui_settings::SettingsWriter) {
+    wire_with_settings_and_hook(ui, writer, |_| {});
+}
+
+/// Navigation handler with settings persistence plus an optional hook invoked
+/// whenever the user switches to a top-level screen (used to refresh live
+/// slices such as `PORTFOLIO` without polling).
+pub fn wire_with_settings_and_hook(
+    ui: &AppWindow,
+    writer: ui_settings::SettingsWriter,
+    on_screen: impl Fn(ShellScreen) + 'static,
+) {
     let handle = ui.as_weak();
     ui.on_nav_selected(move |screen| {
         if let Some(ui) = handle.upgrade() {
@@ -3437,6 +3449,7 @@ pub fn wire_with_settings(ui: &AppWindow, writer: ui_settings::SettingsWriter) {
                 .get_or_insert_with(ui_settings::MarketChartSettings::default);
             chart.last_screen = Some(screen_name(screen).to_string());
             writer.store(settings);
+            on_screen(screen);
         }
     });
 }
@@ -3508,19 +3521,31 @@ fn push_lab_rank_band(ui: &AppWindow, view: &lab::LabView) {
             Rc::new(slint::VecModel::from(
                 view.ranking
                     .iter()
-                    .map(|r| LabRankRow {
-                        rank: r.rank.clone().into(),
-                        symbol: r.symbol.clone().into(),
-                        pnl: r.pnl.clone().into(),
-                        ret: r.ret.clone().into(),
-                        trades: r.trades.clone().into(),
-                        win: r.win.clone().into(),
-                        pf: r.pf.clone().into(),
-                        dd: r.dd.clone().into(),
-                        sharpe: r.sharpe.clone().into(),
-                        pnl_tone: r.pnl_tone.cell(),
-                        pf_tone: r.pf_tone.cell(),
-                        unranked: r.unranked,
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let ext = view.ranking_ext.get(i);
+                        LabRankRow {
+                            rank: r.rank.clone().into(),
+                            symbol: r.symbol.clone().into(),
+                            pnl: r.pnl.clone().into(),
+                            ret: r.ret.clone().into(),
+                            wl: ext.map(|e| e.wl.clone()).unwrap_or_default().into(),
+                            trades: r.trades.clone().into(),
+                            win: r.win.clone().into(),
+                            pf: r.pf.clone().into(),
+                            exp: ext.map(|e| e.exp.clone()).unwrap_or_default().into(),
+                            exp_tone: ext.map(|e| e.exp_tone).unwrap_or(0),
+                            dd: r.dd.clone().into(),
+                            sharpe: r.sharpe.clone().into(),
+                            max_ls: ext.map(|e| e.max_ls.clone()).unwrap_or_default().into(),
+                            tested_days: ext
+                                .map(|e| e.tested_days.clone())
+                                .unwrap_or_default()
+                                .into(),
+                            pnl_tone: r.pnl_tone.cell(),
+                            pf_tone: r.pf_tone.cell(),
+                            unranked: r.unranked,
+                        }
                     })
                     .collect::<Vec<_>>(),
             ))
@@ -3595,6 +3620,34 @@ pub fn apply_lab_rank_scroll(ui: &AppWindow, state: &LabState) {
 pub fn apply_lab_trade_scroll(ui: &AppWindow, state: &LabState) {
     let view = lab::project(state);
     push_lab_trade_band(ui, &view);
+}
+
+fn to_slint_stock_inspector(s: &lab::StockInspectorView) -> LabStockInspector {
+    LabStockInspector {
+        open: s.open,
+        symbol: s.symbol.clone().into(),
+        strategy_name: s.strategy_name.clone().into(),
+        direction: s.direction.clone().into(),
+        direction_is_long: s.direction_is_long,
+        profit: s.profit.clone().into(),
+        loss: s.loss.clone().into(),
+        wl: s.wl.clone().into(),
+        win_pct: s.win_pct.clone().into(),
+        pf: s.pf.clone().into(),
+        pf_tone: s.pf_tone,
+        exp: s.exp.clone().into(),
+        exp_tone: s.exp_tone,
+        curr_ls: s.curr_ls.clone().into(),
+        max_ls: s.max_ls.clone().into(),
+        max_ls_tone: s.max_ls_tone,
+        meta_line: s.meta_line.clone().into(),
+        total_tested_days: s.total_tested_days.clone().into(),
+        equity_title: s.equity_title.clone().into(),
+        equity_path: s.equity_path.clone().into(),
+        equity_fill_path: s.equity_fill_path.clone().into(),
+        equity_positive: s.equity_positive,
+        has_equity: s.has_equity,
+    }
 }
 
 fn to_slint_forensic(f: &vayren_domain::TradeForensicView) -> LabTradeForensic {
@@ -3963,6 +4016,8 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         prog_long: view.prog_long,
         prog_watchdog: view.prog_watchdog.into(),
         forensic: to_slint_forensic(&view.forensic),
+        stock_unit: view.stock_unit,
+        stock_inspector: to_slint_stock_inspector(&view.stock_inspector),
     });
     ui.set_lab_date_presets(
         Rc::new(slint::VecModel::from(
@@ -4182,11 +4237,16 @@ pub fn apply_lab(ui: &AppWindow, state: &LabState) {
         symbol: r.symbol.into(),
         pnl: r.pnl.into(),
         ret: r.ret.into(),
+        wl: slint::SharedString::default(),
         trades: r.trades.into(),
         win: r.win.into(),
         pf: r.pf.into(),
+        exp: slint::SharedString::default(),
+        exp_tone: 0,
         dd: r.dd.into(),
         sharpe: r.sharpe.into(),
+        max_ls: slint::SharedString::default(),
+        tested_days: slint::SharedString::default(),
         pnl_tone: r.pnl_tone.cell(),
         pf_tone: r.pf_tone.cell(),
         unranked: r.unranked,
@@ -4794,6 +4854,8 @@ pub fn wire_lab_with_forensic(
         s.interaction_cmpside(i);
     }));
     ui.on_lab_rank_order_toggled(bind0(ui, &state, |s| s.interaction_ranktoggle()));
+    ui.on_lab_stock_unit_picked(bind(ui, &state, |s, u| s.interaction_stock_unit(u)));
+    ui.on_lab_rank_step(bind(ui, &state, |s, d| s.interaction_rank_step(d)));
     {
         let strong = state.clone();
         let handle = ui.as_weak();
@@ -5215,7 +5277,14 @@ pub fn visual_fixture(kind: &str) -> LabState {
                             "+0.99".into()
                         },
                         bars: "9".into(),
-                        reason: "DEMO".into(),
+                        reason: if i % 4 == 0 {
+                            "SL"
+                        } else if i % 5 == 0 {
+                            "EOD"
+                        } else {
+                            "SIGNAL"
+                        }
+                        .into(),
                         pnl_tone: if i % 4 == 0 {
                             lab::Tone::Negative
                         } else {
@@ -5251,6 +5320,7 @@ pub fn visual_fixture(kind: &str) -> LabState {
                     "DEMO · concentration 9.9% largest position".into(),
                 ],
                 forensic_meta: Default::default(),
+                stock_metrics: Default::default(),
             };
             state.engine_wired = true;
             state.apply_result(results);
@@ -5421,6 +5491,273 @@ pub fn apply_portfolio(ui: &AppWindow, state: &PortfolioState) {
     );
     ui.set_portfolio_risk_has_data(view.risk_has_data);
     ui.set_portfolio_risk_empty_detail(view.risk_empty_detail.into());
+    apply_portfolio_afml(ui, state);
+}
+
+/// Project the AFML-guided Portfolio desk (`PortfolioDesk`) onto Slint.
+/// Reuses `to_slint_forensic` directly so Trade→Chart opens the exact same
+/// `TradeForensicPanel` pipeline with zero duplicated chart code.
+pub fn apply_portfolio_afml(ui: &AppWindow, state: &PortfolioState) {
+    let view = state.afml.project();
+    let kpis = Rc::new(slint::VecModel::from(
+        view.kpis
+            .into_iter()
+            .map(|k| AfmlKpi {
+                label: k.label.into(),
+                value: k.value.into(),
+                sub: k.sub.into(),
+                tone: k.tone,
+                emphasized: k.emphasized,
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let stocks = Rc::new(slint::VecModel::from(
+        view.stocks
+            .into_iter()
+            .map(|s| AfmlStockItem {
+                rank: s.rank.into(),
+                symbol: s.symbol.into(),
+                trades: s.trades.into(),
+                risk_1r: s.risk_1r.into(),
+                qty: s.qty.into(),
+                sigma: s.sigma.into(),
+                slippage: s.slippage.into(),
+                slippage_tone: s.slippage_tone,
+                drift: s.drift.into(),
+                drift_tone: s.drift_tone,
+                psr: s.psr.into(),
+                psr_tone: s.psr_tone,
+                pnl: s.pnl.into(),
+                pnl_tone: s.pnl_tone,
+                selected: s.selected,
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let trades = Rc::new(slint::VecModel::from(
+        view.trades
+            .into_iter()
+            .map(|t| AfmlTradeItem {
+                trade_id: t.trade_id,
+                sr: t.sr.into(),
+                symbol: t.symbol.into(),
+                side: t.side.into(),
+                entry_ts: t.entry_ts.into(),
+                exit_ts: t.exit_ts.into(),
+                entry_px: t.entry_px.into(),
+                exit_px: t.exit_px.into(),
+                qty: t.qty.into(),
+                slippage_bps: t.slippage_bps.into(),
+                slippage_tone: t.slippage_tone,
+                pnl: t.pnl.into(),
+                pnl_tone: t.pnl_tone,
+                r_mult: t.r_mult.into(),
+                reason: t.reason.into(),
+                selected: t.selected,
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let slippage_rows = Rc::new(slint::VecModel::from(
+        view.slippage_rows
+            .into_iter()
+            .map(|r| AfmlSlippageItem {
+                symbol: r.symbol.into(),
+                trades: r.trades.into(),
+                slip_pts: r.slip_pts.into(),
+                slip_bps: r.slip_bps.into(),
+                slip_inr: r.slip_inr.into(),
+                slip_tone: r.slip_tone,
+                delay: r.delay.into(),
+                commission: r.commission.into(),
+                eff: r.eff.into(),
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let sizing_rows = Rc::new(slint::VecModel::from(
+        view.sizing_rows
+            .into_iter()
+            .map(|r| AfmlSizingItem {
+                symbol: r.symbol.into(),
+                sigma: r.sigma.into(),
+                weight_label: r.weight_label.into(),
+                weight_pct: r.weight_pct,
+                risk_1r: r.risk_1r.into(),
+                qty: r.qty.into(),
+                max_dd: r.max_dd.into(),
+                tuw: r.tuw.into(),
+                pnl: r.pnl.into(),
+                pnl_tone: r.pnl_tone,
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let audit = AfmlAuditView {
+        open: view.audit.open,
+        symbol: view.audit.symbol.into(),
+        subtitle: view.audit.subtitle.into(),
+        rows: Rc::new(slint::VecModel::from(
+            view.audit
+                .rows
+                .into_iter()
+                .map(|r| AfmlKvRow {
+                    label: r.label.into(),
+                    value: r.value.into(),
+                    tone: r.tone,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        drift_title: view.audit.drift_title.into(),
+        drift_path: view.audit.drift_path.into(),
+        drift_fill_path: view.audit.drift_fill_path.into(),
+        drift_positive: view.audit.drift_positive,
+        has_drift: view.audit.has_drift,
+        drift_labels: Rc::new(slint::VecModel::from(
+            view.audit
+                .drift_labels
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<slint::SharedString>>(),
+        ))
+        .into(),
+        cost_bars: Rc::new(slint::VecModel::from(
+            view.audit
+                .cost_bars
+                .into_iter()
+                .map(|b| AfmlCostBar {
+                    label: b.label.into(),
+                    value: b.value.into(),
+                    pct: b.pct,
+                    tone: b.tone,
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        note: view.audit.note.into(),
+    };
+    let forensic = to_slint_forensic(&view.forensic);
+    ui.set_portfolio_afml(PortfolioAfmlData {
+        has_data: view.has_data,
+        source_line: view.source_line.into(),
+        date_range: view.date_range.into(),
+        capital_label: view.capital_label.into(),
+        status_pill: view.status_pill.into(),
+        status_tone: view.status_tone,
+        active_tab: view.active_tab,
+        search: view.search.into(),
+        sort_label: view.sort_label.into(),
+        sort_desc: view.sort_desc,
+        count_line: view.count_line.into(),
+        trade_filter_symbol: view.trade_filter_symbol.into(),
+        trade_summary: view.trade_summary.into(),
+        selected_symbol: view.selected_symbol.into(),
+        empty_title: view.empty_title.into(),
+        empty_detail: view.empty_detail.into(),
+        kpis: kpis.into(),
+        stocks: stocks.into(),
+        trades: trades.into(),
+        slippage_rows: slippage_rows.into(),
+        sizing_rows: sizing_rows.into(),
+        audit,
+        forensic,
+        footer_note: view.footer_note.into(),
+    });
+}
+
+/// Wire all AFML Portfolio Desk interactions + cross-screen navigation:
+/// Re-Sync pulls fresh backend execution journals, Trade->Chart reuses the
+/// existing `LoadTradeBars` + `TradeForensicPanel` pipeline, and Open in
+/// MARKET switches straight to the live candlestick chart for that symbol.
+pub fn wire_portfolio_afml(
+    ui: &AppWindow,
+    state: Rc<RefCell<PortfolioState>>,
+    on_refresh: Rc<dyn Fn()>,
+    fetch_trade_bars: Rc<dyn Fn(vayren_domain::portfolio_afml::AfmlForensicRequest)>,
+    on_open_market: Rc<dyn Fn(String)>,
+) {
+    let refresh_cb = on_refresh;
+    ui.on_portfolio_refresh_requested(move || {
+        refresh_cb();
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_tab_picked(move |tab| {
+        strong.borrow_mut().afml.set_tab(tab.max(0) as usize);
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_search_changed(move |text| {
+        strong.borrow_mut().afml.set_search(text.as_str());
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_sort_cycled(move || {
+        strong.borrow_mut().afml.cycle_sort();
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_sort_order_toggled(move || {
+        strong.borrow_mut().afml.toggle_sort_order();
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_stock_picked(move |sym| {
+        strong.borrow_mut().afml.pick_stock(sym.as_str());
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_trade_picked(move |trade_id| {
+        let req = strong.borrow_mut().afml.pick_trade(trade_id);
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+        if let Some(r) = req {
+            fetch_trade_bars(r);
+        }
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_trade_filter_cleared(move || {
+        strong.borrow_mut().afml.clear_trade_filter();
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_trade_forensic_close(move || {
+        strong.borrow_mut().afml.close_forensic();
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+    });
+    let strong = state.clone();
+    let handle = ui.as_weak();
+    ui.on_portfolio_afml_view_stock_trades(move |sym| {
+        strong.borrow_mut().afml.view_stock_trades(sym.as_str());
+        if let Some(ui) = handle.upgrade() {
+            apply_portfolio_afml(&ui, &strong.borrow());
+        }
+    });
+    ui.on_portfolio_afml_open_market(move |sym| {
+        let trimmed = sym.trim().to_string();
+        if !trimmed.is_empty() {
+            on_open_market(trimmed);
+        }
+    });
 }
 
 /// Wire Portfolio interactions: the Slint surface only reports actions; the

@@ -1,0 +1,311 @@
+// Stock Inspector Card — modular right-pane breakdown & mini equity sparkline
+// for Strategy Lab → Stocks tab. Pure presentation bound to LabStockInspector.
+
+import { LabPalette } from "palette.slint";
+import { LabStockInspector } from "lab_types.slint";
+
+component InspKvRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <color> value-color: LabPalette.lab-text;
+    in property <bool> show-divider: true;
+    in property <bool> bold-row: false;
+
+    height: 24px;
+    background: transparent;
+
+    Text {
+        x: 14px;
+        width: parent.width * 0.48;
+        height: 100%;
+        text: root.label;
+        font-size: 11px;
+        font-weight: root.bold-row ? 600 : 400;
+        color: root.bold-row ? LabPalette.lab-text : LabPalette.lab-muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: parent.width * 0.42;
+        width: parent.width * 0.58 - 14px;
+        height: 100%;
+        text: root.value;
+        font-family: "monospace";
+        font-size: root.bold-row ? 12px : 11.5px;
+        font-weight: 600;
+        color: root.value-color;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.show-divider: Rectangle {
+        x: 0;
+        y: parent.height - 1px;
+        width: 100%;
+        height: 1px;
+        background: LabPalette.line2;
+    }
+}
+
+export component StockInspectorCard inherits Rectangle {
+    in property <LabStockInspector> data;
+    callback close-clicked();
+
+    background: LabPalette.insp-bg;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: LabPalette.bento-border;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0;
+
+        // Header: STOCK INSPECTOR — SYMBOL + collapse (←) & close (×)
+        Rectangle {
+            height: 36px;
+            background: LabPalette.insp-bg;
+
+            Text {
+                x: 14px;
+                width: Math.max(0px, parent.width - 82px);
+                height: 100%;
+                text: "STOCK INSPECTOR — " + root.data.symbol;
+                font-size: 10.5px;
+                letter-spacing: 0.9px;
+                font-weight: 700;
+                color: LabPalette.soft;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            // Collapse arrow button (←)
+            Rectangle {
+                x: parent.width - 62px;
+                y: 6px;
+                width: 24px;
+                height: 24px;
+                border-radius: 6px;
+                background: col-ta.has-hover ? LabPalette.white-06 : transparent;
+                border-width: 1px;
+                border-color: col-ta.has-hover ? LabPalette.white-16 : LabPalette.line;
+                col-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close-clicked(); }
+                }
+                Path {
+                    x: 7px; y: 7px; width: 10px; height: 10px;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 10; viewbox-height: 10;
+                    commands: "M8 5 L2 5 M5 2 L2 5 L5 8";
+                    fill: transparent;
+                    stroke: col-ta.has-hover ? LabPalette.lab-text : LabPalette.lab-muted;
+                    stroke-width: 1.4px;
+                }
+            }
+            // Close button (×)
+            Rectangle {
+                x: parent.width - 32px;
+                y: 6px;
+                width: 24px;
+                height: 24px;
+                border-radius: 6px;
+                background: cls-ta.has-hover ? LabPalette.white-06 : transparent;
+                border-width: 1px;
+                border-color: cls-ta.has-hover ? LabPalette.white-16 : LabPalette.line;
+                cls-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.close-clicked(); }
+                }
+                Text {
+                    text: "×";
+                    font-size: 14px;
+                    color: cls-ta.has-hover ? LabPalette.lab-text : LabPalette.lab-muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+        }
+
+        // Scrollable/padded body holding the Breakdown Card + Mini Equity Card.
+        VerticalLayout {
+            padding: 10px;
+            spacing: 10px;
+            vertical-stretch: 1;
+
+            // Strategy breakdown card
+            Rectangle {
+                border-radius: 10px;
+                background: LabPalette.bento-bg;
+                border-width: 1px;
+                border-color: LabPalette.bento-border;
+                clip: true;
+
+                VerticalLayout {
+                    spacing: 0;
+
+                    // Top row: Strategy Name + SELL/BUY badge
+                    Rectangle {
+                        height: 34px;
+                        background: transparent;
+                        Text {
+                            x: 14px;
+                            width: Math.max(0px, parent.width - 88px);
+                            height: 100%;
+                            text: root.data.strategy-name;
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: LabPalette.lab-text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.data.direction != "": Rectangle {
+                            x: parent.width - 62px;
+                            y: 7px;
+                            width: 48px;
+                            height: 20px;
+                            border-radius: 5px;
+                            background: root.data.direction-is-long ? LabPalette.lab-pos-blue-tint : LabPalette.forensic-pill-neg-bg;
+                            border-width: 1px;
+                            border-color: root.data.direction-is-long ? LabPalette.lab-pos-blue : LabPalette.lab-loss;
+                            Text {
+                                text: root.data.direction;
+                                font-size: 9.5px;
+                                font-weight: 700;
+                                letter-spacing: 0.6px;
+                                color: root.data.direction-is-long ? LabPalette.lab-pos-blue : LabPalette.lab-loss;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+                    }
+
+                    InspKvRow {
+                        label: "Profit";
+                        value: root.data.profit;
+                        value-color: (root.data.profit == "0.00%" || root.data.profit == "0.00" || root.data.profit == "0.00 R" || root.data.profit == "—")
+                            ? LabPalette.soft : LabPalette.lab-pos-blue;
+                    }
+                    InspKvRow {
+                        label: "Loss";
+                        value: root.data.loss;
+                        value-color: (root.data.loss == "0.00%" || root.data.loss == "0.00" || root.data.loss == "0.00 R" || root.data.loss == "—")
+                            ? LabPalette.soft : LabPalette.lab-loss;
+                    }
+                    InspKvRow { label: "W / L"; value: root.data.wl; }
+                    InspKvRow { label: "Win %"; value: root.data.win-pct; }
+                    InspKvRow {
+                        label: "P. Factor";
+                        value: root.data.pf;
+                        value-color: root.data.pf-tone == 2 ? LabPalette.lab-pos-blue
+                            : root.data.pf-tone == 3 ? LabPalette.lab-loss
+                            : LabPalette.soft;
+                    }
+                    InspKvRow {
+                        label: "Exp / Trade";
+                        value: root.data.exp;
+                        value-color: root.data.exp-tone == 1 ? LabPalette.lab-pos-blue
+                            : root.data.exp-tone == 3 ? LabPalette.lab-loss
+                            : LabPalette.soft;
+                    }
+                    InspKvRow { label: "Curr LS"; value: root.data.curr-ls; }
+                    InspKvRow {
+                        label: "Max LS";
+                        value: root.data.max-ls;
+                        value-color: root.data.max-ls-tone == 3 ? LabPalette.lab-loss : LabPalette.lab-text;
+                    }
+
+                    // Muted sample-size metadata line
+                    Rectangle {
+                        height: 22px;
+                        Text {
+                            x: 14px;
+                            width: Math.max(0px, parent.width - 28px);
+                            height: 100%;
+                            text: root.data.meta-line;
+                            font-family: "monospace";
+                            font-size: 9.5px;
+                            color: LabPalette.dim;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+                    }
+
+                    // Total Tested Days footer row
+                    InspKvRow {
+                        label: "Total Tested Days";
+                        value: root.data.total-tested-days;
+                        show-divider: false;
+                        bold-row: true;
+                    }
+                }
+            }
+
+            // Mini Cumulative Equity Sparkline Card
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 84px;
+                border-radius: 10px;
+                background: LabPalette.bento-bg;
+                border-width: 1px;
+                border-color: LabPalette.bento-border;
+                clip: true;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+
+                    Text {
+                        text: root.data.equity-title;
+                        font-size: 10.5px;
+                        font-weight: 500;
+                        color: LabPalette.lab-muted;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 52px;
+                        background: transparent;
+                        clip: true;
+
+                        if !root.data.has-equity: Text {
+                            text: "Need at least 2 trades for equity curve";
+                            font-size: 10px;
+                            color: LabPalette.dim;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.data.has-equity && root.data.equity-fill-path != "": Path {
+                            width: parent.width;
+                            height: parent.height;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 1000;
+                            viewbox-height: 100;
+                            commands: root.data.equity-fill-path;
+                            fill: root.data.equity-positive
+                                ? @linear-gradient(180deg, LabPalette.insp-blue-grad-top 0%, LabPalette.insp-blue-grad-bot 100%)
+                                : @linear-gradient(180deg, LabPalette.insp-neg-grad-top 0%, LabPalette.insp-neg-grad-bot 100%);
+                            stroke: transparent;
+                        }
+                        if root.data.has-equity && root.data.equity-path != "": Path {
+                            width: parent.width;
+                            height: parent.height;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 1000;
+                            viewbox-height: 100;
+                            commands: root.data.equity-path;
+                            fill: transparent;
+                            stroke: root.data.equity-positive ? LabPalette.lab-pos-blue : LabPalette.lab-loss;
+                            stroke-width: 1.75px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

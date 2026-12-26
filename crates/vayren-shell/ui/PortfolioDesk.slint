@@ -1,0 +1,991 @@
+// VAYREN Portfolio — AFML-guided post-trade execution ledger & risk desk.
+// Pure presentation bound to PortfolioAfmlView from Rust (portfolio.rs).
+// All AFML math executes in Python (`portfolio_analytics_service.py`).
+// Trade -> Chart drill-down reuses the existing TradeForensicPanel directly
+// (zero duplicated chart code). Semantic tokens: Positive = Blue,
+// Negative/Loss/Slippage/Drawdown = Red, Neutral/N/A = Muted.
+
+import { LabPalette, VayrenPalette } from "palette.slint";
+import { LabTradeForensic } from "lab_types.slint";
+import { TradeForensicPanel } from "TradeForensicPanel.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export struct AfmlKpi {
+    label: string,
+    value: string,
+    sub: string,
+    tone: int, // 0 muted, 1 neutral, 2 positive(blue), 3 negative(red)
+    emphasized: bool,
+}
+
+export struct AfmlStockItem {
+    rank: string,
+    symbol: string,
+    trades: string,
+    risk-1r: string,
+    qty: string,
+    sigma: string,
+    slippage: string,
+    slippage-tone: int,
+    drift: string,
+    drift-tone: int,
+    psr: string,
+    psr-tone: int,
+    pnl: string,
+    pnl-tone: int,
+    selected: bool,
+}
+
+export struct AfmlTradeItem {
+    trade-id: int,
+    sr: string,
+    symbol: string,
+    side: string,
+    entry-ts: string,
+    exit-ts: string,
+    entry-px: string,
+    exit-px: string,
+    qty: string,
+    slippage-bps: string,
+    slippage-tone: int,
+    pnl: string,
+    pnl-tone: int,
+    r-mult: string,
+    reason: string,
+    selected: bool,
+}
+
+export struct AfmlSizingItem {
+    symbol: string,
+    sigma: string,
+    weight-label: string,
+    weight-pct: float,
+    risk-1r: string,
+    qty: string,
+    max-dd: string,
+    tuw: string,
+    pnl: string,
+    pnl-tone: int,
+}
+
+export struct AfmlSlippageItem {
+    symbol: string,
+    trades: string,
+    slip-pts: string,
+    slip-bps: string,
+    slip-inr: string,
+    slip-tone: int,
+    delay: string,
+    commission: string,
+    eff: string,
+}
+
+export struct AfmlKvRow {
+    label: string,
+    value: string,
+    tone: int, // 0 muted, 1 neutral, 2 blue, 3 red
+}
+
+export struct AfmlCostBar {
+    label: string,
+    value: string,
+    pct: float, // 0..100
+    tone: int, // 2 blue, 3 red, 0 muted
+}
+
+export struct AfmlAuditView {
+    open: bool,
+    symbol: string,
+    subtitle: string,
+    rows: [AfmlKvRow],
+    drift-title: string,
+    drift-path: string,
+    drift-fill-path: string,
+    drift-positive: bool,
+    has-drift: bool,
+    drift-labels: [string],
+    cost-bars: [AfmlCostBar],
+    note: string,
+}
+
+export struct PortfolioAfmlData {
+    has-data: bool,
+    source-line: string,
+    date-range: string,
+    capital-label: string,
+    status-pill: string,
+    status-tone: int,
+    active-tab: int, // 0 Alpha & IS, 1 Executed Trades, 2 Slippage & Timing, 3 Sizing & Risk
+    search: string,
+    sort-label: string,
+    sort-desc: bool,
+    count-line: string,
+    trade-filter-symbol: string,
+    trade-summary: string,
+    selected-symbol: string,
+    empty-title: string,
+    empty-detail: string,
+    kpis: [AfmlKpi],
+    stocks: [AfmlStockItem],
+    trades: [AfmlTradeItem],
+    slippage-rows: [AfmlSlippageItem],
+    sizing-rows: [AfmlSizingItem],
+    audit: AfmlAuditView,
+    forensic: LabTradeForensic,
+    footer-note: string,
+}
+
+component AfmlTh inherits Text {
+    in property <bool> ta-left: false;
+    color: LabPalette.dim;
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.6px;
+    horizontal-alignment: root.ta-left ? left : right;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component AfmlTd inherits Text {
+    in property <bool> ta-left: false;
+    in property <bool> bold: false;
+    in property <bool> mono: true;
+    color: LabPalette.soft;
+    font-family: root.mono ? "monospace" : "Inter";
+    font-size: 11px;
+    font-weight: root.bold ? 650 : 400;
+    horizontal-alignment: root.ta-left ? left : right;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component AfmlBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> accent: false;
+    in property <bool> active-state: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 7px;
+    background: root.accent ? LabPalette.pill-teal-bg
+        : bta.has-hover && root.active-state ? LabPalette.white-06 : LabPalette.field-bg;
+    border-width: 1px;
+    border-color: root.accent ? LabPalette.pill-teal-border
+        : bta.has-hover && root.active-state ? LabPalette.white-16 : LabPalette.line;
+    opacity: root.active-state ? 1.0 : 0.45;
+    bta := TouchArea {
+        enabled: root.active-state;
+        mouse-cursor: root.active-state ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.label;
+        font-size: 11px;
+        font-weight: 600;
+        color: root.accent ? LabPalette.lab-pos-blue
+            : bta.has-hover && root.active-state ? LabPalette.lab-text : LabPalette.soft;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component PortfolioDesk inherits Rectangle {
+    in property <PortfolioAfmlData> data;
+    callback refresh-requested();
+    callback tab-picked(int);
+    callback search-changed(string);
+    callback sort-cycled();
+    callback sort-order-toggled();
+    callback stock-picked(string);
+    callback trade-picked(int);
+    callback trade-filter-cleared();
+    callback trade-forensic-close();
+    callback view-stock-trades(string);
+    callback open-in-market(string);
+
+    background: LabPalette.lab-base;
+    clip: true;
+
+    VerticalLayout {
+        spacing: 0;
+
+        // ── Top command strip (single compact 44px bar) ─────────────────
+        Rectangle {
+            height: 44px;
+            background: LabPalette.lab-panel;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 8px;
+
+                Rectangle {
+                    height: 28px;
+                    width: src-tx.preferred-width + 20px;
+                    border-radius: 7px;
+                    background: LabPalette.seg-track-bg;
+                    border-width: 1px;
+                    border-color: LabPalette.bento-border;
+                    src-tx := Text {
+                        text: root.data.source-line;
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        color: LabPalette.soft;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                if root.data.date-range != "": Text {
+                    text: root.data.date-range;
+                    font-family: "monospace";
+                    font-size: 10.5px;
+                    color: LabPalette.lab-muted;
+                    vertical-alignment: center;
+                }
+                if root.data.capital-label != "": Text {
+                    text: "Capital: " + root.data.capital-label;
+                    font-family: "monospace";
+                    font-size: 10.5px;
+                    color: LabPalette.soft;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                AfmlBtn {
+                    width: 120px;
+                    label: "Open in MARKET";
+                    active-state: root.data.selected-symbol != "";
+                    clicked => { root.open-in-market(root.data.selected-symbol); }
+                }
+                AfmlBtn {
+                    width: 96px;
+                    label: "Re-Sync";
+                    accent: true;
+                    clicked => { root.refresh-requested(); }
+                }
+            }
+            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+        }
+
+        // ── 8-card AFML Bento KPI Strip ─────────────────────────────────
+        Rectangle {
+            property <bool> two-row: root.width < 1180px;
+            property <int> cols: two-row ? 4 : 8;
+            property <length> gap: 7px;
+            property <length> card-h: two-row ? 54px : 68px;
+            property <length> card-w: (root.width - 24px - gap * (cols - 1)) / cols;
+            height: two-row ? (card-h * 2 + gap + 16px) : (card-h + 16px);
+            background: LabPalette.lab-base;
+
+            for k[idx] in root.data.kpis: Rectangle {
+                x: 12px + Math.mod(idx, parent.cols) * (parent.card-w + parent.gap);
+                y: 8px + Math.floor(idx / parent.cols) * (parent.card-h + parent.gap);
+                width: parent.card-w;
+                height: parent.card-h;
+                border-radius: 9px;
+                background: LabPalette.bento-bg;
+                border-width: 1px;
+                border-color: k.emphasized && k.tone == 2 ? LabPalette.bento-blue-border
+                    : k.emphasized && k.tone == 3 ? LabPalette.bento-dd-border
+                    : k.tone == 3 ? LabPalette.bento-dd-border
+                    : LabPalette.bento-border;
+                clip: true;
+
+                if k.emphasized && k.tone == 2: Rectangle {
+                    x: 10px; y: parent.height - 2px;
+                    width: Math.max(0px, parent.width - 20px); height: 2px;
+                    background: LabPalette.lab-pos-blue;
+                }
+                if k.emphasized && k.tone == 3: Rectangle {
+                    x: 10px; y: parent.height - 2px;
+                    width: Math.max(0px, parent.width - 20px); height: 2px;
+                    background: LabPalette.lab-loss;
+                }
+                Text {
+                    x: 10px; y: 8px;
+                    width: Math.max(0px, parent.width - 20px);
+                    text: k.label;
+                    font-size: 8.5px; font-weight: 600; letter-spacing: 0.7px;
+                    color: LabPalette.dim; overflow: elide;
+                }
+                Text {
+                    x: 10px; y: 22px;
+                    width: Math.max(0px, parent.width - 20px); height: 22px;
+                    text: k.value;
+                    font-family: "monospace";
+                    font-size: k.emphasized ? 15px : 13.5px;
+                    font-weight: 700;
+                    color: k.tone == 2 ? LabPalette.lab-pos-blue
+                        : k.tone == 3 ? LabPalette.lab-loss
+                        : k.tone == 0 ? LabPalette.dim
+                        : LabPalette.lab-text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Text {
+                    x: 10px; y: parent.height - 17px;
+                    width: Math.max(0px, parent.width - 20px);
+                    text: k.sub;
+                    font-size: 9px;
+                    color: LabPalette.dim;
+                    overflow: elide;
+                }
+            }
+            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+        }
+
+        // ── Tab Strip + Inline Status Pill ──────────────────────────────
+        Rectangle {
+            height: 38px;
+            background: LabPalette.lab-panel;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 6px;
+                alignment: start;
+
+                for tlbl[tidx] in ["Execution Alpha & IS", "Executed Trades", "Slippage & Timing", "Sizing & Risk"]: Rectangle {
+                    width: ttx.preferred-width + 22px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: root.data.active-tab == tidx ? LabPalette.pill-teal-bg
+                        : tta.has-hover ? LabPalette.white-04 : transparent;
+                    border-width: root.data.active-tab == tidx ? 1px : 0px;
+                    border-color: root.data.active-tab == tidx ? LabPalette.pill-teal-border : transparent;
+                    tta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.tab-picked(tidx); }
+                    }
+                    ttx := Text {
+                        text: tlbl;
+                        font-size: 11.5px;
+                        font-weight: root.data.active-tab == tidx ? 650 : 400;
+                        color: root.data.active-tab == tidx ? LabPalette.lab-text
+                            : tta.has-hover ? LabPalette.soft : LabPalette.lab-muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    if root.data.active-tab == tidx: Rectangle {
+                        x: 8px; y: parent.height - 2px;
+                        width: Math.max(0px, parent.width - 16px); height: 2px;
+                        background: LabPalette.lab-pos-blue;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; background: transparent; }
+                Rectangle {
+                    height: 24px; y: 2px;
+                    width: Math.min(340px, sp-row.preferred-width + 18px);
+                    border-radius: 12px;
+                    background: LabPalette.pill-teal-bg;
+                    border-width: 1px;
+                    border-color: root.data.status-tone == 2 ? LabPalette.bento-blue-border
+                        : root.data.status-tone == 3 ? LabPalette.bento-dd-border
+                        : LabPalette.line;
+                    sp-row := HorizontalLayout {
+                        padding-left: 9px; padding-right: 9px; spacing: 6px; alignment: center;
+                        Rectangle {
+                            y: 9px; width: 6px; height: 6px; border-radius: 3px;
+                            background: root.data.status-tone == 2 ? LabPalette.lab-pos-blue
+                                : root.data.status-tone == 3 ? LabPalette.lab-loss
+                                : LabPalette.dim;
+                        }
+                        Text {
+                            text: root.data.status-pill;
+                            font-family: "monospace"; font-size: 9.5px; font-weight: 600;
+                            color: root.data.status-tone == 2 ? LabPalette.lab-pos-blue
+                                : root.data.status-tone == 3 ? LabPalette.lab-loss
+                                : LabPalette.lab-muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+        }
+
+        // ── Main Workspace ──────────────────────────────────────────────
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 0;
+            background: LabPalette.lab-base;
+
+            // Honest empty state when zero live/paper round-trip fills exist.
+            if !root.data.has-data: Rectangle {
+                width: 100%; height: 100%;
+                background: transparent;
+                Rectangle {
+                    width: Math.min(540px, parent.width - 48px);
+                    height: 158px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 12px;
+                    background: LabPalette.bento-bg;
+                    border-width: 1px;
+                    border-color: LabPalette.bento-border;
+                    VerticalLayout {
+                        padding: 24px;
+                        spacing: 10px;
+                        alignment: center;
+                        Text {
+                            text: root.data.empty-title;
+                            font-size: 14px; font-weight: 700;
+                            color: LabPalette.lab-text;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: root.data.empty-detail;
+                            font-size: 11.5px;
+                            color: LabPalette.lab-muted;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            AfmlBtn {
+                                width: 124px;
+                                label: "Re-Sync Ledger";
+                                accent: true;
+                                clicked => { root.refresh-requested(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── TAB 0: Execution Alpha & IS (Master-Detail) ─────────────
+            if root.data.has-data && root.data.active-tab == 0: HorizontalLayout {
+                padding: 12px;
+                spacing: 12px;
+
+                // Left table panel
+                Rectangle {
+                    horizontal-stretch: 1;
+                    min-width: 0;
+                    border-radius: 12px;
+                    background: LabPalette.lab-panel;
+                    border-width: 1px;
+                    border-color: LabPalette.bento-border;
+                    clip: true;
+                    VerticalLayout {
+                        spacing: 0;
+                        // Toolbar
+                        HorizontalLayout {
+                            height: 40px;
+                            padding-left: 12px; padding-right: 12px;
+                            padding-top: 6px; padding-bottom: 6px;
+                            spacing: 8px;
+                            Text {
+                                text: root.data.count-line;
+                                font-family: "monospace"; font-size: 10.5px;
+                                color: LabPalette.dim; vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Rectangle {
+                                width: 160px; height: 28px; border-radius: 7px;
+                                background: LabPalette.field-bg;
+                                border-width: 1px; border-color: LabPalette.line;
+                                s-ti := TextInput {
+                                    x: 10px; width: parent.width - 20px; height: 100%;
+                                    text: root.data.search;
+                                    font-size: 11px; color: LabPalette.lab-text;
+                                    single-line: true; vertical-alignment: center;
+                                    edited => { root.search-changed(self.text); }
+                                }
+                                if s-ti.text == "": Text {
+                                    x: 10px; height: 100%; text: "Search stock…";
+                                    font-size: 11px; color: LabPalette.lab-faint; vertical-alignment: center;
+                                }
+                            }
+                            AfmlBtn {
+                                width: 68px; height: 28px;
+                                label: root.data.sort-desc ? "↓ Desc" : "↑ Asc";
+                                clicked => { root.sort-order-toggled(); }
+                            }
+                            AfmlBtn {
+                                width: 146px; height: 28px;
+                                label: "Sort: " + root.data.sort-label;
+                                clicked => { root.sort-cycled(); }
+                            }
+                        }
+                        Rectangle { height: 1px; background: LabPalette.line; }
+                        // Header row
+                        Rectangle {
+                            height: 28px;
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px; spacing: 6px;
+                                AfmlTh { text: "#"; width: 24px; }
+                                AfmlTh { text: "SYMBOL"; horizontal-stretch: 1; min-width: 96px; ta-left: true; }
+                                AfmlTh { text: "TRADES"; width: 52px; }
+                                AfmlTh { text: "AVG 1R"; width: 72px; }
+                                AfmlTh { text: "QTY"; width: 50px; }
+                                AfmlTh { text: "SIGMA"; width: 58px; }
+                                AfmlTh { text: "SLIPPAGE"; width: 112px; }
+                                AfmlTh { text: "DRIFT"; width: 68px; }
+                                AfmlTh { text: "PSR"; width: 88px; }
+                                AfmlTh { text: "NET P&L"; width: 94px; }
+                            }
+                            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: 0;
+                                for srow in root.data.stocks: Rectangle {
+                                    height: 36px;
+                                    background: srow.selected ? LabPalette.forensic-row-bg
+                                        : sta.has-hover ? LabPalette.white-02 : transparent;
+                                    sta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.stock-picked(srow.symbol); }
+                                    }
+                                    if srow.selected: Rectangle {
+                                        x: 0; y: 0; width: 3px; height: 100%;
+                                        background: LabPalette.lab-pos-blue;
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 10px; padding-right: 10px; spacing: 6px;
+                                        AfmlTd { text: srow.rank; width: 24px; color: LabPalette.lab-faint; }
+                                        AfmlTd { text: srow.symbol; horizontal-stretch: 1; min-width: 96px; ta-left: true; bold: true; mono: false; color: LabPalette.lab-text; }
+                                        AfmlTd { text: srow.trades; width: 52px; }
+                                        AfmlTd { text: srow.risk-1r; width: 72px; }
+                                        AfmlTd { text: srow.qty; width: 50px; }
+                                        AfmlTd { text: srow.sigma; width: 58px; }
+                                        AfmlTd {
+                                            text: srow.slippage; width: 112px;
+                                            color: srow.slippage-tone == 2 ? LabPalette.lab-pos-blue
+                                                : srow.slippage-tone == 3 ? LabPalette.lab-loss : LabPalette.dim;
+                                        }
+                                        AfmlTd {
+                                            text: srow.drift; width: 68px;
+                                            color: srow.drift-tone == 2 ? LabPalette.lab-pos-blue
+                                                : srow.drift-tone == 3 ? LabPalette.lab-loss : LabPalette.dim;
+                                        }
+                                        AfmlTd {
+                                            text: srow.psr; width: 88px;
+                                            color: srow.psr-tone == 2 ? LabPalette.lab-pos-blue
+                                                : srow.psr-tone == 3 ? LabPalette.lab-loss : LabPalette.dim;
+                                        }
+                                        AfmlTd {
+                                            text: srow.pnl; width: 94px; bold: true;
+                                            color: srow.pnl-tone == 2 ? LabPalette.lab-pos-blue
+                                                : srow.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft;
+                                        }
+                                    }
+                                    Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line2; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Right Quant Audit Inspector
+                if root.data.audit.open: Rectangle {
+                    width: root.width <= 1360px ? 310px : 350px;
+                    border-radius: 12px;
+                    background: LabPalette.insp-bg;
+                    border-width: 1px;
+                    border-color: LabPalette.bento-border;
+                    clip: true;
+                    VerticalLayout {
+                        spacing: 0;
+                        Rectangle {
+                            height: 44px;
+                            HorizontalLayout {
+                                padding-left: 14px; padding-right: 12px; spacing: 8px; alignment: center;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                    Text {
+                                        text: "QUANT AUDIT — " + root.data.audit.symbol;
+                                        font-size: 11px; font-weight: 700; letter-spacing: 0.8px;
+                                        color: LabPalette.lab-text; overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.data.audit.subtitle;
+                                        font-size: 9.5px; color: LabPalette.dim; overflow: elide;
+                                    }
+                                }
+                                AfmlBtn {
+                                    width: 78px; height: 24px;
+                                    label: "Trades →";
+                                    accent: true;
+                                    clicked => { root.view-stock-trades(root.data.audit.symbol); }
+                                }
+                            }
+                            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+                        }
+                        VerticalLayout {
+                            padding: 10px; spacing: 7px; vertical-stretch: 1;
+                            // KV breakdown card
+                            Rectangle {
+                                border-radius: 9px;
+                                background: LabPalette.bento-bg;
+                                border-width: 1px; border-color: LabPalette.bento-border;
+                                VerticalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 0;
+                                    for kv in root.data.audit.rows: Rectangle {
+                                        height: 21px;
+                                        HorizontalLayout {
+                                            Text {
+                                                text: kv.label; font-size: 10px;
+                                                color: LabPalette.lab-muted; vertical-alignment: center;
+                                                horizontal-stretch: 1; overflow: elide;
+                                            }
+                                            Text {
+                                                text: kv.value; font-family: "monospace";
+                                                font-size: 10.5px; font-weight: 600;
+                                                color: kv.tone == 2 ? LabPalette.lab-pos-blue
+                                                    : kv.tone == 3 ? LabPalette.lab-loss
+                                                    : kv.tone == 0 ? LabPalette.dim : LabPalette.lab-text;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line2; }
+                                    }
+                                }
+                            }
+                            // Post-fill drift sparkline card (real bar offsets only)
+                            Rectangle {
+                                height: 122px;
+                                border-radius: 9px;
+                                background: LabPalette.bento-bg;
+                                border-width: 1px; border-color: LabPalette.bento-border;
+                                VerticalLayout {
+                                    padding: 8px; spacing: 5px;
+                                    Text {
+                                        text: root.data.audit.drift-title;
+                                        font-size: 9px; font-weight: 600; letter-spacing: 0.6px;
+                                        color: LabPalette.dim;
+                                    }
+                                    Rectangle {
+                                        height: 66px; clip: true;
+                                        if !root.data.audit.has-drift: Text {
+                                            text: "Post-fill bars unavailable (N/A)";
+                                            font-size: 10px; color: LabPalette.dim;
+                                            horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                        if root.data.audit.has-drift && root.data.audit.drift-fill-path != "": Path {
+                                            width: parent.width; height: parent.height;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 1000; viewbox-height: 100;
+                                            commands: root.data.audit.drift-fill-path;
+                                            fill: root.data.audit.drift-positive
+                                                ? @linear-gradient(180deg, LabPalette.insp-blue-grad-top 0%, LabPalette.insp-blue-grad-bot 100%)
+                                                : @linear-gradient(180deg, LabPalette.insp-neg-grad-top 0%, LabPalette.insp-neg-grad-bot 100%);
+                                            stroke: transparent;
+                                        }
+                                        if root.data.audit.has-drift && root.data.audit.drift-path != "": Path {
+                                            width: parent.width; height: parent.height;
+                                            viewbox-x: 0; viewbox-y: 0; viewbox-width: 1000; viewbox-height: 100;
+                                            commands: root.data.audit.drift-path;
+                                            fill: transparent;
+                                            stroke: root.data.audit.drift-positive ? LabPalette.lab-pos-blue : LabPalette.lab-loss;
+                                            stroke-width: 2px;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        for dl in root.data.audit.drift-labels: Text {
+                                            text: dl; horizontal-stretch: 1;
+                                            font-family: "monospace"; font-size: 9px;
+                                            color: LabPalette.dim; horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                            // Execution cost attribution bars
+                            if root.data.audit.cost-bars.length > 0: Rectangle {
+                                border-radius: 9px;
+                                background: LabPalette.bento-bg;
+                                border-width: 1px; border-color: LabPalette.bento-border;
+                                VerticalLayout {
+                                    padding: 10px; spacing: 6px;
+                                    for cb in root.data.audit.cost-bars: HorizontalLayout {
+                                        height: 18px; spacing: 8px;
+                                        Text { text: cb.label; width: 72px; font-size: 10px; color: LabPalette.lab-muted; vertical-alignment: center; }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 18px;
+                                            background: transparent;
+                                            Rectangle {
+                                                x: 0; y: 5px; width: 100%; height: 8px; border-radius: 4px;
+                                                background: LabPalette.seg-track-bg;
+                                                Rectangle {
+                                                    x: 0; y: 0;
+                                                    width: Math.max(2px, parent.width * Math.max(0.0, Math.min(100.0, cb.pct)) / 100.0);
+                                                    height: 100%; border-radius: 4px;
+                                                    background: cb.tone == 2 ? LabPalette.lab-pos-blue
+                                                        : cb.tone == 3 ? LabPalette.lab-loss : LabPalette.dim;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            text: cb.value; width: 74px;
+                                            font-family: "monospace"; font-size: 9.5px;
+                                            horizontal-alignment: right; vertical-alignment: center;
+                                            color: cb.tone == 2 ? LabPalette.lab-pos-blue
+                                                : cb.tone == 3 ? LabPalette.lab-loss : LabPalette.dim;
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle { vertical-stretch: 1; background: transparent; }
+                        }
+                    }
+                }
+            }
+
+            // ── TAB 1: Executed Trades + Reused TradeForensicPanel ──────
+            if root.data.has-data && root.data.active-tab == 1: HorizontalLayout {
+                padding: 12px;
+                spacing: 12px;
+
+                Rectangle {
+                    horizontal-stretch: root.data.forensic.open ? 50 : 100;
+                    min-width: 420px;
+                    border-radius: 12px;
+                    background: LabPalette.lab-panel;
+                    border-width: 1px;
+                    border-color: LabPalette.bento-border;
+                    clip: true;
+                    VerticalLayout {
+                        spacing: 0;
+                        HorizontalLayout {
+                            height: 38px;
+                            padding-left: 12px; padding-right: 12px; spacing: 8px; alignment: center;
+                            Text {
+                                text: root.data.trade-summary;
+                                font-family: "monospace"; font-size: 10.5px;
+                                color: LabPalette.dim; vertical-alignment: center;
+                                horizontal-stretch: 1; overflow: elide;
+                            }
+                            if root.data.trade-filter-symbol != "": AfmlBtn {
+                                width: 126px; height: 24px;
+                                label: root.data.trade-filter-symbol + " ×";
+                                clicked => { root.trade-filter-cleared(); }
+                            }
+                        }
+                        Rectangle { height: 1px; background: LabPalette.line; }
+                        Rectangle {
+                            height: 28px;
+                            HorizontalLayout {
+                                padding-left: 10px; padding-right: 10px; spacing: 6px;
+                                AfmlTh { text: "#"; width: 26px; }
+                                AfmlTh { text: "SYMBOL"; width: 88px; ta-left: true; }
+                                AfmlTh { text: "SIDE"; width: 46px; }
+                                AfmlTh { text: "ENTRY"; horizontal-stretch: 1; }
+                                AfmlTh { text: "FILL PX"; width: 64px; }
+                                AfmlTh { text: "SLIP"; width: 62px; }
+                                AfmlTh { text: "P&L"; width: 74px; }
+                                AfmlTh { text: "R"; width: 48px; }
+                                AfmlTh { text: "REASON"; width: 52px; ta-left: true; }
+                            }
+                            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                spacing: 0;
+                                for tr in root.data.trades: Rectangle {
+                                    height: 34px;
+                                    background: tr.selected ? LabPalette.forensic-row-bg
+                                        : trta.has-hover ? LabPalette.white-02 : transparent;
+                                    trta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.trade-picked(tr.trade-id); }
+                                    }
+                                    if tr.selected: Rectangle {
+                                        x: 0; y: 0; width: 3px; height: 100%;
+                                        background: LabPalette.lab-pos-blue;
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 10px; padding-right: 10px; spacing: 6px;
+                                        AfmlTd { text: tr.sr; width: 26px; color: LabPalette.lab-faint; }
+                                        AfmlTd { text: tr.symbol; width: 88px; ta-left: true; bold: true; mono: false; color: LabPalette.lab-text; }
+                                        AfmlTd { text: tr.side; width: 46px; color: tr.side == "LONG" ? LabPalette.lab-pos-blue : LabPalette.lab-loss; }
+                                        AfmlTd { text: tr.entry-ts; horizontal-stretch: 1; }
+                                        AfmlTd { text: tr.entry-px; width: 64px; }
+                                        AfmlTd {
+                                            text: tr.slippage-bps; width: 62px;
+                                            color: tr.slippage-tone == 2 ? LabPalette.lab-pos-blue
+                                                : tr.slippage-tone == 3 ? LabPalette.lab-loss : LabPalette.dim;
+                                        }
+                                        AfmlTd {
+                                            text: tr.pnl; width: 74px; bold: true;
+                                            color: tr.pnl-tone == 2 ? LabPalette.lab-pos-blue
+                                                : tr.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft;
+                                        }
+                                        AfmlTd {
+                                            text: tr.r-mult; width: 48px;
+                                            color: tr.pnl-tone == 2 ? LabPalette.lab-pos-blue
+                                                : tr.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.dim;
+                                        }
+                                        AfmlTd {
+                                            text: tr.reason; width: 52px; ta-left: true; mono: false;
+                                            color: tr.reason == "SL" ? LabPalette.lab-loss
+                                                : tr.reason == "SIGNAL" ? LabPalette.lab-pos-blue : LabPalette.lab-muted;
+                                        }
+                                    }
+                                    Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line2; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Reuse the exact existing TradeForensicPanel (zero duplicate chart code!)
+                if root.data.forensic.open: TradeForensicPanel {
+                    horizontal-stretch: 50;
+                    min-width: 360px;
+                    data: root.data.forensic;
+                    expanded: false;
+                    prev-clicked() => {
+                        if (root.data.forensic.has-prev) { root.trade-picked(root.data.forensic.prev-abs-index); }
+                    }
+                    next-clicked() => {
+                        if (root.data.forensic.has-next) { root.trade-picked(root.data.forensic.next-abs-index); }
+                    }
+                    expand-toggled() => { }
+                    close-clicked() => { root.trade-forensic-close(); }
+                }
+            }
+
+            // ── TAB 2: Slippage & Timing Decomposition ──────────────────
+            if root.data.has-data && root.data.active-tab == 2: VerticalLayout {
+                padding: 12px; spacing: 10px;
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 12px;
+                    background: LabPalette.lab-panel;
+                    border-width: 1px; border-color: LabPalette.bento-border;
+                    clip: true;
+                    VerticalLayout {
+                        spacing: 0;
+                        Rectangle {
+                            height: 30px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                AfmlTh { text: "SYMBOL"; width: 120px; ta-left: true; }
+                                AfmlTh { text: "TRADES"; width: 70px; }
+                                AfmlTh { text: "AVG SLIP (PTS)"; horizontal-stretch: 1; }
+                                AfmlTh { text: "AVG SLIP (BPS)"; horizontal-stretch: 1; }
+                                AfmlTh { text: "TOTAL SLIP (₹)"; horizontal-stretch: 1; }
+                                AfmlTh { text: "AVG DELAY"; width: 96px; }
+                                AfmlTh { text: "COMMISSION"; width: 96px; }
+                                AfmlTh { text: "EFFICIENCY"; width: 96px; }
+                            }
+                            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                for r in root.data.slippage-rows: Rectangle {
+                                    height: 34px;
+                                    HorizontalLayout {
+                                        padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                        AfmlTd { text: r.symbol; width: 120px; ta-left: true; bold: true; mono: false; color: LabPalette.lab-text; }
+                                        AfmlTd { text: r.trades; width: 70px; }
+                                        AfmlTd { text: r.slip-pts; horizontal-stretch: 1; color: r.slip-tone == 2 ? LabPalette.lab-pos-blue : r.slip-tone == 3 ? LabPalette.lab-loss : LabPalette.dim; }
+                                        AfmlTd { text: r.slip-bps; horizontal-stretch: 1; color: r.slip-tone == 2 ? LabPalette.lab-pos-blue : r.slip-tone == 3 ? LabPalette.lab-loss : LabPalette.dim; }
+                                        AfmlTd { text: r.slip-inr; horizontal-stretch: 1; color: r.slip-tone == 2 ? LabPalette.lab-pos-blue : r.slip-tone == 3 ? LabPalette.lab-loss : LabPalette.dim; }
+                                        AfmlTd { text: r.delay; width: 96px; }
+                                        AfmlTd { text: r.commission; width: 96px; color: LabPalette.lab-loss; }
+                                        AfmlTd { text: r.eff; width: 96px; color: LabPalette.lab-pos-blue; }
+                                    }
+                                    Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line2; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── TAB 3: Sizing & Risk (Inverse-Vol & 1R) ─────────────────
+            if root.data.has-data && root.data.active-tab == 3: VerticalLayout {
+                padding: 12px; spacing: 10px;
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 12px;
+                    background: LabPalette.lab-panel;
+                    border-width: 1px; border-color: LabPalette.bento-border;
+                    clip: true;
+                    VerticalLayout {
+                        spacing: 0;
+                        Rectangle {
+                            height: 30px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                AfmlTh { text: "SYMBOL"; width: 112px; ta-left: true; }
+                                AfmlTh { text: "SIGMA (ANN.)"; width: 90px; }
+                                AfmlTh { text: "INV-VOL WEIGHT"; horizontal-stretch: 1; }
+                                AfmlTh { text: "AVG RISK (1R)"; width: 100px; }
+                                AfmlTh { text: "AVG QTY"; width: 76px; }
+                                AfmlTh { text: "MAX DD"; width: 84px; }
+                                AfmlTh { text: "MAX TUW"; width: 82px; }
+                                AfmlTh { text: "NET P&L"; width: 108px; }
+                            }
+                            Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line; }
+                        }
+                        ScrollView {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                for s in root.data.sizing-rows: Rectangle {
+                                    height: 36px;
+                                    HorizontalLayout {
+                                        padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                        AfmlTd { text: s.symbol; width: 112px; ta-left: true; bold: true; mono: false; color: LabPalette.lab-text; }
+                                        AfmlTd { text: s.sigma; width: 90px; }
+                                        HorizontalLayout {
+                                            horizontal-stretch: 1; spacing: 8px;
+                                            Rectangle {
+                                                horizontal-stretch: 1; height: 100%;
+                                                background: transparent;
+                                                Rectangle {
+                                                    x: 0; y: (parent.height - 8px) / 2;
+                                                    width: 100%; height: 8px; border-radius: 4px;
+                                                    background: LabPalette.seg-track-bg;
+                                                    Rectangle {
+                                                        x: 0; y: 0;
+                                                        width: Math.max(2px, parent.width * Math.max(0.0, Math.min(100.0, s.weight-pct)) / 100.0);
+                                                        height: 100%; border-radius: 4px;
+                                                        background: LabPalette.lab-pos-blue;
+                                                    }
+                                                }
+                                            }
+                                            AfmlTd { text: s.weight-label; width: 52px; color: LabPalette.lab-pos-blue; }
+                                        }
+                                        AfmlTd { text: s.risk-1r; width: 100px; }
+                                        AfmlTd { text: s.qty; width: 76px; }
+                                        AfmlTd { text: s.max-dd; width: 84px; color: s.max-dd == "N/A" || s.max-dd == "0.00%" ? LabPalette.dim : LabPalette.lab-loss; }
+                                        AfmlTd { text: s.tuw; width: 82px; }
+                                        AfmlTd { text: s.pnl; width: 108px; bold: true; color: s.pnl-tone == 2 ? LabPalette.lab-pos-blue : s.pnl-tone == 3 ? LabPalette.lab-loss : LabPalette.soft; }
+                                    }
+                                    Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: LabPalette.line2; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Bottom Status Footer ────────────────────────────────────────
+        Rectangle {
+            height: 24px;
+            background: LabPalette.lab-panel;
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; spacing: 10px;
+                Text {
+                    text: root.data.footer-note;
+                    font-size: 10px; color: LabPalette.lab-muted;
+                    vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
+                }
+                Text {
+                    text: "Positive = Blue  ·  Loss / Cost / Slippage = Red  ·  Missing = N/A";
+                    font-size: 9.5px; color: LabPalette.dim; vertical-alignment: center;
+                }
+            }
+            Rectangle { y: 0; width: 100%; height: 1px; background: LabPalette.line; }
+        }
+    }
+}

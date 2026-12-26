@@ -51,7 +51,7 @@ export component LabHostWindow inherits Window {
     in-out property <[string]> sym-visible-exchange;
     in-out property <int> filter-active: 0;
     in-out property <int> ws-tab: -1;
-    in-out property <bool> sidebar-shown: true;
+    in-out property <bool> sidebar-shown: false;
     in-out property <[LabPreset]> date-presets;
     // §02 config row (pass-through, same as `app.slint`).
     in-out property <[string]> tf-short;
@@ -93,6 +93,8 @@ export component LabHostWindow inherits Window {
     callback rank-search-changed(string);
     callback rankby-picked(string);
     callback rank-order-toggled();
+    callback stock-unit-picked(int);
+    callback rank-step(int);
     callback trade-filter-changed(string);
     callback cmp-side-picked(int);
     callback run-buy-requested();
@@ -192,6 +194,8 @@ export component LabHostWindow inherits Window {
         rank-search-changed(text) => { root.rank-search-changed(text); }
         rankby-picked(text) => { root.rankby-picked(text); }
         rank-order-toggled() => { root.rank-order-toggled(); }
+        stock-unit-picked(u) => { root.stock-unit-picked(u); }
+        rank-step(d) => { root.rank-step(d); }
         trade-filter-changed(text) => { root.trade-filter-changed(text); }
         cmp-side-picked(idx) => { root.cmp-side-picked(idx); }
         run-buy-requested() => { root.run-buy-requested(); }

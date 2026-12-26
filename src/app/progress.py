@@ -233,7 +233,8 @@ class RunProgress:
             self._durations.append(time.monotonic() - self._symbol_started)
         self.current = ""
         self.stage_pct = 100.0
-        self.publish(force=True)
+        done = self.completed + len(self.failed) + len(self.skipped)
+        self.publish(force=(done == 1 or done >= self.total))
 
     def symbol_failed(self, symbol: str) -> None:
         if symbol in self.failed or symbol in self.skipped:
@@ -242,7 +243,8 @@ class RunProgress:
         if self._started:
             self._durations.append(time.monotonic() - self._symbol_started)
         self.current = ""
-        self.publish(force=True)
+        done = self.completed + len(self.failed) + len(self.skipped)
+        self.publish(force=(done == 1 or done >= self.total))
 
     def symbol_skipped(self, symbol: str) -> None:
         if symbol in self.skipped or symbol in self.failed:
@@ -251,7 +253,8 @@ class RunProgress:
         if self._started:
             self._durations.append(time.monotonic() - self._symbol_started)
         self.current = ""
-        self.publish(force=True)
+        done = self.completed + len(self.failed) + len(self.skipped)
+        self.publish(force=(done == 1 or done >= self.total))
 
     def load_progress(
         self,
@@ -276,7 +279,7 @@ class RunProgress:
         self._load_mean = mean_secs
         self._load_eta = eta_secs
         self._load_elapsed = elapsed_secs
-        self.publish(force=True)
+        self.publish(force=(done == 0 or done >= total))
 
     def set_stage(self, stage: str, stage_pct: float = 0.0) -> None:
         self.stage = stage

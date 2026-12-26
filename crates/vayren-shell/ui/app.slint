@@ -10,6 +10,7 @@ import { StrategyLabScreen, LabHeader, LabLibraryRow, LabKpi, LabRankRow, LabTra
 import { MarketScreen, MarketWatchRow, MarketAddStockRow, MarketCandle, MarketTick, MarketRayLevel, MarketTimeframe, MarketIndicator, MarketSettingsRow, MarketPopupRow, MarketPlotSeg, MarketMarker, MarketLiveLevel, MarketPerfRow, MarketTradeContext, MarketRecoveryStage, MarketRecoveryHealth, DlPlan, DlStatus, DlCalDay, DlStock, DlSymbolRow, DlSourceItem } from "market.slint";
 import { ResearchScreen, ResearchMetric, ResearchSignalRow, ResearchTradeRow, ResearchRobustRow, ResearchKv, ResearchCompareRow, ResearchStrategyRow, ResearchExperimentRow, ResearchField, ResearchConfigGroup, ResearchEvidenceDim, ResearchEvidenceWhy, ResearchKvGroup } from "research.slint";
 import { PortfolioKpi, PortfolioGate, PortfolioPosition, PortfolioAlloc, PortfolioOrder, PortfolioFill, PortfolioRisk } from "portfolio.slint";
+import { PortfolioDesk, PortfolioAfmlData, AfmlKpi, AfmlStockItem, AfmlTradeItem, AfmlSizingItem, AfmlSlippageItem, AfmlAuditView, AfmlKvRow, AfmlCostBar } from "PortfolioDesk.slint";
 import { LiveScreen, LiveBar, LiveSetup, LiveMarket, LiveSymbolRow, LiveGate, LiveKv, LiveStat, LivePosition, LiveOrder, LiveFill, LiveEventRow, LiveTiers, LiveWebSocket, LiveMarketData, LiveActiveStrategy, LiveWatchlistRow, LiveEligibility, LiveEligibilityRow, LiveSelectedStock, LiveFooter, LiveRemoteGateway } from "live.slint";
 import { BrokerCheckRow } from "broker.slint";
 import { BrokerConnectionWorkspace, BrokerRowView, CredentialFieldView, ProgressStepView } from "broker_connection.slint";
@@ -147,6 +148,8 @@ export component AppWindow inherits Window {
     callback lab-rank-search-changed(string);
     callback lab-rankby-picked(string);
     callback lab-rank-order-toggled();
+    callback lab-stock-unit-picked(int);
+    callback lab-rank-step(int);
     callback lab-trade-filter-changed(string);
     callback lab-cmp-side-picked(int);
     callback lab-run-buy-requested();
@@ -182,6 +185,16 @@ export component AppWindow inherits Window {
     callback portfolio-refresh-requested();
     callback portfolio-orders-tab-picked(int);
     callback portfolio-position-picked(int);
+    callback portfolio-afml-tab-picked(int);
+    callback portfolio-afml-search-changed(string);
+    callback portfolio-afml-sort-cycled();
+    callback portfolio-afml-sort-order-toggled();
+    callback portfolio-afml-stock-picked(string);
+    callback portfolio-afml-trade-picked(int);
+    callback portfolio-afml-trade-filter-cleared();
+    callback portfolio-afml-trade-forensic-close();
+    callback portfolio-afml-view-stock-trades(string);
+    callback portfolio-afml-open-market(string);
 
     // LIVE interactions (Slint reports; Rust view-model owns state).
     callback live-mode-picked(int);
@@ -652,7 +665,7 @@ export component AppWindow inherits Window {
     // 2 Trades, 3 Analytics. UI clicks write it; hosts/tests may read/pin it.
     in-out property <int> lab-ws-tab: -1;
     // Computed sidebar rule from the lab screen (compact/split collapse).
-    in-out property <bool> lab-sidebar-shown: true;
+    in-out property <bool> lab-sidebar-shown: false;
     in-out property <[LabPreset]> lab-date-presets;
     // Â§02 config row: the real ladder's first cells and the real range
     // preset labels (presentation caps, not data caps).
@@ -770,6 +783,7 @@ export component AppWindow inherits Window {
     in-out property <[PortfolioRisk]> portfolio-risk-rows;
     in-out property <bool> portfolio-risk-has-data: false;
     in-out property <string> portfolio-risk-empty-detail: "";
+    in-out property <PortfolioAfmlData> portfolio-afml;
 
     // LIVE â€” projected LiveState (Rust owns it; these are render data only).
     in-out property <LiveBar> live-bar;
@@ -1383,6 +1397,8 @@ export component AppWindow inherits Window {
                     rank-search-changed(text) => { root.lab-rank-search-changed(text); }
                     rankby-picked(text) => { root.lab-rankby-picked(text); }
                     rank-order-toggled() => { root.lab-rank-order-toggled(); }
+                    stock-unit-picked(u) => { root.lab-stock-unit-picked(u); }
+                    rank-step(d) => { root.lab-rank-step(d); }
                     trade-filter-changed(text) => { root.lab-trade-filter-changed(text); }
                     cmp-side-picked(idx) => { root.lab-cmp-side-picked(idx); }
                     run-buy-requested() => { root.lab-run-buy-requested(); }
@@ -1393,6 +1409,22 @@ export component AppWindow inherits Window {
                     diag-link-clicked() => { root.lab-diag-link-clicked(); }
                     equity-select-picked(idx) => { root.lab-equity-select-picked(idx); }
                     reset-requested() => { root.lab-reset-requested(); }
+                }
+                if !root.screen-pending && root.active-screen == ShellScreen.portfolio: PortfolioDesk {
+                    width: 100%;
+                    height: 100%;
+                    data: root.portfolio-afml;
+                    refresh-requested() => { root.portfolio-refresh-requested(); }
+                    tab-picked(idx) => { root.portfolio-afml-tab-picked(idx); }
+                    search-changed(text) => { root.portfolio-afml-search-changed(text); }
+                    sort-cycled() => { root.portfolio-afml-sort-cycled(); }
+                    sort-order-toggled() => { root.portfolio-afml-sort-order-toggled(); }
+                    stock-picked(sym) => { root.portfolio-afml-stock-picked(sym); }
+                    trade-picked(id) => { root.portfolio-afml-trade-picked(id); }
+                    trade-filter-cleared() => { root.portfolio-afml-trade-filter-cleared(); }
+                    trade-forensic-close() => { root.portfolio-afml-trade-forensic-close(); }
+                    view-stock-trades(sym) => { root.portfolio-afml-view-stock-trades(sym); }
+                    open-in-market(sym) => { root.portfolio-afml-open-market(sym); }
                 }
                 if !root.screen-pending && root.active-screen == ShellScreen.live: LiveScreen {
                     width: 100%;

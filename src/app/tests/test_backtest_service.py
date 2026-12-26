@@ -393,3 +393,129 @@ def test_windows_auto_exec_workers_stays_sequential(monkeypatch) -> None:
     monkeypatch.setattr(bs.sys, "platform", "win32")
     assert bs._resolve_exec_workers(None, 22, None) == 1
     assert bs._resolve_exec_workers(3, 22, None) == 3
+
+
+def test_rank_row_normalized_multi_unit_and_streaks() -> None:
+    from app.services.backtest_service import _rank_row
+
+    trades = [
+        {
+            "side": "SHORT",
+            "entry_px": 100.0,
+            "exit_px": 95.0,
+            "pnl": 500.0,
+            "bars": 4,
+            "initial_sl": 102.5,
+            "entry_time": "2026-01-02 10:15:00",
+            "exit_time": "2026-01-02 12:15:00",
+        },
+        {
+            "side": "SHORT",
+            "entry_px": 100.0,
+            "exit_px": 102.0,
+            "pnl": -200.0,
+            "bars": 3,
+            "initial_sl": 102.0,
+            "entry_time": "2026-01-05 10:15:00",
+            "exit_time": "2026-01-05 11:45:00",
+        },
+        {
+            "side": "SHORT",
+            "entry_px": 200.0,
+            "exit_px": 206.0,
+            "pnl": -300.0,
+            "bars": 2,
+            "entry_time": "2026-01-06 10:15:00",
+            "exit_time": "2026-01-06 11:15:00",
+        },
+    ]
+    # Pretend caller passed huge compounded capital — normalized metrics stay bounded.
+    row = _rank_row(
+        "TEST",
+        trades,
+        10_000.0,
+        commission_pct=0.0,
+        total_tested_days=10,
+        no_trade_days=4,
+    )
+    assert row["direction"] == "SELL"
+    assert row["winning_trades"] == 1
+    assert row["losing_trades"] == 2
+    assert row["curr_ls"] == 2
+    assert row["max_ls"] == 2
+    assert row["active_days"] == 3
+    assert row["no_trade_days"] == 4
+    assert row["total_tested_days"] == 10
+    # Points: +5.0 - 2.0 - 6.0 = -3.0
+    assert row["net_pts"] == pytest.approx(-3.0)
+    assert row["gross_profit_pts"] == pytest.approx(5.0)
+    assert row["gross_loss_pts"] == pytest.approx(-8.0)
+    assert row["pf_pts"] == pytest.approx(5.0 / 8.0)
+    # % Normalized (equal notional): +5% - 2% - 3% = 0.0%
+    assert row["net_pct"] == pytest.approx(0.0)
+    assert row["return_pct"] == pytest.approx(0.0)
+    assert 0.0 <= row["max_drawdown_pct"] <= 100.0
+    assert row["max_dd_pct_norm"] == pytest.approx((1.0 - 0.98 * 0.97) * 100.0)
+    # R-Multiples: trade 1 = +2R, trade 2 = -1R, trade 3 avg-loss fallback (4) = -1.5R.
+    assert row["has_r"] is True
+    assert row["unit_fallback_r"] is True
+    assert row["net_r"] == pytest.approx(-0.5)
+    assert row["equity_pct"][0] == pytest.approx(0.0)
+    assert row["equity_pts"][0] == pytest.approx(0.0)
+    assert row["equity_r"][0] == pytest.approx(0.0)
+
+
+def test_rank_row_bounds_severe_drawdown_and_aligns_sharpe_sign() -> None:
+    from app.services.backtest_service import _rank_row
+
+    losing = [
+        {
+            "side": "SHORT",
+            "entry_px": 100.0,
+            "exit_px": 160.0,
+            "pnl": -6000.0,
+            "bars": 4,
+            "initial_sl": 110.0,
+            "entry_time": f"2026-01-0{i + 2} 10:15:00",
+            "exit_time": f"2026-01-0{i + 2} 12:15:00",
+        }
+        for i in range(4)
+    ]
+    bad = _rank_row("LOSS", losing, 10_000.0, commission_pct=0.0, total_tested_days=4)
+    assert 0.0 <= bad["max_drawdown_pct"] <= 100.0
+    assert bad["max_drawdown_pct"] == pytest.approx((1.0 - 0.4**4) * 100.0)
+
+    winning = [
+        {
+            "side": "SHORT",
+            "entry_px": 100.0,
+            "exit_px": 98.0 if i % 3 else 101.0,
+            "pnl": 200.0 if i % 3 else -100.0,
+            "bars": 4,
+            "initial_sl": 102.0,
+            "entry_time": f"2026-01-{i + 1:02d} 10:15:00",
+            "exit_time": f"2026-01-{i + 1:02d} 12:15:00",
+        }
+        for i in range(12)
+    ]
+    good = _rank_row("WIN", winning, 10_000.0, commission_pct=0.0, total_tested_days=12)
+    assert good["net_pct"] > 0.0
+    assert good["sharpe_ratio"] is not None and good["sharpe_ratio"] > 0.0
+    assert 0.0 <= good["max_drawdown_pct"] <= 100.0
+
+
+def test_run_backtest_emits_normalized_ranking_fields(store: Path, tmp_path: Path) -> None:
+    results = _run(store, tmp_path, symbols=["TREND"], capital=10_000.0)
+    row = results["ranking"][0]
+    assert row["symbol"] == "TREND"
+    assert row["total_trades"] > 0
+    assert row["total_tested_days"] >= row["active_days"] > 0
+    assert row["no_trade_days"] >= 0
+    assert 0.0 <= row["max_drawdown_pct"] <= 100.0
+    assert len(row["equity_pct"]) >= 2
+    assert len(row["equity_pts"]) >= 2
+    assert len(row["equity_r"]) >= 2
+    assert row["direction"] == "SELL"
+    if row["net_pct"] > 0.0 and row["sharpe_ratio"] is not None:
+        assert row["sharpe_ratio"] > 0.0
+    assert all("initial_sl" in t for t in results["trades"])

@@ -126,6 +126,13 @@ fn research_object_rows_are_fully_visible_and_unobstructed() {
     shell::select(&ui, ShellScreen::Lab);
 
     let (w, h) = (1536u32, 864u32);
+    // Sidebar defaults to hidden; open it explicitly via Ctrl+B to verify row geometry.
+    let _ = render(&ui, &win, w, h);
+    let ctrl: slint::SharedString = slint::platform::Key::Control.into();
+    let _ = win.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: ctrl.clone() });
+    let _ = win.dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "b".into() });
+    let _ = win.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "b".into() });
+    let _ = win.dispatch_event(slint::platform::WindowEvent::KeyReleased { text: ctrl });
     let frame = render(&ui, &win, w, h);
     save_ppm("top", &frame);
 
