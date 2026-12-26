@@ -17,13 +17,16 @@ from __future__ import annotations
 import datetime
 from typing import Any
 
+import pytest
+
 from execution.events import CandleEvent
 from execution.models.contract import StrategyRuntimeContract
 from execution.models.intent import make_session_intent_id
 from execution.models.order import Fill, OrderPlan
 from execution.modes import ExecutionMode, LiveArm
+from execution.runtime import session as _session_mod
 from execution.runtime.lifecycle import LifecycleState
-from execution.runtime.session import LiveSession, SessionConfig, ist_session_date
+from execution.runtime.session import LiveSession, SessionConfig
 from execution.runtime.strategy_runtime import StrategyContext
 from risk import RiskPolicy
 from strategy import StrategyParameters
@@ -37,6 +40,13 @@ ORDER_QTY = 10.0
 
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+PINNED_TRADING_DAY = "2026-12-24"  # Thursday NSE trading session (deterministic fixture)
+
+
+@pytest.fixture(autouse=True)
+def _pin_trading_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin session date so tests never break on weekends/holidays."""
+    monkeypatch.setattr(_session_mod, "ist_session_date", lambda: PINNED_TRADING_DAY)
 
 
 def _now_iso() -> str:
@@ -45,7 +55,7 @@ def _now_iso() -> str:
 
 def _session_bar_iso(seq: int = 1) -> str:
     """Deterministic in-session IST candle stamp so tests never fail pre-09:15 IST."""
-    day = datetime.date.fromisoformat(ist_session_date())
+    day = datetime.date.fromisoformat(PINNED_TRADING_DAY)
     base = datetime.datetime.combine(day, datetime.time(9, 45), tzinfo=IST)
     return (base + datetime.timedelta(minutes=max(0, seq - 1))).isoformat()
 
@@ -375,7 +385,7 @@ def test_short_position_lifecycle_protective_stop_and_exit() -> None:
 
     entry_plan = venue.placed[0]
     entry_qty = entry_plan.quantity
-    entry_cid = f"{make_session_intent_id('obr-c1c4', '1', ist_session_date(), 1, 1, SYMBOL)}:o1"
+    entry_cid = f"{make_session_intent_id('obr-c1c4', '1', PINNED_TRADING_DAY, 1, 1, SYMBOL)}:o1"
 
     # Fill the short entry order: sell entry_qty shares
     venue.emit_fill(entry_cid, "SELL", entry_qty, ENTRY_PRICE)

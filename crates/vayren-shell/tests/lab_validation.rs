@@ -743,6 +743,19 @@ pub fn lab_remaining_click_paths() {
     ];
     let (ui, shared) = wired_ui(&state);
 
+    // Sidebar starts hidden; open it explicitly before inspecting param inputs.
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        0,
+        "sidebar hidden by default before param test"
+    );
+    click(&ui, "Toggle sidebar");
+    assert_eq!(
+        by_label(&ui, "lab-sidebar").len(),
+        1,
+        "sidebar opened for param test"
+    );
+
     // Parameter inputs show their configured values on load (never blank
     // when a value exists — the production string-value regression).
     assert!(

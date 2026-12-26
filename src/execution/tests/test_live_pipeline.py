@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
@@ -26,8 +28,9 @@ from execution.models.contract import StrategyRuntimeContract  # noqa: E402
 from execution.models.intent import make_session_intent_id  # noqa: E402
 from execution.models.order import Fill, OrderPlan, OrderState  # noqa: E402
 from execution.modes import ExecutionMode, LiveArm  # noqa: E402
+from execution.runtime import session as _session_mod  # noqa: E402
 from execution.runtime.lifecycle import LifecycleState  # noqa: E402
-from execution.runtime.session import LiveSession, SessionConfig, ist_session_date  # noqa: E402
+from execution.runtime.session import LiveSession, SessionConfig  # noqa: E402
 from execution.runtime.strategy_runtime import StrategyContext  # noqa: E402
 from risk import RiskPolicy  # noqa: E402
 from strategy import StrategyParameters  # noqa: E402
@@ -46,6 +49,13 @@ ORDER_QTY = 21.0
 
 
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+PINNED_TRADING_DAY = "2026-12-24"  # Thursday NSE trading session (deterministic fixture)
+
+
+@pytest.fixture(autouse=True)
+def _pin_trading_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin session date so tests never break on weekends/holidays."""
+    monkeypatch.setattr(_session_mod, "ist_session_date", lambda: PINNED_TRADING_DAY)
 
 
 def _now_iso() -> str:
@@ -54,7 +64,7 @@ def _now_iso() -> str:
 
 def _session_bar_iso(seq: int = 1) -> str:
     """Deterministic in-session IST candle stamp so tests never fail pre-09:15 IST."""
-    day = datetime.date.fromisoformat(ist_session_date())
+    day = datetime.date.fromisoformat(PINNED_TRADING_DAY)
     base = datetime.datetime.combine(day, datetime.time(9, 45), tzinfo=IST)
     return (base + datetime.timedelta(minutes=max(0, seq - 1))).isoformat()
 
@@ -66,7 +76,7 @@ def _session_bar_epoch(seq: int = 1) -> float:
 
 def _cid() -> str:
     """Current-session client id for the stub OBR C1C4 signal (seq 1/1)."""
-    return f"{make_session_intent_id('OBR C1C4', '1', ist_session_date(), 1, 1, SYMBOL)}:o1"
+    return f"{make_session_intent_id('OBR C1C4', '1', PINNED_TRADING_DAY, 1, 1, SYMBOL)}:o1"
 
 
 class _Venue:
